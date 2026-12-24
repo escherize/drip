@@ -120,6 +120,8 @@ if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
 fi
 
 if [ "$trust_tailscale" = yes ]; then
+  warn "--trust-tailscale trusts any process able to reach $host; do NOT enable it on a host where untrusted local coding agents share loopback access"
+  warn "--trust-tailscale also requires DRIP_AUTH_ROOT_TOKEN (a dedicated revocable person capability with grant right, never the last live root)"
   case "$host" in
     127.* | ::1 | localhost) ;;
     *) warn "--trust-tailscale with --host $host: anyone who can reach that address directly can forge Tailscale's identity headers" ;;
