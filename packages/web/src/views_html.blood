@@ -1,0 +1,1875 @@
+namespace drip.web
+
+// The authenticated web UI.
+//
+// Every page here is a pure function of the folded `WorldState` (plus the blob store and the
+// event log where a page shows payloads or history), the `Viewer`, and `now`. `drip.server`
+// calls them directly and writes the returned `SafeHtml`. All markup goes through `HtmlBuf`,
+// so titles, labels, block bodies, display names and view specs are always escaped.
+
+/// The statuses a node can be moved to with one click, in board order.
+pub fn transition_statuses() -> Vec<str> { ["todo", "in-progress", "in-review", "done"] }
+
+/// The typed schema blocks the UI offers by name (any `name@version` is accepted).
+pub fn known_schemas() -> Vec<str> { ["comment@1", "finding@1", "decision@1", "proof@1", "handoff@1", "body@1"] }
+
+/// Claim lease lengths offered by the claim forms: `(seconds, label)`.
+priv fn lease_options() -> Vec<(str, str)> { [("900", "15 min"), ("3600", "1 hour"), ("14400", "4 hours"), ("86400", "1 day")] }
+
+/// Linear's priority scale, by label value.
+priv fn priority_options() -> Vec<(str, str)> { [("0", "No priority"), ("1", "Urgent"), ("2", "High"), ("3", "Medium"), ("4", "Low")] }
+
+/// How many log rows the viewer renders before the live tail takes over.
+pub const LOG_WINDOW: u64 = 200
+
+// ---------------------------------------------------------------- formatting
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// Unix seconds as `YYYY-MM-DD HH:MM UTC` (proleptic Gregorian).
+pub fn fmt_time(t: u64) -> str {
+    let days: u64 = t / 86400
+    let secs: u64 = t % 86400
+    let z: u64 = days + 719468
+    let era: u64 = z / 146097
+    let doe: u64 = z - era * 146097
+    let yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: u64 = (5 * doy + 2) / 153
+    let d: u64 = doy - (153 * mp + 2) / 5 + 1
+    let m: u64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y: u64 = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "${y}-${pad2(m)}-${pad2(d)} ${pad2(secs / 3600)}:${pad2(secs % 3600 / 60)} UTC"
+}
+
+priv fn span_text(s: u64) -> str {
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 { return "${s / 3600}h ${s % 3600 / 60}m" }
+    "${s / 86400}d ${s % 86400 / 3600}h"
+}
+
+/// `in 5m` or `3h 2m ago`, relative to `now`.
+pub fn fmt_rel(t: u64, now: u64) -> str {
+    if t >= now { "in ${span_text(t - now)}" } else { "${span_text(now - t)} ago" }
+}
+
+/// The first 12 hex digits of a digest, for dense tables.
+pub fn short_hash(hex: str) -> str {
+    if hex.len() <= 12 { hex.clone() } else { hex[0..12].clone() }
+}
+
+/// One or two uppercase ASCII initials for an avatar.
+pub fn initials(name: str) -> str {
+    let out: str = ""
+    let take_next: bool = true
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let alnum: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum {
+            take_next = true
+            continue
+        }
+        if take_next && out.len() < 2 {
+            out.push(upper_ascii(name[i..i + 1]))
+        }
+        take_next = false
+    }
+    if out.is_empty() { "?" } else { out }
+}
+
+priv fn upper_ascii(s: view str) -> str {
+    let up: [str; 26] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"]
+    let out: str = ""
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' { out.push(up[(c - 'a').to_u64()]) } else { out.push(s[i..i + 1]) }
+    }
+    out
+}
+
+/// The `priority` label as Linear's 0..=4 scale (0 when absent or not a number).
+pub fn priority_of(labels: Vec<drip.event.Label>) -> u64 {
+    for l in labels {
+        if l.key == "priority" {
+            let p: u64 = std.num.parse_u64(l.value) ?? 0
+            return if p > 4 { 0 } else { p }
+        }
+    }
+    0
+}
+
+/// `status=todo, priority=1` style text for labels other than `status` and `priority`.
+priv fn extra_labels(labels: Vec<drip.event.Label>) -> Vec<drip.event.Label> {
+    let out: Vec<drip.event.Label> = []
+    for l in labels {
+        if l.key != "status" && l.key != "priority" { out.push(l.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- shell
+
+/// Where a page sits in the app: its stream (if any), the rail entry to highlight, and its
+/// breadcrumb trail.
+priv struct AppNav {
+    stream: Option<drip.domain.StreamKey>
+    active: str
+    crumbs: Vec<str>
+}
+
+/// The authenticated app document: rail, topbar, then `body` in the content column.
+priv fn app_page(st: drip.state.WorldState, v: Viewer, nav: AppNav, title: str, body: SafeHtml) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("div")
+    b.attr("class", "app")
+    app_rail(mut b, st, v, nav)
+    b.open("div")
+    b.attr("class", "main")
+    app_topbar(mut b, st, v, nav)
+    b.open("main")
+    b.attr("class", "content")
+    b.attr("id", "content")
+    b.html(body)
+    b.close("main")
+    b.close("div")
+    b.close("div")
+    page("${title} | drip", trusted_static(app_css()), b.finish())
+}
+
+priv fn rail_link(mut b: HtmlBuf, href: str, glyph: str, label: str, active: bool) {
+    b.open("a")
+    b.attr("class", if active { "rail-item is-active" } else { "rail-item" })
+    b.attr("href", href)
+    if active { b.attr("aria-current", "page") }
+    b.elem("span", "glyph", glyph)
+    b.elem("span", "label-text", label)
+    b.close("a")
+}
+
+priv fn app_rail(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, nav: AppNav) {
+    b.open("nav")
+    b.attr("class", "rail")
+    b.attr("aria-label", "Workspace")
+    b.open("a")
+    b.attr("class", "rail-brand")
+    b.attr("href", WORKSPACE_PATH)
+    b.raw_trusted(logo_svg())
+    b.elem("span", "label-text", "drip")
+    b.close("a")
+    rail_link(mut b, WORKSPACE_PATH, "◫", "Streams", nav.active == "streams")
+    if nav.stream is .Some(s) {
+        b.elem("div", "rail-section", s.as_str())
+        rail_link(mut b, board_path(s), "▦", "Board", nav.active == "board")
+        rail_link(mut b, list_path(s), "≡", "List", nav.active == "list")
+        rail_link(mut b, dag_path(s), "◇", "Graph", nav.active == "dag")
+    }
+    b.elem("div", "rail-section", "Workspace")
+    rail_link(mut b, AGENTS_PATH, "⌥", "People and bots", nav.active == "agents")
+    rail_link(mut b, LOG_PATH, "#", "Event log", nav.active == "log")
+    rail_link(mut b, VIEWS_PATH, "λ", "Views", nav.active == "views")
+    let saved = st.views()
+    if !saved.is_empty() {
+        b.elem("div", "rail-section", "Saved views")
+        for sv in saved {
+            rail_link(mut b, view_path(sv.slug), "·", sv.slug.as_str(), nav.active == "view:${sv.slug.as_str()}")
+        }
+    }
+    b.open("div")
+    b.attr("class", "rail-user")
+    principal_pill(mut b, st, v.principal)
+    form_open(mut b, SIGNOUT_ACTION, v, "")
+    b.open("button")
+    b.attr("class", "btn btn--ghost btn--sm")
+    b.attr("type", "submit")
+    b.text("Sign out")
+    b.close("button")
+    b.close("form")
+    b.close("div")
+    b.close("nav")
+}
+
+priv fn app_topbar(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, nav: AppNav) {
+    b.open("header")
+    b.attr("class", "topbar")
+    b.open("nav")
+    b.attr("class", "crumbs")
+    b.attr("aria-label", "Breadcrumbs")
+    b.open("a")
+    b.attr("href", WORKSPACE_PATH)
+    b.text("drip")
+    b.close("a")
+    for i in 0..nav.crumbs.len() {
+        b.elem("span", "sep", "/")
+        if i + 1 == nav.crumbs.len() { b.elem("b", "", nav.crumbs[i]) } else { b.elem("span", "", nav.crumbs[i]) }
+    }
+    b.close("nav")
+    b.elem("div", "topbar-spacer", "")
+    b.elem("span", "hash", v.cap.as_str())
+    principal_pill(mut b, st, v.principal)
+    b.close("header")
+}
+
+priv fn page_head(mut b: HtmlBuf, eyebrow: str, title: str, sub: str) {
+    b.open("div")
+    b.attr("class", "page-head")
+    b.open("div")
+    b.elem("p", "eyebrow", eyebrow)
+    b.elem("h1", "", title)
+    if !sub.is_empty() { b.elem("p", "page-sub", sub) }
+    b.close("div")
+    b.close("div")
+}
+
+// ---------------------------------------------------------------- small components
+
+/// An avatar and display name; bots get a square cyan avatar.
+pub fn principal_pill(mut b: HtmlBuf, st: drip.state.WorldState, p: drip.domain.PrincipalId) {
+    let name: str = principal_name(st, p)
+    let bot: bool = st.principal(p) is .Some(x) && x.is_bot()
+    b.open("span")
+    b.attr("class", if bot { "pill pill--bot" } else { "pill" })
+    b.attr("title", "${name} (${p.as_str()})")
+    b.elem("span", if bot { "avatar avatar--bot" } else { "avatar" }, initials(name))
+    b.text(clip_text(name, 24))
+    b.close("span")
+}
+
+priv fn ready_pill(mut b: HtmlBuf) {
+    b.open("span")
+    b.attr("class", "pill pill--ready")
+    b.attr("title", "Ready Frontier: open, unblocked and unclaimed")
+    b.text("ready")
+    b.close("span")
+}
+
+priv fn blocked_pill(mut b: HtmlBuf, n: u64) {
+    b.open("span")
+    b.attr("class", "pill pill--blocked")
+    b.attr("title", "Waiting on ${n} open blocker(s)")
+    b.text("blocked ${n}")
+    b.close("span")
+}
+
+priv fn label_chip(mut b: HtmlBuf, l: drip.event.Label) {
+    b.elem("span", "label-chip", "${l.key}=${l.value}")
+}
+
+/// How many of `k`'s blockers are still open.
+pub fn open_blockers(st: drip.state.WorldState, k: drip.domain.NodeKey) -> u64 {
+    let n: u64 = 0
+    for bl in st.dag().blockers(k) {
+        if st.node(bl) is .Some(m) && !m.is_closed() { n += 1 }
+    }
+    n
+}
+
+priv fn node_link(mut b: HtmlBuf, st: drip.state.WorldState, k: drip.domain.NodeKey) {
+    b.open("a")
+    b.attr("href", node_path(k))
+    match st.node(k) {
+        .Some(n) => {
+            status_dot(mut b, n.status())
+            b.elem("span", "issue-key", k.as_str())
+            b.elem("span", "", clip_text(n.title, 60))
+        },
+        .None => b.elem("span", "issue-key", k.as_str()),
+    }
+    b.close("a")
+}
+
+// ---------------------------------------------------------------- forms
+
+/// A form control's element id, submitted name and visible label.
+priv struct Field {
+    id: str
+    name: str
+    label: str
+}
+
+priv fn fld(id: str, name: str, label: str) -> Field { Field { id: id.clone(), name: name.clone(), label: label.clone() } }
+
+/// `<form method="post" action=...>` with the viewer's anti-forgery token.
+priv fn form_open(mut b: HtmlBuf, action: str, v: Viewer, cls: str) {
+    b.open("form")
+    if !cls.is_empty() { b.attr("class", cls) }
+    b.attr("method", "post")
+    b.attr("action", action)
+    hidden_field(mut b, "_csrf", v.csrf)
+}
+
+priv fn hidden_field(mut b: HtmlBuf, name: str, value: str) {
+    b.void_elem("input")
+    b.attr("type", "hidden")
+    b.attr("name", name)
+    b.attr("value", value)
+}
+
+priv fn field_label(mut b: HtmlBuf, id: str, label: str) {
+    b.open("label")
+    b.attr("class", "label")
+    b.attr("for", id)
+    b.text(label)
+    b.close("label")
+}
+
+priv fn input_field(mut b: HtmlBuf, f: Field, value: str, placeholder: str, required: bool) {
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, f.id, f.label)
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("id", f.id)
+    b.attr("name", f.name)
+    b.attr("value", value)
+    if !placeholder.is_empty() { b.attr("placeholder", placeholder) }
+    b.attr("autocomplete", "off")
+    if required { b.flag("required") }
+    b.close("div")
+}
+
+priv fn keyed_input(mut b: HtmlBuf, f: Field, value: str, list: str) {
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, f.id, f.label)
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("id", f.id)
+    b.attr("name", f.name)
+    b.attr("value", value)
+    b.attr("list", list)
+    b.attr("placeholder", "STREAM-1")
+    b.attr("autocomplete", "off")
+    b.attr("spellcheck", "false")
+    b.close("div")
+}
+
+priv fn number_field(mut b: HtmlBuf, id: str, name: str, label: str, value: u64, min: u64, max: u64) {
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, id, label)
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("id", id)
+    b.attr("name", name)
+    b.attr("type", "number")
+    b.attr("value", "${value}")
+    b.attr("min", "${min}")
+    b.attr("max", "${max}")
+    b.close("div")
+}
+
+priv fn area_field(mut b: HtmlBuf, f: Field, value: str, placeholder: str) {
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, f.id, f.label)
+    b.open("textarea")
+    b.attr("class", "textarea")
+    b.attr("id", f.id)
+    b.attr("name", f.name)
+    if !placeholder.is_empty() { b.attr("placeholder", placeholder) }
+    b.text(value)
+    b.close("textarea")
+    b.close("div")
+}
+
+/// A `<select>` over `(value, label)` options.
+priv fn select_field(mut b: HtmlBuf, id: str, name: str, label: str, options: Vec<(str, str)>, selected: str) {
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, id, label)
+    b.open("select")
+    b.attr("class", "select")
+    b.attr("id", id)
+    b.attr("name", name)
+    for o in options {
+        let (value, text) = o
+        b.open("option")
+        b.attr("value", value)
+        if value == selected { b.flag("selected") }
+        b.text(text)
+        b.close("option")
+    }
+    b.close("select")
+    b.close("div")
+}
+
+priv fn plain_options(values: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in values { out.push((x.clone(), x.clone())) }
+    out
+}
+
+priv fn submit_button(mut b: HtmlBuf, label: str, cls: str) {
+    b.open("button")
+    b.attr("class", "btn ${cls}")
+    b.attr("type", "submit")
+    b.text(label)
+    b.close("button")
+}
+
+/// One checkbox per capability right (`name="rights"`), pre-checked from `on`.
+priv fn rights_checks(mut b: HtmlBuf, id: str, on: drip.ocap.CapRights) {
+    b.open("fieldset")
+    b.attr("class", "field")
+    b.attr("id", id)
+    b.elem("legend", "label", "Rights")
+    b.open("div")
+    b.attr("class", "checks")
+    for r in drip.ocap.all_rights() {
+        b.open("label")
+        b.void_elem("input")
+        b.attr("type", "checkbox")
+        b.attr("name", "rights")
+        b.attr("value", r.name())
+        if on.has(r) { b.flag("checked") }
+        b.text(r.name())
+        b.close("label")
+    }
+    b.close("div")
+    b.close("fieldset")
+}
+
+priv fn worker_defaults() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true }
+}
+
+/// A `<datalist>` of node keys for key inputs.
+priv fn key_datalist(mut b: HtmlBuf, id: str, keys: Vec<drip.domain.NodeKey>) {
+    b.open("datalist")
+    b.attr("id", id)
+    for k in keys {
+        b.open("option")
+        b.attr("value", k.as_str())
+        b.close("option")
+    }
+    b.close("datalist")
+}
+
+/// One-click status transitions for `k`: a button per status other than `current`.
+priv fn status_buttons(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, current: str, statuses: Vec<str>) {
+    form_open(mut b, node_action(k, "status"), v, "status-form")
+    for s in statuses {
+        if s == current { continue }
+        b.open("button")
+        b.attr("class", "btn btn--ghost")
+        b.attr("type", "submit")
+        b.attr("name", "status")
+        b.attr("value", s)
+        b.attr("title", "Move ${k.as_str()} to ${s}")
+        b.text(s)
+        b.close("button")
+    }
+    b.close("form")
+}
+
+/// The create-node form; `parent` pre-fills (and fixes) the parent key.
+priv fn create_node_form(mut b: HtmlBuf, v: Viewer, stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, id: str, heading: str) {
+    form_open(mut b, create_node_action(stream), v, "form panel panel-pad")
+    b.elem("div", "panel-head", heading)
+    match parent {
+        .Some(p) => hidden_field(mut b, "parent", p.as_str()),
+        .None => {},
+    }
+    input_field(mut b, fld("${id}-title", "title", "Title"), "", "What needs doing?", true)
+    b.open("div")
+    b.attr("class", "form-inline")
+    select_field(mut b, "${id}-status", "status", "Status", plain_options(drip.views.board_columns()), "todo")
+    select_field(mut b, "${id}-priority", "priority", "Priority", priority_options(), "0")
+    b.close("div")
+    input_field(mut b, fld("${id}-labels", "labels", "Labels"), "", "area=web, kind=bug", false)
+    if parent is .None {
+        keyed_input(mut b, fld("${id}-parent", "parent", "Parent (optional)"), "", "stream-keys")
+    }
+    submit_button(mut b, "Create issue", "btn--primary")
+    b.close("form")
+}
+
+/// The add-edge form: `from` blocks `to`, or `from` is the parent of `to`.
+priv fn add_edge_form(mut b: HtmlBuf, v: Viewer, stream: drip.domain.StreamKey, to: Option<drip.domain.NodeKey>, id: str) {
+    form_open(mut b, add_edge_action(stream), v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Add edge")
+    keyed_input(mut b, fld("${id}-from", "from", "From"), "", "stream-keys")
+    select_field(mut b, "${id}-kind", "kind", "Relation", [("blocks", "blocks (must finish first)"), ("parent_of", "parent_of (contains)")], "blocks")
+    match to {
+        .Some(k) => {
+            hidden_field(mut b, "to", k.as_str())
+            b.elem("p", "hint", "Target: ${k.as_str()}. Edges that would close a cycle are refused.")
+        },
+        .None => {
+            keyed_input(mut b, fld("${id}-to", "to", "To"), "", "stream-keys")
+            b.elem("p", "hint", "Edges that would close a cycle are refused.")
+        },
+    }
+    submit_button(mut b, "Add edge", "")
+    b.close("form")
+}
+
+// ---------------------------------------------------------------- views
+
+priv fn builtin_for(slug: str, stream: drip.domain.StreamKey) -> Option<drip.views.ViewSpec> {
+    let .Some(spec) = drip.views.builtin(slug) else { return .None }
+    spec.stream = .Some(stream.clone())
+    .Some(spec)
+}
+
+priv fn stream_crumbs(st: drip.state.WorldState, s: drip.domain.StreamKey, view: str) -> Vec<str> {
+    let t: str = match st.stream(s) {
+        .Some(info) => "${s.as_str()} ${info.title}",
+        .None => s.as_str(),
+    }
+    [t, view.clone()]
+}
+
+priv fn missing_stream(st: drip.state.WorldState, v: Viewer, s: drip.domain.StreamKey) -> SafeHtml {
+    render_not_found(st, v, "Stream ${s.as_str()} does not exist.")
+}
+
+/// A not-found page inside the app shell.
+pub fn render_not_found(st: drip.state.WorldState, v: Viewer, what: str) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "Not found", "Nothing here", what)
+    b.open("p")
+    b.open("a")
+    b.attr("class", "btn")
+    b.attr("href", WORKSPACE_PATH)
+    b.text("Back to streams")
+    b.close("a")
+    b.close("p")
+    app_page(st, v, AppNav { stream: .None, active: "", crumbs: ["Not found"] }, "Not found", b.finish())
+}
+
+// ---------------------------------------------------------------- (a) workspace index
+
+/// Every stream with its open, ready and done counts, plus the create-stream form.
+pub fn render_workspace_index(st: drip.state.WorldState, v: Viewer, now: u64) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    let streams = st.streams()
+    page_head(mut b, "Workspace", "Streams", "Each stream is one work graph. Pick one, or start a new one.")
+    if streams.is_empty() {
+        b.elem("div", "empty panel", "No streams yet. Create the first one below.")
+    } else {
+        b.open("div")
+        b.attr("class", "streams")
+        for s in streams {
+            let open: u64 = 0
+            let done: u64 = 0
+            let ready: u64 = 0
+            for n in st.stream_nodes(s.key) {
+                if n.is_closed() { done += 1 } else { open += 1 }
+                if st.is_ready(n.key, now) { ready += 1 }
+            }
+            b.open("a")
+            b.attr("class", "stream-card")
+            b.attr("href", board_path(s.key))
+            b.elem("span", "stream-key", s.key.as_str())
+            b.elem("span", "stream-title", s.title)
+            b.open("span")
+            b.attr("class", "stats")
+            b.elem("span", "", "${open} open")
+            b.elem("span", "frontier", "${ready} ready")
+            b.elem("span", "", "${done} closed")
+            b.close("span")
+            b.close("a")
+        }
+        b.close("div")
+    }
+    b.elem("h2", "section-title", "New stream")
+    form_open(mut b, WORKSPACE_PATH, v, "form panel panel-pad")
+    b.open("div")
+    b.attr("class", "form-inline")
+    input_field(mut b, fld("stream-key", "key", "Key"), "", "DRIP", true)
+    input_field(mut b, fld("stream-title", "title", "Title"), "", "What this stream is for", true)
+    b.close("div")
+    b.elem("p", "hint", "Keys are 2 to 10 characters: an uppercase letter, then A-Z or 0-9.")
+    submit_button(mut b, "Create stream", "btn--primary")
+    b.close("form")
+    app_page(st, v, AppNav { stream: .None, active: "streams", crumbs: ["Streams"] }, "Streams", b.finish())
+}
+
+// ---------------------------------------------------------------- (b) board
+
+priv fn board_card(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, r: drip.views.Row, show_actions: bool) {
+    b.open("article")
+    b.attr("class", if r.ready { "card is-ready" } else { "card" })
+    b.attr("data-key", r.key.as_str())
+    b.open("div")
+    b.attr("class", "card-top")
+    priority_glyph(mut b, priority_of(r.labels))
+    b.elem("span", "", r.key.as_str())
+    b.elem("span", "topbar-spacer", "")
+    status_dot(mut b, r.status)
+    b.close("div")
+    b.open("div")
+    b.attr("class", "card-title")
+    b.open("a")
+    b.attr("href", node_path(r.key))
+    b.text(r.title)
+    b.close("a")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "card-meta")
+    if r.ready { ready_pill(mut b) }
+    let blockers: u64 = open_blockers(st, r.key)
+    if blockers > 0 { blocked_pill(mut b, blockers) }
+    match r.claimed_by {
+        .Some(p) => principal_pill(mut b, st, p),
+        .None => {},
+    }
+    for l in extra_labels(r.labels) { label_chip(mut b, l) }
+    b.close("div")
+    if show_actions { status_buttons(mut b, v, r.key, r.status, transition_statuses()) }
+    b.close("article")
+}
+
+priv fn board_columns_html(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, groups: Vec<drip.views.Group>, by_status: bool) {
+    b.open("div")
+    b.attr("class", "board")
+    for g in groups {
+        b.open("section")
+        b.attr("class", "col")
+        b.attr("aria-label", if g.key.is_empty() { "none" } else { g.key })
+        b.open("div")
+        b.attr("class", "col-head")
+        if by_status { status_dot(mut b, g.key) }
+        b.elem("span", "", if g.key.is_empty() { "(none)" } else { g.key })
+        b.elem("span", "count", "${g.rows.len()}")
+        b.close("div")
+        b.open("div")
+        b.attr("class", "col-body")
+        if g.rows.is_empty() { b.elem("div", "empty", "Empty") }
+        for r in g.rows { board_card(mut b, st, v, r, by_status) }
+        b.close("div")
+        b.close("section")
+    }
+    b.close("div")
+}
+
+/// The Linear-like Kanban board for one stream, grouped by `status`.
+pub fn render_board_view(st: drip.state.WorldState, v: Viewer, stream: drip.domain.StreamKey, now: u64) -> SafeHtml {
+    let .Some(info) = st.stream(stream) else { return missing_stream(st, v, stream) }
+    let .Some(spec) = builtin_for("board", stream) else { return missing_stream(st, v, stream) }
+    let res = drip.views.eval_nodes(st, spec, now)
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "${stream.as_str()} / Board", info.title, "Grouped by status. Cyan cards are on the Ready Frontier: open, unblocked and unclaimed.")
+    key_datalist(mut b, "stream-keys", stream_scope(st, stream).keys)
+    b.open("div")
+    b.attr("class", "split")
+    b.open("div")
+    match res {
+        .Nodes { groups, .. } => board_columns_html(mut b, st, v, groups, true),
+        _ => {},
+    }
+    b.close("div")
+    b.open("aside")
+    b.attr("class", "side")
+    create_node_form(mut b, v, stream, .None, "quick", "New issue")
+    b.close("aside")
+    b.close("div")
+    app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "board", crumbs: stream_crumbs(st, stream, "Board") }, "${stream.as_str()} Board", b.finish())
+}
+
+// ---------------------------------------------------------------- (c) list
+
+/// `/s/{stream}/list` with filters as repeated `f=` values and `ready=1`.
+pub fn list_href(stream: drip.domain.StreamKey, filters: Vec<str>, ready: bool) -> str {
+    let q: Vec<str> = []
+    for f in filters { q.push("f=${url_encode(f)}") }
+    if ready { q.push("ready=1") }
+    let p: str = list_path(stream)
+    if !q.is_empty() {
+        p.push("?")
+        p.push(std.text.join(q, "&"))
+    }
+    p
+}
+
+priv fn without_filter(filters: Vec<str>, f: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in filters {
+        if x != f { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn filter_chip(mut b: HtmlBuf, href: str, label: str, on: bool) {
+    b.open("a")
+    b.attr("class", if on { "chip is-on" } else { "chip" })
+    b.attr("href", href)
+    if on { b.attr("aria-pressed", "true") }
+    b.text(label)
+    if on { b.elem("span", "x", "x") }
+    b.close("a")
+}
+
+priv fn issue_row(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.Row) {
+    b.open("a")
+    b.attr("class", if r.ready { "issue-row issue-row--list is-ready" } else { "issue-row issue-row--list" })
+    b.attr("href", node_path(r.key))
+    status_dot(mut b, r.status)
+    b.elem("span", "issue-key", r.key.as_str())
+    priority_glyph(mut b, priority_of(r.labels))
+    b.elem("span", "issue-title", r.title)
+    b.open("span")
+    b.attr("class", "issue-meta")
+    for l in extra_labels(r.labels) { label_chip(mut b, l) }
+    if r.ready { ready_pill(mut b) }
+    let blockers: u64 = open_blockers(st, r.key)
+    if blockers > 0 { blocked_pill(mut b, blockers) }
+    b.close("span")
+    b.open("span")
+    match r.claimed_by {
+        .Some(p) => principal_pill(mut b, st, p),
+        .None => {},
+    }
+    b.close("span")
+    b.close("a")
+}
+
+priv fn list_groups_html(mut b: HtmlBuf, st: drip.state.WorldState, groups: Vec<drip.views.Group>, grouped: bool) {
+    let total: u64 = 0
+    for g in groups { total += g.rows.len() }
+    b.open("div")
+    b.attr("class", "list")
+    if total == 0 { b.elem("div", "empty", "No issues match.") }
+    for g in groups {
+        if g.rows.is_empty() { continue }
+        if grouped {
+            b.open("div")
+            b.attr("class", "list-group")
+            b.text(if g.key.is_empty() { "(none)" } else { g.key })
+            b.elem("span", "count", "${g.rows.len()}")
+            b.close("div")
+        }
+        for r in g.rows { issue_row(mut b, st, r) }
+    }
+    b.close("div")
+}
+
+/// The dense list for one stream. `filters` are raw `key=value`, `key!=value`, `key?` or
+/// `!key` strings from the query; malformed ones are shown and ignored.
+pub fn render_list_view(st: drip.state.WorldState, v: Viewer, stream: drip.domain.StreamKey, filters: Vec<str>, ready_only: bool, now: u64) -> SafeHtml {
+    let .Some(info) = st.stream(stream) else { return missing_stream(st, v, stream) }
+    let .Some(spec) = builtin_for("list", stream) else { return missing_stream(st, v, stream) }
+    let good: Vec<str> = []
+    let bad: Vec<str> = []
+    for f in filters {
+        match try drip.views.LabelFilter.parse(f) {
+            .Ok(parsed) => {
+                spec.filter.push(parsed)
+                good.push(f.trim())
+            },
+            .Err(_) => bad.push(f.clone()),
+        }
+    }
+    spec.ready_only = ready_only
+    let res = drip.views.eval_nodes(st, spec, now)
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "${stream.as_str()} / List", info.title, "Every issue in the stream. Filter by label, or show only the Ready Frontier.")
+    b.open("div")
+    b.attr("class", "chips")
+    b.attr("aria-label", "Filters")
+    filter_chip(mut b, list_href(stream, good, !ready_only), "Ready Frontier", ready_only)
+    let presets: Vec<str> = ["status=todo", "status=in-progress", "status=in-review", "status!=done", "priority=1"]
+    for p in presets {
+        let on: bool = good.contains(p)
+        let next: Vec<str> = if on { without_filter(good, p) } else {
+            let more: Vec<str> = good.clone()
+            more.push(p.clone())
+            more
+        }
+        filter_chip(mut b, list_href(stream, next, ready_only), p, on)
+    }
+    for f in good {
+        if presets.contains(f) { continue }
+        filter_chip(mut b, list_href(stream, without_filter(good, f), ready_only), f, true)
+    }
+    for f in bad {
+        b.open("span")
+        b.attr("class", "chip chip--bad")
+        b.attr("title", "Not a filter: use key=value, key!=value, key? or !key")
+        b.text(f)
+        b.close("span")
+    }
+    b.close("div")
+    b.open("form")
+    b.attr("class", "form-inline")
+    b.attr("method", "get")
+    b.attr("action", list_path(stream))
+    for f in good { hidden_field(mut b, "f", f) }
+    if ready_only { hidden_field(mut b, "ready", "1") }
+    input_field(mut b, fld("list-filter", "f", "Add filter"), "", "area=web, owner?, !estimate", false)
+    submit_button(mut b, "Apply", "")
+    b.close("form")
+    b.elem("div", "", "")
+    match res {
+        .Nodes { groups, .. } => list_groups_html(mut b, st, groups, false),
+        _ => {},
+    }
+    app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "list", crumbs: stream_crumbs(st, stream, "List") }, "${stream.as_str()} List", b.finish())
+}
+
+// ---------------------------------------------------------------- (d) DAG
+
+priv fn frontier_panel(mut b: HtmlBuf, st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>, now: u64) {
+    let ready = ready_among(st, keys, now)
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.open("div")
+    b.attr("class", "panel-head")
+    b.elem("span", "frontier", "Ready Frontier")
+    b.elem("span", "badge badge--cyan", "${ready.len()}")
+    b.close("div")
+    if ready.is_empty() {
+        b.elem("p", "muted", "Nothing is ready. Every open issue is blocked, claimed or waiting on its children.")
+    } else {
+        b.open("ul")
+        b.attr("class", "frontier-list")
+        for k in ready {
+            b.open("li")
+            node_link(mut b, st, k)
+            b.close("li")
+        }
+        b.close("ul")
+    }
+    b.close("section")
+}
+
+/// The interactive layered work graph for a stream, or focused on the subtree under `focus`,
+/// with the Ready Frontier, add-edge and create-child controls alongside.
+pub fn render_dag_view(st: drip.state.WorldState, v: Viewer, stream: drip.domain.StreamKey, focus: Option<drip.domain.NodeKey>, now: u64) -> SafeHtml {
+    let .Some(info) = st.stream(stream) else { return missing_stream(st, v, stream) }
+    let scope: DagScope = match focus {
+        .Some(f) => {
+            if f.stream() != stream || st.node(f) is .None {
+                return render_not_found(st, v, "Issue ${f.as_str()} is not in stream ${stream.as_str()}.")
+            }
+            subtree_scope(st, f)
+        },
+        .None => stream_scope(st, stream),
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    let crumb: str = "Graph"
+    match focus {
+        .Some(f) => {
+            crumb = "Graph ${f.as_str()}"
+            let t: str = match st.node(f) {
+                .Some(n) => n.title.clone(),
+                .None => f.as_str(),
+            }
+            page_head(mut b, "${stream.as_str()} / Graph / subtree ${f.as_str()}", t, "The subtree under ${f.as_str()}. Dashed nodes outside it block or wait on it.")
+        },
+        .None => page_head(mut b, "${stream.as_str()} / Graph", info.title, "Layered work graph. Grey steps are parent_of containment; amber arrows are blocks dependencies."),
+    }
+    key_datalist(mut b, "stream-keys", stream_scope(st, stream).keys)
+    b.open("div")
+    b.attr("class", "split")
+    b.open("div")
+    dag_figure(mut b, st, scope, now)
+    b.close("div")
+    b.open("aside")
+    b.attr("class", "side")
+    if focus is .Some(f) {
+        b.open("section")
+        b.attr("class", "panel panel-pad")
+        b.elem("div", "panel-head", "Focus")
+        b.open("ul")
+        b.attr("class", "nav-list")
+        b.open("li")
+        node_link(mut b, st, f)
+        b.close("li")
+        if st.dag().parent_of(f) is .Some(p) {
+            b.open("li")
+            b.open("a")
+            b.attr("href", dag_focus_path(p))
+            b.text("Up to ${p.as_str()}")
+            b.close("a")
+            b.close("li")
+        }
+        b.open("li")
+        b.open("a")
+        b.attr("href", dag_path(stream))
+        b.text("Whole stream graph")
+        b.close("a")
+        b.close("li")
+        b.close("ul")
+        b.close("section")
+    }
+    frontier_panel(mut b, st, scope.keys, now)
+    add_edge_form(mut b, v, stream, .None, "dag-edge")
+    create_node_form(mut b, v, stream, focus, "dag-child", if focus is .Some(_) { "New child issue" } else { "New issue" })
+    b.close("aside")
+    b.close("div")
+    app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "dag", crumbs: stream_crumbs(st, stream, crumb) }, "${stream.as_str()} Graph", b.finish())
+}
+
+// ---------------------------------------------------------------- (e) node detail
+
+/// The newest `body@1` block's text: the node's description.
+pub fn node_body(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey) -> Option<str> {
+    let out: Option<str> = .None
+    for bl in st.blocks_of(k) {
+        if bl.schema.name() == "body" { out = blobs.text(bl.payload) }
+    }
+    out
+}
+
+priv fn block_class(name: str) -> str {
+    let known: [str; 5] = ["comment", "finding", "decision", "proof", "handoff"]
+    for x in known {
+        if x == name { return "block block--${name}" }
+    }
+    "block"
+}
+
+priv fn schema_block(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, bl: drip.state.Block, now: u64) {
+    let name: str = bl.schema.name()
+    b.open("article")
+    b.attr("class", block_class(name))
+    b.attr("id", "block-${bl.seq}")
+    b.open("div")
+    b.attr("class", "block-head")
+    b.elem("span", "badge", bl.schema.as_str())
+    principal_pill(mut b, st, bl.author)
+    b.open("span")
+    b.attr("title", fmt_time(bl.at))
+    b.text(fmt_rel(bl.at, now))
+    b.close("span")
+    b.elem("span", "topbar-spacer", "")
+    b.elem("span", "hash", "seq ${bl.seq}")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "block-body prose")
+    match blobs.text(bl.payload) {
+        .Some(t) => {
+            if st.is_redacted(bl.payload) { b.elem("span", "badge badge--red", "redacted") } else { b.text(t) }
+        },
+        .None => b.elem("span", "muted", "Payload missing from the blob store."),
+    }
+    b.close("div")
+    b.close("article")
+}
+
+priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, now: u64) {
+    let k = n.key
+    b.open("section")
+    b.attr("class", "panel panel-pad claim-panel")
+    b.attr("aria-label", "Claim")
+    b.elem("div", "panel-head", "Claim")
+    match st.live_claim(k, now) {
+        .Some(c) => {
+            b.open("dl")
+            b.attr("class", "kv")
+            b.elem("dt", "", "Holder")
+            b.open("dd")
+            principal_pill(mut b, st, c.holder)
+            b.close("dd")
+            b.elem("dt", "", "Fencing token")
+            b.open("dd")
+            b.elem("span", "fence", "#${c.lease}")
+            b.close("dd")
+            b.elem("dt", "", "Capability")
+            b.elem("dd", "hash", c.cap.as_str())
+            b.elem("dt", "", "Acquired")
+            b.elem("dd", "", fmt_time(c.acquired_at))
+            b.elem("dt", "", "Expires")
+            b.elem("dd", "", "${fmt_rel(c.expires_at, now)} (${fmt_time(c.expires_at)})")
+            b.close("dl")
+            if c.holder == v.principal {
+                form_open(mut b, node_action(k, "renew"), v, "form-inline")
+                select_field(mut b, "renew-ttl", "ttl", "Extend by", lease_options(), "3600")
+                submit_button(mut b, "Renew", "")
+                b.close("form")
+                b.open("div")
+                b.attr("class", "btn-row")
+                form_open(mut b, node_action(k, "complete"), v, "")
+                submit_button(mut b, "Complete", "btn--primary")
+                b.close("form")
+                form_open(mut b, node_action(k, "release"), v, "")
+                submit_button(mut b, "Release", "btn--danger")
+                b.close("form")
+                b.close("div")
+            } else {
+                b.elem("p", "hint", "Only the holder can renew, release or complete. Writes carry the fencing token, so a stale holder is refused.")
+            }
+        },
+        .None => {
+            if st.claim(k) is .Some(old) {
+                b.elem("p", "hint", "Lease #${old.lease} expired ${fmt_rel(old.expires_at, now)}.")
+            }
+            if n.is_closed() {
+                b.elem("p", "muted", "Closed issues cannot be claimed.")
+            } else {
+                b.elem("p", "muted", "Nobody holds this issue.")
+                form_open(mut b, node_action(k, "claim"), v, "form-inline")
+                select_field(mut b, "claim-ttl", "ttl", "Lease", lease_options(), "3600")
+                submit_button(mut b, "Claim", "btn--primary")
+                b.close("form")
+            }
+        },
+    }
+    b.close("section")
+}
+
+priv fn relation_list(mut b: HtmlBuf, st: drip.state.WorldState, title: str, keys: Vec<drip.domain.NodeKey>, empty: str) {
+    b.elem("h3", "panel-head", "${title} (${keys.len()})")
+    if keys.is_empty() {
+        b.elem("p", "hint", empty)
+        return
+    }
+    b.open("ul")
+    b.attr("class", "nav-list")
+    for k in keys {
+        b.open("li")
+        node_link(mut b, st, k)
+        b.close("li")
+    }
+    b.close("ul")
+}
+
+priv fn event_matches(e: drip.event.LogEvent, k: drip.domain.NodeKey) -> bool {
+    if e.kind.node() is .Some(x) && x == k { return true }
+    match e.kind {
+        .EdgeAdded { from, .. } => from == k,
+        .EdgeRemoved { from, .. } => from == k,
+        _ => false,
+    }
+}
+
+priv fn event_detail(e: drip.event.LogEvent) -> str {
+    match e.kind {
+        .NodeCreated { parent, labels, .. } => {
+            let parts: Vec<str> = []
+            if parent is .Some(p) { parts.push("under ${p.as_str()}") }
+            for l in labels { parts.push("${l.key}=${l.value}") }
+            std.text.join(parts, ", ")
+        },
+        .NodeUpdated { set, clear, retitled, .. } => {
+            let parts: Vec<str> = []
+            for l in set { parts.push("${l.key}=${l.value}") }
+            for c in clear { parts.push("!${c}") }
+            if retitled { parts.push("retitled") }
+            std.text.join(parts, ", ")
+        },
+        .EdgeAdded { from, to, kind } => "${from.as_str()} ${kind.name()} ${to.as_str()}",
+        .EdgeRemoved { from, to, kind } => "removed ${from.as_str()} ${kind.name()} ${to.as_str()}",
+        .BlockAppended { schema, .. } => schema.as_str(),
+        .ClaimAcquired { lease, expires_at, .. } => "lease #${lease} until ${fmt_time(expires_at)}",
+        .ClaimRenewed { lease, expires_at, .. } => "lease #${lease} until ${fmt_time(expires_at)}",
+        .ClaimReleased { lease, .. } => "lease #${lease}",
+        _ => "",
+    }
+}
+
+priv fn history_table(mut b: HtmlBuf, st: drip.state.WorldState, events: [drip.event.LogEvent], k: drip.domain.NodeKey) {
+    let rows: u64 = 0
+    b.open("div")
+    b.attr("class", "table-wrap")
+    b.open("table")
+    b.attr("class", "table")
+    b.open("thead")
+    b.open("tr")
+    for h in ["Seq", "When", "Actor", "Event", "Detail", "Event hash"] { b.elem("th", "", h) }
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody")
+    for e in events {
+        if !event_matches(e, k) { continue }
+        rows += 1
+        b.open("tr")
+        b.elem("td", "mono", "${e.seq}")
+        b.elem("td", "mono", fmt_time(e.at))
+        b.elem("td", "", principal_name(st, e.actor))
+        b.elem("td", "kind", e.kind.name())
+        b.elem("td", "", event_detail(e))
+        b.open("td")
+        b.attr("class", "hash")
+        b.attr("title", e.hash.to_hex())
+        b.text(short_hash(e.hash.to_hex()))
+        b.close("td")
+        b.close("tr")
+    }
+    if rows == 0 {
+        b.open("tr")
+        b.open("td")
+        b.attr("colspan", "6")
+        b.text("No events for this issue.")
+        b.close("td")
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    b.close("div")
+}
+
+/// One issue: title, description, labels, relations, the live claim with its fencing token and
+/// actions, typed schema blocks with an add-block form, child-issue and subtree-bot forms, and
+/// the raw causal event history for this node.
+pub fn render_node_detail(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    v: Viewer,
+    key: drip.domain.NodeKey,
+    now: u64,
+) -> SafeHtml {
+    let .Some(n) = st.node(key) else { return render_not_found(st, v, "Issue ${key.as_str()} does not exist.") }
+    let stream = key.stream()
+    let dag = st.dag()
+    let b: HtmlBuf = HtmlBuf.new()
+    key_datalist(mut b, "stream-keys", stream_scope(st, stream).keys)
+    b.open("div")
+    b.attr("class", "split")
+    // Main column.
+    b.open("div")
+    b.elem("p", "detail-key", key.as_str())
+    b.elem("h1", "detail-title", n.title)
+    b.open("div")
+    b.attr("class", "chips")
+    status_dot(mut b, n.status())
+    b.elem("span", "chip", n.status())
+    priority_glyph(mut b, priority_of(n.labels))
+    if st.is_ready(key, now) { ready_pill(mut b) }
+    let blockers: u64 = open_blockers(st, key)
+    if blockers > 0 { blocked_pill(mut b, blockers) }
+    for l in extra_labels(n.labels) { label_chip(mut b, l) }
+    b.close("div")
+    b.open("p")
+    b.attr("class", "hint")
+    b.text("Created ${fmt_time(n.created_at)} by ${principal_name(st, n.created_by)}. Updated ${fmt_rel(n.updated_at, now)}.")
+    b.close("p")
+    b.elem("h2", "section-title", "Description")
+    match node_body(st, blobs, key) {
+        .Some(t) => b.elem("div", "prose panel panel-pad", t),
+        .None => b.elem("p", "muted", "No description. Append a body@1 block to add one."),
+    }
+    let blocks = st.blocks_of(key)
+    b.elem("h2", "section-title", "Blocks (${blocks.len()})")
+    b.open("div")
+    b.attr("class", "blocks")
+    if blocks.is_empty() { b.elem("p", "muted", "No schema blocks yet.") }
+    for bl in blocks { schema_block(mut b, st, blobs, bl, now) }
+    b.close("div")
+    form_open(mut b, node_action(key, "blocks"), v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Add block")
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, "block-schema", "Schema")
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("id", "block-schema")
+    b.attr("name", "schema")
+    b.attr("value", "comment@1")
+    b.attr("list", "schema-tags")
+    b.attr("autocomplete", "off")
+    b.flag("required")
+    b.open("datalist")
+    b.attr("id", "schema-tags")
+    for s in known_schemas() {
+        b.open("option")
+        b.attr("value", s)
+        b.close("option")
+    }
+    b.close("datalist")
+    b.elem("p", "hint", "comment@1, finding@1, decision@1, proof@1 and handoff@1 are conventions. Any name@version works.")
+    b.close("div")
+    area_field(mut b, fld("block-body", "body", "Body"), "", "Write the block. Plain text or JSON.")
+    submit_button(mut b, "Append block", "btn--primary")
+    b.close("form")
+    b.elem("h2", "section-title", "Causal history")
+    history_table(mut b, st, events, key)
+    b.close("div")
+    // Side column.
+    b.open("aside")
+    b.attr("class", "side")
+    claim_panel(mut b, st, v, n, now)
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.elem("div", "panel-head", "Status")
+    status_buttons(mut b, v, key, n.status(), drip.views.board_columns())
+    b.close("section")
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.attr("aria-label", "Relations")
+    let parents: Vec<drip.domain.NodeKey> = []
+    if dag.parent_of(key) is .Some(p) { parents.push(p.clone()) }
+    relation_list(mut b, st, "Parent", parents, "Top-level issue.")
+    relation_list(mut b, st, "Children", dag.children(key), "No children.")
+    relation_list(mut b, st, "Blocked by", dag.blockers(key), "Nothing blocks this issue.")
+    relation_list(mut b, st, "Blocks", dag.blocking(key), "This issue blocks nothing.")
+    b.open("p")
+    b.open("a")
+    b.attr("class", "btn btn--sm")
+    b.attr("href", dag_focus_path(key))
+    b.text("Open subtree graph")
+    b.close("a")
+    b.close("p")
+    b.close("section")
+    add_edge_form(mut b, v, stream, .Some(key.clone()), "node-edge")
+    create_node_form(mut b, v, stream, .Some(key.clone()), "child", "New child issue")
+    form_open(mut b, node_action(key, "bots"), v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Spawn subtree bot")
+    hidden_field(mut b, "scope", "subtree:${key.as_str()}")
+    b.elem("p", "hint", "The bot's capability is scoped to subtree:${key.as_str()} and attenuates yours.")
+    input_field(mut b, fld("bot-name", "display", "Bot name"), "", "worker-1", true)
+    rights_checks(mut b, "bot-rights", worker_defaults())
+    b.open("div")
+    b.attr("class", "form-inline")
+    number_field(mut b, "bot-depth", "max_bot_depth", "Child-bot depth", 0, 0, 8)
+    number_field(mut b, "bot-ttl", "ttl_hours", "Expires in (hours)", 24, 1, 720)
+    b.close("div")
+    submit_button(mut b, "Spawn bot", "btn--primary")
+    b.close("form")
+    b.close("aside")
+    b.close("div")
+    app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "", crumbs: stream_crumbs(st, stream, key.as_str()) }, "${key.as_str()} ${n.title}", b.finish())
+}
+
+// ---------------------------------------------------------------- (f) agents
+
+priv fn right_pills(mut b: HtmlBuf, r: drip.ocap.CapRights) {
+    for x in drip.ocap.all_rights() {
+        if r.has(x) { b.elem("span", "badge", x.name()) }
+    }
+}
+
+priv fn cap_line(mut b: HtmlBuf, st: drip.state.WorldState, c: drip.views.CapRow, now: u64) {
+    let eff: Option<drip.ocap.Effective> = (try drip.ocap.resolve(st, c.cap, now)).ok()
+    b.open("div")
+    b.attr("class", "cap-line")
+    b.attr("data-cap", c.cap.as_str())
+    b.open("span")
+    b.attr("class", if c.live { "cap-chip" } else { "cap-chip is-dead" })
+    b.elem("b", "", c.cap.as_str())
+    match eff {
+        .Some(e) => b.text(e.scope.label()),
+        .None => b.text(c.scope),
+    }
+    b.close("span")
+    match eff {
+        .Some(e) => {
+            right_pills(mut b, e.rights)
+            b.elem("span", "badge badge--violet", "bot depth ${e.max_bot_depth} left")
+            match e.expires_at {
+                .Some(t) => b.elem("span", "badge", "expires ${fmt_rel(t, now)}"),
+                .None => b.elem("span", "badge", "no expiry"),
+            }
+            b.elem("span", "badge badge--green", "live")
+        },
+        .None => {
+            b.elem("span", "badge", c.rights)
+            b.elem("span", "badge", "bot depth ${c.max_bot_depth}")
+            if c.revoked {
+                b.elem("span", "badge badge--red", "revoked")
+            } else {
+                b.elem("span", "badge badge--red", "dead chain")
+            }
+        },
+    }
+    match c.parent {
+        .Some(p) => b.elem("span", "hash", "from ${p.as_str()}"),
+        .None => b.elem("span", "badge badge--amber", "root grant"),
+    }
+    b.close("div")
+}
+
+priv fn agent_card(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.AgentRow, now: u64) {
+    let kind: str = if !r.is_bot { "human" } else if r.depth <= 1 { "bot" } else { "child" }
+    let cls: str = "deleg-card deleg-card--${kind}"
+    if r.revoked { cls.push(" is-revoked") }
+    b.open("div")
+    b.attr("class", cls)
+    b.attr("data-principal", r.id.as_str())
+    b.elem("span", if r.is_bot { "avatar avatar--bot" } else { "avatar" }, initials(r.display))
+    b.open("div")
+    b.elem("div", "deleg-name", r.display)
+    let sub: str = r.id.as_str()
+    if r.is_bot {
+        sub.push(" · bot depth ${r.depth} · owner ${principal_name(st, r.owner)}")
+        if r.creator is .Some(c) { sub.push(" · created by ${principal_name(st, c)}") }
+    } else {
+        sub.push(" · person")
+    }
+    b.elem("div", "deleg-sub", sub)
+    b.open("div")
+    b.attr("class", "deleg-caps")
+    if r.caps.is_empty() { b.elem("span", "deleg-sub", "No capabilities.") }
+    for c in r.caps { cap_line(mut b, st, c, now) }
+    b.close("div")
+    if !r.claims.is_empty() {
+        b.open("div")
+        b.attr("class", "deleg-meta")
+        for k in r.claims {
+            b.open("a")
+            b.attr("class", "chip")
+            b.attr("href", node_path(k))
+            b.text("holds ${k.as_str()}")
+            b.close("a")
+        }
+        b.close("div")
+    }
+    b.close("div")
+    if r.revoked {
+        b.elem("span", "badge badge--red", "revoked")
+    } else {
+        b.elem("span", if r.is_bot { "badge badge--cyan" } else { "badge badge--violet" }, if r.is_bot { "bot" } else { "person" })
+    }
+    b.close("div")
+}
+
+/// The delegation tree: people at the root, each bot under the principal that created it.
+priv fn delegation_tree(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<drip.views.AgentRow>, now: u64) {
+    b.open("div")
+    b.attr("class", "deleg")
+    let open: u64 = 0
+    for r in rows {
+        while open > r.indent {
+            b.close("div")
+            open -= 1
+        }
+        while open < r.indent {
+            b.open("div")
+            b.attr("class", "deleg-children")
+            open += 1
+        }
+        agent_card(mut b, st, r, now)
+    }
+    while open > 0 {
+        b.close("div")
+        open -= 1
+    }
+    b.close("div")
+}
+
+priv fn scope_hint(v: Viewer, st: drip.state.WorldState, now: u64) -> str {
+    match (try drip.ocap.resolve(st, v.cap, now)).ok() {
+        .Some(e) => e.scope.label(),
+        .None => "*",
+    }
+}
+
+/// People & Bots: the Human, Bot, Child-Bot delegation tree with each capability's live
+/// effective scope, rights, remaining bot depth, expiry and revocation, plus the invite,
+/// spawn and revoke forms.
+pub fn render_agents_view(st: drip.state.WorldState, v: Viewer, now: u64) -> SafeHtml {
+    let rows: Vec<drip.views.AgentRow> = match drip.views.eval_agents(st, now) {
+        .Agents { rows } => rows.clone(),
+        _ => [],
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "Workspace / People and bots", "Delegation tree", "Every capability chains to a root grant and narrows at each hop. Revoking a link kills everything below it.")
+    match (try drip.ocap.resolve(st, v.cap, now)).ok() {
+        .Some(e) => {
+            b.open("div")
+            b.attr("class", "audit")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Your capability")
+            b.elem("span", "hash", e.cap.as_str())
+            b.close("div")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Effective scope")
+            b.elem("span", "mono", e.scope.label())
+            b.close("div")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Rights")
+            b.open("span")
+            b.attr("class", "chips")
+            right_pills(mut b, e.rights)
+            b.close("span")
+            b.close("div")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Bot depth left")
+            b.elem("span", "mono", "${e.max_bot_depth}")
+            b.close("div")
+            b.close("div")
+        },
+        .None => b.elem("div", "callout callout--bad", "Your capability chain is not live. Sign in again."),
+    }
+    if rows.is_empty() { b.elem("div", "empty panel", "No principals yet.") } else { delegation_tree(mut b, st, rows, now) }
+    let hint: str = scope_hint(v, st, now)
+    b.open("div")
+    b.attr("class", "forms-grid")
+    form_open(mut b, INVITE_PERSON_ACTION, v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Invite a person")
+    input_field(mut b, fld("invite-name", "display", "Name"), "", "Grace Hopper", true)
+    input_field(mut b, fld("invite-scope", "scope", "Scope"), hint, "*, stream:KEY or subtree:KEY-1", true)
+    rights_checks(mut b, "invite-rights", worker_defaults())
+    b.open("div")
+    b.attr("class", "form-inline")
+    number_field(mut b, "invite-depth", "max_bot_depth", "Bot depth", 1, 0, 8)
+    number_field(mut b, "invite-ttl", "ttl_hours", "Expires in (hours)", 168, 1, 8760)
+    b.close("div")
+    b.elem("p", "hint", "The invite link carries a fresh token. It is shown once.")
+    submit_button(mut b, "Create invite", "btn--primary")
+    b.close("form")
+    form_open(mut b, SPAWN_BOT_ACTION, v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Spawn a child bot")
+    input_field(mut b, fld("spawn-name", "display", "Bot name"), "", "planner", true)
+    input_field(mut b, fld("spawn-scope", "scope", "Scope"), hint, "subtree:KEY-1", true)
+    rights_checks(mut b, "spawn-rights", worker_defaults())
+    b.open("div")
+    b.attr("class", "form-inline")
+    number_field(mut b, "spawn-depth", "max_bot_depth", "Child-bot depth", 0, 0, 8)
+    number_field(mut b, "spawn-ttl", "ttl_hours", "Expires in (hours)", 24, 1, 720)
+    b.close("div")
+    b.elem("p", "hint", "Depth must be below yours. Scope, rights and expiry can only narrow.")
+    submit_button(mut b, "Spawn bot", "btn--primary")
+    b.close("form")
+    form_open(mut b, REVOKE_CAP_ACTION, v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Revoke a capability")
+    let caps: Vec<(str, str)> = []
+    for c in st.capabilities() {
+        if c.revoked || c.id == v.cap || !st.cap_descends_from(c.id, v.cap) { continue }
+        caps.push((c.id.as_str(), "${c.id.as_str()} (${principal_name(st, c.holder)}, ${c.scope.label()})"))
+    }
+    if caps.is_empty() {
+        b.elem("p", "muted", "You have granted no live capabilities.")
+    } else {
+        select_field(mut b, "revoke-cap", "cap", "Capability", caps, "")
+        b.elem("p", "hint", "Every capability minted below it dies too.")
+        submit_button(mut b, "Revoke capability", "btn--danger")
+    }
+    b.close("form")
+    form_open(mut b, REVOKE_PRINCIPAL_ACTION, v, "form panel panel-pad")
+    b.elem("div", "panel-head", "Revoke a person or bot")
+    let people: Vec<(str, str)> = []
+    for p in st.principals() {
+        if p.revoked || p.id == v.principal { continue }
+        people.push((p.id.as_str(), "${p.display} (${p.id.as_str()})"))
+    }
+    if people.is_empty() {
+        b.elem("p", "muted", "Nobody else to revoke.")
+    } else {
+        select_field(mut b, "revoke-principal", "principal", "Principal", people, "")
+        b.elem("p", "hint", "Kills every bot it created and every chain through it.")
+        submit_button(mut b, "Revoke principal", "btn--danger")
+    }
+    b.close("form")
+    b.close("div")
+    app_page(st, v, AppNav { stream: .None, active: "agents", crumbs: ["People and bots"] }, "People and bots", b.finish())
+}
+
+// ---------------------------------------------------------------- (g) user-written views
+
+priv fn opt_str(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn layout_options() -> Vec<(str, str)> {
+    [("board", "Board"), ("list", "List"), ("dag", "Graph"), ("agents", "People and bots"), ("log", "Feed")]
+}
+
+/// The save/edit form for a `ViewSpec`; `doc` pre-fills it.
+priv fn view_form(mut b: HtmlBuf, v: Viewer, doc: Option<drip.views.ViewDoc>, heading: str) {
+    let d: drip.views.ViewDoc = match doc {
+        .Some(x) => x.clone(),
+        .None => drip.views.ViewDoc {
+            slug: "",
+            title: "",
+            layout: "list",
+            stream: .None,
+            group_by: .None,
+            columns: [],
+            filter: [],
+            under_node: .None,
+            has_schema: .None,
+            sort: [],
+            ready_only: false,
+        },
+    }
+    form_open(mut b, VIEWS_PATH, v, "form panel panel-pad")
+    b.elem("div", "panel-head", heading)
+    b.open("div")
+    b.attr("class", "form-inline")
+    input_field(mut b, fld("view-slug", "slug", "Slug"), d.slug, "my-ready-work", true)
+    input_field(mut b, fld("view-title", "title", "Title"), d.title, "My ready work", true)
+    select_field(mut b, "view-layout", "layout", "Layout", layout_options(), d.layout)
+    b.close("div")
+    b.open("div")
+    b.attr("class", "form-inline")
+    input_field(mut b, fld("view-stream", "stream", "Stream"), opt_str(d.stream), "DRIP", false)
+    input_field(mut b, fld("view-group", "group_by", "Group by label"), opt_str(d.group_by), "status", false)
+    input_field(mut b, fld("view-under", "under_node", "Under node"), opt_str(d.under_node), "DRIP-1", false)
+    input_field(mut b, fld("view-schema", "has_schema", "Has schema"), opt_str(d.has_schema), "finding@1", false)
+    b.close("div")
+    input_field(mut b, fld("view-columns", "columns", "Columns"), std.text.join(d.columns, ", "), "priority, area", false)
+    area_field(mut b, fld("view-filter", "filter", "Filters (one per line)"), std.text.join(d.filter, "\n"), "status!=done\narea=web")
+    input_field(mut b, fld("view-sort", "sort", "Sort"), std.text.join(d.sort, ", "), "label:priority, -updated", false)
+    b.open("label")
+    b.attr("class", "checks")
+    b.void_elem("input")
+    b.attr("type", "checkbox")
+    b.attr("name", "ready_only")
+    b.attr("value", "1")
+    if d.ready_only { b.flag("checked") }
+    b.text("Ready Frontier only")
+    b.close("label")
+    submit_button(mut b, "Save view", "btn--primary")
+    b.close("form")
+}
+
+priv fn spec_chips(mut b: HtmlBuf, spec: drip.views.ViewSpec) {
+    b.open("div")
+    b.attr("class", "chips")
+    b.elem("span", "chip is-on", spec.layout.name())
+    if spec.stream is .Some(s) { b.elem("span", "chip", "stream ${s.as_str()}") }
+    if spec.group_by is .Some(g) { b.elem("span", "chip", "group by ${g}") }
+    if spec.under_node is .Some(n) { b.elem("span", "chip", "under ${n.as_str()}") }
+    if spec.has_schema is .Some(t) { b.elem("span", "chip", "has ${t.as_str()}") }
+    for f in spec.filter { b.elem("span", "chip", f.text()) }
+    for s in spec.sort { b.elem("span", "chip", "sort ${s.text()}") }
+    if spec.ready_only { b.elem("span", "chip is-on", "ready only") }
+    b.close("div")
+}
+
+priv fn log_table(mut b: HtmlBuf, st: drip.state.WorldState, events: [drip.event.LogEvent], live: bool) {
+    let n: u64 = events.len()
+    let start: u64 = if n > LOG_WINDOW { n - LOG_WINDOW } else { 0 }
+    b.open("div")
+    b.attr("class", "table-wrap")
+    b.open("table")
+    b.attr("class", "table")
+    b.open("thead")
+    b.open("tr")
+    for h in ["Seq", "When", "Actor", "Capability", "Kind", "Node", "Event hash", "Merkle root"] { b.elem("th", "", h) }
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody")
+    if live {
+        b.attr("data-sse", LOG_STREAM_PATH)
+        b.attr("data-last-id", if n == 0 { "" } else { "${n - 1}" })
+    }
+    for i in start..n {
+        let e = events[i]
+        b.open("tr")
+        b.attr("id", "ev-${e.seq}")
+        b.elem("td", "mono", "${e.seq}")
+        b.open("td")
+        b.attr("class", "mono")
+        b.attr("title", fmt_time(e.at))
+        b.text("${e.at}")
+        b.close("td")
+        b.elem("td", "", principal_name(st, e.actor))
+        b.elem("td", "hash", match e.cap {
+            .Some(c) => c.as_str(),
+            .None => "genesis",
+        })
+        b.elem("td", "kind", e.kind.name())
+        b.open("td")
+        if e.kind.node() is .Some(k) {
+            b.open("a")
+            b.attr("href", node_path(k))
+            b.text(k.as_str())
+            b.close("a")
+        }
+        b.close("td")
+        hash_cell(mut b, e.hash.to_hex())
+        hash_cell(mut b, e.root.to_hex())
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    b.close("div")
+    if start > 0 { b.elem("p", "hint", "Showing the last ${LOG_WINDOW} of ${n} events.") }
+}
+
+priv fn hash_cell(mut b: HtmlBuf, hex: str) {
+    b.open("td")
+    b.attr("class", "hash")
+    b.attr("title", hex)
+    b.text(short_hash(hex))
+    b.close("td")
+}
+
+/// Evaluates and renders any `ViewSpec` (baked-in or user-written) in its layout: Board, List,
+/// Graph, People and bots, or Feed (the log), followed by the save/edit form.
+pub fn render_custom_view(st: drip.state.WorldState, events: [drip.event.LogEvent], v: Viewer, spec: drip.views.ViewSpec, now: u64) -> SafeHtml {
+    let res = drip.views.evaluate(st, events, spec, now)
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "View / ${spec.slug.as_str()}", spec.title.as_str(), "${res.row_count()} rows.")
+    spec_chips(mut b, spec)
+    b.elem("div", "", "")
+    match res {
+        .Nodes { layout, groups, .. } => {
+            match layout {
+                .Board => board_columns_html(mut b, st, v, groups, (spec.group_by ?? "status") == "status"),
+                .Dag => {
+                    let keys: Vec<drip.domain.NodeKey> = []
+                    for g in groups {
+                        for r in g.rows { keys.push(r.key.clone()) }
+                    }
+                    let ordered: Vec<drip.domain.NodeKey> = []
+                    for k in st.dag().nodes() {
+                        if keys.contains(k) { ordered.push(k.clone()) }
+                    }
+                    dag_figure(mut b, st, DagScope { keys: ordered, context: [], focus: spec.under_node.clone() }, now)
+                },
+                _ => list_groups_html(mut b, st, groups, spec.group_by is .Some(_)),
+            }
+        },
+        .Agents { rows } => delegation_tree(mut b, st, rows, now),
+        .Log { .. } => log_table(mut b, st, events, false),
+    }
+    b.elem("h2", "section-title", "Edit this view")
+    view_form(mut b, v, .Some(spec.to_doc()), "Save as")
+    app_page(st, v, AppNav { stream: spec.stream.clone(), active: "view:${spec.slug.as_str()}", crumbs: ["Views", spec.title.as_str()] }, spec.title.as_str(), b.finish())
+}
+
+/// Every baked-in and saved view, plus the new-view form.
+pub fn render_views_index(st: drip.state.WorldState, v: Viewer) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "Workspace / Views", "Views", "A view is a saved ViewSpec: layout, grouping, columns, filters, a subtree and a sort. The same spec runs here and in drip view run.")
+    b.open("div")
+    b.attr("class", "list")
+    b.elem("div", "list-group", "Built in")
+    for s in drip.views.builtin_slugs() {
+        if (try drip.domain.ViewSlug.parse(s)).ok() is .Some(slug) {
+            b.open("a")
+            b.attr("class", "issue-row")
+            b.attr("href", view_path(slug))
+            b.elem("span", "", "")
+            b.elem("span", "issue-key", s)
+            b.elem("span", "", "")
+            let t: str = match drip.views.builtin(s) {
+                .Some(spec) => spec.title.as_str(),
+                .None => s.clone(),
+            }
+            b.elem("span", "issue-title", t)
+            b.elem("span", "", "")
+            b.elem("span", "", "")
+            b.close("a")
+        }
+    }
+    b.elem("div", "list-group", "Saved")
+    let saved = st.views()
+    if saved.is_empty() { b.elem("div", "empty", "No saved views yet.") }
+    for sv in saved {
+        b.open("a")
+        b.attr("class", "issue-row")
+        b.attr("href", view_path(sv.slug))
+        b.elem("span", "", "")
+        b.elem("span", "issue-key", sv.slug.as_str())
+        b.elem("span", "", "")
+        b.elem("span", "issue-title", "Saved by ${principal_name(st, sv.saved_by)}")
+        b.elem("span", "hash", fmt_time(sv.at))
+        b.elem("span", "", "")
+        b.close("a")
+    }
+    b.close("div")
+    b.elem("h2", "section-title", "New view")
+    view_form(mut b, v, .None, "New view")
+    app_page(st, v, AppNav { stream: .None, active: "views", crumbs: ["Views"] }, "Views", b.finish())
+}
+
+// ---------------------------------------------------------------- (h) event log
+
+/// The hash-chained event log with its verification status, Merkle root and head, and a live
+/// Server-Sent Events tail. The tail resumes with `Last-Event-ID` (sent by the browser on
+/// reconnect) or `?after=SEQ` on first connect.
+pub fn render_event_log_view(st: drip.state.WorldState, events: [drip.event.LogEvent], v: Viewer, now: u64) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "Workspace / Event log", "Event log", "Append-only and hash-chained. Each event commits to the one before it and to the Merkle root of the whole log.")
+    b.open("div")
+    b.attr("class", "audit")
+    b.attr("aria-label", "Chain verification")
+    match try drip.event.verify_chain(events) {
+        .Ok(rep) => {
+            let matches: bool = rep.root == st.root() && rep.head == st.head()
+            b.elem("span", if matches { "badge badge--green" } else { "badge badge--amber" }, if matches { "chain verified" } else { "chain verified, state differs" })
+            audit_kv(mut b, "Events", "${rep.len}")
+            audit_kv(mut b, "Head", short_hash(rep.head.to_hex()))
+            audit_kv(mut b, "Merkle root", short_hash(rep.root.to_hex()))
+        },
+        .Err(e) => {
+            b.elem("span", "badge badge--red", "chain broken")
+            audit_kv(mut b, "Failure", "${e}")
+        },
+    }
+    b.open("div")
+    b.attr("class", "kv")
+    b.elem("span", "k", "Live tail")
+    b.open("span")
+    b.open("span")
+    b.attr("class", "live-dot")
+    b.attr("data-sse-status", "1")
+    b.attr("title", "Connecting")
+    b.close("span")
+    b.text(" ")
+    b.elem("span", "mono", fmt_time(now))
+    b.close("span")
+    b.close("div")
+    b.close("div")
+    log_table(mut b, st, events, true)
+    b.open("script")
+    b.raw_trusted(log_script())
+    b.close("script")
+    app_page(st, v, AppNav { stream: .None, active: "log", crumbs: ["Event log"] }, "Event log", b.finish())
+}
+
+priv fn audit_kv(mut b: HtmlBuf, k: str, value: str) {
+    b.open("div")
+    b.attr("class", "kv")
+    b.elem("span", "k", k)
+    b.elem("span", "hash", value)
+    b.close("div")
+}
+
+/// The live tail: an `EventSource` on `[data-sse]` that appends one row per `drip-event`
+/// (JSON: seq, at, actor, cap, kind, node, hash, root). Rows are built with `textContent`
+/// only, so event fields can never become markup.
+pub fn log_script() -> str {
+    r##"(function(){
+var body=document.querySelector('[data-sse]');if(!body||!window.EventSource)return;
+var dot=document.querySelector('[data-sse-status]');
+var last=body.getAttribute('data-last-id');
+var url=body.getAttribute('data-sse')+(last?('?after='+encodeURIComponent(last)):'');
+var src=new EventSource(url);
+function cell(tr,text,cls){var td=document.createElement('td');if(cls){td.className=cls;}td.textContent=(text===undefined||text===null)?'':String(text);tr.appendChild(td);return td;}
+function add(ev){var d;try{d=JSON.parse(ev.data);}catch(x){return;}
+if(document.getElementById('ev-'+d.seq))return;
+var tr=document.createElement('tr');tr.className='is-new';tr.id='ev-'+d.seq;
+cell(tr,d.seq,'mono');cell(tr,d.at,'mono');cell(tr,d.actor,'');cell(tr,d.cap||'genesis','hash');cell(tr,d.kind,'kind');
+var td=cell(tr,'','');if(d.node){var a=document.createElement('a');a.href='/n/'+encodeURIComponent(d.node);a.textContent=String(d.node);td.appendChild(a);}
+cell(tr,String(d.hash||'').slice(0,12),'hash').title=String(d.hash||'');
+cell(tr,String(d.root||'').slice(0,12),'hash').title=String(d.root||'');
+body.appendChild(tr);body.setAttribute('data-last-id',String(d.seq));}
+src.addEventListener('drip-event',add);src.onmessage=add;
+src.onopen=function(){if(dot){dot.classList.add('is-live');dot.title='Live';}};
+src.onerror=function(){if(dot){dot.classList.remove('is-live');dot.title='Reconnecting';}};
+})();
+"##
+}
+
+// ---------------------------------------------------------------- (i) sign-in and invites
+
+priv fn auth_page(title: str, body: SafeHtml) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("main")
+    b.attr("class", "auth")
+    b.open("div")
+    b.attr("class", "auth-card")
+    b.open("a")
+    b.attr("class", "rail-brand")
+    b.attr("href", LANDING_PATH)
+    b.raw_trusted(logo_svg())
+    b.text("drip")
+    b.close("a")
+    b.html(body)
+    b.close("div")
+    b.close("main")
+    page("${title} | drip", trusted_static(app_css()), b.finish())
+}
+
+/// Sign in with a capability token. `error` is shown above the form.
+pub fn render_signin_page(error: Option<str>) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.elem("h1", "", "Sign in")
+    b.elem("p", "muted", "Paste your capability token. The server keeps only its BLAKE3 hash.")
+    if error is .Some(e) { b.elem("div", "callout callout--bad", e) }
+    b.open("form")
+    b.attr("class", "form")
+    b.attr("method", "post")
+    b.attr("action", SIGNIN_ACTION)
+    b.attr("autocomplete", "off")
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, "signin-token", "Capability token")
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("id", "signin-token")
+    b.attr("name", "token")
+    b.attr("type", "password")
+    b.attr("placeholder", "drip_...")
+    b.attr("spellcheck", "false")
+    b.attr("autocomplete", "off")
+    b.flag("required")
+    b.close("div")
+    submit_button(mut b, "Enter workspace", "btn--primary btn--block")
+    b.close("form")
+    b.open("p")
+    b.attr("class", "hint")
+    b.text("Have an invite link? ")
+    b.open("a")
+    b.attr("href", INVITE_PATH)
+    b.text("Redeem it")
+    b.close("a")
+    b.text(".")
+    b.close("p")
+    auth_page("Sign in", b.finish())
+}
+
+/// The invite redemption page for invite `code` (the invitee's bearer token). Shows who it is
+/// for and what it grants when the code opens a live capability; otherwise explains why not.
+pub fn render_invite_page(st: drip.state.WorldState, code: str, now: u64) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    b.elem("h1", "", "Accept invite")
+    let eff: Option<drip.ocap.Effective> = match try drip.domain.RawToken.parse(code) {
+        .Ok(t) => match st.cap_for_token(t.hash()) {
+            .Some(c) => (try drip.ocap.resolve(st, c, now)).ok(),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+    match eff {
+        .Some(e) => {
+            b.open("p")
+            b.attr("class", "muted")
+            b.text("You are joining as ")
+            b.elem("b", "", principal_name(st, e.holder))
+            b.text(".")
+            b.close("p")
+            b.open("dl")
+            b.attr("class", "kv")
+            b.elem("dt", "", "Scope")
+            b.elem("dd", "mono", e.scope.label())
+            b.elem("dt", "", "Rights")
+            b.open("dd")
+            b.attr("class", "chips")
+            right_pills(mut b, e.rights)
+            b.close("dd")
+            b.elem("dt", "", "Bot depth")
+            b.elem("dd", "mono", "${e.max_bot_depth}")
+            b.elem("dt", "", "Expires")
+            b.elem("dd", "", match e.expires_at {
+                .Some(t) => "${fmt_rel(t, now)} (${fmt_time(t)})",
+                .None => "never",
+            })
+            b.close("dl")
+            b.open("form")
+            b.attr("class", "form")
+            b.attr("method", "post")
+            b.attr("action", INVITE_PATH)
+            hidden_field(mut b, "token", code)
+            submit_button(mut b, "Accept and sign in", "btn--primary btn--block")
+            b.close("form")
+            b.elem("p", "hint", "Accepting stores a session cookie. Keep the link private until then.")
+        },
+        .None => {
+            b.elem("div", "callout callout--bad", "This invite link is not valid. It may have expired or been revoked.")
+            b.open("form")
+            b.attr("class", "form")
+            b.attr("method", "get")
+            b.attr("action", INVITE_PATH)
+            input_field(mut b, fld("invite-code", "code", "Invite code"), "", "drip_...", true)
+            submit_button(mut b, "Check invite", "btn--block")
+            b.close("form")
+            b.open("p")
+            b.attr("class", "hint")
+            b.open("a")
+            b.attr("href", SIGNIN_PATH)
+            b.text("Sign in with a token instead")
+            b.close("a")
+            b.close("p")
+        },
+    }
+    auth_page("Accept invite", b.finish())
+}

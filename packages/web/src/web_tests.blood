@@ -1,0 +1,756 @@
+namespace drip.web
+
+// Tests for the authenticated UI, the layered DAG and user-written views. Every page is
+// rendered from a real engine-built world seeded with XSS payloads in titles, bodies, labels,
+// display names and schema blocks.
+
+// ------------------------------------------------------------ markup checkers
+
+/// Whether every non-void element is closed in order. `<style>` and `<script>` bodies are
+/// skipped, `<!...>` is ignored and `<x/>` closes itself.
+priv fn web_balanced(html: str) -> bool {
+    let voids: [str; 6] = ["meta", "br", "input", "link", "img", "hr"]
+    let stack: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = html.len()
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let end: u64 = html.find_from(">", i) ?? n
+        if end == n { return false }
+        let tag: view str = html[i + 1..end]
+        if tag.starts_with("!") {
+            i = end + 1
+            continue
+        }
+        if tag.starts_with("/") {
+            let name: str = tag_name(tag[1..])
+            if stack.is_empty() { return false }
+            let .Some(top) = stack.get_cloned(stack.len() - 1) else { return false }
+            if top != name { return false }
+            stack.truncate(stack.len() - 1)
+            i = end + 1
+            continue
+        }
+        let name: str = tag_name(tag)
+        if name == "style" || name == "script" {
+            let closer: str = "</${name}>"
+            let close: u64 = html.find_from(closer, end) ?? n
+            if close == n { return false }
+            i = close + closer.len()
+            continue
+        }
+        let is_void: bool = false
+        for v in voids {
+            if v == name { is_void = true }
+        }
+        if !is_void && !tag.ends_with("/") { stack.push(name) }
+        i = end + 1
+    }
+    stack.is_empty()
+}
+
+/// Whether every tag is one this package emits and no attribute is an inline handler.
+priv fn check_tags_allowed(html: str) -> bool {
+    let allowed: Vec<str> = [
+        "html", "head", "meta", "title", "style", "body", "div", "nav", "a", "span", "svg", "defs", "linearGradient",
+        "stop", "path", "circle", "header", "main", "b", "p", "h1", "h2", "h3", "form", "input", "label", "button",
+        "select", "option", "textarea", "fieldset", "legend", "datalist", "section", "aside", "article", "ul", "li",
+        "dl", "dt", "dd", "table", "thead", "tbody", "tr", "th", "td", "script", "marker", "g", "rect", "text", "i",
+    ]
+    let i: u64 = 0
+    let n: u64 = html.len()
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let end: u64 = html.find_from(">", i) ?? n
+        if end == n { return false }
+        let tag: view str = html[i + 1..end]
+        if tag.starts_with("!") || tag.starts_with("/") {
+            i = end + 1
+            continue
+        }
+        let name: str = tag_name(tag)
+        if !allowed.contains(name) { return false }
+        // Outside quoted values, no attribute may start with `on`.
+        let parts: Vec<str> = tag.to_owned().split("\"")
+        for p in 0..parts.len() {
+            if p % 2 == 0 && (parts[p].contains(" on") || parts[p].contains("\ton")) { return false }
+        }
+        if name == "style" || name == "script" {
+            let closer: str = "</${name}>"
+            i = html.find_from(closer, end) ?? n
+            continue
+        }
+        i = end + 1
+    }
+    true
+}
+
+priv fn hits(hay: str, needle: str) -> u64 {
+    loop (at: u64 = 0, k: u64 = 0) {
+        let hit: u64 = hay.find_from(needle, at) ?? hay.len()
+        if hit >= hay.len() { break k }
+        continue(hit + needle.len(), k + 1)
+    }
+}
+
+/// No raw payload from the fixture survives into markup.
+priv fn check_no_xss(html: str) -> bool {
+    let bad: [str; 9] = [
+        "<script>alert", "<img src=x", "<svg onload", "<b>v1</b>", "<i>x</i>", "</textarea><script",
+        "\"><img", "<iframe", "=\"javascript:",
+    ]
+    for x in bad {
+        if html.contains(x) { return false }
+    }
+    true
+}
+
+/// No em-dash (U+2014) or en-dash (U+2013) anywhere in the page.
+priv fn check_no_dashes(html: str) -> bool { !html.contains("—") && !html.contains("–") }
+
+priv fn check_page(html: str) -> bool {
+    web_balanced(html) && check_tags_allowed(html) && check_no_xss(html) && check_no_dashes(html) && html.starts_with("<!DOCTYPE html>")
+}
+
+// ------------------------------------------------------------ fixture
+
+priv fn wk(s: str) -> drip.domain.NodeKey fails { drip.domain.DomainError } { drip.domain.NodeKey.parse(s)? }
+
+priv fn wtitle(s: str) -> drip.domain.NonEmptyTitle fails { drip.engine.EngineError } {
+    drip.domain.NonEmptyTitle.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+priv fn wnode(s: str) -> drip.domain.NodeKey fails { drip.engine.EngineError } {
+    drip.domain.NodeKey.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+/// A seeded workspace: stream DRIP with seven issues, a bot scoped to subtree DRIP-3 holding a
+/// claim on DRIP-5, a child bot under it, an invited person, a revoked person, schema blocks
+/// and a saved view, with XSS payloads in every free-text field.
+priv struct WebFx {
+    eng: drip.engine.Engine
+    root: drip.domain.RawToken
+    founder: drip.domain.PrincipalId
+    root_cap: drip.domain.CapId
+    stream: drip.domain.StreamKey
+    bot: drip.engine.Spawned
+    child: drip.engine.Spawned
+    invite: drip.engine.Minted
+}
+
+priv fn wmk(
+    mut eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    parent: Option<str>,
+    t: str,
+    labels: Vec<drip.event.Label>,
+) -> drip.domain.NodeKey needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let stream = drip.domain.StreamKey.parse("DRIP") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let p: Option<drip.domain.NodeKey> = match parent {
+        .Some(s) => .Some(wnode(s)?),
+        .None => .None,
+    }
+    match eng.run(token, .CreateNode { stream, parent: p, title: wtitle(t)?, labels: labels.clone() })? {
+        .Node(k) => k,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a node" },
+    }
+}
+
+priv fn wedge(mut eng: drip.engine.Engine, token: drip.domain.RawToken, from: str, to: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = eng.run(token, .AddEdge { from: wnode(from)?, to: wnode(to)?, kind: .Blocks })?
+}
+
+priv fn wblock(mut eng: drip.engine.Engine, token: drip.domain.RawToken, node: str, tag: str, body: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let schema = drip.domain.SchemaTag.parse(tag) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(token, .AppendBlock { node: wnode(node)?, schema, body: body.clone() })?
+}
+
+priv fn wrights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true }
+}
+
+priv fn wspawn(mut eng: drip.engine.Engine, token: drip.domain.RawToken, name: str, under: str, depth: u8) -> drip.engine.Spawned needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.subtree_of(wnode(under)?), rights: wrights(), max_bot_depth: depth, expires_at: .None, kind: .BotSpawn }
+    match eng.run(token, .SpawnBot { display: wtitle(name)?, request: req })? {
+        .Spawned(s) => s,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a bot" },
+    }
+}
+
+priv fn winvite(mut eng: drip.engine.Engine, token: drip.domain.RawToken, name: str) -> drip.engine.Minted needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let who = match eng.run(token, .CreatePerson { display: wtitle(name)? })? {
+        .Principal(p) => p,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a principal" },
+    }
+    let stream = drip.domain.StreamKey.parse("DRIP") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.stream_only(stream), rights: wrights(), max_bot_depth: 2, expires_at: .Some(drip.engine.MANUAL_EPOCH + 86400), kind: .Delegate }
+    match eng.run(token, .MintCapability { holder: who, request: req })? {
+        .Minted(m) => m,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a capability" },
+    }
+}
+
+priv fn web_setup() -> WebFx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let boot = eng.bootstrap_workspace(wtitle("<script>alert('founder')</script>")?)?
+    let root = boot.token
+    let stream = drip.domain.StreamKey.parse("DRIP") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: wtitle("\"><img src=x onerror=alert(1)>")? })?
+    let _ = wmk(mut eng, root, .None, "Ship <b>v1</b>", [drip.event.Label.of("status", "in-progress")])?
+    let _ = wmk(mut eng, root, .Some("DRIP-1"), "Event log", [drip.event.Label.of("status", "done")])?
+    let _ = wmk(mut eng, root, .Some("DRIP-1"), "Proofs <svg onload=alert(3)>", [])?
+    let _ = wmk(mut eng, root, .Some("DRIP-3"), "SSE tail", [drip.event.Label.of("status", "todo"), drip.event.Label.of("priority", "1"), drip.event.Label.of("area", "<i>x</i>")])?
+    let _ = wmk(mut eng, root, .Some("DRIP-3"), "Cycle check", [drip.event.Label.of("status", "todo")])?
+    let _ = wmk(mut eng, root, .None, "Board view", [drip.event.Label.of("priority", "2")])?
+    let _ = wmk(mut eng, root, .None, "Release gate", [])?
+    wedge(mut eng, root, "DRIP-4", "DRIP-6")?
+    wedge(mut eng, root, "DRIP-5", "DRIP-6")?
+    wedge(mut eng, root, "DRIP-6", "DRIP-7")?
+    wedge(mut eng, root, "DRIP-2", "DRIP-7")?
+    wblock(mut eng, root, "DRIP-4", "comment@1", "</textarea><script>alert('block')</script>")?
+    wblock(mut eng, root, "DRIP-4", "finding@1", "{\"severity\":\"high\",\"note\":\"<img src=x onerror=alert(2)>\"}")?
+    wblock(mut eng, root, "DRIP-4", "body@1", "Stream the log over SSE. <iframe src=javascript:alert(4)>")?
+    let bot = wspawn(mut eng, root, "<img src=x onerror=alert('bot')>", "DRIP-3", 2)?
+    let child = wspawn(mut eng, bot.token, "child <b>bot</b>", "DRIP-5", 0)?
+    let _ = eng.run(bot.token, .AcquireClaim { node: wnode("DRIP-5")?, ttl: 3600 })?
+    let invite = winvite(mut eng, root, "Grace & <Co>")?
+    let gone = winvite(mut eng, root, "Mallory")?
+    let _ = eng.run(root, .RevokeCapability { cap: gone.cap })?
+    let spec = drip.views.ViewSpec.parse_json(
+        "{\"slug\":\"ready-web\",\"title\":\"Ready <script>alert('view')</script>\",\"layout\":\"list\",\"stream\":\"DRIP\",\"group_by\":\"status\",\"columns\":[\"priority\"],\"filter\":[\"status!=done\"],\"under_node\":null,\"has_schema\":null,\"sort\":[\"-number\"],\"ready_only\":false}",
+    ) catch { e => fail drip.engine.EngineError.Invalid { why: "${e}" } }
+    let _ = eng.run(root, .SaveView { spec })?
+    WebFx { eng, root, founder: boot.founder, root_cap: boot.root_cap, stream, bot, child, invite }
+}
+
+priv fn founder_viewer(fx: WebFx) -> Viewer {
+    Viewer { principal: fx.founder.clone(), cap: fx.root_cap.clone(), csrf: "csrf\"><script>alert('csrf')</script>" }
+}
+
+priv fn bot_viewer(fx: WebFx) -> Viewer {
+    Viewer { principal: fx.bot.bot.clone(), cap: fx.bot.cap.clone(), csrf: "c2" }
+}
+
+priv fn spec_of_layout(layout: str) -> drip.views.ViewSpec fails { drip.views.ViewError } {
+    drip.views.ViewSpec.parse_json(
+        "{\"slug\":\"t-${layout}\",\"title\":\"<b>v1</b> ${layout}\",\"layout\":\"${layout}\",\"stream\":\"DRIP\",\"group_by\":null,\"columns\":[\"area\"],\"filter\":[],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}",
+    )?
+}
+
+// ------------------------------------------------------------ pure helpers
+
+test "fmt_time renders UTC civil dates" {
+    assert fmt_time(0) == "1970-01-01 00:00 UTC"
+    assert fmt_time(951782400) == "2000-02-29 00:00 UTC"
+    assert fmt_time(1766495220) == "2025-12-23 13:07 UTC"
+    assert fmt_time(4102444799) == "2099-12-31 23:59 UTC"
+}
+
+test "fmt_rel reads both directions" {
+    assert fmt_rel(1090, 1000) == "in 1m"
+    assert fmt_rel(1000, 1045) == "45s ago"
+    assert fmt_rel(1000 + 3 * 3600 + 120, 1000) == "in 3h 2m"
+    assert fmt_rel(0, 2 * 86400 + 3600) == "2d 1h ago"
+}
+
+test "url_encode escapes everything outside the unreserved set" {
+    assert url_encode("status=todo") == "status%3Dtodo"
+    assert url_encode("a b&c<d>\"") == "a%20b%26c%3Cd%3E%22"
+    assert url_encode("Az09-_.~") == "Az09-_.~"
+    assert url_encode("é") == "%C3%A9"
+}
+
+test "clip_text cuts on a character boundary" {
+    assert clip_text("short", 10) == "short"
+    assert clip_text("abcdefghijkl", 8) == "abcde..."
+    let cut: str = clip_text("ééééé", 6)
+    assert cut == "é..."
+    assert initials("Grace Hopper") == "GH"
+    assert initials("<img src=x>") == "IS"
+    assert initials("") == "?"
+}
+
+test "priority_of reads Linear's scale" {
+    assert priority_of([drip.event.Label.of("priority", "1")]) == 1
+    assert priority_of([drip.event.Label.of("priority", "9")]) == 0
+    assert priority_of([drip.event.Label.of("priority", "x")]) == 0
+    assert priority_of([]) == 0
+}
+
+test "routes are built from parsed keys" {
+    let s = drip.domain.StreamKey.parse("DRIP")?
+    let k = wk("DRIP-42")?
+    assert board_path(s) == "/s/DRIP/board"
+    assert dag_path(s) == "/s/DRIP/dag"
+    assert dag_focus_path(k) == "/s/DRIP/dag/DRIP-42"
+    assert node_path(k) == "/n/DRIP-42"
+    assert node_action(k, "claim") == "/n/DRIP-42/claim"
+    assert list_href(s, ["status=todo", "a b"], true) == "/s/DRIP/list?f=status%3Dtodo&f=a%20b&ready=1"
+    assert list_href(s, [], false) == "/s/DRIP/list"
+}
+
+test "the markup checkers reject broken or hostile markup" {
+    assert web_balanced("<div><p>x</p></div>")
+    assert !web_balanced("<div><p>x</div>")
+    assert web_balanced("<script>if(a<b){}</script><p></p>")
+    assert check_tags_allowed("<div class=\"on x\"></div>")
+    assert !check_tags_allowed("<div onclick=\"x\"></div>")
+    assert !check_tags_allowed("<img src=\"x\">")
+    assert !check_no_xss("<img src=x onerror=1>")
+    assert !check_no_dashes("a — b")
+}
+
+// ------------------------------------------------------------ layout
+
+priv fn layered_ok(lay: DagLayout) -> bool {
+    for r in lay.routes {
+        if r.points.len() < 2 { return false }
+        for i in 1..r.points.len() {
+            if r.points[i].y < r.points[i - 1].y { return false }
+        }
+    }
+    true
+}
+
+priv fn no_overlap(lay: DagLayout) -> bool {
+    for a in 0..lay.vertices.len() {
+        for c in a + 1..lay.vertices.len() {
+            let p = lay.vertices[a]
+            let q = lay.vertices[c]
+            if p.layer == q.layer && p.x < q.x + q.w && q.x < p.x + p.w { return false }
+        }
+    }
+    true
+}
+
+test "layout puts every edge downward with dummies on long edges" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let scope = stream_scope(st, fx.stream)
+        assert scope.keys.len() == 7
+        let lay = layout_dag(st.dag(), scope.keys)
+        let real: u64 = 0
+        let dummies: u64 = 0
+        for v in lay.vertices {
+            if v.key is .Some(_) { real += 1 } else { dummies += 1 }
+        }
+        assert real == 7
+        // DRIP-2 (layer 1) blocks DRIP-7 (layer 4): two dummies carry it.
+        assert dummies >= 2
+        assert lay.routes.len() == 8
+        assert layered_ok(lay)
+        assert no_overlap(lay)
+        assert lay.layers == 5
+        assert lay.width > 0 && lay.height > 0
+        for v in lay.vertices {
+            if v.key is .Some(k) && k == wk("DRIP-1")? { assert v.layer == 0 }
+            if v.key is .Some(k) && k == wk("DRIP-7")? { assert v.layer == 4 }
+        }
+    }
+}
+
+test "layout is deterministic" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let a = layout_dag(st.dag(), stream_scope(st, fx.stream).keys)
+        let b = layout_dag(st.dag(), stream_scope(st, fx.stream).keys)
+        assert a == b
+        let s1 = dag_svg(st, stream_scope(st, fx.stream), drip.engine.Clock.now())
+        let s2 = dag_svg(st, stream_scope(st, fx.stream), drip.engine.Clock.now())
+        assert s1.as_str() == s2.as_str()
+    }
+}
+
+test "crossing reduction untangles a crossed bipartite pair" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        // Creation order puts DRIP-8, DRIP-9 above DRIP-10, DRIP-11; wiring 8->11 and 9->10
+        // crosses until the sweep swaps one layer.
+        let _ = wmk(mut fx.eng, fx.root, .None, "a", [])?
+        let _ = wmk(mut fx.eng, fx.root, .None, "b", [])?
+        let _ = wmk(mut fx.eng, fx.root, .None, "c", [])?
+        let _ = wmk(mut fx.eng, fx.root, .None, "d", [])?
+        wedge(mut fx.eng, fx.root, "DRIP-8", "DRIP-11")?
+        wedge(mut fx.eng, fx.root, "DRIP-9", "DRIP-10")?
+        let st = fx.eng.state()
+        let keys: Vec<drip.domain.NodeKey> = [wk("DRIP-8")?, wk("DRIP-9")?, wk("DRIP-10")?, wk("DRIP-11")?]
+        let lay = layout_dag(st.dag(), keys)
+        assert lay.crossings == 0
+        assert lay.layers == 2
+    }
+}
+
+test "empty layouts and empty drawings" {
+    let lay = layout_dag(drip.state.Dag.new(), [])
+    assert lay.vertices.is_empty() && lay.routes.is_empty() && lay.layers == 0
+    let st = drip.state.WorldState.new()
+    let svg = dag_svg(st, DagScope { keys: [], context: [], focus: .None }, 0)
+    assert svg.contains("No issues to draw yet.")
+    assert !svg.contains("<svg")
+}
+
+test "route paths step for containment and curve for dependencies" {
+    let k1 = wk("DRIP-1")?
+    let k2 = wk("DRIP-2")?
+    let pts: Vec<DagPoint> = [DagPoint { x: 100, y: 96 }, DagPoint { x: 300, y: 176 }]
+    let contain = route_path(DagRoute { from: k1.clone(), to: k2.clone(), kind: .ParentOf, points: pts.clone() })
+    assert contain == "M100 96 V136 H300 V176"
+    let dep = route_path(DagRoute { from: k1.clone(), to: k2.clone(), kind: .Blocks, points: pts })
+    assert dep == "M100 96 C100 136 300 136 300 176"
+    let straight = route_path(DagRoute { from: k1, to: k2, kind: .ParentOf, points: [DagPoint { x: 5, y: 0 }, DagPoint { x: 5, y: 40 }] })
+    assert straight == "M5 0 V40"
+}
+
+// ------------------------------------------------------------ SVG DAG
+
+test "stream DAG links every node and separates the two edge kinds" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let svg: str = dag_svg(st, stream_scope(st, fx.stream), now).as_str()
+        assert web_balanced(svg) && check_tags_allowed(svg) && check_no_xss(svg)
+        for i in 1..8 { assert svg.contains("href=\"/n/DRIP-${i}\"") }
+        assert hits(svg, "class=\"dag-edge dag-edge--contain\"") == 4
+        assert hits(svg, "class=\"dag-edge dag-edge--dep\"") == 4
+        assert hits(svg, "marker-end=\"url(#dag-arrow)\"") == 4
+        assert svg.contains("<marker id=\"dag-arrow\"")
+        // DRIP-4 is the only open, unblocked, unclaimed leaf (DRIP-5 is claimed by the bot).
+        let ready = ready_among(st, stream_scope(st, fx.stream).keys, now)
+        assert ready.len() == 1 && ready[0] == wk("DRIP-4")?
+        assert hits(svg, "dag-node--ready") == ready.len()
+        assert hits(svg, "data-ready=\"1\"") == 1
+        assert svg.contains("dag-node--done")
+        assert svg.contains("dag-node--active")
+        assert hits(svg, "class=\"dag-claim\"") == 1
+        assert svg.contains("@ &lt;img src=x")
+        assert svg.contains("Ship &lt;b&gt;v1&lt;/b&gt;")
+    }
+}
+
+test "subtree DAG focuses one subtree with outside blockers as context" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let scope = subtree_scope(st, wk("DRIP-3")?)
+        assert scope.keys == [wk("DRIP-3")?, wk("DRIP-4")?, wk("DRIP-5")?, wk("DRIP-6")?]
+        assert scope.context == [wk("DRIP-6")?]
+        let svg: str = dag_svg(st, scope, drip.engine.Clock.now()).as_str()
+        assert web_balanced(svg)
+        assert svg.contains("/n/DRIP-4") && svg.contains("/n/DRIP-5")
+        assert !svg.contains("/n/DRIP-1\"") && !svg.contains("/n/DRIP-7\"")
+        assert hits(svg, "dag-node--context") == 1
+        assert hits(svg, "dag-node--focus") == 1
+    }
+}
+
+// ------------------------------------------------------------ pages
+
+test "workspace index lists streams and the create form" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let html: str = render_workspace_index(st, founder_viewer(fx), drip.engine.Clock.now()).as_str()
+        assert check_page(html)
+        assert html.contains("href=\"/s/DRIP/board\"")
+        assert html.contains("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;")
+        assert html.contains("action=\"/s\"")
+        assert html.contains("name=\"_csrf\" value=\"csrf&quot;&gt;&lt;script&gt;")
+        assert html.contains("1 ready")
+    }
+}
+
+test "board groups by status with cards, pills and transitions" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let html: str = render_board_view(st, founder_viewer(fx), fx.stream, drip.engine.Clock.now()).as_str()
+        assert check_page(html)
+        let cols: Vec<str> = ["backlog", "todo", "in-progress", "in-review", "done", "cancelled"]
+        let at: u64 = 0
+        for c in cols {
+            let i: u64 = html.find_from("aria-label=\"${c}\"", at) ?? 0
+            assert i > at
+            at = i
+        }
+        assert hits(html, "<article class=\"card") == 7
+        assert hits(html, "card is-ready") == 1
+        assert html.contains("prio prio--urgent")
+        assert html.contains("pill pill--bot")
+        assert html.contains("blocked 2")
+        assert html.contains("area=&lt;i&gt;x&lt;/i&gt;")
+        assert html.contains("action=\"/n/DRIP-4/status\"")
+        assert html.contains("action=\"/s/DRIP/nodes\"")
+        assert html.contains("<datalist id=\"stream-keys\">")
+    }
+}
+
+test "list filters, flags bad filters and shows the Ready Frontier" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(fx)
+        let all: str = render_list_view(st, v, fx.stream, [], false, now).as_str()
+        assert check_page(all)
+        assert hits(all, "class=\"issue-row issue-row--list") == 7
+        assert hits(all, "issue-row--list is-ready") == 1
+        let todo: str = render_list_view(st, v, fx.stream, ["status=todo", "<script>alert(9)</script>"], false, now).as_str()
+        assert check_page(todo)
+        assert hits(todo, "class=\"issue-row issue-row--list") == 2
+        assert todo.contains("chip chip--bad")
+        assert todo.contains("&lt;script&gt;alert(9)&lt;/script&gt;")
+        assert todo.contains("class=\"chip is-on\" href=\"/s/DRIP/list\" aria-pressed=\"true\">status=todo")
+        let ready: str = render_list_view(st, v, fx.stream, [], true, now).as_str()
+        assert hits(ready, "class=\"issue-row issue-row--list") == 1
+        assert ready.contains("href=\"/n/DRIP-4\"")
+    }
+}
+
+test "DAG view embeds the drawing, frontier and edge controls" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let html: str = render_dag_view(st, founder_viewer(fx), fx.stream, .None, now).as_str()
+        assert check_page(html)
+        assert html.contains("<svg class=\"dag\"")
+        assert html.contains("data-dag=\"1\"")
+        assert html.contains("data-dag-tools=\"1\" hidden")
+        assert html.contains("addEventListener('wheel'")
+        assert html.contains("action=\"/s/DRIP/edges\"")
+        assert html.contains("Ready Frontier")
+        let focus: str = render_dag_view(st, founder_viewer(fx), fx.stream, .Some(wk("DRIP-3")?), now).as_str()
+        assert check_page(focus)
+        assert focus.contains("subtree DRIP-3")
+        assert focus.contains("name=\"parent\" value=\"DRIP-3\"")
+        assert focus.contains("href=\"/s/DRIP/dag/DRIP-1\"")
+        let wrong: str = render_dag_view(st, founder_viewer(fx), fx.stream, .Some(wk("OPS-1")?), now).as_str()
+        assert wrong.contains("is not in stream DRIP")
+    }
+}
+
+test "node detail shows blocks, relations, claim and history" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let now = drip.engine.Clock.now()
+        let html: str = render_node_detail(st, fx.eng.blobs(), events, founder_viewer(fx), wk("DRIP-4")?, now).as_str()
+        assert check_page(html)
+        assert html.contains("<h1 class=\"detail-title\">SSE tail</h1>")
+        assert html.contains("Stream the log over SSE. &lt;iframe src=javascript:alert(4)&gt;")
+        assert html.contains("class=\"block block--comment\"")
+        assert html.contains("class=\"block block--finding\"")
+        assert html.contains("&lt;/textarea&gt;&lt;script&gt;alert(&#39;block&#39;)")
+        assert html.contains("Blocks (3)")
+        assert html.contains("Blocked by (0)") && html.contains("Blocks (1)")
+        assert html.contains("action=\"/n/DRIP-4/blocks\"")
+        assert html.contains("action=\"/n/DRIP-4/claim\"")
+        assert html.contains("name=\"scope\" value=\"subtree:DRIP-4\"")
+        assert html.contains("action=\"/n/DRIP-4/bots\"")
+        assert html.contains("<td class=\"kind\">NodeCreated</td>")
+        assert html.contains("<td class=\"kind\">BlockAppended</td>")
+        assert html.contains("DRIP-4 blocks DRIP-6")
+    }
+}
+
+test "the claim holder sees the fencing token and lease actions" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let now = drip.engine.Clock.now()
+        let k = wk("DRIP-5")?
+        let .Some(c) = st.live_claim(k, now) else { fail drip.engine.EngineError.Invalid { why: "no claim" } }
+        let mine: str = render_node_detail(st, fx.eng.blobs(), events, bot_viewer(fx), k, now).as_str()
+        assert check_page(mine)
+        assert mine.contains("<span class=\"fence\">#${c.lease}</span>")
+        assert mine.contains("action=\"/n/DRIP-5/renew\"")
+        assert mine.contains("action=\"/n/DRIP-5/release\"")
+        assert mine.contains("action=\"/n/DRIP-5/complete\"")
+        let theirs: str = render_node_detail(st, fx.eng.blobs(), events, founder_viewer(fx), k, now).as_str()
+        assert theirs.contains("#${c.lease}")
+        assert !theirs.contains("action=\"/n/DRIP-5/release\"")
+        assert !theirs.contains("action=\"/n/DRIP-5/claim\"")
+        let missing: str = render_node_detail(st, fx.eng.blobs(), events, founder_viewer(fx), wk("DRIP-99")?, now).as_str()
+        assert check_page(missing)
+        assert missing.contains("DRIP-99 does not exist")
+    }
+}
+
+test "agents view draws the delegation tree with live scopes" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let html: str = render_agents_view(st, founder_viewer(fx), drip.engine.Clock.now()).as_str()
+        assert check_page(html)
+        assert hits(html, "deleg-card deleg-card--human") == 3
+        assert hits(html, "deleg-card deleg-card--bot") == 1
+        assert hits(html, "deleg-card deleg-card--child") == 1
+        assert hits(html, "class=\"deleg-children\"") == 2
+        assert html.contains("subtree:DRIP-3")
+        assert html.contains("subtree:DRIP-5")
+        assert html.contains("stream:DRIP")
+        assert html.contains("bot depth 2 left")
+        assert html.contains("bot depth 0 left")
+        assert html.contains("badge badge--red\">revoked")
+        assert html.contains("holds DRIP-5")
+        assert html.contains("Grace &amp; &lt;Co&gt;")
+        assert html.contains("&lt;img src=x onerror=alert(&#39;bot&#39;)&gt;")
+        assert html.contains("action=\"/agents/invite\"")
+        assert html.contains("action=\"/agents/bots\"")
+        assert html.contains("action=\"/agents/revoke-cap\"")
+        assert html.contains("action=\"/agents/revoke-principal\"")
+        assert html.contains("value=\"${fx.bot.cap.as_str()}\"")
+        assert !html.contains("value=\"${fx.root_cap.as_str()}\"")
+    }
+}
+
+test "custom views render in every layout" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(fx)
+        let layouts: Vec<str> = ["board", "list", "dag", "agents", "log"]
+        for l in layouts {
+            let html: str = render_custom_view(st, events, v, spec_of_layout(l)?, now).as_str()
+            assert check_page(html)
+            assert html.contains("&lt;b&gt;v1&lt;/b&gt; ${l}")
+            assert html.contains("name=\"slug\" value=\"t-${l}\"")
+            assert html.contains("<option value=\"${l}\" selected>")
+        }
+        let board: str = render_custom_view(st, events, v, spec_of_layout("board")?, now).as_str()
+        assert hits(board, "<article class=\"card") == 7
+        let dag: str = render_custom_view(st, events, v, spec_of_layout("dag")?, now).as_str()
+        assert dag.contains("<svg class=\"dag\"")
+        let log: str = render_custom_view(st, events, v, spec_of_layout("log")?, now).as_str()
+        assert log.contains("<td class=\"kind\">StreamCreated</td>")
+        assert !log.contains("data-sse")
+    }
+}
+
+test "a saved user view evaluates its spec and pre-fills its form" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let slug = drip.domain.ViewSlug.parse("ready-web")?
+        let spec = drip.views.find_view(st, fx.eng.blobs(), slug)?
+        let html: str = render_custom_view(st, events, founder_viewer(fx), spec, drip.engine.Clock.now()).as_str()
+        assert check_page(html)
+        assert html.contains("Ready &lt;script&gt;alert(&#39;view&#39;)&lt;/script&gt;")
+        assert html.contains("status!=done")
+        assert html.contains("name=\"group_by\" value=\"status\"")
+        assert html.contains("name=\"sort\" value=\"-number\"")
+        // Six open issues, grouped by status, newest first.
+        assert hits(html, "class=\"issue-row issue-row--list") == 6
+        assert hits(html, "class=\"list-group\"") >= 3
+        assert (html.find("/n/DRIP-7") ?? 0) < (html.find("/n/DRIP-6") ?? 0)
+        let index: str = render_views_index(st, founder_viewer(fx)).as_str()
+        assert check_page(index)
+        assert index.contains("href=\"/v/ready-web\"")
+        assert index.contains("href=\"/v/board\"")
+        assert index.contains("action=\"/views\"")
+    }
+}
+
+test "event log shows the verified chain and wires the live tail" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let html: str = render_event_log_view(st, events, founder_viewer(fx), drip.engine.Clock.now()).as_str()
+        assert check_page(html)
+        assert html.contains("chain verified")
+        assert hits(html, "<tr id=\"ev-") == events.len()
+        assert html.contains("data-sse=\"/log/stream\"")
+        assert html.contains("data-last-id=\"${events.len() - 1}\"")
+        assert html.contains("new EventSource(url)")
+        assert html.contains("'drip-event'")
+        assert html.contains(short_hash(st.root().to_hex()))
+        assert html.contains("<td class=\"hash\">genesis</td>")
+    }
+}
+
+test "event log flags a tampered chain" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let e = events[3].clone()
+        e.at += 1
+        events[3] = e
+        let html: str = render_event_log_view(st, events, founder_viewer(fx), drip.engine.Clock.now()).as_str()
+        assert check_page(html)
+        assert html.contains("chain broken")
+        assert html.contains("HashMismatch")
+    }
+}
+
+test "sign-in page posts the token and escapes its error" {
+    let html: str = render_signin_page(.Some("<script>alert('err')</script>")).as_str()
+    assert check_page(html)
+    assert html.contains("action=\"/session\"")
+    assert html.contains("name=\"token\" type=\"password\"")
+    assert html.contains("&lt;script&gt;alert(&#39;err&#39;)")
+    assert public_page(SIGNIN_PATH) is .Some(_)
+    assert public_page("/nope") is .None
+}
+
+test "invite page shows the grant for a live code and refuses others" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let html: str = render_invite_page(st, fx.invite.token.reveal(), now).as_str()
+        assert check_page(html)
+        assert html.contains("<b>Grace &amp; &lt;Co&gt;</b>")
+        assert html.contains("stream:DRIP")
+        assert html.contains("action=\"/invite\"")
+        assert html.contains("Accept and sign in")
+        let bad: str = render_invite_page(st, "\"><script>alert('inv')</script>", now).as_str()
+        assert check_page(bad)
+        assert bad.contains("not valid")
+        assert !bad.contains("Accept and sign in")
+        let unknown: str = render_invite_page(st, "drip_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", now).as_str()
+        assert unknown.contains("not valid")
+    }
+}
+
+test "every page escapes payloads and carries no dashes or handlers" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(fx)
+        let pages: Vec<str> = [
+            render_workspace_index(st, v, now).as_str(),
+            render_board_view(st, v, fx.stream, now).as_str(),
+            render_list_view(st, v, fx.stream, ["area=<i>x</i>"], false, now).as_str(),
+            render_dag_view(st, v, fx.stream, .None, now).as_str(),
+            render_node_detail(st, fx.eng.blobs(), events, v, wk("DRIP-1")?, now).as_str(),
+            render_node_detail(st, fx.eng.blobs(), events, v, wk("DRIP-4")?, now).as_str(),
+            render_agents_view(st, v, now).as_str(),
+            render_event_log_view(st, events, v, now).as_str(),
+            render_views_index(st, v).as_str(),
+            render_signin_page(.None).as_str(),
+            render_invite_page(st, fx.invite.token.reveal(), now).as_str(),
+            render_not_found(st, v, "<script>alert(0)</script>").as_str(),
+        ]
+        for p in pages { assert check_page(p) }
+        // The founder's display name is a script payload; it shows up escaped in the rail.
+        assert pages[0].contains("&lt;script&gt;alert(&#39;founder&#39;)&lt;/script&gt;")
+    }
+}
