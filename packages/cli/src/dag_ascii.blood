@@ -80,56 +80,186 @@ priv fn positions(doc: drip.server.DagDoc) -> Map<str, u64> {
     at
 }
 
+/// The label that marks an issue as a milestone: `kind=milestone`.
+pub const KIND_LABEL: str = "kind"
+pub const MILESTONE: str = "milestone"
+
+priv fn is_milestone(n: drip.server.NodeDoc) -> bool { n.labels.get_view(KIND_LABEL) is .Some(k) && k == MILESTONE }
+
+priv fn has_milestone(doc: drip.server.DagDoc) -> bool {
+    for n in doc.nodes {
+        if is_milestone(n) { return true }
+    }
+    false
+}
+
+/// How much of the forest to draw. The default is all of it.
+@derive(Copy)
+pub struct Zoom {
+    /// Levels drawn below each root; `.None` is no limit.
+    pub depth: Option<u64> = .None
+    /// Draw only milestones, each under the nearest milestone above it.
+    pub milestones: bool = false
+}
+
+pub fn Zoom.is_all(z: Zoom) -> bool { z.depth is .None && !z.milestones }
+
+/// What lies below one issue, at any depth.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rollup {
+    pub total: u64
+    /// Closed, whether done or cancelled: nothing waits for it any more.
+    pub done: u64
+    pub ready: u64
+}
+
+/// One drawn issue.
+priv struct Row {
+    /// Its place in the document.
+    node: u64
+    /// The branches drawn before it.
+    lead: str
+    /// What is below it, when some of that is not drawn.
+    rollup: Option<Rollup>
+}
+
 priv struct Branch {
     key: str
     prefix: str
     last: bool
+    level: u64
 }
 
-/// Draws the whole forest, or one subtree. Focus changes which rows are printed, while readiness
-/// and blockers still come from the full graph.
-pub fn Graph.render(g: Graph, focus: Option<drip.domain.NodeKey>) -> str {
-    let at = positions(g.doc)
-    let out: str = ""
-    let ready: Vec<str> = []
-    if focus is .Some(root) {
-        if at.contains(root.as_str()) { render_tree(g, at, root.as_str(), mut out, mut ready) }
-    } else {
-        for n in g.doc.nodes {
-            // An issue whose parent is out of view starts its own tree.
-            if n.parent is .Some(p) && at.contains(p) { continue }
-            render_tree(g, at, n.key, mut out, mut ready)
+/// Where drawing starts: the focus, or every issue whose parent is absent or out of view.
+priv fn Graph.roots(g: Graph, at: Map<str, u64>, focus: Option<drip.domain.NodeKey>) -> Vec<str> {
+    if focus is .Some(root) { return if at.contains(root.as_str()) { [root.as_str()] } else { [] } }
+    let out: Vec<str> = []
+    for n in g.doc.nodes {
+        if n.parent is .Some(p) && at.contains(p) { continue }
+        out.push(n.key.clone())
+    }
+    out
+}
+
+/// Pushes `keys` so that they pop in order, which preserves sibling order without recursion on
+/// deep trees.
+priv fn push_reversed(mut stack: Vec<str>, keys: Vec<str>) {
+    for i in 0..keys.len() { stack.push(keys[keys.len() - 1 - i].clone()) }
+}
+
+/// The places of every issue at and below `keys`, parents first and siblings in order.
+priv fn Graph.at_and_below(g: Graph, at: Map<str, u64>, keys: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<str> = []
+    push_reversed(mut stack, keys)
+    while (try stack.pop()).ok() is .Some(key) {
+        let .Some(i) = at.get_cloned(key) else { continue }
+        out.push(i)
+        push_reversed(mut stack, g.doc.nodes[i].children)
+    }
+    out
+}
+
+/// Which issues to draw for `keys`: those in view or, when only milestones are drawn, the nearest
+/// milestones at or below them.
+priv fn Graph.drawn_for(g: Graph, at: Map<str, u64>, keys: Vec<str>, milestones: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let stack: Vec<str> = []
+    push_reversed(mut stack, keys)
+    while (try stack.pop()).ok() is .Some(key) {
+        let .Some(i) = at.get_cloned(key) else { continue }
+        if !milestones || is_milestone(g.doc.nodes[i]) {
+            out.push(key)
+        } else {
+            push_reversed(mut stack, g.doc.nodes[i].children)
         }
     }
+    out
+}
+
+/// `.None` when nothing is below `key`.
+priv fn Graph.rollup(g: Graph, at: Map<str, u64>, key: str) -> Option<Rollup> {
+    let r = Rollup { total: 0, done: 0, ready: 0 }
+    for i in g.at_and_below(at, [key.clone()]) {
+        if g.doc.nodes[i].key == key { continue }
+        r.total += 1
+        if drip.state.is_closed_status(g.doc.nodes[i].status) { r.done += 1 }
+        if g.doc.nodes[i].ready { r.ready += 1 }
+    }
+    if r.total == 0 { .None } else { .Some(r) }
+}
+
+/// The rows to draw, top to bottom.
+priv fn Graph.rows(g: Graph, at: Map<str, u64>, focus: Option<drip.domain.NodeKey>, zoom: Zoom) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for root in g.drawn_for(at, g.roots(at, focus), zoom.milestones) {
+        let stack: Vec<Branch> = [Branch { key: root.clone(), prefix: "", last: true, level: 0 }]
+        while (try stack.pop()).ok() is .Some(branch) {
+            let .Some(i) = at.get_cloned(branch.key) else { continue }
+            let lead = branch.prefix.clone()
+            let prefix = branch.prefix.clone()
+            if branch.level > 0 {
+                lead.push(if branch.last { "└── " } else { "├── " })
+                prefix.push(if branch.last { "    " } else { "│   " })
+            }
+            let cut = zoom.depth is .Some(most) && branch.level >= most
+            out.push(Row { node: i, lead, rollup: if cut || zoom.milestones { g.rollup(at, branch.key) } else { .None } })
+            if cut { continue }
+            let children = g.drawn_for(at, g.doc.nodes[i].children, zoom.milestones)
+            for j in 0..children.len() {
+                stack.push(Branch { key: children[children.len() - 1 - j].clone(), prefix: prefix.clone(), last: j == 0, level: branch.level + 1 })
+            }
+        }
+    }
+    out
+}
+
+/// Every ready issue at and below the focus, drawn or not.
+priv fn Graph.frontier(g: Graph, at: Map<str, u64>, focus: Option<drip.domain.NodeKey>) -> Vec<str> {
+    [g.doc.nodes[i].key.clone() for i in g.at_and_below(at, g.roots(at, focus)) if g.doc.nodes[i].ready]
+}
+
+/// Draws the forest, or one subtree, as far as `zoom` goes. Focus and zoom change which rows are
+/// printed, while readiness and blockers still come from the full graph, and zoom never shortens
+/// the Ready Frontier.
+pub fn Graph.render(g: Graph, focus: Option<drip.domain.NodeKey>, zoom: Zoom) -> str {
+    let at = positions(g.doc)
+    let out: str = ""
+    for row in g.rows(at, focus, zoom) {
+        out.push(row.lead)
+        render_node(g, at, g.doc.nodes[row.node], mut out)
+        if row.rollup is .Some(r) { out.push(" (+${r.total}: ${r.done}/${r.total} done, ${r.ready} ready)") }
+        out.push("\n")
+    }
+    let ready = g.frontier(at, focus)
     out.push("Ready Frontier (${ready.len()})")
     if !ready.is_empty() { out.push(": ${std.text.join(ready, ", ")}") }
     out.push("\n")
     out
 }
 
-priv fn render_tree(g: Graph, at: Map<str, u64>, root: str, mut out: str, mut ready: Vec<str>) {
-    let stack: Vec<Branch> = [Branch { key: root.clone(), prefix: "", last: true }]
-    while (try stack.pop()).ok() is .Some(branch) {
-        let .Some(i) = at.get_cloned(branch.key) else { continue }
-        let prefix = branch.prefix.clone()
-        if branch.key != root {
-            out.push(prefix)
-            out.push(if branch.last { "└── " } else { "├── " })
-            prefix.push(if branch.last { "    " } else { "│   " })
-        }
-        render_node(g, at, g.doc.nodes[i], mut out, mut ready)
+/// A graph document cut down by a `Zoom`: the fields of `drip.server.DagDoc` for the drawn issues,
+/// and what is below those that stand for more. `ready` still lists the whole frontier.
+@derive(std.Json)
+pub struct ZoomDoc {
+    pub nodes: Vec<drip.server.NodeDoc>
+    pub edges: Vec<drip.server.EdgeDoc>
+    pub layers: Vec<Vec<str>>
+    pub ready: Vec<str>
+    pub rollups: Map<str, Rollup>
+}
 
-        // Reverse push preserves sibling order without recursion on deep trees.
-        let children = g.doc.nodes[i].children.clone()
-        let left = children.len()
-        let last = true
-        while left > 0 {
-            left -= 1
-            if !at.contains(children[left]) { continue }
-            stack.push(Branch { key: children[left].clone(), prefix: prefix.clone(), last })
-            last = false
-        }
+/// What `render` draws, as data.
+pub fn Graph.zoomed(g: Graph, focus: Option<drip.domain.NodeKey>, zoom: Zoom) -> ZoomDoc {
+    let at = positions(g.doc)
+    let kept: Set<str> = []
+    let rollups: Map<str, Rollup> = Map.new()
+    for row in g.rows(at, focus, zoom) {
+        kept.insert(g.doc.nodes[row.node].key.clone())
+        if row.rollup is .Some(r) { rollups.insert(g.doc.nodes[row.node].key.clone(), r) }
     }
+    let part = g.only_nodes(kept)
+    ZoomDoc { nodes: part.nodes.clone(), edges: part.edges.clone(), layers: part.layers.clone(), ready: g.frontier(at, focus), rollups }
 }
 
 /// The part of the graph at and below `root`, or `.None` when `root` is not in it.
@@ -137,12 +267,12 @@ pub fn Graph.subtree(g: Graph, root: drip.domain.NodeKey) -> Option<drip.server.
     let at = positions(g.doc)
     if !at.contains(root.as_str()) { return .None }
     let kept: Set<str> = []
-    let todo: Vec<str> = [root.as_str()]
-    while (try todo.pop()).ok() is .Some(key) {
-        let .Some(i) = at.get_cloned(key) else { continue }
-        kept.insert(key)
-        for c in g.doc.nodes[i].children { todo.push(c.clone()) }
-    }
+    for i in g.at_and_below(at, [root.as_str()]) { kept.insert(g.doc.nodes[i].key.clone()) }
+    .Some(g.only_nodes(kept))
+}
+
+/// The document with only the nodes in `kept`, and every edge that touches one.
+priv fn Graph.only_nodes(g: Graph, kept: Set<str>) -> drip.server.DagDoc {
     let out = drip.server.DagDoc { nodes: [], edges: [], layers: [], ready: [k.clone() for k in g.doc.ready if kept.contains(k)] }
     for n in g.doc.nodes {
         if kept.contains(n.key) { out.nodes.push(n.clone()) }
@@ -154,7 +284,7 @@ pub fn Graph.subtree(g: Graph, root: drip.domain.NodeKey) -> Option<drip.server.
         let row: Vec<str> = [k.clone() for k in l if kept.contains(k)]
         if !row.is_empty() { out.layers.push(row) }
     }
-    .Some(out)
+    out
 }
 
 // Keep user text on one terminal row and neutralize escape sequences, including the C1 controls
@@ -177,14 +307,15 @@ priv fn mention(display: str) -> str {
     "@${shown}"
 }
 
-priv fn render_node(g: Graph, at: Map<str, u64>, node: drip.server.NodeDoc, mut out: str, mut ready: Vec<str>) {
+/// Writes one issue's line, without its end.
+priv fn render_node(g: Graph, at: Map<str, u64>, node: drip.server.NodeDoc, mut out: str) {
     out.push("${node.key} ${terminal_text(node.title)} [${terminal_text(node.status)}]")
     if node.labels.get_view("priority") is .Some(priority) {
         out.push(" [P${terminal_text(priority)}]")
     }
+    if is_milestone(node) { out.push(" [MILESTONE]") }
     if node.ready {
         out.push(" [READY]")
-        ready.push(node.key.clone())
     } else if node.claim is .Some(claim) {
         out.push(" [CLAIMED ${mention(g.names.get_cloned(claim.holder) ?? claim.holder)} fence=${claim.fence}]")
     }
@@ -199,5 +330,4 @@ priv fn render_node(g: Graph, at: Map<str, u64>, node: drip.server.NodeDoc, mut 
         }
         if !open.is_empty() { out.push(" (blocked by: ${std.text.join(open, ", ")})") }
     }
-    out.push("\n")
 }
