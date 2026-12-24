@@ -56,9 +56,12 @@ priv fn token_hash() -> Option<drip.domain.TokenHash> {
     .Some(t.hash())
 }
 
-/// A tiny `Authority` holding real `Capability` records (no DAG: scopes are stream-wide).
+/// A tiny `Authority` holding real `Capability` and `Principal` records and a real `Dag`. Whoever
+/// it does not hold is unknown, never assumed live.
 pub struct MiniWorld {
     pub caps: Vec<drip.ocap.Capability>
+    pub principals: Vec<drip.ocap.Principal>
+    pub dag: drip.state.Dag
 }
 
 impl drip.ocap.Authority for MiniWorld {
@@ -68,19 +71,24 @@ impl drip.ocap.Authority for MiniWorld {
         }
         .None
     }
-    fn principal_of(_a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> {
-        .Some(drip.ocap.Principal { id: id.clone(), kind: .Person, display: "", revoked: false })
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> {
+        for p in a.principals {
+            if p.id == id { return .Some(p.clone()) }
+        }
+        .None
     }
-    fn node_exists(_a: Self, _n: drip.domain.NodeKey) -> bool { false }
-    fn within(_a: Self, _node: drip.domain.NodeKey, _root: drip.domain.NodeKey) -> bool { false }
+    fn node_exists(a: Self, n: drip.domain.NodeKey) -> bool { a.dag.contains(n) }
+    fn within(a: Self, node: drip.domain.NodeKey, root: drip.domain.NodeKey) -> bool { a.dag.is_within(node, root) }
 }
 
 priv fn world_of(s: DelegState) -> Option<MiniWorld> {
     let .Some(th) = token_hash() else { return .None }
     let caps: Vec<drip.ocap.Capability> = []
+    let principals: Vec<drip.ocap.Principal> = []
     for i in 0..s.n {
         let .Some(id) = cap_id(i) else { return .None }
         let .Some(holder) = principal_id(i) else { return .None }
+        principals.push(drip.ocap.Principal { id: holder.clone(), kind: .Person, display: "", revoked: false })
         let parent: Option<drip.domain.CapId> = if i == 0 { .None } else { cap_id(nib(s.parent, i)) }
         if i > 0 && parent is .None { return .None }
         caps.push(drip.ocap.Capability {
@@ -96,7 +104,7 @@ priv fn world_of(s: DelegState) -> Option<MiniWorld> {
             minted_at: 0,
         })
     }
-    .Some(MiniWorld { caps })
+    .Some(MiniWorld { caps, principals, dag: drip.state.Dag.new() })
 }
 
 /// Whether cap `i` of `w` resolves live (`drip.ocap.resolve`).
@@ -736,7 +744,7 @@ priv fn fence_actions(s: FenceState, mut out: Vec<FenceAct>) {
 }
 
 /// The fence session `i` presents to renew or release: its own, or none in the unfenced mutant.
-/// (Writes always present one: the engine takes no unfenced write while a lease is live.)
+/// (Writes always present one here; model 6 covers writes without.)
 priv fn presented(fences: Vec<u64>, i: u8, fenced: bool) -> Option<u64> {
     if fenced { .Some(fences[i.to_u64()]) } else { .None }
 }
@@ -898,4 +906,743 @@ test "model: claims without fencing tokens are caught letting a zombie act on it
     let sp = verify.spec<UnfencedModel, FenceState, FenceAct>(UnfencedModel {})
     let found = sp.try_explore(.{ name: "fencing" })
     assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "stale-fence"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model 5: delegation across scopes, expiry and principal revocation
+// ---------------------------------------------------------------------------------------------
+
+/// Up to `MAX_CAPS` capabilities at time `t`. Per cap (4 bits each): its parent, its scope (an
+/// index into `REACH`), its expiry (0: never) and its holder. Cap 0 is the founder's root grant.
+/// The principals are fixed: 0 founds, 1 is a person, 2 is a bot 1 created, and 3 is a bot 2
+/// created, owned by 1. Bit `p` of `dead` says principal `p` is revoked. `wrong` records a mint
+/// that the kernel accepted or refused against the rules.
+@derive(Copy, Eq, Hash)
+pub struct ScopedState {
+    pub t: u8
+    pub n: u8
+    pub parent: u32
+    pub scope: u32
+    pub until: u32
+    pub holder: u32
+    pub dead: u8
+    pub wrong: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ScopedAct {
+    Mint { from: u8, scope: u8, until: u8, holder: u8 }
+    RevokePrincipal { principal: u8 }
+    Tick
+}
+
+/// What a planted mutant gets wrong.
+@derive(Copy, Eq)
+pub enum ScopedFlaw {
+    Sound
+    /// Mints without `check_attenuation`.
+    Unattenuated
+    /// Never learns that a principal was revoked.
+    AlwaysLive
+    /// Checks expiry against the time it started at.
+    StoppedClock
+}
+
+pub const SCOPED_HORIZON: u8 = 2
+
+/// The places a scope can reach, one bit each: the workspace, stream AAA, AAA-1, its child AAA-2,
+/// stream BBB and BBB-1.
+pub const PLACES: u8 = 6
+
+/// What each scope reaches, written out by hand: everywhere, stream AAA, subtree AAA-1, subtree
+/// AAA-2, stream BBB.
+priv const REACH: [u8; 5] = [63, 14, 12, 8, 48]
+
+/// The model's two streams, once their names have parsed.
+priv struct Places {
+    a: drip.domain.StreamKey
+    b: drip.domain.StreamKey
+}
+
+priv fn places() -> Option<Places> {
+    let .Some(a) = (try drip.domain.StreamKey.parse("AAA")).ok() else { return .None }
+    let .Some(b) = (try drip.domain.StreamKey.parse("BBB")).ok() else { return .None }
+    .Some(Places { a, b })
+}
+
+priv fn scope_at(at: Places, i: u8) -> drip.ocap.CapScope {
+    match i {
+        0 => drip.ocap.CapScope.everywhere(),
+        1 => drip.ocap.CapScope.stream_only(at.a),
+        2 => drip.ocap.CapScope.subtree_of(dag_key(at.a, 0)),
+        3 => drip.ocap.CapScope.subtree_of(dag_key(at.a, 1)),
+        _ => drip.ocap.CapScope.stream_only(at.b),
+    }
+}
+
+priv fn place_at(at: Places, i: u8) -> drip.ocap.Target {
+    match i {
+        0 => .Workspace,
+        1 => .Stream(at.a.clone()),
+        2 => .Node(dag_key(at.a, 0)),
+        3 => .Node(dag_key(at.a, 1)),
+        4 => .Stream(at.b.clone()),
+        _ => .Node(dag_key(at.b, 0)),
+    }
+}
+
+priv fn expiry_of(until: u8) -> Option<u64> { if until == 0 { .None } else { .Some(until.to_u64()) } }
+
+/// The time the kernel is told it is.
+priv fn told_time(s: ScopedState, flaw: ScopedFlaw) -> u64 { if flaw == ScopedFlaw.StoppedClock { 0 } else { s.t.to_u64() } }
+
+/// `s` as the kernel sees it.
+priv fn scoped_world(s: ScopedState, at: Places, flaw: ScopedFlaw) -> Option<MiniWorld> {
+    let .Some(th) = token_hash() else { return .None }
+    let ids: Vec<drip.domain.PrincipalId> = []
+    for i in 0u8..4 {
+        let .Some(id) = principal_id(i) else { return .None }
+        ids.push(id)
+    }
+    let principals: Vec<drip.ocap.Principal> = []
+    for i in 0u8..4 {
+        let kind: drip.ocap.PrincipalKind = match i {
+            2 => .Bot { owner: ids[1].clone(), creator: ids[1].clone(), depth: 1 },
+            3 => .Bot { owner: ids[1].clone(), creator: ids[2].clone(), depth: 2 },
+            _ => .Person,
+        }
+        let revoked = bit(s.dead, i) && flaw != ScopedFlaw.AlwaysLive
+        principals.push(drip.ocap.Principal { id: ids[i.to_u64()].clone(), kind, display: "", revoked })
+    }
+    let caps: Vec<drip.ocap.Capability> = []
+    for i in 0..s.n {
+        let .Some(id) = cap_id(i) else { return .None }
+        let parent: Option<drip.domain.CapId> = if i == 0 { .None } else { cap_id(nib(s.parent, i)) }
+        if i > 0 && parent is .None { return .None }
+        caps.push(drip.ocap.Capability {
+            id,
+            holder: ids[nib(s.holder, i).to_u64()].clone(),
+            parent_cap: parent,
+            scope: scope_at(at, nib(s.scope, i)),
+            rights: rights_of(7),
+            max_bot_depth: 0,
+            expires_at: expiry_of(nib(s.until, i)),
+            revoked: false,
+            token_hash: th.clone(),
+            minted_at: 0,
+        })
+    }
+    let dag = drip.state.Dag.new()
+    for k in [dag_key(at.a, 0), dag_key(at.a, 1), dag_key(at.b, 0)] { dag.insert_node(k) }
+    if !dag.try_link(dag_key(at.a, 0), dag_key(at.a, 1), .ParentOf) { return .None }
+    .Some(MiniWorld { caps, principals, dag })
+}
+
+/// Whether principal `p`, its owner or its creator is revoked.
+priv fn cut_off(s: ScopedState, p: u8) -> bool {
+    match p {
+        2 => bit(s.dead, 2) || bit(s.dead, 1),
+        3 => bit(s.dead, 3) || bit(s.dead, 2) || bit(s.dead, 1),
+        _ => bit(s.dead, p),
+    }
+}
+
+/// Whether the chain of cap `i` runs through someone revoked, and through an expired link.
+priv fn broken_by(s: ScopedState, i: u8) -> (bool, bool) {
+    let (revoked, expired) = (false, false)
+    let cur = i
+    for _ in 0..MAX_CAPS {
+        if cut_off(s, nib(s.holder, cur)) { revoked = true }
+        let until = nib(s.until, cur)
+        if until != 0 && s.t >= until { expired = true }
+        if cur == 0 { break }
+        cur = nib(s.parent, cur)
+    }
+    (revoked, expired)
+}
+
+priv fn outlives(until: u8, parent: u8) -> bool { parent != 0 && (until == 0 || until > parent) }
+
+/// What the rules say of a mint, from the raw numbers alone.
+priv fn may_mint(s: ScopedState, from: u8, scope: u8, until: u8) -> bool {
+    let (revoked, expired) = broken_by(s, from)
+    if revoked || expired { return false }
+    let reach = REACH[scope.to_u64()]
+    let within = (reach & REACH[nib(s.scope, from).to_u64()]) == reach
+    within && !outlives(until, nib(s.until, from)) && (until == 0 || until > s.t)
+}
+
+/// What the kernel says of it (`drip.ocap.resolve`, then `drip.ocap.check_attenuation`).
+priv fn kernel_mints(s: ScopedState, from: u8, scope: u8, until: u8, flaw: ScopedFlaw) -> Option<bool> {
+    let .Some(at) = places() else { return .None }
+    let .Some(w) = scoped_world(s, at, flaw) else { return .None }
+    let .Some(id) = cap_id(from) else { return .None }
+    let now = told_time(s, flaw)
+    let .Some(eff) = (try drip.ocap.resolve(w, id, now)).ok() else { return .Some(false) }
+    if flaw == ScopedFlaw.Unattenuated { return .Some(true) }
+    let req = drip.ocap.CapRequest { scope: scope_at(at, scope), rights: rights_of(7), max_bot_depth: 0, expires_at: expiry_of(until), kind: .Delegate }
+    .Some((try drip.ocap.check_attenuation(w, eff, req, now)).is_ok())
+}
+
+priv fn scoped_actions(s: ScopedState, mut out: Vec<ScopedAct>) {
+    if s.wrong { return }
+    if s.n < MAX_CAPS {
+        for from in 0..s.n {
+            for scope in 0u8..5 {
+                for until in 0u8..SCOPED_HORIZON + 1 {
+                    // Bot 3 depends on the most people, so it stands for both bots.
+                    for holder in [1u8, 3] { out.push(ScopedAct.Mint { from, scope, until, holder }) }
+                }
+            }
+        }
+    }
+    // The founder holds the last root, which the engine never lets go.
+    for p in 1u8..4 {
+        if !bit(s.dead, p) { out.push(ScopedAct.RevokePrincipal { principal: p }) }
+    }
+    if s.t < SCOPED_HORIZON { out.push(ScopedAct.Tick) }
+}
+
+priv fn scoped_step(s: ScopedState, a: ScopedAct, flaw: ScopedFlaw) -> Option<ScopedState> {
+    match a {
+        .Tick => .Some(ScopedState { t: s.t + 1, ..s }),
+        .RevokePrincipal { principal } => .Some(ScopedState { dead: s.dead | (1u8 << principal), ..s }),
+        .Mint { from, scope, until, holder } => {
+            let .Some(minted) = kernel_mints(s, from, scope, until, flaw) else { return .Some(ScopedState { wrong: true, ..s }) }
+            // A mutant is left to run into the state check, which has to notice by itself.
+            if flaw == ScopedFlaw.Sound && minted != may_mint(s, from, scope, until) { return .Some(ScopedState { wrong: true, ..s }) }
+            if !minted { return .None }
+            .Some(ScopedState {
+                n: s.n + 1,
+                parent: set_nib(s.parent, s.n, from),
+                scope: set_nib(s.scope, s.n, scope),
+                until: set_nib(s.until, s.n, until),
+                holder: set_nib(s.holder, s.n, holder),
+                ..s
+            })
+        },
+    }
+}
+
+/// Independent oracle: no link reaches further or lives longer than its parent; a cap resolves
+/// exactly while nobody up its chain is revoked and nothing on it has expired; and a live cap
+/// covers exactly the places its scope is written to reach.
+priv fn scoped_check(s: ScopedState, flaw: ScopedFlaw, mut broken: Vec<verify.FailureId>) {
+    if s.wrong { broken.push(verify.FailureId.invariant("mint", verify.FailureKind.Custom("kernel-disagrees-with-rules"))) }
+    for i in 1..s.n {
+        let p = nib(s.parent, i)
+        let reach = REACH[nib(s.scope, i).to_u64()]
+        if (reach & REACH[nib(s.scope, p).to_u64()]) != reach {
+            broken.push(verify.FailureId.invariant("escalation", verify.FailureKind.Custom("scope")))
+        }
+        if outlives(nib(s.until, i), nib(s.until, p)) {
+            broken.push(verify.FailureId.invariant("escalation", verify.FailureKind.Custom("expiry")))
+        }
+    }
+    let .Some(at) = places() else {
+        broken.push(verify.FailureId.invariant("model", verify.FailureKind.Custom("ids")))
+        return
+    }
+    let .Some(w) = scoped_world(s, at, flaw) else {
+        broken.push(verify.FailureId.invariant("model", verify.FailureKind.Custom("world")))
+        return
+    }
+    for i in 0..s.n {
+        let .Some(id) = cap_id(i) else { return }
+        let (revoked, expired) = broken_by(s, i)
+        match try drip.ocap.resolve(w, id, told_time(s, flaw)) {
+            .Err(_) => {
+                if !revoked && !expired { broken.push(verify.FailureId.invariant("liveness", verify.FailureKind.Custom("live-chain-refused"))) }
+            },
+            .Ok(eff) => {
+                if revoked { broken.push(verify.FailureId.invariant("revocation", verify.FailureKind.Custom("dead-principal-resolves"))) }
+                if expired { broken.push(verify.FailureId.invariant("expiry", verify.FailureKind.Custom("expired-chain-resolves"))) }
+                let reach = REACH[nib(s.scope, i).to_u64()]
+                for x in 0..PLACES {
+                    if drip.ocap.covers(w, eff.scope, place_at(at, x)) != bit(reach, x) {
+                        broken.push(verify.FailureId.invariant("scope", verify.FailureKind.Custom("reach-differs")))
+                    }
+                }
+            },
+        }
+    }
+}
+
+@derive(Copy)
+pub struct ScopedModel {
+    pub flaw: ScopedFlaw
+}
+
+impl verify.Model<ScopedState, ScopedAct> for ScopedModel {
+    fn init(_m: Self, mut out: Vec<ScopedState>) { out.push(ScopedState { t: 0, n: 1, parent: 0, scope: 0, until: 0, holder: 0, dead: 0, wrong: false }) }
+    fn actions(_m: Self, s: ScopedState, mut out: Vec<ScopedAct>) { scoped_actions(s, mut out) }
+    fn step(m: Self, s: ScopedState, a: ScopedAct) -> Option<ScopedState> { scoped_step(s, a, m.flaw) }
+    fn check(m: Self, s: ScopedState, mut broken: Vec<verify.FailureId>) { scoped_check(s, m.flaw, mut broken) }
+}
+
+/// The first invariant the explorer finds broken under `flaw`, or `""`.
+priv fn scoped_verdict(flaw: ScopedFlaw) -> str {
+    let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { flaw })
+    let found = sp.try_explore(.{ name: "scoped-delegation" })
+    if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
+}
+
+test "model: scoped, expiring delegation never escalates and dies with time or any principal it rests on" {
+    let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { flaw: .Sound })
+    let found = sp.try_explore(.{ name: "scoped-delegation" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 29_256 && edges == 79_468 && depth == 7
+    } else {
+        assert false
+    }
+}
+
+test "model: a mint that skips attenuation is caught widening a scope" {
+    assert scoped_verdict(.Unattenuated) == "escalation"
+}
+
+test "model: an authority that calls every principal live is caught honoring a revoked one" {
+    assert scoped_verdict(.AlwaysLive) == "revocation"
+}
+
+test "model: a kernel whose clock stands still is caught honoring an expired chain" {
+    assert scoped_verdict(.StoppedClock) == "expiry"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model 6: one leased node through the real engine — revocation mid-lease, notes, edges and
+// fenced work
+// ---------------------------------------------------------------------------------------------
+
+/// One node and three sessions. Sessions 1 and 2 share one bot, spawned by a lead, so only the
+/// fence tells them apart; session 3 is another person. Per session (2 bits of `tags`):
+/// `TAG_NONE`, `TAG_LIVE` or `TAG_STALE` as in model 4, or `TAG_KILLED` for the fence of a lease
+/// that has time left but whose holder was cut off. `revoked` says how the bot was cut off (0: not
+/// at all; see `cut`). `bad` is a `BAD_*` code.
+@derive(Copy, Eq, Hash)
+pub struct LeaseState {
+    pub holder: u8
+    pub tags: u8
+    pub revoked: u8
+    pub edge: bool
+    pub closed: bool
+    pub bad: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LeaseOp {
+    Comment
+    Decision
+    Proof
+    Custom
+    Update
+    Renew
+    Release
+    Complete
+}
+
+/// The fence a command carries: none, the session's own latest one, or the live lease's, whoever
+/// holds that.
+@derive(Copy, Eq, Hash)
+pub enum Shown {
+    Nothing
+    Own
+    Live
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LeaseAct {
+    Acquire { session: u8 }
+    Do { session: u8, op: LeaseOp, shown: Shown }
+    /// Adds the edge into the node, or removes it.
+    Edge { session: u8 }
+    /// Time passes until any lease has run out.
+    Expire
+    Revoke { how: u8 }
+}
+
+/// How the engine answered.
+@derive(Copy, Eq)
+pub enum Answer {
+    Done
+    /// The capability is dead.
+    Dead
+    StaleFence
+    NotClaimed
+    NotHolder
+    Conflict
+    Other
+}
+
+/// What a planted mutant gets wrong.
+@derive(Copy, Eq)
+pub enum LeaseFlaw {
+    Sound
+    /// Revoking a lease holder leaves its lease and its token alone.
+    LeaseSurvives
+    /// Revoking a lease holder frees its lease, but its sessions still hold a token that works.
+    TokenSurvives
+    /// A note's stale fence is dropped instead of checked.
+    NoteFenceIgnored
+    /// Every block is taken for a note.
+    EveryBlockANote
+}
+
+pub const TAG_KILLED: u8 = 3
+
+pub const LEASE_TTL: u64 = 60
+
+pub const BAD_REVOKED: u8 = 1
+
+pub const BAD_STALE: u8 = 2
+
+pub const BAD_UNFENCED: u8 = 3
+
+pub const BAD_SURVIVED: u8 = 4
+
+pub const BAD_OTHER: u8 = 5
+
+priv fn ltag(s: LeaseState, i: u8) -> u8 { (s.tags >> ((i - 1) * 2)) & 3 }
+
+priv fn with_ltag(s: LeaseState, i: u8, tag: u8) -> LeaseState {
+    let sh = (i - 1) * 2
+    LeaseState { tags: (s.tags & ~(3u8 << sh)) | (tag << sh), ..s }
+}
+
+priv fn same_principal(a: u8, b: u8) -> bool { (a == 3) == (b == 3) }
+
+priv fn is_cut(s: LeaseState, session: u8) -> bool { s.revoked != 0 && session != 3 }
+
+/// Ends the live lease, leaving its fence as `tag`.
+priv fn ended(s: LeaseState, tag: u8) -> LeaseState {
+    if s.holder == 0 { return s }
+    with_ltag(LeaseState { holder: 0, ..s }, s.holder, tag)
+}
+
+/// Killed leases are over for good, by time or by a takeover.
+priv fn buried(s: LeaseState) -> LeaseState {
+    let out = s
+    for i in 1u8..4 {
+        if ltag(out, i) == TAG_KILLED { out = with_ltag(out, i, TAG_STALE) }
+    }
+    out
+}
+
+/// What the lease rules say must happen, independent of the engine. Notes (`comment@1`,
+/// `decision@1`) and edges need no fence; all else on a leased node needs the holder's.
+priv fn lease_expected(s: LeaseState, a: LeaseAct) -> (Answer, LeaseState) {
+    match a {
+        .Acquire { session } => {
+            if is_cut(s, session) { return (.Dead, s) }
+            if s.closed || s.holder != 0 { return (.Conflict, s) }
+            (.Done, with_ltag(LeaseState { holder: session, ..buried(s) }, session, TAG_LIVE))
+        },
+        .Do { session, op, shown } => {
+            if is_cut(s, session) { return (.Dead, s) }
+            if shown == Shown.Nothing {
+                let free = s.holder == 0 || op is .Comment | .Decision
+                return (if free { .Done } else { .Conflict }, s)
+            }
+            if s.holder == 0 { return (.NotClaimed, s) }
+            if shown == Shown.Own && ltag(s, session) != TAG_LIVE { return (.StaleFence, s) }
+            if !same_principal(session, s.holder) { return (.NotHolder, s) }
+            let next = match op {
+                .Release => ended(s, TAG_STALE),
+                .Complete => LeaseState { closed: true, ..ended(s, TAG_STALE) },
+                _ => s,
+            }
+            (.Done, next)
+        },
+        .Edge { session } => {
+            if is_cut(s, session) { return (.Dead, s) }
+            (.Done, LeaseState { edge: !s.edge, ..s })
+        },
+        .Expire => (.Done, buried(ended(s, TAG_STALE))),
+        .Revoke { how } => {
+            let cut = LeaseState { revoked: how, ..s }
+            (.Done, if is_cut(cut, s.holder) && s.holder != 0 { ended(cut, TAG_KILLED) } else { cut })
+        },
+    }
+}
+
+priv fn lease_ops() -> [LeaseOp; 8] { [.Comment, .Decision, .Proof, .Custom, .Update, .Renew, .Release, .Complete] }
+
+priv fn lease_actions(s: LeaseState, mut out: Vec<LeaseAct>) {
+    if s.bad != 0 { return }
+    for session in 1u8..4 {
+        out.push(LeaseAct.Acquire { session })
+        out.push(LeaseAct.Edge { session })
+        for op in lease_ops() {
+            // Renewing, releasing and completing name the lease they act on.
+            if !(op is .Renew | .Release | .Complete) { out.push(LeaseAct.Do { session, op, shown: .Nothing }) }
+            if ltag(s, session) != TAG_NONE { out.push(LeaseAct.Do { session, op, shown: .Own }) }
+            if s.holder != 0 && s.holder != session { out.push(LeaseAct.Do { session, op, shown: .Live }) }
+        }
+    }
+    if s != buried(ended(s, TAG_STALE)) { out.push(LeaseAct.Expire) }
+    if s.revoked == 0 {
+        for how in 1u8..5 { out.push(LeaseAct.Revoke { how }) }
+    }
+}
+
+/// A real engine in some `LeaseState`, with the genuine fences of its sessions (from index 1).
+priv struct Desk {
+    eng: drip.engine.Engine
+    root: drip.domain.RawToken
+    node: drip.domain.NodeKey
+    other: drip.domain.NodeKey
+    tokens: Vec<drip.domain.RawToken>
+    fences: Vec<u64>
+    lead: drip.engine.Invited
+    bot: drip.engine.Spawned
+    flaw: LeaseFlaw
+}
+
+priv fn desk_text(s: str) -> drip.domain.NonEmptyTitle fails { drip.engine.EngineError } {
+    drip.domain.NonEmptyTitle.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+priv fn desk_fault(what: str) -> drip.engine.EngineError { .Invalid { why: what.clone() } }
+
+priv fn desk_open(flaw: LeaseFlaw) -> Desk needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let root = eng.bootstrap_workspace(desk_text("Root")?)?.token
+    let stream = drip.domain.StreamKey.parse("LSE") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: desk_text("Leases")? })?
+    for t in ["node", "other"] { let _ = eng.run(root, .CreateNode { stream: stream.clone(), parent: .None, title: desk_text(t)?, labels: [] })? }
+    let scope = drip.ocap.CapScope.stream_only(stream)
+    let work = drip.ocap.CapRights { read: true, write: true, claim: true }
+    let ask = drip.ocap.CapRequest { scope, rights: work, max_bot_depth: 0, expires_at: .None, kind: .Delegate }
+    let lead_ask = drip.ocap.CapRequest { rights: work.with(.SpawnBot), max_bot_depth: 1, ..ask.clone() }
+    let .Invited(lead) = eng.run(root, .InvitePerson { display: desk_text("Lead")?, request: lead_ask })? else { fail desk_fault("lead") }
+    let .Spawned(bot) = eng.run(lead.token, .SpawnBot { display: desk_text("Bot")?, request: drip.ocap.CapRequest { kind: .BotSpawn, ..ask.clone() } })? else { fail desk_fault("bot") }
+    let .Invited(next) = eng.run(root, .InvitePerson { display: desk_text("Next")?, request: ask })? else { fail desk_fault("next") }
+    let tokens: Vec<drip.domain.RawToken> = [root.clone(), bot.token.clone(), bot.token.clone(), next.token]
+    Desk { eng, root, node: dag_key(stream, 0), other: dag_key(stream, 1), tokens, fences: [0, 0, 0, 0], lead, bot, flaw }
+}
+
+/// Takes the lease as `session` and notes its fence.
+priv fn desk_acquire(mut d: Desk, session: u8) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let i = session.to_u64()
+    let .Claimed(c) = d.eng.run(d.tokens[i], .AcquireClaim { node: d.node.clone(), ttl: LEASE_TTL })? else { fail desk_fault("claim") }
+    d.fences[i] = c.fence
+}
+
+/// Cuts the bot off: it or its capability, or its lead's capability or the lead.
+priv fn desk_revoke(mut d: Desk, how: u8) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let holding = d.eng.state().live_claim(d.node, drip.engine.Clock.now()) is .Some(c) && c.holder == d.bot.bot
+    if holding && d.flaw == LeaseFlaw.LeaseSurvives { return }
+    let _ = d.eng.run(d.root, match how {
+        1 => .RevokePrincipal { principal: d.bot.bot.clone() },
+        2 => .RevokeCapability { cap: d.bot.cap.clone() },
+        3 => .RevokeCapability { cap: d.lead.cap.clone() },
+        _ => .RevokePrincipal { principal: d.lead.person.clone() },
+    })?
+    if holding && d.flaw == LeaseFlaw.TokenSurvives {
+        for i in 1u64..3 { d.tokens[i] = d.root.clone() }
+    }
+}
+
+priv fn desk_link(d: Desk, on: bool) -> drip.engine.Command {
+    if on { .AddEdge { from: d.other.clone(), to: d.node.clone(), kind: .Blocks } } else { .RemoveEdge { from: d.other.clone(), to: d.node.clone(), kind: .Blocks } }
+}
+
+/// Brings a fresh desk into state `s`: stale fences come from real leases that ran out, a killed
+/// one from a real lease whose holder is then revoked.
+priv fn desk_arrange(mut d: Desk, s: LeaseState) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    for i in 1u8..4 {
+        if ltag(s, i) == TAG_STALE {
+            desk_acquire(mut d, i)?
+            drip.engine.ClockControl.advance(LEASE_TTL + 1)
+        }
+    }
+    for i in 1u8..4 {
+        if ltag(s, i) is TAG_LIVE | TAG_KILLED { desk_acquire(mut d, i)? }
+    }
+    if s.revoked != 0 { desk_revoke(mut d, s.revoked)? }
+    if s.edge { let _ = d.eng.run(d.root, desk_link(d, true))? }
+    if s.closed { let _ = d.eng.run(d.root, .UpdateNode { node: d.node.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })? }
+}
+
+priv fn desk_schema(op: LeaseOp, flaw: LeaseFlaw) -> str {
+    match op {
+        .Comment => "comment@1",
+        .Decision => "decision@1",
+        _ if flaw == LeaseFlaw.EveryBlockANote => "comment@1",
+        .Proof => "proof@1",
+        _ => "custom@1",
+    }
+}
+
+priv fn desk_command(d: Desk, op: LeaseOp, fence: Option<u64>) -> drip.engine.Command fails { drip.engine.EngineError } {
+    let node = d.node.clone()
+    match op {
+        .Update => .UpdateNode { node, title: .None, set: [], clear: [], fence },
+        .Renew => .RenewClaim { node, ttl: LEASE_TTL, fence },
+        .Release => .ReleaseClaim { node, fence },
+        .Complete => .CompleteNode { node, fence },
+        _ => {
+            let tag = drip.domain.SchemaTag.parse(desk_schema(op, d.flaw)) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+            .AppendBlock { node, schema: tag, body: "x", fence }
+        },
+    }
+}
+
+priv fn answer_of(r: Result<drip.engine.Outcome, drip.engine.EngineError>) -> Answer {
+    match r {
+        .Ok(_) => .Done,
+        .Err(.Auth(_)) => .Dead,
+        .Err(.Claim(.StaleFence { .. })) => .StaleFence,
+        .Err(.Claim(.NotClaimed { .. })) => .NotClaimed,
+        .Err(.Claim(.NotHolder { .. })) => .NotHolder,
+        .Err(.Conflict { .. }) => .Conflict,
+        .Err(_) => .Other,
+    }
+}
+
+/// Runs `a` on the desk, and holds the engine to its word: a refused command appends nothing.
+priv fn desk_run(mut d: Desk, s: LeaseState, a: LeaseAct) -> Answer needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let before = d.eng.seq()
+    let (session, cmd): (u8, drip.engine.Command) = match a {
+        .Acquire { session } => (session, .AcquireClaim { node: d.node.clone(), ttl: LEASE_TTL }),
+        .Edge { session } => (session, desk_link(d, !s.edge)),
+        .Do { session, op, shown } => {
+            let ignored = d.flaw == LeaseFlaw.NoteFenceIgnored && op is .Comment | .Decision && ltag(s, session) != TAG_LIVE
+            let fence: Option<u64> = match shown {
+                .Own if !ignored => .Some(d.fences[session.to_u64()]),
+                .Live => .Some(d.fences[s.holder.to_u64()]),
+                _ => .None,
+            }
+            (session, desk_command(d, op, fence)?)
+        },
+        .Expire => {
+            drip.engine.ClockControl.advance(LEASE_TTL + 1)
+            return .Done
+        },
+        .Revoke { how } => {
+            desk_revoke(mut d, how)?
+            return .Done
+        },
+    }
+    let ran = try d.eng.run(d.tokens[session.to_u64()], cmd)
+    if a is .Acquire { .. } && ran is .Ok(.Claimed(c)) { d.fences[session.to_u64()] = c.fence }
+    let answer = answer_of(ran)
+    if (answer == Answer.Done) != (d.eng.seq() > before) { fail desk_fault("a refusal wrote, or a success did not") }
+    answer
+}
+
+/// Reads the state back off the engine.
+priv fn desk_read(d: Desk, revoked: u8) -> LeaseState needs { drip.engine.Clock } fails { drip.engine.EngineError } {
+    let now = drip.engine.Clock.now()
+    let .Some(n) = d.eng.node(d.node) else { fail desk_fault("node") }
+    let edge = d.eng.state().dag().has_edge(d.other, d.node, .Blocks)
+    let out = LeaseState { holder: 0, tags: 0, revoked, edge, closed: n.is_closed(), bad: 0 }
+    let live = d.eng.state().live_claim(d.node, now) is .Some(_)
+    let current: u64 = if d.eng.state().claim(d.node) is .Some(c) && c.unexpired(now) { c.fence } else { 0 }
+    for i in 1u8..4 {
+        let f = d.fences[i.to_u64()]
+        if f == 0 { continue }
+        if f != current {
+            out = with_ltag(out, i, TAG_STALE)
+        } else if live {
+            out = with_ltag(LeaseState { holder: i, ..out }, i, TAG_LIVE)
+        } else {
+            out = with_ltag(out, i, TAG_KILLED)
+        }
+    }
+    if live && out.holder == 0 { fail desk_fault("a lease nobody took") }
+    out
+}
+
+/// Rebuilds a real engine in state `s`, runs `a` through `Engine.run`, and reads back the answer
+/// and the state it ended in. `.None` means the engine would not even be arranged.
+priv fn run_lease(s: LeaseState, a: LeaseAct, flaw: LeaseFlaw) -> Option<(Answer, LeaseState)> {
+    let r: Option<(Answer, LeaseState)> = provide { drip.engine.TestKernel } {
+        try {
+            let d = desk_open(flaw)?
+            desk_arrange(mut d, s)?
+            let answer = desk_run(mut d, s, a)?
+            let revoked = if a is .Revoke { how } { how } else { s.revoked }
+            (answer, desk_read(d, revoked)?)
+        }
+    }
+    r
+}
+
+priv fn lease_step(s: LeaseState, a: LeaseAct, flaw: LeaseFlaw) -> Option<LeaseState> {
+    let (want, next) = lease_expected(s, a)
+    let .Some(got) = run_lease(s, a, flaw) else { return .Some(LeaseState { bad: BAD_OTHER, ..s }) }
+    let (answer, table) = got
+    if answer != want {
+        let bad = if answer != Answer.Done {
+            BAD_OTHER
+        } else {
+            match want {
+                .Dead => BAD_REVOKED,
+                .StaleFence | .NotClaimed => BAD_STALE,
+                .Conflict => BAD_UNFENCED,
+                _ => BAD_OTHER,
+            }
+        }
+        return .Some(LeaseState { bad, ..s })
+    }
+    if table != next { return .Some(LeaseState { bad: if a is .Revoke { .. } { BAD_SURVIVED } else { BAD_OTHER }, ..s }) }
+    if answer == Answer.Done { .Some(table) } else { .None }
+}
+
+priv fn bad_name(bad: u8) -> str {
+    match bad {
+        BAD_REVOKED => "revoked-holder-acts",
+        BAD_STALE => "stale-fence-commits",
+        BAD_UNFENCED => "unfenced-work-commits",
+        BAD_SURVIVED => "lease-outlives-its-holder",
+        _ => "engine-diverged",
+    }
+}
+
+@derive(Copy)
+pub struct LeaseModel {
+    pub flaw: LeaseFlaw
+}
+
+impl verify.Model<LeaseState, LeaseAct> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) { out.push(LeaseState { holder: 0, tags: 0, revoked: 0, edge: false, closed: false, bad: 0 }) }
+    fn actions(_m: Self, s: LeaseState, mut out: Vec<LeaseAct>) { lease_actions(s, mut out) }
+    fn step(m: Self, s: LeaseState, a: LeaseAct) -> Option<LeaseState> { lease_step(s, a, m.flaw) }
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.bad != 0 { broken.push(verify.FailureId.invariant(bad_name(s.bad), verify.FailureKind.Custom("engine-broke-the-rules"))) }
+    }
+}
+
+/// The first rule the explorer finds broken under `flaw`, or `""`.
+priv fn lease_verdict(flaw: LeaseFlaw) -> str {
+    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { flaw })
+    let found = sp.try_explore(.{ name: "leases" })
+    if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
+}
+
+test "model: revocation frees a lease at once, and only notes and edges get past the live fence" {
+    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { flaw: .Sound })
+    let found = sp.try_explore(.{ name: "leases" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 270 && edges == 3044 && depth == 8
+    } else {
+        assert false
+    }
+}
+
+test "model: a lease that outlives its revoked holder is caught" {
+    assert lease_verdict(.LeaseSurvives) == "lease-outlives-its-holder"
+}
+
+test "model: a revoked holder whose token still works is caught" {
+    assert lease_verdict(.TokenSurvives) == "revoked-holder-acts"
+}
+
+test "model: a note whose stale fence goes unchecked is caught" {
+    assert lease_verdict(.NoteFenceIgnored) == "stale-fence-commits"
+}
+
+test "model: a kernel that takes every block for a note is caught letting unfenced work in" {
+    assert lease_verdict(.EveryBlockANote) == "unfenced-work-commits"
 }
