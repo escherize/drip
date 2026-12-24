@@ -102,6 +102,27 @@ pub fn serve(cfg: ServerConfig)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
     let addr = bind_addr(cfg.host)?
     let _ = founder_title(cfg)?
+    // Each server answers from its own copy of the state, so two on one log would contradict each
+    // other. The operating system drops the lock with the process, however it ends.
+    let locked: Result<Result<(), ServeError>, std.sys.IoError> = try std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) { try serve_locked(cfg, addr) }
+    match move locked {
+        .Ok(ran) => match move ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        },
+        .Err(std.sys.IoError { path, kind }) => {
+            if kind is .WouldBlock { fail ServeError.Workspace { why: "another drip server is already serving ${cfg.db_path}" } }
+            fail ServeError.Workspace { why: "${path}: ${kind}" }
+        },
+    }
+}
+
+/// Held by the one server of a database for as long as it runs.
+priv fn lock_path(cfg: ServerConfig) -> str { "${cfg.db_path}.lock" }
+
+priv fn serve_locked(cfg: ServerConfig, addr: u32)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
+    create_private(cfg.db_path)?
     let ran: Result<(), ServeError> = try {
         provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } { try serve_workspace(cfg, addr) }
     } catch {
@@ -110,6 +131,28 @@ pub fn serve(cfg: ServerConfig)
     match move ran {
         .Ok(_) => {},
         .Err(e) => fail e,
+    }
+}
+
+/// `rw-------`
+priv const OWNER_ONLY: u32 = 384
+
+/// Creates the database, if missing, readable by its owner alone: SQLite would let everyone read
+/// it. An existing one keeps the mode its owner gave it. The WAL holds the same data and does not
+/// inherit the mode, so a private database gets private side files, on every start since the
+/// last connection to close removes them.
+priv fn create_private(path: str) needs { std.sys.Fs } fails { ServeError } {
+    create_owned(path)?
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail ServeError.Workspace { why: "${path}: ${kind}" } }
+    if st.mode & 63 != 0 { return }
+    create_owned("${path}-wal")?
+    create_owned("${path}-shm")?
+}
+
+priv fn create_owned(path: str) needs { std.sys.Fs } fails { ServeError } {
+    match move (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, OWNER_ONLY)) {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+        .Err(e) => if !(e.kind is .Exists) { fail ServeError.Workspace { why: "${path}: ${e.kind}" } },
     }
 }
 
@@ -157,6 +200,7 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32)
     provide { DripApp(handle) } {
         http.serve_on_signals(listener, signals, options, { _ =>
             kept = handle.checkpoint(kept)
+            handle.tend()
             .Continue
         }) catch {
             std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },

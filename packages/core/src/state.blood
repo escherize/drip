@@ -10,6 +10,10 @@ namespace drip.state
 /// Statuses that close a node (by convention of the `status` label).
 pub fn is_closed_status(s: str) -> bool { s == "done" || s == "cancelled" }
 
+/// Statuses that hand a node to a reviewer (by convention of the `status` label). The work on it is
+/// done, so it is not on the Ready Frontier; a reviewer may still claim it by name.
+pub fn is_review_status(s: str) -> bool { s == "in-review" || s == "in_review" }
+
 /// The default status of a node with no `status` label.
 pub const DEFAULT_STATUS: str = "backlog"
 
@@ -38,8 +42,9 @@ pub struct Node {
     pub created_at: u64
     pub updated_at: u64
     pub created_by: drip.domain.PrincipalId
-    /// The `seq` of the last event that changed this node (`NodeCreated`, `NodeUpdated` or
-    /// `BlockAppended`): its causal version, for compare-and-set writes.
+    /// The `seq` of the last event that changed this node (`NodeCreated`, `NodeUpdated`,
+    /// `BlockAppended`, or an edge into it added or removed): its causal version, for
+    /// compare-and-set writes.
     pub updated_seq: u64
 }
 
@@ -174,7 +179,10 @@ pub fn Dag.has_edge(d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, 
             .Some(p) => p == from,
             .None => false,
         },
-        .Blocks => list_of(d.blocks_out, from).contains(to),
+        .Blocks => match d.blocks_out.get_view(from) {
+            .Some(out) => out.contains(to),
+            .None => false,
+        },
     }
 }
 
@@ -230,12 +238,16 @@ priv fn Dag.unlink(mut d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKe
 /// The union of both relations as a `pkg/graph` digraph, with node ids in creation order.
 pub fn Dag.to_digraph(d: Dag) -> graph.DiGraph<drip.domain.NodeKey, drip.event.EdgeKind> fails { graph.Error } {
     let g = graph.DiGraph.with_capacity<drip.domain.NodeKey, drip.event.EdgeKind>(d.order.len(), d.order.len())
-    for k in d.order { let _ = g.add_node(k.clone())? }
-    let edges = d.edges()
-    for e in edges {
+    let at: Map<drip.domain.NodeKey, u64> = Map.new()
+    for i in 0..d.order.len() {
+        let _ = g.add_node(d.order[i].clone())?
+        at.insert(d.order[i].clone(), i)
+    }
+    for e in d.edges() {
         let (from, to, kind) = e
-        let fi = d.index_of(from)
-        let ti = d.index_of(to)
+        // An endpoint that is no node gets an id past the end, which `add_edge` refuses.
+        let fi = at.get_cloned(from) ?? d.order.len()
+        let ti = at.get_cloned(to) ?? d.order.len()
         let _ = g.add_edge(graph.NodeId.new(fi)?, graph.NodeId.new(ti)?, kind)?
     }
     g
@@ -249,18 +261,36 @@ pub fn Dag.index_of(d: Dag, k: drip.domain.NodeKey) -> u64 {
     d.order.len()
 }
 
-/// Whether adding `from -> to` would close a cycle in the union graph (or is a self-loop).
-/// Fails closed: any graph error counts as a cycle.
+/// Whether adding `from -> to` would close a cycle in the union graph (or is a self-loop), which
+/// is whether `to` already reaches `from`. Fails closed: an unknown endpoint counts as a cycle.
+///
+/// Searches the adjacency maps, so it costs at most `O(V + E)`, and nothing at all when `to` has no
+/// outgoing edge or `from` no incoming one, as when placing a new node.
 pub fn Dag.would_cycle(d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey) -> bool {
     if from == to { return true }
     if !d.contains(from) || !d.contains(to) { return true }
-    let r = try {
-        let g = d.to_digraph()?
-        g.has_path(graph.NodeId.new(d.index_of(to))?, graph.NodeId.new(d.index_of(from))?)?
+    if !d.parent.contains(from) && is_blank(d.blocks_in, from) { return false }
+    let seen: Set<drip.domain.NodeKey> = []
+    let stack: Vec<drip.domain.NodeKey> = [to.clone()]
+    while (try stack.pop()).ok() is .Some(k) {
+        if k == from { return true }
+        if !seen.insert(k.clone()) { continue }
+        push_all(mut stack, d.children, k)
+        push_all(mut stack, d.blocks_out, k)
     }
-    match r {
-        .Ok(reaches) => reaches,
-        .Err(_) => true,
+    false
+}
+
+priv fn is_blank(m: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>, k: drip.domain.NodeKey) -> bool {
+    match m.get_view(k) {
+        .Some(v) => v.is_empty(),
+        .None => true,
+    }
+}
+
+priv fn push_all(mut out: Vec<drip.domain.NodeKey>, m: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>, k: drip.domain.NodeKey) {
+    if m.get_view(k) is .Some(next) {
+        for i in 0..next.len() { out.push(next[i].clone()) }
     }
 }
 
@@ -357,6 +387,14 @@ pub fn Dag.layers(d: Dag) -> Vec<Vec<drip.domain.NodeKey>> fails { graph.Error }
 // WorldState
 // ---------------------------------------------------------------------------------------------
 
+/// Who has acted on a node, and the capabilities it was ever claimed through. A scoped reader sees
+/// the node's history, so it must be able to name them without reading the log again.
+@derive(Eq, Show)
+priv struct Trail {
+    actors: Vec<drip.domain.PrincipalId>
+    claim_caps: Vec<drip.domain.CapId>
+}
+
 /// Everything the log implies, folded deterministically.
 @derive(Eq, Show)
 pub struct WorldState {
@@ -377,6 +415,9 @@ pub struct WorldState {
     priv next_lease: u64
     /// The node each payload was written to; `.None` for payloads of no node or of several.
     priv payload_nodes: Map<str, Option<drip.domain.NodeKey>>
+    priv trails: Map<drip.domain.NodeKey, Trail>
+    /// The spec each `ViewDeleted` event removed, by the event's `seq`.
+    priv deleted_views: Map<u64, merkle.Digest>
 }
 
 pub fn WorldState.new() -> WorldState {
@@ -397,6 +438,8 @@ pub fn WorldState.new() -> WorldState {
         redacted: [],
         next_lease: 1,
         payload_nodes: Map.new(),
+        trails: Map.new(),
+        deleted_views: Map.new(),
     }
 }
 
@@ -409,7 +452,8 @@ pub fn WorldState.head(s: WorldState) -> merkle.Digest { s.head }
 /// The Merkle root over every folded event.
 pub fn WorldState.root(s: WorldState) -> merkle.Digest { s.root }
 
-pub fn WorldState.dag(s: WorldState) -> Dag { s.dag.clone() }
+/// The work graph, lent rather than copied: callers ask for it once per node.
+pub fn WorldState.dag(s: WorldState) -> view Dag { s.dag }
 
 pub fn WorldState.stream(s: WorldState, k: drip.domain.StreamKey) -> Option<StreamInfo> { s.streams.get_cloned(k) }
 
@@ -524,8 +568,8 @@ pub fn WorldState.payload_node(s: WorldState, d: merkle.Digest) -> Option<drip.d
     s.payload_nodes.get_cloned(d.to_hex()) ?? .None
 }
 
-/// The Ready Frontier at `now`: open nodes whose blockers and children are all closed and that
-/// nobody holds a live claim on. These are the nodes a worker can pick up next.
+/// The Ready Frontier at `now`: open nodes, not in review, whose blockers and children are all
+/// closed and that nobody holds a live claim on. These are the nodes a worker can pick up next.
 pub fn WorldState.ready_frontier(s: WorldState, now: u64) -> Vec<drip.domain.NodeKey> {
     let out: Vec<drip.domain.NodeKey> = []
     for n in s.nodes.values_view() {
@@ -536,7 +580,7 @@ pub fn WorldState.ready_frontier(s: WorldState, now: u64) -> Vec<drip.domain.Nod
 
 pub fn WorldState.is_ready(s: WorldState, k: drip.domain.NodeKey, now: u64) -> bool {
     let .Some(n) = s.nodes.get_view(k) else { return false }
-    if n.is_closed() { return false }
+    if n.is_closed() || is_review_status(n.status()) { return false }
     if s.live_claim(k, now) is .Some(_) { return false }
     for b in s.dag.blockers(k) {
         if !s.node_closed(b) { return false }
@@ -595,11 +639,34 @@ pub fn apply_event(mut s: WorldState, mut hasher: merkle.RootHasher, e: drip.eve
     probe.push_leaf(h.bytes)
     if probe.root() != e.root { fail ApplyError.Chain { seq: e.seq, why: "merkle root mismatch" } }
     fold_kind(mut s, e, blobs)?
+    leave_trail(mut s, e)
     own_payload(mut s, e.payload_hash, e.kind.node())
     hasher.push_leaf(h.bytes)
     s.seq = e.seq + 1
     s.head = h
     s.root = e.root
+}
+
+priv fn WorldState.acted(mut s: WorldState, k: drip.domain.NodeKey, who: drip.domain.PrincipalId) {
+    if !s.trails.contains(k) { s.trails.insert(k.clone(), Trail { actors: [], claim_caps: [] }) }
+    let _ = s.trails.modify(k) { mut t =>
+        if !t.actors.contains(who) { t.actors.push(who.clone()) }
+    }
+}
+
+/// Notes who `e` shows acting on which nodes. An edge belongs to both its ends.
+priv fn leave_trail(mut s: WorldState, e: drip.event.LogEvent) {
+    if e.kind.node() is .Some(k) { s.acted(k, e.actor) }
+    match e.kind {
+        .EdgeAdded { from, .. } => s.acted(from, e.actor),
+        .EdgeRemoved { from, .. } => s.acted(from, e.actor),
+        .ClaimAcquired { node, cap, .. } => {
+            let _ = s.trails.modify(node) { mut t =>
+                if !t.claim_caps.contains(cap) { t.claim_caps.push(cap.clone()) }
+            }
+        },
+        _ => {},
+    }
 }
 
 /// The unexpired lease on `k`, even one whose capability was revoked. The engine no longer renews
@@ -715,9 +782,11 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
             if s.dag.has_edge(from, to, kind) { fail invalid(seq, "duplicate edge") }
             if kind is .ParentOf && s.dag.parent_of(to) is .Some(_) { fail invalid(seq, "node already has a parent") }
             if !s.dag.try_link(from, to, kind) { fail invalid(seq, "edge would close a cycle") }
+            let _ = s.nodes.modify(to) { mut n => n.updated_seq = seq }
         },
         .EdgeRemoved { from, to, kind } => {
             if !s.dag.try_unlink(from, to, kind) { fail invalid(seq, "no such edge") }
+            let _ = s.nodes.modify(to) { mut n => n.updated_seq = seq }
         },
         .BlockAppended { node, schema } => {
             if !s.nodes.contains(node) { fail invalid(seq, "unknown node ${node.as_str()}") }
@@ -751,7 +820,8 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
             s.views.insert(slug.clone(), SavedView { slug: slug.clone(), spec_payload: e.payload_hash, saved_by: e.actor.clone(), at: e.at })
         },
         .ViewDeleted { slug } => {
-            if s.views.shift_remove(slug) is .None { fail invalid(seq, "unknown view ${slug.as_str()}") }
+            let .Some(gone) = s.views.shift_remove(slug) else { fail invalid(seq, "unknown view ${slug.as_str()}") }
+            s.deleted_views.insert(seq, gone.spec_payload)
         },
     }
 }

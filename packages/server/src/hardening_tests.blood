@@ -1,0 +1,258 @@
+/// Regression tests for the v0.1.0 hardening of the server: scoped reads that do not re-read the
+/// log, durable invites, verification, health, and one server per database. The harness is in
+/// `server_tests.blood`.
+namespace drip.server
+
+priv fn events_doc(path: str, token: str) -> EventsDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.json.decode<EventsDoc>(api(.Get, path, token, "")?.text)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scoped reads
+// ---------------------------------------------------------------------------------------------
+
+test "a scoped cursor moves past events the caller may not see" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for _ in 0..3 { assert api(.Patch, "/nodes/ENG-3", root, "{\"title\":\"Hidden\"}")?.status == 200 }
+            let last = log_len(root)? - 1
+            let first = events_doc("/events", child)?
+            assert !first.events.is_empty() && first.events[first.events.len() - 1].seq < last - 2
+            assert first.next_after == .Some(last)
+            let idle = events_doc("/events?after=${last}", child)?
+            assert idle.events.is_empty() && idle.next_after == .Some(last)
+            // The stream says so with an id that carries no event.
+            let streamed = api(.Get, "/events/stream", child, "")?.text
+            assert streamed.ends_with("\n\nid: ${last}\n\n") && !streamed.contains("Hidden")
+            assert api(.Get, "/events/stream?after=${last}", child, "")?.text == "retry: 1000\n\n"
+            // Nothing is skipped: the next visible event arrives, and only it.
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"title\":\"Hidden\"}")?.status == 200
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"Shown\"}")?.status == 200
+            let more = events_doc("/events?after=${last}", child)?
+            assert more.events.len() == 1 && more.events[0].seq == last + 2 && more.next_after == .Some(last + 2)
+        }
+    }
+}
+
+test "a full page of scoped events ends at the last one it holds" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for i in 0..3 {
+                for key in ["ENG-3", "ENG-4"] { assert api(.Patch, "/nodes/${key}", root, "{\"title\":\"T${i}\"}")?.status == 200 }
+            }
+        }
+        // Read page by page, the feed is the same as read at once.
+        let token = drip.domain.RawToken.parse(root)?
+        Shared.with_mutex<ServerState, Result<(), ApiError>>(h.state, { mut s: ServerState =>
+            try {
+                let scope = drip.ocap.CapScope.subtree_of(node_key("ENG-2")?)
+                let c = Caller { token: token.clone(), eff: drip.ocap.Effective { scope, ..s.grant(token)? }, csrf: .None }
+                let whole = s.events_since(c, .None, 100)?
+                let seqs: Vec<u64> = []
+                let after: Option<u64> = .None
+                loop {
+                    let p = s.events_since(c, after, 2)?
+                    if p.events.is_empty() { break }
+                    if p.events.len() == 2 { assert p.examined == .Some(p.events[1].seq) }
+                    for e in p.events { seqs.push(e.seq) }
+                    after = p.examined
+                }
+                assert seqs == [e.seq for e in whole.events] && seqs.len() > 4 && after == whole.examined
+            }
+        })?
+    }
+}
+
+/// Runs `f` a few times and returns its fastest run in milliseconds, so that a busy machine does
+/// not decide the result.
+priv fn fastest(f: || -> () fails E) -> u64 needs { std.sys.Clock } fails { E } {
+    let best = u64.MAX
+    for _ in 0..5 {
+        let start = std.sys.Clock.wall().ns
+        f()?
+        best = std.num.min(best, (std.num.max(std.sys.Clock.wall().ns - start, 0) / 1_000_000).to_u64())
+    }
+    best
+}
+
+test "scoped reads of a log of over a thousand events take under 100 ms" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for i in 0..200 {
+                let r = api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Task ${i}\",\"parent\":\"ENG-${1 + i % 4}\"}")?
+                assert r.status == 201
+                let key = r.applied()?.node ?? ""
+                for body in ["{\"labels\":{\"status\":\"todo\"}}", "{\"title\":\"Renamed\"}", "{\"labels\":{\"priority\":\"2\"}}"] { assert api(.Patch, "/nodes/${key}", root, body)?.status == 200 }
+                assert api(.Post, "/nodes/${key}/blocks", root, "{\"schema\":\"note@1\",\"body\":\"n\"}")?.status == 201
+            }
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let last = log_len(root)? - 1
+            assert last > 1000
+            for path in ["/nodes/ENG-4", "/streams/ENG/nodes", "/streams/ENG/dag", "/views/board", "/events?after=${last}", "/events/stream?after=${last}"] {
+                let ms = fastest({ => assert api(.Get, path, child, "")?.status == 200 })?
+                assert ms < 100
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Verification and health
+// ---------------------------------------------------------------------------------------------
+
+test "only a workspace-wide capability verifies the log" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for scope in ["stream:ENG", "subtree:ENG-2"] {
+                let r = api(.Get, "/verify-log", bot(root, "coder", scope, "\"read\"", 0)?.token ?? "", "")?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            assert api(.Get, "/verify-log", bot(root, "auditor", "*", "\"read\"", 0)?.token ?? "", "")?.status == 200
+            assert api(.Get, "/verify-log", bot(root, "mute", "*", "\"write\"", 0)?.token ?? "", "")?.code() == "missing_right"
+        }
+    }
+}
+
+test "the log is verified once per head" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let first = api(.Get, "/verify-log", root, "")?
+            assert first.status == 200
+            // The answer stands while the head does, without a look at the log.
+            let _ = sql"UPDATE events SET event_hash = merkle_root WHERE seq LIKE '%0'".exec()?
+            assert api(.Get, "/verify-log", root, "")?.text == first.text
+            // A new event asks for a new one, which finds the damage.
+            assert api(.Post, "/streams", root, "{\"key\":\"ENG\",\"title\":\"Eng\"}")?.status == 201
+            assert api(.Get, "/verify-log", root, "")?.code() == "log_corrupt"
+        }
+    }
+}
+
+test "health tells when the store refuses writes, and recovers with it" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let body = "{\"key\":\"ENG\",\"title\":\"Eng\"}"
+            let _ = sql"CREATE TRIGGER no_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'full'); END".exec()?
+            let _ = sql"CREATE TRIGGER no_points BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT, 'full'); END".exec()?
+            assert api(.Post, "/streams", root, body)?.code() == "storage_error"
+            assert api(.Get, "/health", "", "")?.status == 503
+            // Reading goes on, and upkeep does not mistake that for being well.
+            assert api(.Get, "/streams", root, "")?.status == 200
+            h.tend()
+            assert api(.Get, "/health", "", "")?.status == 503
+            let _ = sql"DROP TRIGGER no_events".exec()?
+            let _ = sql"DROP TRIGGER no_points".exec()?
+            drip.engine.ClockControl.advance(TEND_RETRY)
+            h.tend()
+            assert api(.Get, "/health", "", "")?.status == 200
+            assert api(.Post, "/streams", root, body)?.status == 201
+        }
+    }
+}
+
+test "a write by another process is caught up with, not answered with 500 for good" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let other = drip.engine.Engine.open()?
+            let _ = other.run(drip.domain.RawToken.parse(root)?, .CreateStream { key: stream_key("OPS")?, title: title_of("Ops")? })?
+            let r = api(.Patch, "/nodes/ENG-1", root, "{\"title\":\"x\"}")?
+            assert r.status == 409 && r.code() == "stale_state"
+            assert api(.Get, "/health", "", "")?.status == 200
+            assert api(.Patch, "/nodes/ENG-1", root, "{\"title\":\"x\"}")?.status == 200
+            assert api(.Get, "/streams/OPS/nodes", root, "")?.status == 200
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Invites, upkeep and the database file
+// ---------------------------------------------------------------------------------------------
+
+test "an invite link works after a restart, once" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let code = {
+            let (h, root) = founded()?
+            defer h.release()
+            provide { DripApp(h), http.Call.Loopback } { api(.Post, "/invites", root, "{\"display\":\"Grace\",\"rights\":[\"read\"]}")?.applied()?.invite ?? "" }
+        }
+        let h = ServerHandle.new(ServerState.new(drip.engine.Engine.open()?))
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert page("/invite/${code}", "")?.text.contains("Grace")
+            let spend = "{\"code\":\"${code}\"}"
+            let token = std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", spend)?.text)?.token
+            assert std.json.decode<WhoamiDoc>(api(.Get, "/whoami", token, "")?.text)?.display == "Grace"
+            assert api(.Post, "/invites/redeem", "", spend)?.status == 404
+        }
+    }
+}
+
+test "upkeep finishes a purge that a crash cut short" {
+    provide { std.sys.Clock.Live, std.sys.Stdio.Capture, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let (h, _) = founded()?
+        defer h.release()
+        let owed = drip.event.payload_digest(0, "Ada (@ada)").to_hex()
+        let _ = sql"INSERT INTO pending_purges(address) VALUES($owed)".exec()?
+        h.tend()
+        assert drip.engine.EventStore.pending_purges()?.is_empty()
+    }
+}
+
+test "upkeep forgets invites that no longer lead anywhere" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for body in ["{\"display\":\"Grace\",\"rights\":[\"read\"],\"ttl\":60}", "{\"display\":\"Joan\",\"rights\":[\"read\"]}"] { assert api(.Post, "/invites", root, body)?.status == 201 }
+            h.tend()
+            assert drip.engine.EventStore.invites()?.len() == 2
+            drip.engine.ClockControl.advance(61)
+            h.tend()
+            assert drip.engine.EventStore.invites()?.len() == 1
+        }
+    }
+}
+
+test "one database is served once, from files only their owner can read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+        let cfg = ServerConfig { db_path: path.clone(), ..test_config(false) }
+        // While another process holds the lock, nothing is even created.
+        let second = std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) { try serve(cfg) }?
+        assert second is .Err(.Workspace { why }) && why.contains("already serving")
+        assert !std.sys.Fs.exists(path)?
+        // Twice: founding it, and opening it again with what the first run left.
+        for _ in 0..2 {
+            create_private(path)?
+            provide { sql.sqlite.Open(path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } {
+                let opened = open_workspace(cfg, .None)?
+                assert opened.state.engine.seq() == 2 && std.sys.Fs.exists("${path}-wal")?
+                for file in [path.clone(), "${path}-wal", "${path}-shm"] {
+                    assert !std.sys.Fs.exists(file)? || std.sys.Fs.stat(file)?.mode & 63 == 0
+                }
+            }
+        }
+    }
+}

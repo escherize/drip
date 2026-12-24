@@ -1,9 +1,9 @@
 /// drip.server — Who is asking, and what they may see.
 ///
 /// Mutations are bounded by the kernel itself. Reads are bounded here: a workspace-wide
-/// capability reads the real state, while a stream- or subtree-scoped one reads a `World`
-/// re-folded from only the events its scope reaches, so no page or JSON document rendered from
-/// it can leak a title, label, block, principal or capability from outside.
+/// capability reads the real state, while a stream- or subtree-scoped one reads a `World` holding
+/// only what `drip.state.Reach` finds in its scope, so no page or JSON document rendered from it
+/// can leak a title, label, block, principal or capability from outside.
 namespace drip.server
 
 /// The browser session cookie.
@@ -35,9 +35,12 @@ pub fn ApiError.bad(message: str) -> ApiError { ApiError.of(400, "invalid_reques
 
 pub fn ApiError.forbidden(message: str) -> ApiError { ApiError.of(403, "forbidden", message) }
 
-/// The one refusal for anything outside the caller's scope. It names nothing, so it cannot tell
-/// what exists there.
-pub fn ApiError.outside() -> ApiError { ApiError.of(403, "out_of_scope", drip.ocap.OUTSIDE_SCOPE) }
+/// The one refusal for anything outside the caller's scope. `asked` must be what the caller sent,
+/// never something looked up from it: the answer repeats only what they already hold, so it is the
+/// same whether or not the thing exists.
+pub fn ApiError.outside(scope: drip.ocap.CapScope, asked: str) -> ApiError {
+    ApiError.of(403, "out_of_scope", "${drip.ocap.OUTSIDE_SCOPE} (your scope: ${scope.label()}, target: ${asked})")
+}
 
 pub fn ApiError.not_found(what: str) -> ApiError { ApiError.of(404, "not_found", "${what} not found") }
 
@@ -201,17 +204,16 @@ pub fn World.sees_stream(w: World, k: drip.domain.StreamKey) -> bool {
 pub fn World.node(w: World, k: drip.domain.NodeKey) -> drip.state.Node fails { ApiError } {
     if w.sees(k) && w.st.node(k) is .Some(n) { return n }
     if w.unscoped() { fail ApiError.not_found("node ${k.as_str()}") }
-    fail ApiError.outside()
+    fail ApiError.outside(w.scope, k.as_str())
 }
 
 pub fn World.stream(w: World, k: drip.domain.StreamKey) -> drip.state.StreamInfo fails { ApiError } {
     if w.sees_stream(k) && w.st.stream(k) is .Some(s) { return s }
     if w.unscoped() { fail ApiError.not_found("stream ${k.as_str()}") }
-    fail ApiError.outside()
+    fail ApiError.outside(w.scope, k.as_str())
 }
 
-/// What `c` may see now; needs the `read` right. `with_events` loads the log for an unscoped
-/// caller (a scoped one always needs it, to project from).
+/// What `c` may see now; needs the `read` right. Only `with_events` reads the log.
 pub fn ServerState.world(s: ServerState, c: Caller, with_events: bool) -> World
     needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
     c.need(.Read)?
@@ -221,213 +223,55 @@ pub fn ServerState.world(s: ServerState, c: Caller, with_events: bool) -> World
         let events: Vec<drip.event.LogEvent> = if with_events { all_events(s.engine)? } else { [] }
         return World { st: s.engine.state().to_owned(), events, scope, now }
     }
-    let events = all_events(s.engine)?
-    let reach = Reach.of(s.engine.state(), events, c.eff)
-    let (st, seen) = project(s.engine.state(), s.engine.blobs(), events, reach, c.eff.holder)?
-    World { st, events: seen, scope, now }
+    let reach = drip.state.Reach.of(s.engine.state(), c.eff)
+    let events: Vec<drip.event.LogEvent> = if with_events {
+        [e.clone() for e in all_events(s.engine)? if reach.sees_event(s.engine.state(), s.engine.blobs(), e)]
+    } else { [] }
+    World { st: s.engine.state().project(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE), events, scope, now }
 }
 
 priv fn all_events(eng: drip.engine.Engine) -> Vec<drip.event.LogEvent> needs { drip.engine.EventStore } fails { ApiError } {
     eng.events() catch { e => fail ApiError.from_engine(e) }
 }
 
-/// The parts of the workspace a scoped capability reaches.
-priv struct Reach {
-    scope: drip.ocap.CapScope
-    nodes: Set<drip.domain.NodeKey>
-    /// The scope's stream, plus any stream holding the far end of a visible `blocks` edge.
-    streams: Set<drip.domain.StreamKey>
-    /// Far ends of visible `blocks` edges that are still open: a stub must keep blocking.
-    open_stubs: Set<drip.domain.NodeKey>
-    caps: Set<drip.domain.CapId>
-    people: Set<drip.domain.PrincipalId>
-    /// Everything else a claim on a visible node hangs from: the chain of its capability and
-    /// their holders. Kept as blank stubs, so that a revocation up there ends the claim here too.
-    claim_caps: Set<drip.domain.CapId>
-    claim_people: Set<drip.domain.PrincipalId>
+/// How many events one look at the log takes while searching for visible ones.
+priv const EVENT_SCAN: u64 = 1000
+
+/// Some visible events, and how far the log was searched for them.
+pub struct EventPage {
+    pub events: Vec<drip.event.LogEvent>
+    /// The cursor to read on from: the last event examined, visible or not. A scoped reader who
+    /// resumed from the last one it saw would have the server search the same stretch again.
+    pub examined: Option<u64>
 }
 
-/// Adds `id`, its owner and its chain of creators.
-priv fn add_person(mut out: Set<drip.domain.PrincipalId>, st: drip.state.WorldState, id: drip.domain.PrincipalId) {
-    let cur: drip.domain.PrincipalId = id.clone()
-    while out.insert(cur.clone()) {
-        let .Some(p) = st.principal(cur) else { return }
-        let .Bot { owner, creator, .. } = p.kind else { return }
-        out.insert(owner.clone())
-        if creator == owner { return }
-        cur = creator.clone()
-    }
-}
-
-priv fn Reach.of(st: drip.state.WorldState, events: [drip.event.LogEvent], eff: drip.ocap.Effective) -> Reach {
-    let r = Reach { scope: eff.scope.clone(), nodes: [], streams: [], open_stubs: [], caps: [], people: [], claim_caps: [], claim_people: [] }
-    if eff.scope.stream is .Some(k) { r.streams.insert(k.clone()) }
-    for n in st.nodes() {
-        if drip.ocap.covers(st, eff.scope, .Node(n.key.clone())) { r.nodes.insert(n.key.clone()) }
-    }
-    for e in st.dag().edges() {
-        let (from, to, kind) = e
-        if kind is .ParentOf { continue }
-        let (a, b) = (r.nodes.contains(from), r.nodes.contains(to))
-        if a == b { continue }
-        let far = if a { to.clone() } else { from.clone() }
-        r.streams.insert(far.stream())
-        if st.node(far) is .Some(n) && !n.is_closed() { r.open_stubs.insert(far.clone()) }
-    }
-    // Capabilities: the caller's own chain, everything granted below it, and whatever else is
-    // confined to the same scope, each with the ancestors that give it meaning.
-    for c in st.capabilities() {
-        if !st.cap_descends_from(c.id, eff.cap) && !drip.ocap.scope_within(st, c.scope, eff.scope) { continue }
-        let cur: Option<drip.domain.CapId> = .Some(c.id.clone())
-        while cur is .Some(id) {
-            if !r.caps.insert(id.clone()) { break }
-            let .Some(x) = st.capability(id) else { break }
-            add_person(mut r.people, st, x.holder)
-            cur = x.parent_cap.clone()
-        }
-    }
-    add_person(mut r.people, st, eff.holder)
-    for e in events {
-        if r.sees_event(st, e) && e.kind.node() is .Some(_) { add_person(mut r.people, st, e.actor) }
-    }
-    for e in events {
-        let .ClaimAcquired { node, cap, .. } = e.kind else { continue }
-        if !r.nodes.contains(node) { continue }
-        let cur: Option<drip.domain.CapId> = .Some(cap.clone())
-        while cur is .Some(id) {
-            if r.caps.contains(id) || !r.claim_caps.insert(id.clone()) { break }
-            let .Some(x) = st.capability(id) else { break }
-            add_person(mut r.claim_people, st, x.holder)
-            cur = x.parent_cap.clone()
-        }
-    }
-    r
-}
-
-/// Whether `e` is about something in reach. Edges show when either end does.
-priv fn Reach.sees_event(r: Reach, st: drip.state.WorldState, e: drip.event.LogEvent) -> bool {
-    match e.kind {
-        .StreamCreated { stream } => r.scope.stream is .Some(s) && s == stream,
-        .PrincipalCreated { principal, .. } => r.people.contains(principal),
-        .PrincipalRevoked { principal } => r.people.contains(principal),
-        .CapabilityMinted { cap, .. } => r.caps.contains(cap),
-        .CapabilityRevoked { cap } => r.caps.contains(cap),
-        .EdgeAdded { from, to, .. } => r.nodes.contains(from) || r.nodes.contains(to),
-        .EdgeRemoved { from, to, .. } => r.nodes.contains(from) || r.nodes.contains(to),
-        .PayloadRedacted { payload } => st.payload_node(payload) is .Some(n) && r.nodes.contains(n),
-        // Judged in `project`, which has the spec text.
-        .ViewSaved { .. } => false,
-        .ViewDeleted { .. } => false,
-        _ => e.kind.node() is .Some(n) && r.nodes.contains(n),
-    }
-}
-
-/// Whether the saved spec at `payload` targets something inside the scope.
-priv fn Reach.sees_spec(r: Reach, st: drip.state.WorldState, blobs: drip.event.BlobStore, payload: merkle.Digest) -> bool {
-    let .Some(text) = blobs.text(payload) else { return false }
-    let .Some(spec) = (try drip.views.ViewSpec.parse_json(text)).ok() else { return false }
-    drip.ocap.covers(st, r.scope, spec.target())
-}
-
-/// Re-folds `events` into the state `r` may see, and collects the real entries it may read.
-///
-/// Every input event yields exactly one projected event, so sequence numbers (and with them
-/// `updated_seq`, fencing tokens and block positions) are those of the real log. An event out of
-/// reach becomes a filler that changes nothing; a node out of reach becomes an untitled stub,
-/// since node numbers may not skip.
-priv fn project(
-    st: drip.state.WorldState,
-    blobs: drip.event.BlobStore,
-    events: [drip.event.LogEvent],
-    r: Reach,
-    me: drip.domain.PrincipalId,
-) -> (drip.state.WorldState, Vec<drip.event.LogEvent>) fails { ApiError } {
-    let texts = blobs.clone()
-    let stub_title = texts.put(0, OUT_OF_SCOPE)
-    let nothing = texts.put(0, "")
-    let nowhere = drip.event.digest_of(std.bytes.of_str("drip.server: an event outside the caller's scope"))
-    let seen: Vec<drip.event.LogEvent> = []
-    let views: Set<drip.domain.ViewSlug> = []
-    let out = drip.state.WorldState.new()
-    let sealer = drip.event.new_hasher()
-    let folder = drip.event.new_hasher()
-    for e in events {
-        let visible = r.sees_event(st, e)
-        let keep = visible
-        let draft = drip.event.Draft { at: e.at, actor: me.clone(), cap: .None, kind: .PayloadRedacted { payload: nowhere }, payload_hash: nothing }
-        match e.kind {
-            .ViewSaved { slug } => {
-                if r.sees_spec(st, blobs, e.payload_hash) {
-                    views.insert(slug.clone())
-                    visible = true
-                    keep = true
-                } else if views.remove(slug) {
-                    draft.kind = .ViewDeleted { slug: slug.clone() }
-                }
-            },
-            .ViewDeleted { slug } => {
-                visible = views.remove(slug)
-                keep = visible
-            },
-            .StreamCreated { stream } => {
-                if !visible && r.streams.contains(stream) {
-                    draft.kind = e.kind.clone()
-                    draft.payload_hash = stub_title
-                }
-            },
-            .NodeCreated { node, parent, .. } => {
-                if !visible && r.streams.contains(node.stream()) {
-                    let status = if r.open_stubs.contains(node) { "todo" } else { "done" }
-                    draft.kind = .NodeCreated { node: node.clone(), parent: parent.clone(), labels: [drip.event.Label.of("status", status)] }
-                    draft.payload_hash = stub_title
-                }
-            },
-            .PrincipalCreated { principal, .. } => {
-                if !visible && r.claim_people.contains(principal) {
-                    draft.kind = e.kind.clone()
-                    draft.payload_hash = stub_title
-                }
-            },
-            .CapabilityMinted { cap, holder, parent, token_hash, .. } => {
-                if !visible && r.claim_caps.contains(cap) {
-                    draft.kind = .CapabilityMinted {
-                        cap: cap.clone(), holder: holder.clone(), parent: parent.clone(), scope: r.scope.clone(),
-                        rights: drip.ocap.CapRights.none(), max_bot_depth: 0, expires_at: .None, token_hash: token_hash.clone(),
-                    }
-                }
-            },
-            .PrincipalRevoked { principal } => if r.claim_people.contains(principal) { draft.kind = e.kind.clone() },
-            .CapabilityRevoked { cap } => if r.claim_caps.contains(cap) { draft.kind = e.kind.clone() },
-            // Containment is kept between stubs, so ancestor scopes still verify.
-            .EdgeAdded { from, to, kind } => keep = r.keeps_edge(from, to, kind),
-            .EdgeRemoved { from, to, kind } => keep = r.keeps_edge(from, to, kind),
-            _ => {},
-        }
-        if keep { draft = e.draft() }
-        let sealed = drip.event.seal(e.seq, move draft, out.head(), mut sealer)
-        drip.state.apply_event(mut out, mut folder, sealed, texts) catch {
-            _ => fail ApiError.of(500, "projection", "could not project the log onto this scope"),
-        }
-        if visible { seen.push(e.clone()) }
-    }
-    (out, seen)
-}
-
-priv fn Reach.keeps_edge(r: Reach, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> bool {
-    if !r.streams.contains(from.stream()) || !r.streams.contains(to.stream()) { return false }
-    kind is .ParentOf || r.nodes.contains(from) || r.nodes.contains(to)
-}
-
-/// The visible log entries after cursor `after` (all of them without one), at most `limit`.
-pub fn ServerState.events_since(s: ServerState, c: Caller, after: Option<u64>, limit: u64) -> Vec<drip.event.LogEvent>
-    needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+/// The first `limit` visible log entries after cursor `after` (from the start without one). Fewer
+/// mean that the log ends there.
+pub fn ServerState.events_since(s: ServerState, c: Caller, after: Option<u64>, limit: u64) -> EventPage
+    needs { drip.engine.EventStore } fails { ApiError } {
     c.need(.Read)?
-    if after is .Some(a) && a >= s.engine.seq().saturating_sub(1) { return [] }
-    let out: Vec<drip.event.LogEvent> = []
-    for e in s.world(c, true)?.events {
-        if out.len() >= limit { break }
-        if after is .Some(a) && e.seq <= a { continue }
-        out.push(e.clone())
+    let out = EventPage { events: [], examined: after }
+    let end = s.engine.seq()
+    let next: u64 = match after {
+        .Some(a) => if a >= end { end } else { a + 1 },
+        .None => 0,
+    }
+    if next >= end { return out }
+    let whole = c.eff.scope.stream is .None && c.eff.scope.subtree is .None
+    let reach: Option<drip.state.Reach> = if whole { .None } else { .Some(drip.state.Reach.of(s.engine.state(), c.eff)) }
+    while next < end && out.events.len() < limit {
+        let some = s.engine.events_from(next, std.num.min(EVENT_SCAN, end - next)) catch { e => fail ApiError.from_engine(e) }
+        if some.is_empty() { break }
+        for e in some {
+            if out.events.len() >= limit { break }
+            let shown = match reach {
+                .Some(r) => r.sees_event(s.engine.state(), s.engine.blobs(), e),
+                .None => true,
+            }
+            if shown { out.events.push(e.clone()) }
+            out.examined = .Some(e.seq)
+            next = e.seq + 1
+        }
     }
     out
 }

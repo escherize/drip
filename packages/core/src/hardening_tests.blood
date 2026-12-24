@@ -1,0 +1,169 @@
+/// Regression tests for the v0.1.0 hardening of the kernel: edges and versions, review status,
+/// one commit per command, recovery from a log that moved, the last root and refusal texts.
+namespace drip.tests
+
+priv fn conflict_of(r: Result<drip.engine.Outcome, drip.engine.EngineError>) -> str {
+    match r {
+        .Err(.Conflict { why }) => why.clone(),
+        .Err(e) => "not a conflict: ${e}",
+        .Ok(_) => "not refused",
+    }
+}
+
+test "adding or removing an edge changes the version of its target" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .None, "B")?
+        let source = version_of(fx.eng, a)?
+        for step in 0..2 {
+            let read = version_of(fx.eng, b)?
+            let cmd: drip.engine.Command = if step == 0 { .AddEdge { from: a.clone(), to: b.clone(), kind: .Blocks } } else { .RemoveEdge { from: a.clone(), to: b.clone(), kind: .Blocks } }
+            let _ = fx.eng.run(fx.root, cmd)?
+            assert version_of(fx.eng, b)? == fx.eng.seq() - 1 && version_of(fx.eng, a)? == source
+            let late = drip.engine.Command.UpdateNode { node: b.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [], expected_seq: .Some(read) }
+            assert (try fx.eng.run(fx.root, late)) is .Err(.Conflict { .. })
+        }
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a node in review is not ready, and is ready again when sent back" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        assert fx.eng.ready_frontier() == [n.clone()]
+        for s in ["in-review", "in_review"] {
+            set_status(mut fx.eng, fx.root, n, s)?
+            assert fx.eng.ready_frontier().is_empty()
+        }
+        // It is not closed either, so it goes on blocking.
+        let next = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Next")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: n.clone(), to: next.clone(), kind: .Blocks })?
+        assert fx.eng.ready_frontier().is_empty()
+        set_status(mut fx.eng, fx.root, n, "todo")?
+        assert fx.eng.ready_frontier() == [n.clone()]
+    }
+}
+
+test "cycles are found on a graph of thousands of nodes" {
+    let d = drip.state.Dag.new()
+    let s = sk("DRIP")?
+    let count: u64 = 3000
+    for i in 1..count + 1 {
+        d.insert_node(drip.domain.NodeKey.of(s, i))
+        if i > 1 { assert d.try_link(drip.domain.NodeKey.of(s, i - 1), drip.domain.NodeKey.of(s, i), .ParentOf) }
+        if i > 2 { assert d.try_link(drip.domain.NodeKey.of(s, i - 2), drip.domain.NodeKey.of(s, i), .Blocks) }
+    }
+    let (first, last) = (drip.domain.NodeKey.of(s, 1), drip.domain.NodeKey.of(s, count))
+    assert d.would_cycle(last, first) && !d.would_cycle(first, last)
+    assert !d.try_link(last, first, .Blocks) && d.is_acyclic()
+    assert d.would_cycle(first, first) && d.would_cycle(first, drip.domain.NodeKey.of(s, count + 1))
+}
+
+test "an engine that fell behind the log catches up instead of failing for good" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let other = drip.engine.Engine.open()?
+        let theirs = mk_node(mut other, fx.root, fx.stream, .None, "Theirs")?
+        let cmd = drip.engine.Command.CreateNode { stream: fx.stream.clone(), parent: .None, title: title("Mine")?, labels: [] }
+        assert (try fx.eng.run_idempotent(fx.root, .Some("k"), cmd)) is .Err(.Stale { .. })
+        // Nothing of the lost attempt is left, not even its key.
+        assert fx.eng.state() == other.state() && fx.eng.trouble() is .None
+        assert drip.engine.EventStore.lookup_idem(fx.founder, "k")? is .None
+        let done = fx.eng.run_idempotent(fx.root, .Some("k"), cmd)?
+        assert done.outcome is .Some(.Node(k)) && k != theirs
+        assert fx.eng.run_idempotent(fx.root, .Some("k"), cmd)?.seq == done.seq
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a commit that failed only on the way back counts as made" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        // The twin persists the very event that `fx.eng` is about to propose.
+        let twin = drip.engine.Engine.open()?
+        let made = mk_node(mut twin, fx.root, fx.stream, .None, "Task")?
+        assert mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")? == made
+        assert fx.eng.seq() == twin.seq() && fx.eng.events()?.len() == twin.seq() && fx.eng.trouble() is .None
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "the last live root capability cannot be revoked, by itself or with its holder" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let why = "cannot revoke the last live root capability"
+        let before = fx.eng.seq()
+        assert (try fx.eng.run(fx.root, .RevokeCapability { cap: fx.root_cap.clone() })) is .Err(.Forbidden { why: w }) && w == why
+        assert (try fx.eng.run(fx.root, .RevokePrincipal { principal: fx.founder.clone() })) is .Err(.Forbidden { why: w }) && w == why
+        assert fx.eng.seq() == before
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights.all(), 0)?
+        let _ = fx.eng.run(fx.root, .RevokeCapability { cap: ann.cap })?
+    }
+}
+
+test "completing a node takes both claim and write" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let weak = spawn(mut fx.eng, fx.root, "weak", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true, claim: true }, 0)?
+        let _ = fx.eng.run(weak.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let before = fx.eng.seq()
+        assert (try fx.eng.run(weak.token, .CompleteNode { node: n.clone() })) is .Err(.Auth(.MissingRight { right })) && right == "write"
+        assert fx.eng.seq() == before && node_of(fx.eng, n)?.status() != "done"
+        let _ = fx.eng.run(weak.token, .ReleaseClaim { node: n.clone() })?
+        let able = spawn(mut fx.eng, fx.root, "able", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let _ = fx.eng.run(able.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let _ = fx.eng.run(able.token, .CompleteNode { node: n.clone() })?
+        assert node_of(fx.eng, n)?.status() == "done"
+    }
+}
+
+test "refusals on a claimed node say which fence to pass" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let ann = spawn(mut fx.eng, fx.root, "ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let _ = fx.eng.run(ann.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let f = fence_of(fx.eng, n)?
+        let claim = drip.engine.Command.AcquireClaim { node: n.clone(), ttl: 60 }
+        let write = drip.engine.Command.UpdateNode { node: n.clone(), title: .None, set: [], clear: ["x"] }
+        assert conflict_of(try fx.eng.run(ann.token, claim)) == "you already hold DRIP-1 (fence=${f}); renew with --fence ${f}"
+        assert conflict_of(try fx.eng.run(ann.token, write)).contains("--fence ${f}")
+        // Nobody else is told the fence.
+        for cmd in [claim, write] {
+            let why = conflict_of(try fx.eng.run(fx.root, cmd))
+            assert why.contains("--fence N") && !why.contains("${f}")
+        }
+    }
+}
+
+test "an invite opens for its code alone, once, and dies with its capability" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ask = request(drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true }, 0, .Delegate)
+        let cmd = drip.engine.Command.InvitePerson { display: title("Grace")?, request: ask }
+        let done = fx.eng.run_invite(fx.root, .None, cmd.fingerprint(), cmd, "inv_one")?
+        let .Some(.Invited(grace)) = done.outcome else { fail drip.engine.EngineError.NotFound { what: "invite" } }
+        let kept = drip.engine.EventStore.invites()?
+        assert kept.len() == 1 && kept[0].cap == grace.cap
+        // What is stored holds neither the code nor the token, and does not open without the code.
+        for secret in ["inv_one", grace.token.reveal(), kept[0].id.clone()] { assert !kept[0].sealed.contains(secret) }
+        assert kept[0].open("inv_two") is .None && kept[0].open(kept[0].id) is .None
+        assert fx.eng.redeem_invite("inv_two")? is .None
+        assert fx.eng.peek_invite("inv_one")? == .Some(grace.token.clone())
+        assert fx.eng.redeem_invite("inv_one")? == .Some(grace.token)
+        assert fx.eng.redeem_invite("inv_one")? is .None
+        // The code is used by that one command only.
+        let _ = fx.eng.run(fx.root, cmd)?
+        assert drip.engine.EventStore.invites()?.is_empty()
+        let again = fx.eng.run_invite(fx.root, .None, cmd.fingerprint(), cmd, "inv_three")?
+        let .Some(.Invited(late)) = again.outcome else { fail drip.engine.EngineError.NotFound { what: "invite" } }
+        fx.eng.prune_invites()?
+        assert drip.engine.EventStore.invites()?.len() == 1
+        let _ = fx.eng.run(fx.root, .RevokeCapability { cap: late.cap })?
+        fx.eng.prune_invites()?
+        assert drip.engine.EventStore.invites()?.is_empty()
+    }
+}

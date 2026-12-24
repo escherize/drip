@@ -8,8 +8,9 @@
 ///
 /// Every mutating operation takes the linear proofs it needs by `move`, consumes them first
 /// (so no failure path can leak one), rejects any proof minted against another state, and then
-/// commits atomically: the new event is sealed, folded into a copy of the state (which re-checks
-/// it), persisted, and only then swapped in.
+/// commits atomically: its events are sealed and folded into a copy of the state (which re-checks
+/// them), persisted as one `Batch` together with their payloads and the request's idempotency
+/// record, and only then swapped in.
 namespace drip.engine
 
 /// Bot depth of the founder's root capability.
@@ -81,18 +82,55 @@ priv fn store_err(e: StoreError) -> EngineError { EngineError.Store(e.clone()) }
 
 /// The durable, append-only event log and its content-addressed blob store.
 pub service EventStore {
+    /// Persists everything one command did, or nothing. Refuses a batch whose first event is not
+    /// the next one of the log.
+    fn commit(batch: Batch) fails { StoreError };
     fn append(e: drip.event.LogEvent) fails { StoreError };
     fn events() -> Vec<drip.event.LogEvent> fails { StoreError };
+    /// At most `limit` events, from event `first` on.
+    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { StoreError };
     /// Stores `text` as the payload of event `seq`, at `drip.event.payload_digest(seq, text)`.
     fn put_blob(seq: u64, text: str) -> merkle.Digest fails { StoreError };
     fn blobs() -> drip.event.BlobStore fails { StoreError };
     /// Destroys the bytes at `d`: once this returns, no copy of them is left in the store.
     fn redact_blob(d: merkle.Digest, at: u64) fails { StoreError };
+    /// Redacted payloads of which copies may still be on disk, because destroying them failed.
+    fn pending_purges() -> Vec<merkle.Digest> fails { StoreError };
+    /// Destroys what is left of every payload in `pending_purges()`.
+    fn finish_purges() fails { StoreError };
     /// What `actor`'s idempotency `key` was first used for, if anything (DDIA ch. 11).
     fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<IdemRecord> fails { StoreError };
     /// Files `record` under `actor`'s `key`. The first record wins: a later call with the same
     /// `(actor, key)` keeps the original.
     fn record_idem(actor: drip.domain.PrincipalId, key: str, record: IdemRecord) fails { StoreError };
+    /// Every invite nobody has redeemed.
+    fn invites() -> Vec<PendingInvite> fails { StoreError };
+    fn invite(id: str) -> Option<PendingInvite> fails { StoreError };
+    /// Removes invite `id`; only the call that removed it answers `true`.
+    fn drop_invite(id: str) -> bool fails { StoreError };
+}
+
+/// One event and the text of its payload.
+@derive(Eq)
+pub struct Entry {
+    pub event: drip.event.LogEvent
+    pub text: str
+}
+
+/// An idempotency record, and whose key it is.
+@derive(Eq)
+pub struct IdemEntry {
+    pub actor: drip.domain.PrincipalId
+    pub key: str
+    pub record: IdemRecord
+}
+
+/// Everything one command writes.
+@derive(Eq)
+pub struct Batch {
+    pub entries: Vec<Entry>
+    pub idem: Option<IdemEntry>
+    pub invite: Option<PendingInvite>
 }
 
 /// What an idempotency key stands for.
@@ -128,6 +166,8 @@ pub struct MemLog {
     pub blobs: drip.event.BlobStore
     /// Idempotency records, keyed by `idem_slot(actor, key)`.
     pub idem: Map<str, IdemRecord> = Map.new()
+    /// Unredeemed invites by id.
+    pub invites: Map<str, PendingInvite> = Map.new()
 }
 
 /// One map key per `(actor, key)` pair; the length prefix keeps the two parts from running
@@ -140,11 +180,21 @@ priv fn idem_slot(actor: drip.domain.PrincipalId, key: str) -> str {
 /// An in-memory `EventStore`; each `provide` starts empty.
 pub layer EventStore.Memory: EventStore {
     let state: Shared<Mutex<MemLog>> = Shared.new_mutex<MemLog>(MemLog { events: [], blobs: drip.event.BlobStore.new() })
+    fn commit(batch: Batch) fails { StoreError } {
+        let ok = Shared.with_mutex<MemLog, bool>(state, { mut m: MemLog => m.take(batch) })
+        if !ok { fail StoreError { why: "the log has moved on" } }
+    }
     fn append(e: drip.event.LogEvent) fails { StoreError } {
         Shared.with_mutex<MemLog, ()>(state, { mut m: MemLog => m.events.push(e.clone()) })
     }
     fn events() -> Vec<drip.event.LogEvent> fails { StoreError } {
         Shared.with_mutex<MemLog, Vec<drip.event.LogEvent>>(state, { mut m: MemLog => m.events.clone() })
+    }
+    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { StoreError } {
+        Shared.with_mutex<MemLog, Vec<drip.event.LogEvent>>(state, { mut m: MemLog =>
+            let from = std.num.min(first, m.events.len())
+            m.events.slice(from, from + std.num.min(limit, m.events.len() - from))
+        })
     }
     fn put_blob(seq: u64, text: str) -> merkle.Digest fails { StoreError } {
         Shared.with_mutex<MemLog, merkle.Digest>(state, { mut m: MemLog => m.blobs.put(seq, text) })
@@ -156,6 +206,9 @@ pub layer EventStore.Memory: EventStore {
         let ok = Shared.with_mutex<MemLog, bool>(state, { mut m: MemLog => (try m.blobs.redact(d, at)).is_ok() })
         if !ok { fail StoreError { why: "no blob ${d.to_hex()}" } }
     }
+    // Nothing of a redacted payload outlives `redact_blob` in memory.
+    fn pending_purges() -> Vec<merkle.Digest> fails { StoreError } { [] }
+    fn finish_purges() fails { StoreError } {}
     fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<IdemRecord> fails { StoreError } {
         let slot = idem_slot(actor, key)
         Shared.with_mutex<MemLog, Option<IdemRecord>>(state, { mut m: MemLog => m.idem.get_cloned(slot) })
@@ -166,6 +219,27 @@ pub layer EventStore.Memory: EventStore {
             if !m.idem.contains(slot) { m.idem.insert(slot.clone(), record) }
         })
     }
+    fn invites() -> Vec<PendingInvite> fails { StoreError } {
+        Shared.with_mutex<MemLog, Vec<PendingInvite>>(state, { mut m: MemLog => m.invites.values() })
+    }
+    fn invite(id: str) -> Option<PendingInvite> fails { StoreError } {
+        Shared.with_mutex<MemLog, Option<PendingInvite>>(state, { mut m: MemLog => m.invites.get_cloned(id) })
+    }
+    fn drop_invite(id: str) -> bool fails { StoreError } {
+        Shared.with_mutex<MemLog, bool>(state, { mut m: MemLog => m.invites.remove(id) is .Some(_) })
+    }
+}
+
+/// Applies `batch`, unless it does not continue this log.
+priv fn MemLog.take(mut m: MemLog, batch: Batch) -> bool {
+    if batch.entries.is_empty() || batch.entries[0].event.seq != m.events.len() { return false }
+    for x in batch.entries {
+        let _ = m.blobs.put(x.event.seq, x.text)
+        m.events.push(x.event.clone())
+    }
+    if batch.idem is .Some(i) { m.idem.insert(idem_slot(i.actor, i.key), i.record) }
+    if batch.invite is .Some(v) { m.invites.insert(v.id.clone(), v.clone()) }
+    true
 }
 
 /// A test clock that starts at `MANUAL_EPOCH` and moves only through `ClockControl`.
@@ -272,6 +346,12 @@ pub struct Engine {
     priv hasher: merkle.RootHasher
     priv blobs: drip.event.BlobStore
     priv last_at: u64
+    /// Written with the next commit, by the request it belongs to.
+    priv idem: Option<IdemEntry> = .None
+    /// The code to file the next minted invite under.
+    priv invite_code: Option<str> = .None
+    /// Why the last write to the store failed, until one succeeds.
+    priv trouble: Option<str> = .None
 }
 
 /// An engine over an empty log.
@@ -310,34 +390,92 @@ pub fn Engine.root(e: Engine) -> merkle.Digest { e.state.root() }
 /// The time the next event is stamped with: the clock, but never before the last event.
 priv fn Engine.stamp(e: Engine) -> u64 needs { Clock } { std.num.max(Clock.now(), e.last_at) }
 
-/// Seals `kind` with payload `text` at time `at`, folds it into a copy of the state (re-running
-/// every check in `apply_event`), persists it, and swaps the new state in.
-priv fn Engine.commit_at(
+/// One event to append, before it is sealed.
+priv struct Step {
+    kind: drip.event.EventKind
+    text: str
+}
+
+/// Appends one event by the holder of `g`, now.
+priv fn Engine.commit(mut eng: Engine, g: drip.proofs.AuthGrant, move kind: drip.event.EventKind, text: str) needs { EventStore, Clock } fails { EngineError } {
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [Step { kind, text: text.clone() }], .None)?
+}
+
+/// Seals `steps` at time `at` and folds them into a copy of the state (re-running every check in
+/// `apply_event`), persists them as one batch, and swaps the new state in.
+priv fn Engine.commit_all(
     mut eng: Engine,
     at: u64,
     actor: drip.domain.PrincipalId,
     cap: Option<drip.domain.CapId>,
-    kind: drip.event.EventKind,
-    text: str,
-) -> drip.event.LogEvent needs { EventStore } fails { EngineError } {
+    steps: Vec<Step>,
+    invite: Option<PendingInvite>,
+) needs { EventStore } fails { EngineError } {
     let blobs = eng.blobs.clone()
-    let seq = eng.state.seq()
-    let digest = blobs.put(seq, text)
-    let draft = drip.event.Draft { at, actor: actor.clone(), cap: cap.clone(), kind: kind.clone(), payload_hash: digest }
-    let sealer = eng.hasher.clone()
-    let ev = drip.event.seal(seq, move draft, eng.state.head(), mut sealer)
     let next = eng.state.clone()
     let hasher = eng.hasher.clone()
-    drip.state.apply_event(mut next, mut hasher, ev, blobs) catch { x => fail apply_err(x) }
-    let stored = EventStore.put_blob(seq, text) catch { x => fail store_err(x) }
-    if stored != digest { fail EngineError.Store(StoreError { why: "blob store returned a different address" }) }
-    EventStore.append(ev) catch { x => fail store_err(x) }
+    let entries: Vec<Entry> = []
+    for x in steps {
+        let seq = next.seq()
+        let digest = blobs.put(seq, x.text)
+        let draft = drip.event.Draft { at, actor: actor.clone(), cap: cap.clone(), kind: x.kind.clone(), payload_hash: digest }
+        let sealer = hasher.clone()
+        let event = drip.event.seal(seq, move draft, next.head(), mut sealer)
+        drip.state.apply_event(mut next, mut hasher, event, blobs) catch { e => fail apply_err(e) }
+        entries.push(Entry { event, text: x.text.clone() })
+    }
+    let batch = Batch { entries, idem: eng.idem.clone(), invite: invite.clone() }
+    if (try EventStore.commit(batch)) is .Err(e) {
+        eng.recover(next.head(), e)?
+        return
+    }
     eng.state = next
     eng.hasher = hasher
     eng.blobs = blobs
     eng.last_at = at
-    ev
+    eng.trouble = .None
 }
+
+/// Finds out from the store what became of a commit that failed with `e` and would have made
+/// `want` the head of the log. Returns if it was persisted after all.
+///
+/// Without this, an engine whose log was extended by another process would go on proposing an
+/// event that can never be appended.
+priv fn Engine.recover(mut eng: Engine, want: merkle.Digest, e: StoreError) needs { EventStore } fails { EngineError } {
+    let (seq, head) = (eng.seq(), eng.head())
+    eng.trouble = .Some(e.why.clone())
+    // When not even reading works, the state stays as it was: it is still what was last durable.
+    eng.reload() catch { _ => fail store_err(e) }
+    if eng.head() == want {
+        eng.trouble = .None
+        return
+    }
+    if eng.head() == head { fail store_err(e) }
+    eng.trouble = .None
+    fail EngineError.Stale { proof_seq: seq, state_seq: eng.seq() }
+}
+
+/// Replays the log again if the store holds another one than this engine folded.
+pub fn Engine.reload(mut eng: Engine) needs { EventStore } fails { EngineError } {
+    let fresh = Engine.open()?
+    eng.state = fresh.state.clone()
+    eng.hasher = fresh.hasher.clone()
+    eng.blobs = fresh.blobs.clone()
+    eng.last_at = std.num.max(eng.last_at, fresh.last_at)
+}
+
+/// Why the engine cannot write at the moment, if so.
+pub fn Engine.trouble(eng: Engine) -> Option<str> { eng.trouble.clone() }
+
+/// Finishes every redaction whose copies on disk could not be destroyed at the time.
+pub fn Engine.finish_purges(_eng: Engine) needs { EventStore } fails { EngineError } {
+    let pending = EventStore.pending_purges() catch { e => fail store_err(e) }
+    if pending.is_empty() { return }
+    EventStore.finish_purges() catch { e => fail store_err(e) }
+}
+
+/// Notes that the store takes writes again.
+pub fn Engine.healed(mut eng: Engine) { eng.trouble = .None }
 
 /// The proof must have been minted against exactly the engine's current state.
 priv fn Engine.fresh(eng: Engine, seq: u64, head: merkle.Digest) fails { EngineError } {
@@ -429,17 +567,22 @@ pub fn Engine.bootstrap_workspace(
     let cap = IdGen.cap_id() catch { e => fail domain_err(e) }
     let token = IdGen.token() catch { e => fail domain_err(e) }
     let at = eng.stamp()
-    let _ = eng.commit_at(at, founder, .None, .PrincipalCreated { principal: founder.clone(), kind: .Person }, founder_name.as_str())?
-    let _ = eng.commit_at(at, founder, .None, .CapabilityMinted {
-        cap: cap.clone(),
-        holder: founder.clone(),
-        parent: .None,
-        scope: drip.ocap.CapScope.everywhere(),
-        rights: drip.ocap.CapRights.all(),
-        max_bot_depth: ROOT_BOT_DEPTH,
-        expires_at: .None,
-        token_hash: token.hash(),
-    }, "")?
+    eng.commit_all(at, founder, .None, [
+        Step { kind: .PrincipalCreated { principal: founder.clone(), kind: .Person }, text: founder_name.as_str() },
+        Step {
+            kind: .CapabilityMinted {
+                cap: cap.clone(),
+                holder: founder.clone(),
+                parent: .None,
+                scope: drip.ocap.CapScope.everywhere(),
+                rights: drip.ocap.CapRights.all(),
+                max_bot_depth: ROOT_BOT_DEPTH,
+                expires_at: .None,
+                token_hash: token.hash(),
+            },
+            text: "",
+        },
+    ], .None)?
     Bootstrap { founder, root_cap: cap, token }
 }
 
@@ -458,7 +601,7 @@ pub fn Engine.create_stream(
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Workspace)?
     if eng.state.stream(key) is .Some(_) { fail EngineError.Conflict { why: "stream ${key.as_str()} exists" } }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .StreamCreated { stream: key.clone() }, title.as_str())?
+    eng.commit(g, .StreamCreated { stream: key.clone() }, title.as_str())?
 }
 
 /// Refuses a bot. People vouch for people: a bot delegates only by `spawn_bot`, which records it
@@ -481,17 +624,14 @@ pub fn Engine.create_person(
     eng.fresh(g.seq, g.head)?
     need(g, .Grant, g.target)?
     eng.need_person(g)?
-    eng.add_person(g, display)?
+    let id = eng.fresh_principal()?
+    eng.commit(g, .PrincipalCreated { principal: id.clone(), kind: .Person }, display.as_str())?
+    id
 }
 
-priv fn Engine.add_person(
-    mut eng: Engine,
-    g: drip.proofs.AuthGrant,
-    display: drip.domain.NonEmptyTitle,
-) -> drip.domain.PrincipalId needs { EventStore, Clock, IdGen } fails { EngineError } {
+priv fn Engine.fresh_principal(eng: Engine) -> drip.domain.PrincipalId needs { IdGen } fails { EngineError } {
     let id = IdGen.principal_id() catch { e => fail domain_err(e) }
     if eng.state.principal(id) is .Some(_) { fail EngineError.Conflict { why: "principal id collision" } }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalCreated { principal: id.clone(), kind: .Person }, display.as_str())?
     id
 }
 
@@ -522,8 +662,14 @@ pub fn Engine.invite_person(
     display: drip.domain.NonEmptyTitle,
 ) -> Invited needs { EventStore, Clock, IdGen } fails { EngineError } {
     let (g, request) = eng.delegation(move auth, move att)?
-    let person = eng.add_person(g, display)?
-    let m = eng.mint_child(g, request, person)?
+    let person = eng.fresh_principal()?
+    let (m, minted) = eng.child_of(g, request, person)?
+    let pending: Option<PendingInvite> = match eng.invite_code {
+        .Some(code) => .Some(PendingInvite.seal(code, m.cap, m.token)?),
+        .None => .None,
+    }
+    let created = Step { kind: .PrincipalCreated { principal: person.clone(), kind: .Person }, text: display.as_str() }
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [created, minted], pending)?
     Invited { person, cap: m.cap, token: m.token }
 }
 
@@ -539,19 +685,22 @@ pub fn Engine.mint_capability(
     let (g, request) = eng.delegation(move auth, move att)?
     let .Some(p) = eng.state.principal(holder) else { fail EngineError.NotFound { what: "principal ${holder.as_str()}" } }
     if p.revoked { fail EngineError.Forbidden { why: "holder is revoked" } }
-    eng.mint_child(g, request, holder)?
+    let (m, minted) = eng.child_of(g, request, holder)?
+    eng.commit(g, minted.kind.clone(), "")?
+    m
 }
 
-priv fn Engine.mint_child(
-    mut eng: Engine,
+/// A new child of the capability in `g`, and the event that mints it.
+priv fn Engine.child_of(
+    eng: Engine,
     g: drip.proofs.AuthGrant,
     req: drip.ocap.CapRequest,
     holder: drip.domain.PrincipalId,
-) -> Minted needs { EventStore, Clock, IdGen } fails { EngineError } {
+) -> (Minted, Step) needs { IdGen } fails { EngineError } {
     let cap = IdGen.cap_id() catch { e => fail domain_err(e) }
     let token = IdGen.token() catch { e => fail domain_err(e) }
     if eng.state.capability(cap) is .Some(_) { fail EngineError.Conflict { why: "capability id collision" } }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .CapabilityMinted {
+    let kind = drip.event.EventKind.CapabilityMinted {
         cap: cap.clone(),
         holder: holder.clone(),
         parent: .Some(g.cap.clone()),
@@ -560,9 +709,20 @@ priv fn Engine.mint_child(
         max_bot_depth: req.max_bot_depth,
         expires_at: req.expires_at,
         token_hash: token.hash(),
-    }, "")?
-    Minted { cap, token }
+    }
+    (Minted { cap, token }, Step { kind, text: "" })
 }
+
+/// Whether some root capability stays live once those that `goes` picks are revoked.
+priv fn Engine.keeps_root(eng: Engine, goes: |drip.ocap.Capability| -> bool) -> bool needs { Clock } {
+    let now = eng.stamp()
+    for c in eng.state.capabilities() {
+        if c.parent_cap is .None && !goes(c) && (try drip.ocap.resolve(eng.state, c.id, now)).is_ok() { return true }
+    }
+    false
+}
+
+priv fn last_root() -> EngineError { EngineError.Forbidden { why: "cannot revoke the last live root capability" } }
 
 /// Revocation takes `Grant`, or `SpawnBot` to undo what that right created.
 priv fn need_revoker(g: drip.proofs.AuthGrant) fails { EngineError } {
@@ -571,7 +731,8 @@ priv fn need_revoker(g: drip.proofs.AuthGrant) fails { EngineError } {
 
 /// Revokes `cap`, which must be the authorizing capability or one of its descendants (strictly
 /// a descendant when authorized by `SpawnBot` alone). Every capability below it dies with it
-/// (chains are verified live).
+/// (chains are verified live). The last live root capability cannot be revoked: nobody could ever
+/// grant anything again.
 pub fn Engine.revoke_capability(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -586,7 +747,8 @@ pub fn Engine.revoke_capability(
     if own_link || !eng.state.cap_descends_from(cap, g.cap) {
         fail EngineError.Forbidden { why: "${cap.as_str()} was not granted through ${g.cap.as_str()}" }
     }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .CapabilityRevoked { cap: cap.clone() }, "")?
+    if !eng.keeps_root({ c => c.id == cap }) { fail last_root() }
+    eng.commit(g, .CapabilityRevoked { cap: cap.clone() }, "")?
 }
 
 /// Revokes a principal: a bot the actor created or owns, or anyone whose every capability was
@@ -606,6 +768,7 @@ pub fn Engine.revoke_principal(
         .Bot { owner, creator, .. } => creator == g.actor || owner == g.actor,
         .Person => false,
     }
+    if !eng.keeps_root({ c => c.holder == principal }) { fail last_root() }
     let held = eng.state.caps_held_by(principal)
     let all_granted = !held.is_empty()
     for c in held {
@@ -615,7 +778,7 @@ pub fn Engine.revoke_principal(
     if !in_reach || (!made_by_actor && !all_granted) {
         fail EngineError.Forbidden { why: "${principal.as_str()} was not created or granted by the actor" }
     }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalRevoked { principal: principal.clone() }, "")?
+    eng.commit(g, .PrincipalRevoked { principal: principal.clone() }, "")?
 }
 
 /// Spawns a child bot owned by the actor's human and created by the actor, holding a
@@ -637,11 +800,11 @@ pub fn Engine.spawn_bot(
     let .Some(actor) = eng.state.principal(g.actor) else { fail EngineError.NotFound { what: "actor" } }
     let depth = actor.depth()
     if depth >= 254 { fail EngineError.Invalid { why: "bot depth overflow" } }
-    let bot = IdGen.principal_id() catch { e => fail domain_err(e) }
-    if eng.state.principal(bot) is .Some(_) { fail EngineError.Conflict { why: "principal id collision" } }
+    let bot = eng.fresh_principal()?
     let kind = drip.ocap.PrincipalKind.Bot { owner: actor.owner(), creator: g.actor.clone(), depth: depth + 1 }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalCreated { principal: bot.clone(), kind }, display.as_str())?
-    let m = eng.mint_child(g, a.request, bot)?
+    let created = Step { kind: .PrincipalCreated { principal: bot.clone(), kind }, text: display.as_str() }
+    let (m, minted) = eng.child_of(g, a.request, bot)?
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [created, minted], .None)?
     Spawned { bot, cap: m.cap, token: m.token }
 }
 
@@ -672,7 +835,7 @@ pub fn Engine.create_node(
     for l in labels {
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, title.as_str())?
+    eng.commit(g, .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, title.as_str())?
     p.to
 }
 
@@ -703,7 +866,7 @@ pub fn Engine.update_node_cas(
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
-    eng.check_unclaimed(node)?
+    eng.check_unclaimed(g.actor, node)?
     eng.write_node(g, node, title, set, clear, expected_node_seq)?
 }
 
@@ -725,10 +888,11 @@ pub fn Engine.update_node_fenced(
 
 /// Refuses a write that carries no fence while the node is leased. Otherwise a worker that lost
 /// its lease could still write, simply by leaving its stale fence out.
-priv fn Engine.check_unclaimed(eng: Engine, node: drip.domain.NodeKey) needs { Clock } fails { EngineError } {
-    if eng.state.live_claim(node, eng.stamp()) is .Some(_) {
-        fail EngineError.Conflict { why: "${node.as_str()} is claimed; only its holder can write, presenting the live fence" }
-    }
+priv fn Engine.check_unclaimed(eng: Engine, actor: drip.domain.PrincipalId, node: drip.domain.NodeKey) needs { Clock } fails { EngineError } {
+    let .Some(c) = eng.state.live_claim(node, eng.stamp()) else { return }
+    let k = node.as_str()
+    if c.holder == actor { fail EngineError.Conflict { why: "you hold ${k} (fence=${c.fence}); write to it with --fence ${c.fence}" } }
+    fail EngineError.Conflict { why: "${k} is claimed; only its holder can write to it, with --fence N" }
 }
 
 /// Refuses `expected` unless it is the node's current `updated_seq`.
@@ -766,7 +930,7 @@ priv fn Engine.write_node(
         .None => "",
     }
     let kind = drip.event.EventKind.NodeUpdated { node: node.clone(), set: set.clone(), clear: clear.clone(), retitled: title is .Some(_) }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), kind, text)?
+    eng.commit(g, kind, text)?
 }
 
 /// Adds an edge an `AcyclicEdgeProof` proved safe. Needs `Write` on the edge's target node, and
@@ -786,7 +950,7 @@ pub fn Engine.add_edge(
     if !drip.ocap.covers(eng.state, g.effective.scope, .Node(from.clone())) {
         fail EngineError.Forbidden { why: drip.ocap.OUTSIDE_SCOPE }
     }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .EdgeAdded { from: from.clone(), to: e.to.clone(), kind: e.kind }, "")?
+    eng.commit(g, .EdgeAdded { from: from.clone(), to: e.to.clone(), kind: e.kind }, "")?
 }
 
 /// Removes an edge (removal can never create a cycle). Needs `Write` on the target node and
@@ -805,7 +969,7 @@ pub fn Engine.remove_edge(
         fail EngineError.Forbidden { why: drip.ocap.OUTSIDE_SCOPE }
     }
     if !eng.state.dag().has_edge(from, to, kind) { fail EngineError.NotFound { what: "edge" } }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .EdgeRemoved { from: from.clone(), to: to.clone(), kind }, "")?
+    eng.commit(g, .EdgeRemoved { from: from.clone(), to: to.clone(), kind }, "")?
 }
 
 /// Appends a typed schema block (`comment@1`, `finding@1`, ...) to a node. Needs `Write`.
@@ -833,7 +997,7 @@ pub fn Engine.append_block_cas(
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
-    eng.check_unclaimed(node)?
+    eng.check_unclaimed(g.actor, node)?
     eng.write_block(g, node, schema, body, expected_node_seq)?
 }
 
@@ -860,7 +1024,7 @@ priv fn Engine.write_block(
 ) needs { EventStore, Clock } fails { EngineError } {
     eng.check_version(node, expected_node_seq)?
     if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
+    eng.commit(g, .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -884,11 +1048,13 @@ pub fn Engine.acquire_claim(
     if n.is_closed() { fail EngineError.Conflict { why: "${node.as_str()} is closed" } }
     let at = eng.stamp()
     if eng.state.live_claim(node, at) is .Some(c) {
-        fail EngineError.Conflict { why: "${node.as_str()} is claimed by ${c.holder.as_str()}" }
+        let k = node.as_str()
+        if c.holder == g.actor { fail EngineError.Conflict { why: "you already hold ${k} (fence=${c.fence}); renew with --fence ${c.fence}" } }
+        fail EngineError.Conflict { why: "${k} is claimed by ${c.holder.as_str()}; only the holder can write to it, with --fence N" }
     }
     let lease = eng.state.next_lease()
     let kind = drip.event.EventKind.ClaimAcquired { node: node.clone(), holder: g.actor.clone(), cap: g.cap.clone(), lease, expires_at: at + ttl }
-    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), kind, "")?
+    eng.commit_all(at, g.actor, .Some(g.cap.clone()), [Step { kind, text: "" }], .None)?
     let .Some(c) = eng.state.claim(node) else { fail EngineError.NotFound { what: "claim" } }
     c
 }
@@ -921,7 +1087,7 @@ pub fn Engine.renew_claim(
     if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
     let at = eng.stamp()
     let kind = drip.event.EventKind.ClaimRenewed { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease, expires_at: at + ttl }
-    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), kind, "")?
+    eng.commit_all(at, g.actor, .Some(g.cap.clone()), [Step { kind, text: "" }], .None)?
     let .Some(c) = eng.state.claim(h.node) else { fail EngineError.NotFound { what: "claim" } }
     c
 }
@@ -934,22 +1100,23 @@ pub fn Engine.release_claim(
 ) needs { EventStore, Clock } fails { EngineError } {
     let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     let kind = drip.event.EventKind.ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), kind, "")?
+    eng.commit(g, kind, "")?
 }
 
 /// Marks the claimed node `status=done` and releases the lease. Only the live holder can
-/// complete: it consumes a `HeldClaimProof`.
+/// complete: it consumes a `HeldClaimProof`. Needs `Write` besides `Claim`, since it relabels the
+/// node.
 pub fn Engine.complete_node(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
     move held: drip.proofs.HeldClaimProof,
 ) needs { EventStore, Clock } fails { EngineError } {
     let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
-    let at = eng.stamp()
-    let done = drip.event.EventKind.NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }
-    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), done, "")?
-    let rel = drip.event.EventKind.ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }
-    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), rel, "")?
+    if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [
+        Step { kind: .NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" },
+        Step { kind: .ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }, text: "" },
+    ], .None)?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -967,6 +1134,9 @@ pub fn Engine.redaction_target(eng: Engine, payload: merkle.Digest) -> drip.ocap
 /// Scrubs a leaked payload: appends `PayloadRedacted` (with `reason` as its own payload) and
 /// replaces the blob bytes with a tombstone. Hash chain and Merkle roots stay verifiable, since
 /// only the payload *hash* is committed. Needs `Redact` on `redaction_target(payload)`.
+///
+/// When the event is committed but destroying the last copies on disk fails, this fails too, and
+/// doing it again finishes the job without another event.
 pub fn Engine.redact_payload(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -978,12 +1148,24 @@ pub fn Engine.redact_payload(
     need(g, .Redact, eng.redaction_target(payload))?
     if payload == drip.event.empty_payload() { fail EngineError.Invalid { why: "the empty payload holds nothing to redact" } }
     if !eng.blobs.contains(payload) { fail EngineError.NotFound { what: "payload ${payload.to_hex()}" } }
-    if eng.blobs.is_redacted(payload) { fail EngineError.Conflict { why: "already redacted" } }
+    if eng.blobs.is_redacted(payload) {
+        // The event was committed but copies of the text may have survived it: finish the job.
+        if eng.finish_purge(payload)? { return }
+        fail EngineError.Conflict { why: "already redacted" }
+    }
     let at = eng.stamp()
-    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), .PayloadRedacted { payload }, reason)?
+    eng.commit_all(at, g.actor, .Some(g.cap.clone()), [Step { kind: .PayloadRedacted { payload }, text: reason.clone() }], .None)?
     // The event is committed, so stop serving the text before anything else can fail.
     eng.blobs.redact(payload, at) catch { NotFound => fail EngineError.NotFound { what: "payload" } }
     EventStore.redact_blob(payload, at) catch { e => fail store_err(e) }
+}
+
+/// Destroys what an earlier redaction of `payload` left on disk. Answers whether anything was.
+priv fn Engine.finish_purge(_eng: Engine, payload: merkle.Digest) -> bool needs { EventStore } fails { EngineError } {
+    let pending = EventStore.pending_purges() catch { e => fail store_err(e) }
+    if !pending.contains(payload) { return false }
+    EventStore.finish_purges() catch { e => fail store_err(e) }
+    true
 }
 
 /// Saves (or replaces) a user-written view. Needs `ManageViews` on `spec.target()` and, when the
@@ -1000,7 +1182,7 @@ pub fn Engine.save_view(
     if eng.state.view(spec.slug) is .Some(_) && !drip.ocap.covers(eng.state, g.effective.scope, eng.view_target(spec.slug)) {
         fail auth_err(.OutOfScope { why: drip.ocap.OUTSIDE_SCOPE })
     }
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .ViewSaved { slug: spec.slug.clone() }, spec.to_json())?
+    eng.commit(g, .ViewSaved { slug: spec.slug.clone() }, spec.to_json())?
 }
 
 /// What deleting a saved view must be authorized against (the saved spec's own target, or the
@@ -1022,7 +1204,7 @@ pub fn Engine.delete_view(
     eng.fresh(g.seq, g.head)?
     if eng.state.view(slug) is .None { fail EngineError.NotFound { what: "view ${slug.as_str()}" } }
     need(g, .ManageViews, eng.view_target(slug))?
-    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .ViewDeleted { slug: slug.clone() }, "")?
+    eng.commit(g, .ViewDeleted { slug: slug.clone() }, "")?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1384,10 +1566,7 @@ pub fn Engine.run_request(
     request: merkle.Digest,
     cmd: Command,
 ) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
-    let .Some(key) = idem_key else {
-        let first = eng.seq()
-        return Applied { seq: first, outcome: .Some(eng.run(token, cmd)?) }
-    }
+    let .Some(key) = idem_key else { return eng.run_once(token, cmd)? }
     if key.is_empty() || key.len() > MAX_IDEM_KEY_BYTES {
         fail EngineError.Invalid { why: "idempotency key must be 1..=${MAX_IDEM_KEY_BYTES} bytes" }
     }
@@ -1395,12 +1574,49 @@ pub fn Engine.run_request(
     let prior = EventStore.lookup_idem(actor, key) catch { e => fail store_err(e) }
     if prior is .Some(was) {
         if was.request != request { fail EngineError.KeyReused }
+        // The first run may have failed after its event was committed, with the purge unfinished.
+        if cmd is .RedactPayload { payload, .. } { let _ = eng.finish_purge(payload)? }
         return Applied { seq: was.seq, outcome: .None }
     }
+    eng.idem = .Some(IdemEntry { actor, key: key.clone(), record: IdemRecord { seq: eng.seq(), request } })
+    let ran = try eng.run_once(token, cmd)
+    eng.idem = .None
+    match move ran {
+        .Ok(done) => done,
+        .Err(e) => fail e,
+    }
+}
+
+/// `run`, reporting where in the log its events are. Only finishing an earlier redaction appends
+/// none; that answers as a retry of it.
+priv fn Engine.run_once(mut eng: Engine, token: drip.domain.RawToken, cmd: Command) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
     let first = eng.seq()
     let out = eng.run(token, cmd)?
-    EventStore.record_idem(actor, key, IdemRecord { seq: first, request }) catch { e => fail store_err(e) }
+    if eng.seq() == first && cmd is .RedactPayload { payload, .. } {
+        for e in eng.events()? {
+            if e.kind is .PayloadRedacted { payload: p } && p == payload { return Applied { seq: e.seq, outcome: .None } }
+        }
+    }
     Applied { seq: first, outcome: .Some(out) }
+}
+
+/// `run_request` for an invitation whose token is to be collected with `code` instead of handed
+/// over: a `PendingInvite` is filed in the same commit.
+pub fn Engine.run_invite(
+    mut eng: Engine,
+    token: drip.domain.RawToken,
+    idem_key: Option<str>,
+    request: merkle.Digest,
+    cmd: Command,
+    code: str,
+) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
+    eng.invite_code = .Some(code.clone())
+    let ran = try eng.run_request(token, idem_key, request, cmd)
+    eng.invite_code = .None
+    match move ran {
+        .Ok(done) => done,
+        .Err(e) => fail e,
+    }
 }
 
 /// Authorizes `token` for `right` on the narrowest target its own capability covers (its
@@ -1477,15 +1693,19 @@ pub fn Engine.events(_eng: Engine) -> Vec<drip.event.LogEvent> needs { EventStor
 /// session keeps the `seq` of the last event it saw as its cursor, so reads resume monotonically
 /// and never skip or repeat an event (DDIA ch. 5). Read from the start with `events()`.
 pub fn Engine.events_after(_eng: Engine, after_seq: u64) -> Vec<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
-    let events = EventStore.events() catch { e => fail store_err(e) }
-    if after_seq >= events.len() { return [] }
-    events.slice(after_seq + 1, events.len())
+    if after_seq == u64.MAX { return [] }
+    EventStore.events_from(after_seq + 1, u64.MAX) catch { e => fail store_err(e) }
+}
+
+/// At most `limit` events, from event `first` on.
+pub fn Engine.events_from(_eng: Engine, first: u64, limit: u64) -> Vec<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
+    EventStore.events_from(first, limit) catch { e => fail store_err(e) }
 }
 
 /// Event `seq`, if the log holds it.
 pub fn Engine.event_at(_eng: Engine, seq: u64) -> Option<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
-    let events = EventStore.events() catch { e => fail store_err(e) }
-    events.get_cloned(seq)
+    let found = EventStore.events_from(seq, 1) catch { e => fail store_err(e) }
+    if found.get_cloned(0) is .Some(e) && e.seq == seq { .Some(e) } else { .None }
 }
 
 /// `drip verify-log`: re-verifies every header hash, `prev_hash` link and Merkle root, every

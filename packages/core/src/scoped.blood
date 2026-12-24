@@ -1,0 +1,212 @@
+/// drip.state — What a scoped capability may see of the live state.
+///
+/// `Reach` works out which parts of the workspace a scope covers, and `WorldState.project` copies
+/// just those out of the folded state. Nothing here reads the log, so a scoped read costs what the
+/// state holds, not what has ever happened.
+namespace drip.state
+
+/// The parts of the workspace a scoped capability reaches.
+pub struct Reach {
+    pub scope: drip.ocap.CapScope
+    pub nodes: Set<drip.domain.NodeKey>
+    /// The scope's stream, plus any stream holding the far end of a visible `blocks` edge.
+    pub streams: Set<drip.domain.StreamKey>
+    /// Far ends of visible `blocks` edges that are still open: a stub must keep blocking.
+    pub open_stubs: Set<drip.domain.NodeKey>
+    pub caps: Set<drip.domain.CapId>
+    pub people: Set<drip.domain.PrincipalId>
+    /// Everything else a claim on a visible node hangs from: the chain of its capability and
+    /// their holders. Kept as blank stubs, so that a revocation up there ends the claim here too.
+    pub claim_caps: Set<drip.domain.CapId>
+    pub claim_people: Set<drip.domain.PrincipalId>
+}
+
+/// Adds `id`, its owner and its chain of creators.
+priv fn add_person(mut out: Set<drip.domain.PrincipalId>, st: WorldState, id: drip.domain.PrincipalId) {
+    let cur: drip.domain.PrincipalId = id.clone()
+    while out.insert(cur.clone()) {
+        let .Some(p) = st.principals.get_view(cur) else { return }
+        let .Bot { owner, creator, .. } = p.kind else { return }
+        out.insert(owner.clone())
+        if creator == owner { return }
+        cur = creator.clone()
+    }
+}
+
+/// What `eff` reaches in `st`.
+pub fn Reach.of(st: WorldState, eff: drip.ocap.Effective) -> Reach {
+    let r = Reach { scope: eff.scope.clone(), nodes: [], streams: [], open_stubs: [], caps: [], people: [], claim_caps: [], claim_people: [] }
+    if eff.scope.stream is .Some(k) { r.streams.insert(k.clone()) }
+    let near: Vec<drip.domain.NodeKey> = match eff.scope.subtree {
+        .Some(root) => st.dag.subtree(root),
+        .None => st.dag.nodes(),
+    }
+    for k in near {
+        if drip.ocap.covers(st, eff.scope, .Node(k.clone())) { r.nodes.insert(k.clone()) }
+    }
+    for k in near {
+        if !r.nodes.contains(k) { continue }
+        for m in [st.dag.blockers(k), st.dag.blocking(k)] {
+            for far in m {
+                if r.nodes.contains(far) { continue }
+                r.streams.insert(far.stream())
+                if st.nodes.get_view(far) is .Some(n) && !n.is_closed() { r.open_stubs.insert(far.clone()) }
+            }
+        }
+    }
+    // Capabilities: the caller's own chain, everything granted below it, and whatever else is
+    // confined to the same scope, each with the ancestors that give it meaning.
+    for c in st.caps.values_view() {
+        if !st.cap_descends_from(c.id, eff.cap) && !drip.ocap.scope_within(st, c.scope, eff.scope) { continue }
+        let cur: Option<drip.domain.CapId> = .Some(c.id.clone())
+        while cur is .Some(id) {
+            if !r.caps.insert(id.clone()) { break }
+            let .Some(x) = st.caps.get_view(id) else { break }
+            add_person(mut r.people, st, x.holder)
+            cur = x.parent_cap.clone()
+        }
+    }
+    add_person(mut r.people, st, eff.holder)
+    for k in near {
+        if !r.nodes.contains(k) { continue }
+        let .Some(t) = st.trails.get_view(k) else { continue }
+        for who in t.actors { add_person(mut r.people, st, who) }
+        for cap in t.claim_caps {
+            let cur: Option<drip.domain.CapId> = .Some(cap.clone())
+            while cur is .Some(id) {
+                if r.caps.contains(id) || !r.claim_caps.insert(id.clone()) { break }
+                let .Some(x) = st.caps.get_view(id) else { break }
+                add_person(mut r.claim_people, st, x.holder)
+                cur = x.parent_cap.clone()
+            }
+        }
+    }
+    r
+}
+
+/// Whether log entry `e` is about something in reach. Edges show when either end does; a saved
+/// view, and its deletion, when the spec targets something inside the scope.
+pub fn Reach.sees_event(r: Reach, st: WorldState, blobs: drip.event.BlobStore, e: drip.event.LogEvent) -> bool {
+    match e.kind {
+        .StreamCreated { stream } => r.scope.stream is .Some(s) && s == stream,
+        .PrincipalCreated { principal, .. } => r.people.contains(principal),
+        .PrincipalRevoked { principal } => r.people.contains(principal),
+        .CapabilityMinted { cap, .. } => r.caps.contains(cap),
+        .CapabilityRevoked { cap } => r.caps.contains(cap),
+        .EdgeAdded { from, to, .. } => r.nodes.contains(from) || r.nodes.contains(to),
+        .EdgeRemoved { from, to, .. } => r.nodes.contains(from) || r.nodes.contains(to),
+        .PayloadRedacted { payload } => st.payload_node(payload) is .Some(n) && r.nodes.contains(n),
+        .ViewSaved { .. } => r.sees_spec(st, blobs, e.payload_hash),
+        .ViewDeleted { .. } => st.deleted_views.get_cloned(e.seq) is .Some(spec) && r.sees_spec(st, blobs, spec),
+        _ => e.kind.node() is .Some(n) && r.nodes.contains(n),
+    }
+}
+
+/// Whether the saved spec at `payload` targets something inside the scope.
+pub fn Reach.sees_spec(r: Reach, st: WorldState, blobs: drip.event.BlobStore, payload: merkle.Digest) -> bool {
+    let .Some(text) = blobs.text(payload) else { return false }
+    let .Some(spec) = (try drip.views.ViewSpec.parse_json(text)).ok() else { return false }
+    drip.ocap.covers(st, r.scope, spec.target())
+}
+
+/// Whether the projection keeps this edge. Containment is kept between stubs, so ancestor scopes
+/// still verify.
+pub fn Reach.keeps_edge(r: Reach, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> bool {
+    if !r.streams.contains(from.stream()) || !r.streams.contains(to.stream()) { return false }
+    kind is .ParentOf || r.nodes.contains(from) || r.nodes.contains(to)
+}
+
+/// Domain separator for the head of a projection.
+priv const PROJECTION_DOMAIN: str = "drip.projection.v1"
+
+/// The state as the caller `me` may see it through `r`.
+///
+/// What is in reach is copied exactly. What is not, but gives meaning to something that is, becomes
+/// a stub titled `stub_title` that says only how it is connected: a node keeps its key, its parent
+/// and whether it still blocks, a capability its chain, a principal its attribution. All else is
+/// absent. The result shares no head with any log, so no proof minted against it is ever accepted,
+/// and it counts neither leases nor payloads outside the scope.
+pub fn WorldState.project(st: WorldState, blobs: drip.event.BlobStore, r: Reach, me: drip.domain.PrincipalId, stub_title: str) -> WorldState {
+    let out = WorldState.new()
+    let b = std.bytes.Bytes.with_capacity(128)
+    drip.event.field(mut b, PROJECTION_DOMAIN)
+    drip.event.field_u64(mut b, st.seq)
+    drip.event.field(mut b, r.scope.label())
+    drip.event.field(mut b, me.as_str())
+    let mark = drip.event.digest_of(b)
+    out.seq = st.seq
+    out.head = mark
+    out.root = mark
+    let hidden = drip.event.payload_digest(0, stub_title)
+    for s in st.streams.values_view() {
+        if r.scope.stream is .Some(k) && k == s.key {
+            out.streams.insert(s.key.clone(), s.clone())
+        } else if r.streams.contains(s.key) {
+            out.streams.insert(s.key.clone(), StreamInfo { title: stub_title.clone(), title_payload: hidden, created_by: me.clone(), ..s.clone() })
+        }
+    }
+    project_authority(mut out, st, r, stub_title, hidden)
+    for n in st.nodes.values_view() {
+        if r.nodes.contains(n.key) {
+            out.nodes.insert(n.key.clone(), n.clone())
+        } else if r.streams.contains(n.key.stream()) {
+            out.nodes.insert(n.key.clone(), stub_node(n, r.open_stubs.contains(n.key), me, stub_title, hidden))
+        } else { continue }
+        out.dag.insert_node(n.key)
+        if st.dag.parent.get_cloned(n.key) is .Some(p) { out.dag.parent.insert(n.key.clone(), p) }
+        out.dag.children.insert(n.key.clone(), st.dag.children(n.key))
+        out.dag.blocks_out.insert(n.key.clone(), [x.clone() for x in st.dag.blocking(n.key) if r.keeps_edge(n.key, x, .Blocks)])
+        out.dag.blocks_in.insert(n.key.clone(), [x.clone() for x in st.dag.blockers(n.key) if r.keeps_edge(x, n.key, .Blocks)])
+    }
+    for c in st.claims.values_view() {
+        if r.nodes.contains(c.node) { out.claims.insert(c.node.clone(), c.clone()) }
+    }
+    for x in st.blocks {
+        if r.nodes.contains(x.node) { out.blocks.push(x.clone()) }
+    }
+    for v in st.views.values_view() {
+        if r.sees_spec(st, blobs, v.spec_payload) { out.views.insert(v.slug.clone(), v.clone()) }
+    }
+    for d in st.redacted.items_view() {
+        if (st.payload_nodes.get_cloned(d) ?? .None) is .Some(n) && r.nodes.contains(n) { out.redacted.insert(d.clone()) }
+    }
+    out
+}
+
+/// A node out of reach. Not even the version of the real one shows, since that tells when it last
+/// changed.
+priv fn stub_node(n: Node, open: bool, me: drip.domain.PrincipalId, title: str, title_payload: merkle.Digest) -> Node {
+    Node {
+        key: n.key.clone(),
+        title: title.clone(),
+        title_payload,
+        labels: [drip.event.Label.of("status", if open { "todo" } else { "done" })],
+        created_at: n.created_at,
+        updated_at: n.created_at,
+        created_by: me.clone(),
+        updated_seq: 0,
+    }
+}
+
+/// Copies the principals and capabilities in reach, and stubs of the ones claims hang from.
+priv fn project_authority(mut out: WorldState, st: WorldState, r: Reach, stub_title: str, hidden: merkle.Digest) {
+    for p in st.principals.values_view() {
+        if r.people.contains(p.id) {
+            out.principals.insert(p.id.clone(), p.clone())
+            if st.principal_payloads.get_cloned(p.id) is .Some(d) { out.principal_payloads.insert(p.id.clone(), d) }
+        } else if r.claim_people.contains(p.id) {
+            out.principals.insert(p.id.clone(), drip.ocap.Principal { display: stub_title.clone(), ..p.clone() })
+            out.principal_payloads.insert(p.id.clone(), hidden)
+        }
+    }
+    for c in st.caps.values_view() {
+        if r.caps.contains(c.id) {
+            out.caps.insert(c.id.clone(), c.clone())
+        } else if r.claim_caps.contains(c.id) {
+            out.caps.insert(c.id.clone(), drip.ocap.Capability {
+                scope: r.scope.clone(), rights: drip.ocap.CapRights.none(), max_bot_depth: 0, expires_at: .None, ..c.clone()
+            })
+        } else { continue }
+        out.token_index.insert(c.token_hash.clone(), c.id.clone())
+    }
+}
