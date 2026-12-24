@@ -1,0 +1,310 @@
+/// Tests for what an agent uses to find work and wait for it, and for backups.
+namespace drip.cli
+
+test "a flag other tools have is answered with what drip has instead" {
+    let guesses: Vec<(Vec<str>, str)> = [
+        (["note", "ENG-1", "-m", "text"], "drip note KEY \"text\""),
+        (["note", "ENG-1", "--message=text"], "drip note KEY \"text\""),
+        (["new", "One", "-m", "text"], "use '--body TEXT'"),
+        (["done", "ENG-1", "--message", "text"], "use '--result TEXT'"),
+        (["new", "One", "--desc", "text"], "use '--body TEXT'"),
+        (["new", "One", "--description", "text"], "use '--body TEXT'"),
+        (["edit", "ENG-1", "--description", "text"], "drip note KEY body@1 TEXT"),
+        (["edit", "ENG-1", "--assign", "me"], "run 'drip claim KEY'"),
+        (["new", "One", "--assignee", "me"], "run 'drip claim KEY'"),
+        (["new", "One", "--board", "ENG"], "use '--stream KEY'"),
+        (["ls", "--team", "ENG"], "drip ls STREAM"),
+        (["claim", "--project", "ENG"], "drip claim --ready STREAM"),
+        (["--project", "ENG", "ls"], "use '--stream KEY'"),
+        (["show", "ENG-1", "--board", "ENG"], "names its stream"),
+        (["edit", "ENG-1", "--set", "status=done"], "use 'drip edit KEY --status S --label K=V'"),
+        (["claim", "ENG-1", "--lease", "2h"], "use '--ttl DURATION'"),
+    ]
+    for g in guesses {
+        assert (try parse(g.0)) is .Err(e) && e.exit == Exit.Usage && e.message.starts_with("unknown option '-") && e.message.contains(g.1)
+    }
+    // A flag the command does have is never second-guessed.
+    assert parse_status(["spawn", "w", "--stream", "ENG"]) == 0 && parse_status(["new", "One", "--body", "-m"]) == 0
+}
+
+test "claim --ready takes the best ready issue, and exits 5 when there is none" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let none = refusal(cli_as(root, ["claim", "--ready", "--json-errors"])?)?
+                assert none.exit == 5 && none.code == "nothing_ready" && none.message == "nothing ready to claim"
+                for t in ["One", "Two", "Three"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                assert cli_as(root, ["edit", "ENG-2", "--label", "priority=1", "--label", "area=a b&c"])?.status == 0
+
+                let first = cli_as(root, ["claim", "--ready", "--ttl", "2h", "--idem", "k", "--json"])?
+                let doc = applied(first)?
+                assert doc.node == .Some("ENG-2") && doc.claim is .Some(c) && c.expires_at == drip.engine.MANUAL_EPOCH + 7200
+                // A retry is the same claim, not the next issue.
+                assert applied(cli_as(root, ["claim", "--ready", "--ttl", "2h", "--idem", "k", "--json"])?)?.node == .Some("ENG-2")
+                assert cli_as(root, ["claim", "--ready", "--label", "area=a b&c"])?.status == 5
+                assert cli_as(root, ["claim", "--ready", "ENG", "--under", "ENG-3"])?.out.starts_with("claimed ENG-3 fence=")
+                assert cli_as(root, ["claim", "--ready", "ENG"])?.out.starts_with("claimed ENG-1 fence=")
+
+                // What does not exist is not the same as nothing to do.
+                assert cli_as(root, ["claim", "--ready", "OPS"])?.status == 3 && cli_as(root, ["claim", "--ready", "--under", "ENG-9"])?.status == 3
+                let bad: Vec<Vec<str>> = [
+                    ["claim"], ["claim", "--ready", "--fence", "1"], ["claim", "ENG-1", "--wait", "1s"], ["claim", "ENG-1", "--under", "ENG-1"], ["claim", "ENG-1", "--label", "a=b"],
+                    ["claim", "--ready", "--label", "nope"], ["claim", "--ready", "OPS", "--under", "ENG-1"], ["claim", "--ready", "--wait", "soon"], ["claim", "--ready", "ENG-1"],
+                ]
+                for args in bad { assert cli_as(root, args)?.status == 2 }
+                let late = refusal(cli_as(root, ["claim", "--ready", "--wait", "1s", "--json-errors"])?)?
+                assert late.exit == 5 && late.code == "timeout" && late.message.contains("within 1s")
+            }
+        }
+    }
+}
+
+test "wait reports a change, a ready issue or inbox news, and exits 5 when time runs out" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One", "--label", "area=a b"])?.status == 0
+                let seen = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.updated_seq
+                // Without --after, what is already there is no news.
+                let quiet = refusal(cli_as(root, ["wait", "ENG-1", "--timeout", "1s", "--json-errors"])?)?
+                assert quiet.exit == 5 && quiet.code == "timeout" && quiet.message == "ENG-1 did not change within 1s"
+                assert cli_as(root, ["note", "ENG-1", "more"])?.status == 0
+                let changed = cli_as(root, ["wait", "eng-1", "--after", "$seen"])?
+                assert changed.status == 0 && changed.out == "ENG-1  [backlog]  [READY]  One\nnext: drip wait ENG-1 --after ${seen + 1}\n"
+                let doc = std.json.decode<drip.server.WaitDoc>(cli_as(root, ["wait", "ENG-1", "--after", "$seen", "--json"])?.out)?
+                assert doc.mode == "node" && doc.seq == seen + 1 && doc.node is .Some(n) && n.key == "ENG-1"
+
+                let ready = cli_as(root, ["wait", "--ready", "ENG", "--label", "area=a b"])?
+                assert ready.out == "ENG-1  [backlog]  [READY]  One\nnext: drip claim --ready ENG --label 'area=a b'\n"
+                assert cli_as(root, ["wait", "--ready", "--label", "area=x", "--timeout", "1s"])?.status == 5
+                assert cli_as(root, ["wait", "--inbox"])?.out.starts_with("ENG-1  [backlog]  (ready)  One\n")
+                assert cli_as(root, ["wait", "--inbox", "--after", "${seen + 1}", "--timeout", "1s"])?.status == 5
+
+                assert cli_as(root, ["wait", "ENG-9"])?.status == 3 && cli_as(STRANGER, ["wait", "--ready"])?.status == 6
+                let bot = applied(cli_as(root, ["spawn", "w", "--under", "ENG-1", "--json"])?)?.token ?? ""
+                assert cli_as(root, ["new", "Two"])?.status == 0 && cli_as(bot, ["wait", "ENG-2", "--after", "0"])?.status == 4
+                let bad: Vec<Vec<str>> = [
+                    ["wait"], ["wait", "--ready", "--inbox"], ["wait", "--ready", "--after", "1"], ["wait", "--inbox", "--label", "a=b"], ["wait", "ENG-1", "--under", "ENG-1"],
+                    ["wait", "ENG-1", "--timeout", "x"], ["wait", "--ready", "ENG-1"], ["wait", "ENG"],
+                ]
+                for args in bad { assert cli_as(root, args)?.status == 2 }
+            }
+        }
+    }
+}
+
+test "a wait ends as its event says" {
+    let doc = "{\"mode\":\"ready\",\"seq\":4,\"cursor\":7,\"node\":null,\"items\":[]}"
+    assert ending_of("retry: 1000\n\n: beat\n\nevent: match\nid: 7\ndata: ${doc}\n\n")? is .Match(d) && d.cursor == 7
+    assert ending_of("retry: 1000\n\nevent: timeout\ndata: ${doc}\n\n")? is .Timeout
+    assert ending_of("retry: 1000\n\n")? is .Cut && ending_of("event: match\ndata: ${doc}\n")? is .Cut
+    let codes: Vec<(str, u8)> = [
+        ("capability_revoked", 6), ("capability_expired", 6), ("principal_revoked", 6), ("bad_token", 6), ("unauthenticated", 6),
+        ("out_of_scope", 4), ("missing_right", 4), ("not_found", 3), ("storage_error", 1),
+    ]
+    for c in codes {
+        let said = try ending_of("event: refused\ndata: {\"error\":{\"code\":\"${c.0}\",\"message\":\"why\"}}\n\n")
+        assert said is .Err(e) && e.exit.status() == c.1 && e.code == c.0 && e.message == "why"
+    }
+    assert (try ending_of("event: match\ndata: nope\n\n")) is .Err(e) && e.code == "bad_response"
+}
+
+test "the inbox lists what is new and how to go on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let bot = bot_token(root, "coder")?
+                assert cli_as(root, ["note", "ENG-2", "@coder please\nlook"])?.status == 0
+                let all = cli_as(bot, ["inbox", "--json"])?
+                let doc = std.json.decode<drip.server.InboxDoc>(all.out)?
+                assert all.status == 0 && doc.total == 2 && doc.items[0].node == "ENG-2" && doc.items[0].reasons[0] == "mention"
+                let text = cli_as(bot, ["inbox"])?.out
+                assert text.starts_with("ENG-2  [backlog]  (mention, ready)  Two\n    @coder please look\nENG-1  [backlog]  (ready)  One\n")
+                assert text.ends_with("\nnext: drip inbox --wait 10m --after ${doc.cursor}\n")
+                // A place narrows the ready issues, not the messages.
+                assert cli_as(bot, ["inbox", "ENG", "--under", "ENG-1"])?.out == "ENG-2  [backlog]  (mention)  Two\n    @coder please look\nENG-1  [backlog]  (ready)  One\nnext: drip inbox ENG --under ENG-1 --wait 10m --after ${doc.cursor}\n"
+
+                // Nothing new is a success with a cursor, whether or not one waited for it.
+                let after = "${doc.cursor}"
+                let tries: Vec<Vec<str>> = [["inbox", "--after", after.clone()], ["inbox", "--after", after.clone(), "--wait", "1s"]]
+                for args in tries {
+                    let none = cli_as(bot, args)?
+                    assert none.status == 0 && none.out == "nothing new\nnext: drip inbox --wait 10m --after ${after}\n"
+                }
+                assert std.json.decode<drip.server.InboxDoc>(cli_as(bot, ["inbox", "--after", after, "--json"])?.out)?.total == 0
+                assert cli_as(bot, ["inbox", "OPS"])?.status == 3 && cli_as(bot, ["inbox", "--after", "x"])?.status == 2
+            }
+        }
+    }
+}
+
+test "new reads its body from stdin, and refuses an empty one before creating anything" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "One", "--body", "-"])?.status == 2 && cli_as(root, ["ls"])?.out == ""
+            }
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                std.sys.Stdio.Capture.feed_text("# Goal\n\n- `a`\n")
+                assert cli_as(root, ["new", "One", "--body", "-"])?.out == "created ENG-1\n"
+                let blocks = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks
+                assert blocks.len() == 1 && blocks[0].schema == "body@1" && blocks[0].body == .Some("# Goal\n\n- `a`")
+            }
+        }
+    }
+}
+
+test "agents leaves out expired capabilities unless asked for all" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let cap = applied(cli_as(root, ["spawn", "brief", "--ttl", "60", "--json"])?)?.cap ?? ""
+                assert !cap.is_empty() && cli_as(root, ["agents"])?.out.contains(cap)
+                drip.engine.ClockControl.advance(60)
+                assert !cli_as(root, ["agents"])?.out.contains(cap) && cli_as(root, ["agents", "--all"])?.out.contains(cap)
+                assert !cli_as(root, ["agents", "--json"])?.out.contains(cap) && cli_as(root, ["agents", "--all", "--json"])?.out.contains(cap)
+            }
+        }
+    }
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    out.sort()
+    out
+}
+
+test "a backup is verified, and a read-only one is checked and drawn without being touched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "drip-backup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.r#test.TempDir.path(dir)
+        let (db, vault, scratch) = (std.path.join(top, "w.db"), std.path.join(top, "vault"), std.path.join(top, "scratch"))
+        for d in [vault.clone(), scratch.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let dest = std.path.join(vault, "b.db")
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("TMPDIR", scratch.clone())])?), NoServer, http.Call.Loopback } {
+            assert cli(["backup", dest.clone(), "--db", db.clone()])?.status == 3 && !std.sys.Fs.exists(db)?
+            plant(db)?
+            let live = std.sys.Fs.read(db)?
+            let made = cli(["backup", dest.clone(), "--db", db.clone(), "--json"])?
+            assert made.status == 0 && made.err == ""
+            let doc = std.json.decode<BackupDoc>(made.out)?
+            assert doc.path == dest && doc.events == 5 && doc.bytes == std.sys.Fs.stat(dest)?.len
+            assert std.sys.Fs.read(db)? == live && names_in(vault)? == ["b.db"]
+
+            // A backup never replaces anything.
+            assert refusal(cli(["backup", dest.clone(), "--db", db.clone(), "--json-errors"])?)?.exit == 4
+            assert cli(["backup", "", "--db", db.clone()])?.status == 2 && cli(["backup"])?.status == 2
+            assert cli(["backup", std.path.join(top, "missing/b.db"), "--db", db.clone()])?.status == 1
+            let second = std.path.join(top, "second.db")
+            assert cli(["backup", second.clone(), "--db", dest.clone()])?.out == "verified ${second}\nevents  5\nbytes   ${doc.bytes}\nhead    ${doc.head}\nroot    ${doc.root}\n"
+
+            let freeze = std.sys.command("chmod")
+            freeze.args = ["0444", dest.clone()]
+            let _ = std.sys.Process.run(freeze)?
+            let bytes = std.sys.Fs.read(dest)?
+            let checked = std.json.decode<drip.server.VerifyDoc>(cli(["log", "--verify", "--db", dest.clone(), "--json"])?.out)?
+            assert checked.ok && checked.len == 5 && checked.head == doc.head && checked.root == doc.root
+            assert cli(["dag", "--db", dest.clone()])?.out.ends_with("Ready Frontier (2): ENG-1, ENG-2\n")
+            assert names_in(vault)? == ["b.db"] && std.sys.Fs.read(dest)? == bytes && std.sys.Fs.stat(dest)?.mode & 511 == 292
+            // The private copies are gone again.
+            assert names_in(scratch)?.is_empty()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Over real sockets
+// ---------------------------------------------------------------------------------------------
+
+/// `claim --ready --wait` as `token`, through the real client: the exit status, and what it printed
+/// or why it failed.
+priv fn claim_over_wire(port: u16, token: str, wait: str) -> (u8, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient } {
+        let ran = try {
+            let s = Server.at("http://127.0.0.1:${port}", .Some(token.clone()))?
+            claim_ready(s, invocation(["claim", "--ready", "--wait", wait.clone()])?, .None, false)?.out
+        }
+        match ran {
+            .Ok(out) => (0, out.clone()),
+            .Err(e) => (e.exit.status(), e.message.clone()),
+        }
+    }
+}
+
+/// Creates an issue once both claimants are being kept waiting.
+priv fn create_later(port: u16, token: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    std.sys.Clock.sleep(std.time.millis(500))
+    provide { http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient } {
+        let ran = try {
+            let node = drip.server.NodeBody { title: "Late", parent: .None, labels: .None }
+            Server.at("http://127.0.0.1:${port}", .Some(token.clone()))?.write(.Post, "/streams/ENG/nodes", std.json.encode<drip.server.NodeBody>(node), .None)?
+        }
+        ran.is_ok()
+    }
+}
+
+/// What two claimants that wait for the same single issue each got.
+priv fn race_for_one(port: u16, token: str) -> Vec<(u8, str)> needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    scope {
+        let a = fork { claim_over_wire(port, token, "3s") }
+        let b = fork { claim_over_wire(port, token, "3s") }
+        let made = create_later(port, token)
+        let heard: Vec<(u8, str)> = []
+        if std.tasks.Task.join(move a) is .Ok(x) { heard.push(x) }
+        if std.tasks.Task.join(move b) is .Ok(x) { heard.push(x) }
+        if made { heard } else { [] }
+    }
+}
+
+test "over real sockets two waiting claimants wake for one issue, and only one gets it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, drip.engine.EventStore.Memory, drip.server.Clock.Live, drip.engine.IdGen.Counter } {
+        let (h, root) = new_server()?
+        defer h.release()
+        provide { drip.server.DripApp(h) } {
+            provide { http.Call.Loopback } {
+                let _ = Server.at("http://local", .Some(root.clone()))?.write(.Post, "/streams", "{\"key\":\"ENG\",\"title\":\"Engineering\"}", .None)?
+            }
+            let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(1000) })?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let began = std.sys.Clock.now()
+            let (served, said) = scope {
+                let clients = fork {
+                    let heard = race_for_one(port, root)
+                    theirs.shutdown()
+                    heard
+                }
+                let ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let ran: Option<()> = try bound.run()
+                    ran is .Some(_)
+                }
+                let heard: Vec<(u8, str)> = match std.tasks.Task.join(move clients) {
+                    .Ok(v) => v,
+                    .Err(_) => [],
+                }
+                (ok, heard)
+            }
+            assert served && said.len() == 2 && std.sys.Clock.now() - began >= 500_000_000
+            let (won, lost) = if said[0].0 == 0 { (said[0].clone(), said[1].clone()) } else { (said[1].clone(), said[0].clone()) }
+            assert won.0 == 0 && won.1.starts_with("claimed ENG-1 fence=")
+            assert lost.0 == 5 && lost.1 == "nothing ready to claim within 3s"
+        }
+    }
+}

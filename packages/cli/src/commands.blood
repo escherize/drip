@@ -38,6 +38,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Stream => return stream(inv, as_json)?,
         .View => return view_command(inv, as_json)?,
         .Log => return log(inv, as_json)?,
+        .Backup => return backup(inv, as_json)?,
         .Dag => if inv.value("--db") is .Some(path) { return dag_from_db(inv, path, as_json)? },
         _ => {},
     }
@@ -52,14 +53,16 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Edit => issue_update(s, inv, idem, as_json)?,
         .Link | .Unlink => edge(s, inv, idem, as_json)?,
         .Note => note(s, inv, idem, as_json)?,
-        .Claim | .Release => lease(s, inv, idem, as_json)?,
+        .Claim | .Release => if inv.has("--ready") { claim_ready(s, inv, idem, as_json)? } else { lease(s, inv, idem, as_json)? },
+        .Wait => wait(s, inv, as_json)?,
+        .Inbox => inbox(s, inv, as_json)?,
         .Done => complete(s, inv, idem, as_json)?,
         .Dag => dag(s, inv, as_json)?,
         .Spawn => bot_spawn(s, inv, idem, as_json)?,
         .Invite => invite_create(s, inv, idem, as_json)?,
         .Revoke => revoke(s, inv, idem, as_json)?,
-        .Agents => agents(s, as_json)?,
-        .Up | .Skill | .SiteExport | .Login | .Profile | .Stream | .View | .Log => fail CliError.usage("this command does not talk to a server"),
+        .Agents => agents(s, inv, as_json)?,
+        .Up | .Skill | .SiteExport | .Login | .Profile | .Stream | .View | .Log | .Backup => fail CliError.usage("this command does not talk to a server"),
     }
 }
 
@@ -130,9 +133,9 @@ priv fn seconds(name: str, raw: str) -> u64 fails { CliError } {
     n * std.num.max(unit, 1)
 }
 
-priv fn ttl_option(inv: Invocation) -> Option<u64> fails { CliError } {
-    match inv.value("--ttl") {
-        .Some(raw) => .Some(seconds("--ttl", raw)?),
+priv fn duration_option(inv: Invocation, name: str) -> Option<u64> fails { CliError } {
+    match inv.value(name) {
+        .Some(raw) => .Some(seconds(name, raw)?),
         .None => .None,
     }
 }
@@ -371,7 +374,7 @@ priv fn description_block(s: Server, node: str, text: str, idem: Option<str>) ->
     s.write(.Post, "/nodes/${node}/blocks", block_body(BODY, text, .None, .None), second_key(idem))?
 }
 
-priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
     let within = node_option(inv, "--parent")?
     let named = named_stream(inv.value("--stream"), "--parent", within)?
     let parent: Option<str> = match within {
@@ -380,6 +383,11 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
     }
     let node = drip.server.NodeBody { title: title_of(inv.operands[0])?.as_str(), parent, labels: .Some(labels_of(inv)?) }
     let body = inv.value("--body")
+    if body is .Some(given) && given == "-" {
+        let text = body_from_stdin()?
+        if text.trim().is_empty() { fail CliError.usage("--body - reads the body from stdin, which held none") }
+        body = .Some(text)
+    }
     if body is .Some(text) { check_block(text)? }
     let stream = s.stream_or_default(named)?
     let doc = s.write(.Post, "/streams/${stream.as_str()}/nodes", std.json.encode<drip.server.NodeBody>(node), idem)?
@@ -527,9 +535,21 @@ priv fn Server.open_blockers(s: Server, n: drip.server.NodeDoc) -> Vec<str> need
     open
 }
 
+/// `KEY fence=N until TIME`, for the lease `doc` granted, if any.
+priv fn leased(key: str, doc: drip.server.AppliedDoc) -> str {
+    match doc.claim {
+        .Some(c) => "${key} fence=${c.fence} until ${when(c.expires_at)}",
+        .None => key.clone(),
+    }
+}
+
 priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    if inv.op == Op.Claim {
+        if inv.operands.is_empty() { fail CliError.usage("missing KEY; usage: drip claim KEY, or drip claim --ready for any ready issue") }
+        only(inv, "claim KEY", 1, ["--fence", "--ttl", "--idem"])?
+    }
     let key = node_key(inv.operands[0])?.as_str()
-    let ttl = ttl_option(inv)?
+    let ttl = duration_option(inv, "--ttl")?
     let fence: Option<u64> = if inv.op == Op.Claim { number_option(inv, "--fence")? } else { .Some(fence_of(inv)?) }
     // Claiming with a fence can only mean the lease that has it, so it renews.
     let (verb, done) = if inv.op == Op.Release {
@@ -542,9 +562,7 @@ priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> R
     // Read first, because a claimed issue is never ready. Failing to read it does not stop the claim.
     let before: Option<drip.server.NodeDoc> = if verb == "claim" { (try node_doc_of(s, key)).ok() } else { .None }
     let doc = s.write(.Post, "/nodes/${key}/${verb}", lease_body(ttl, fence), idem)?
-    let what = key.clone()
-    if doc.claim is .Some(c) { what.push(" fence=${c.fence} until ${when(c.expires_at)}") }
-    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, done, what))
+    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, done, leased(key, doc)))
     if before is .Some(n) && !n.ready {
         let open = s.open_blockers(n)
         if !open.is_empty() { r.notes.push(Note.of("blocked", "${key} is blocked by ${std.text.join(open, ", ")}")) }
@@ -607,7 +625,7 @@ priv fn drawn(g: Graph, ask: DagAsk, as_json: bool) -> Reply fails { CliError } 
     r
 }
 
-priv fn dag_from_db(inv: Invocation, path: str, as_json: bool) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+priv fn dag_from_db(inv: Invocation, path: str, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     let ask = dag_ask(inv)?
     drawn(db_graph(path, ask.stream)?, ask, as_json)?
 }
@@ -677,7 +695,7 @@ priv fn grant_body(inv: Invocation) -> str fails { CliError } {
     let _ = drip.server.rights_of(rights) catch { e => fail bad_input(e) }
     let depth = number_option(inv, "--depth")? ?? 0
     if depth > 255 { fail CliError.usage("--depth must be at most 255") }
-    std.json.encode<drip.server.GrantBody>(drip.server.GrantBody { display: display.as_str(), scope, rights, max_bot_depth: depth.to_u8(), ttl: ttl_option(inv)? })
+    std.json.encode<drip.server.GrantBody>(drip.server.GrantBody { display: display.as_str(), scope, rights, max_bot_depth: depth.to_u8(), ttl: duration_option(inv, "--ttl")? })
 }
 
 /// `text` as one shell word.
@@ -767,8 +785,8 @@ priv fn agents_text(rows: Vec<drip.server.AgentDoc>) -> str {
     text
 }
 
-priv fn agents(s: Server, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
-    let rows = decoded<Vec<drip.server.AgentDoc>>(s.get("/agents")?)?
+priv fn agents(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let rows = decoded<Vec<drip.server.AgentDoc>>(s.get(if inv.has("--all") { "/agents?all=1" } else { "/agents" })?)?
     either<Vec<drip.server.AgentDoc>>(as_json, rows, agents_text(rows))
 }
 
@@ -933,6 +951,11 @@ priv fn redact(s: Server, hash: str, reason: str, idem: Option<str>, as_json: bo
 
 priv fn verified(d: drip.server.VerifyDoc, as_json: bool) -> Reply {
     either<drip.server.VerifyDoc>(as_json, d, "ok ${d.len} events\nhead ${d.head}\nroot ${d.root}\n")
+}
+
+priv fn backup(inv: Invocation, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let d = backup_db(inv.value("--db") ?? DEFAULT_DB, inv.operands[0])?
+    either<BackupDoc>(as_json, d, "verified ${d.path}\nevents  ${d.events}\nbytes   ${d.bytes}\nhead    ${d.head}\nroot    ${d.root}\n")
 }
 
 // ---------------------------------------------------------------------------------------------

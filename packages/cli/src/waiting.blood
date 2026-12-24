@@ -1,0 +1,232 @@
+/// drip.cli — Finding work and waiting for it: `claim --ready`, `wait` and `inbox`.
+///
+/// Every wait is one `GET /api/v1/wait`, which the server answers when there is something to say.
+/// It ends with one event, so the answer is read whole.
+namespace drip.cli
+
+/// Waits longer than this end here, in seconds.
+priv const LONGEST_WAIT: u64 = 31_536_000
+
+priv const NANOS: u64 = 1_000_000_000
+
+/// Where to look for work, and which.
+priv struct Search {
+    stream: Option<str>
+    under: Option<str>
+    labels: Vec<str>
+}
+
+/// The search `inv` describes, with an operand that names a stream. `fallback` is the stream to
+/// use when neither it nor `--under` says where.
+priv fn search_of(inv: Invocation, fallback: Option<drip.domain.StreamKey>) -> Search fails { CliError } {
+    let given = inv.operands.get_cloned(0)
+    if given is .Some(raw) && (try drip.domain.StreamKey.parse(raw)).is_err() && (try node_key(raw)) is .Ok(k) {
+        fail CliError.usage("${k.as_str()} is an issue, and a STREAM goes here; '--under ${k.as_str()}' looks at that issue and all below it")
+    }
+    let under = node_option(inv, "--under")?
+    let named = named_stream(given, "--under", under)?
+    let labels = inv.values("--label")
+    let _ = drip.server.wanted_labels(labels) catch { e => fail bad_input(e) }
+    let out = Search { stream: .None, under: .None, labels }
+    if under is .Some(k) { out.under = .Some(k.as_str()) }
+    if given is .Some(_) {
+        if named is .Some(k) { out.stream = .Some(k.as_str()) }
+    } else if under is .None && fallback is .Some(k) {
+        out.stream = .Some(k.as_str())
+    }
+    out
+}
+
+/// `s` as query pairs, each led by `&`.
+priv fn Search.query(s: Search) -> str {
+    let out = ""
+    if s.stream is .Some(k) { out.push("&stream=${k}") }
+    if s.under is .Some(k) { out.push("&under=${k}") }
+    for l in s.labels {
+        out.push("&label=")
+        std.enc.push_percent(mut out, l, .Component)
+    }
+    out
+}
+
+/// `s` as it is typed, each word led by a space.
+priv fn Search.typed(s: Search) -> str {
+    let out = ""
+    if s.stream is .Some(k) { out.push(" ${k}") }
+    if s.under is .Some(k) { out.push(" --under ${k}") }
+    for l in s.labels { out.push(" --label ${shell_word(l)}") }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------------
+
+/// How one answer to a wait ended.
+priv enum Ending {
+    Match(drip.server.WaitDoc)
+    Timeout
+    /// Without an event, by a server that is stopping, say.
+    Cut
+}
+
+/// The refusal a wait ended with. An event has no HTTP status, so its code decides.
+priv fn refused(e: drip.server.ErrorBody) -> CliError {
+    let exit: Exit = match e.code {
+        "unauthenticated" | "bad_token" | "capability_revoked" | "capability_expired" | "principal_revoked" | "broken_chain" => .Unauthenticated,
+        "not_found" => .NotFound,
+        "storage_error" | "log_corrupt" => .Failed,
+        _ => .Conflict,
+    }
+    CliError.of(exit, e.code, e.message)
+}
+
+priv fn ending_of(text: str) -> Ending fails { CliError } {
+    let bytes = std.bytes.of_str(text)
+    let p = http.SseParser.new()
+    let at: u64 = 0
+    loop {
+        let next = p.step(bytes, mut at) catch { _ => fail CliError.of(.Failed, "bad_response", "the server's answer is not an event stream") }
+        let .Some(e) = next else { return .Cut }
+        match e.event {
+            "match" => return .Match(decoded<drip.server.WaitDoc>(e.data)?),
+            "timeout" => return .Timeout,
+            "refused" => fail refused(decoded<drip.server.ErrorDoc>(e.data)?.error),
+            _ => {},
+        }
+    }
+}
+
+/// The moment `secs` from now, on the monotonic clock.
+priv fn deadline_in(secs: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + std.num.min(secs, LONGEST_WAIT) * NANOS }
+
+/// Whole seconds until `deadline`, rounded up.
+priv fn seconds_left(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { 0 } else { (deadline - now + NANOS - 1) / NANOS }
+}
+
+/// Waits until `deadline` for what `query` describes. The server ends a long wait early, so this
+/// asks as often as it takes.
+priv fn Server.wait_until(s: Server, query: str, deadline: u64) -> Option<drip.server.WaitDoc> needs { http.Call, std.sys.Clock } fails { CliError } {
+    loop {
+        let secs = std.num.min(seconds_left(deadline), drip.server.MAX_WAIT_TIMEOUT)
+        match ending_of(s.hold("/wait?${query}&timeout=${secs}", secs)?)? {
+            .Match(doc) => return .Some(doc.clone()),
+            .Timeout => {},
+            .Cut => std.sys.Clock.sleep(std.time.seconds(std.num.min(seconds_left(deadline), 1).to_i64())),
+        }
+        if seconds_left(deadline) == 0 { return .None }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// drip claim --ready
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `e` is the server's answer to `claim-ready` when no issue qualifies, rather than one
+/// about a stream or issue that does not exist.
+priv fn is_none_ready(e: CliError) -> bool { e.exit is .NotFound && e.message == "ready issue not found" }
+
+/// Claims whichever ready issue the server picks, waiting for one with `--wait`.
+priv fn claim_ready(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Clock } fails { CliError } {
+    only(inv, "claim --ready", 1, ["--ready", "--under", "--label", "--ttl", "--wait", "--idem"])?
+    let search = search_of(inv, s.stream)?
+    let body = std.json.encode<drip.server.ClaimReadyBody>(drip.server.ClaimReadyBody {
+        stream: search.stream.clone(), under: search.under.clone(), labels: search.labels.clone(), ttl: duration_option(inv, "--ttl")?,
+    })
+    let wait = duration_option(inv, "--wait")?
+    let deadline = deadline_in(wait ?? 0)
+    let raced = false
+    loop {
+        match try s.write(.Post, "/claim-ready", body, idem) {
+            .Ok(doc) => return either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "claimed", leased(doc.node ?? "", doc))),
+            .Err(e) => if !is_none_ready(e) { fail e.clone() },
+        }
+        if wait is .None { fail CliError.of(.NothingToDo, "nothing_ready", "nothing ready to claim") }
+        // Someone else took what the last wait found. Many may be racing, so step back a little.
+        if raced { std.sys.Clock.sleep(std.time.millis(250)) }
+        if seconds_left(deadline) == 0 || s.wait_until("mode=ready${search.query()}", deadline)? is .None {
+            fail CliError.of(.NothingToDo, "timeout", "nothing ready to claim within ${inv.value("--wait") ?? ""}")
+        }
+        raced = true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// drip wait
+// ---------------------------------------------------------------------------------------------
+
+priv fn wait(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call, std.sys.Clock } fails { CliError } {
+    let limit = "${drip.server.WAIT_TIMEOUT}s"
+    if inv.value("--timeout") is .Some(raw) { limit = raw.clone() }
+    let secs = seconds("--timeout", limit)?
+    if inv.has("--ready") {
+        only(inv, "wait --ready", 1, ["--ready", "--under", "--label", "--timeout"])?
+        let search = search_of(inv, s.stream)?
+        let doc = s.wait_or_fail("mode=ready${search.query()}", secs, "nothing became ready within ${limit}")?
+        return either<drip.server.WaitDoc>(as_json, doc, "${found_line(doc)}next: drip claim --ready${search.typed()}\n")
+    }
+    if inv.has("--inbox") {
+        only(inv, "wait --inbox", 1, ["--inbox", "--under", "--after", "--timeout"])?
+        let search = search_of(inv, .None)?
+        let after = number_option(inv, "--after")? ?? 0
+        let doc = s.wait_or_fail("mode=inbox${search.query()}&after=${after}", secs, "nothing new in the inbox within ${limit}")?
+        return either<drip.server.WaitDoc>(as_json, doc, inbox_text(inbox_of(doc), search))
+    }
+    if inv.operands.is_empty() { fail CliError.usage("missing KEY; usage: drip wait KEY, drip wait --ready or drip wait --inbox") }
+    only(inv, "wait KEY", 1, ["--after", "--timeout"])?
+    let key = node_key(inv.operands[0])?.as_str()
+    // Without a place to start, only what happens from now on is news.
+    let after = match number_option(inv, "--after")? {
+        .Some(n) => n,
+        .None => node_doc_of(s, key)?.updated_seq,
+    }
+    let doc = s.wait_or_fail("mode=node&node=${key}&after=${after}", secs, "${key} did not change within ${limit}")?
+    either<drip.server.WaitDoc>(as_json, doc, "${found_line(doc)}next: drip wait ${key} --after ${doc.seq}\n")
+}
+
+priv fn Server.wait_or_fail(s: Server, query: str, secs: u64, late: str) -> drip.server.WaitDoc needs { http.Call, std.sys.Clock } fails { CliError } {
+    let .Some(doc) = s.wait_until(query, deadline_in(secs))? else { fail CliError.of(.NothingToDo, "timeout", late) }
+    doc
+}
+
+priv fn found_line(d: drip.server.WaitDoc) -> str {
+    match d.node {
+        .Some(n) => node_line(n),
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// drip inbox
+// ---------------------------------------------------------------------------------------------
+
+/// What a wait found, as `/inbox` would have said it at that moment. Asking again could miss an
+/// item that is gone by then.
+priv fn inbox_of(d: drip.server.WaitDoc) -> drip.server.InboxDoc {
+    drip.server.InboxDoc { items: d.items.clone(), cursor: d.cursor, total: d.items.len() }
+}
+
+priv fn inbox(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call, std.sys.Clock } fails { CliError } {
+    // A mention can come from any stream, so the profile's default does not narrow this.
+    let search = search_of(inv, .None)?
+    let after = number_option(inv, "--after")? ?? 0
+    let wait = duration_option(inv, "--wait")?
+    let doc = decoded<drip.server.InboxDoc>(s.get("/inbox?after=${after}${search.query()}")?)?
+    if wait is .Some(secs) && doc.items.is_empty() {
+        // On a timeout the empty inbox is the answer, with the cursor to go on from.
+        if s.wait_until("mode=inbox${search.query()}&after=${doc.cursor}", deadline_in(secs))? is .Some(found) { doc = inbox_of(found) }
+    }
+    either<drip.server.InboxDoc>(as_json, doc, inbox_text(doc, search))
+}
+
+priv fn inbox_text(d: drip.server.InboxDoc, search: Search) -> str {
+    let text = if d.items.is_empty() { "nothing new\n" } else { "" }
+    for x in d.items {
+        text.push("${x.node}  [${terminal_text(x.status)}]  (${std.text.join(x.reasons, ", ")})  ${terminal_text(x.title)}\n")
+        if !x.snippet.is_empty() { text.push("    ${terminal_text(x.snippet)}\n") }
+    }
+    text.push("next: drip inbox${search.typed()} --wait 10m --after ${d.cursor}\n")
+    text
+}

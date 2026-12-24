@@ -16,8 +16,10 @@ drip dag --milestones                            # kind=milestone release roots 
 drip ls --ready                                  # issues that can start now
 drip show DRIP-42                                # an issue and its blocks
 drip new "Verify the importer" --parent DRIP-42 --body "Acceptance criteria"
+drip new "Verify the importer" --body - < body.md # a multiline description from stdin
 drip new "Ship v0.2.0" --milestone               # label kind=milestone
 drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fence
+drip claim --ready --under DRIP-42 --wait 10m    # take the next ready issue, waiting for one
 drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
 drip note DRIP-43 "Steering note"                # comment@1 or decision@1 need no fence
 drip note DRIP-43 proof@1 "$PROOF" --fence 118   # work blocks stay fenced to the holder
@@ -25,7 +27,25 @@ drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
 drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
+drip inbox --after 359                           # mentions, notes on your work, new ready issues
+drip wait DRIP-43 --after 359 --timeout 10m      # sleep until the issue changes
+drip agents --all                                # people and bots, expired capabilities included
+drip backup drip-backup.db                       # verified copy of .drip/drip.db; needs no server
 ```
+
+## Find work and wait for it
+
+Wait with these commands instead of polling. The server answers as soon as something happens.
+
+- `drip claim --ready [STREAM] [--under KEY] [--label K=V]` picks and claims one ready issue in one atomic step, the highest priority first and then the oldest, so workers sharing a queue never get the same one. It exits 5 when nothing is ready. With `--wait 10m` it waits that long first, and tries again when another worker is faster. It does not combine with `--fence`; renew with `drip claim KEY --fence N`.
+- `drip wait KEY [--after SEQ]` returns when the issue changes or gets a block. Without `--after` only changes from now on count; pass the `seq` you last read to miss nothing in between. `drip wait --ready` and `drip wait --inbox` wait for a ready issue, without claiming it, and for an inbox item. All exit 5 when `--timeout` (default 30s) runs out.
+- `drip inbox [STREAM] [--under KEY] [--after SEQ]` shows who mentioned your `@handle` or principal ID, comments and decisions on work you hold or created, and issues that became ready. STREAM and `--under` narrow only the ready issues, never the messages. Nothing is marked as read. The last line is the command for what comes next, with the cursor filled in; in `--json` it is `cursor`. With `--wait 10m` an empty inbox waits for its first item. An inbox that stays empty exits zero.
+
+Keep a wait shorter than the time limit your shell tool puts on one command.
+
+## Backups
+
+`drip backup DEST [--db PATH]` copies a local database, also while a server is using it, replays the copy, and prints its event count, size, head, and Merkle root. It never replaces an existing file. `drip log --verify --db DEST` and `drip dag --db DEST` read any database without writing to it, so a backup can be kept read-only (`chmod 0444`).
 
 `ls`, `new`, and `dag` accept a stream. Without one they use the stream of `--under` or `--parent`, then the default saved on your profile (`drip stream --default DRIP`), then the only stream you can see. With several streams and no default they exit 2 and list the keys. A saved default applies only to that profile's own token and server, so a bot running on `DRIP_TOKEN` names its stream.
 
@@ -44,7 +64,7 @@ Use `--json` for machine-readable success output on stdout and `--json-errors` f
 | 2 | Invalid invocation or input | Fix arguments, identifiers, or payload. |
 | 3 | Resource absent from the authorized projection | Check the ID and stream. |
 | 4 | Insufficient scope, missing right, or state conflict | Refresh the DAG and claim state, or ask the coordinator for the required scoped access. |
-| 5 | Nothing to do | Pass at least one field to update. |
+| 5 | Nothing to do: no field to update, nothing ready to claim, or a wait that ran out | Pass a field to update, or wait again. |
 | 6 | Missing, invalid, expired, or revoked credential | Obtain a live credential for the assigned identity. |
 
 A contested claim, stale fence, and cycle rejection exit 4 with structured conflict codes. A hidden resource may appear absent or out of scope. A failed read supplies no evidence that a node is ready.

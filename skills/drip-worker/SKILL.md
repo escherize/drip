@@ -6,7 +6,7 @@ description: Execute one ready drip node with a scoped bot credential and hand v
 # Execute a bounded assignment
 
 1. Run `drip whoami --json --json-errors` with the assigned bot credential. Confirm the identity, subtree, expiry, and necessary rights. Raise discrepancies with the coordinator before writing.
-2. Check `drip dag` for the assigned node and claim it with `drip claim KEY --ttl 2h` while ready. On conflict, refresh and report the active lease. A blocked issue can still be claimed: if the claim warns that it is blocked, release it and report the blocker. Begin edits only after the claim succeeds.
+2. Check `drip dag` for the assigned node and claim it with `drip claim KEY --ttl 2h` while ready. If you were given a queue instead of a node, take one with `drip claim --ready --under PARENT --ttl 2h --wait 10m`; exit 5 means that nothing became ready. On conflict, refresh and report the active lease. A blocked issue can still be claimed: if the claim warns that it is blocked, release it and report the blocker. Begin edits only after the claim succeeds.
 3. Read the node, visible parent and siblings, and their relevant `finding@1` and `decision@1` blocks. Check prerequisite artifacts and path findings against the assigned revision. Request a scoped handoff for missing context.
 4. Work within the approved paths and worktree. Run the acceptance checks on the revision you intend to submit. Keep the lease alive with `drip claim KEY --fence N`. If scope needs to expand, ask the coordinator to revise the assignment. If the lease is lost, stop mutations and preserve the revision for handoff.
 5. Post a `proof@1` block (`drip note KEY proof@1 BODY --fence N`, or `-` as BODY to read a multiline body from stdin) with revision, command, expected behavior, observed behavior, exit status, and evidence location. Post a `finding@1` block with affected paths and a durable observation useful to the reviewer or next worker. Use `handoff@1` to identify the deliverable and any remaining checks. Schema tags are open conventions that the server does not check, so make sure each block holds what its reader needs.
@@ -14,6 +14,6 @@ description: Execute one ready drip node with a scoped bot credential and hand v
 
 If a secret reaches a block, tell the coordinator every issue that holds it. Redaction is per copy, so each block needs its own `drip log --redact HASH`.
 
-For blocked work, record the exact blocker, last successful check, and what would unblock the node. Follow the coordinator's blocked-work convention and release once the handoff is durable. After an ambiguous status update or release, reread state before retrying. Only attempt release while you still hold the lease.
+For blocked work, record the exact blocker, last successful check, and what would unblock the node. For a short wait on an answer, keep the lease alive and run `drip wait KEY --after SEQ --timeout 10m`, or `drip inbox --wait 10m --after CURSOR` for replies to your `@handle`. Follow the coordinator's blocked-work convention and release once the handoff is durable. After an ambiguous status update or release, reread state before retrying. Only attempt release while you still hold the lease.
 
 See the [primary skill](../drip/SKILL.md) for exit codes, block content, and credential handling.

@@ -1,4 +1,7 @@
 /// drip.cli — Reading a workspace database directly, without a server.
+///
+/// A database is only ever read through a private copy, so the file may be read-only, or in use by
+/// a server, and nothing is written to it or created beside it.
 namespace drip.cli
 
 /// Refuses a path with no file, which SQLite would otherwise create.
@@ -8,12 +11,19 @@ priv fn existing(path: str) needs { std.sys.Fs } fails { CliError } {
 
 priv fn unreadable(path: str, why: str) -> CliError { CliError.of(.Failed, "storage_error", "${path}: ${why}") }
 
+/// A private copy of the database at `path`, in the directory for temporary files.
+priv fn copy_of(path: str) -> drip.store.ReadOnlyCopy needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    existing(path)?
+    drip.store.ReadOnlyCopy.open(path, std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp") catch { e => fail unreadable(path, e.why) }
+}
+
 /// Replays the whole log in the database at `path`: hash chain, payloads, Merkle root and state,
 /// then its newest checkpoint, which is the only evidence that no tail was cut off.
-pub fn verify_db(path: str) -> drip.server.VerifyDoc needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
-    existing(path)?
+pub fn verify_db(path: str) -> drip.server.VerifyDoc needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let copy = copy_of(path)?
+    defer drip.store.ReadOnlyCopy.close(move copy)
     let ran: Result<drip.server.VerifyDoc, CliError> = try {
-        provide { sql.sqlite.Open(path, .{}), drip.store.SqliteStore } { try replay_and_check(path) }
+        provide { sql.sqlite.Open(copy.path(), .{}), drip.store.SqliteStoreReadOnly } { try replay_and_check(path) }
     } catch { e => fail unreadable(path, "${e}") }
     match move ran {
         .Ok(doc) => doc,
@@ -35,10 +45,11 @@ priv fn replay_and_check(path: str) -> drip.server.VerifyDoc needs { drip.engine
 }
 
 /// The work graph of `stream` (or of the only stream) replayed from the database at `path`.
-pub fn db_graph(path: str, stream: Option<drip.domain.StreamKey>) -> Graph needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
-    existing(path)?
+pub fn db_graph(path: str, stream: Option<drip.domain.StreamKey>) -> Graph needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let copy = copy_of(path)?
+    defer drip.store.ReadOnlyCopy.close(move copy)
     let ran: Result<Graph, CliError> = try {
-        provide { sql.sqlite.Open(path, .{}), drip.store.SqliteStore, drip.server.Clock.Live } { try replay_graph(path, stream) }
+        provide { sql.sqlite.Open(copy.path(), .{}), drip.store.SqliteStoreReadOnly, drip.server.Clock.Live } { try replay_graph(path, stream) }
     } catch { e => fail unreadable(path, "${e}") }
     match move ran {
         .Ok(g) => g,
@@ -54,6 +65,31 @@ priv fn replay_graph(path: str, stream: Option<drip.domain.StreamKey>) -> Graph 
     }
     if eng.state().stream(key) is .None { fail CliError.of(.NotFound, "not_found", "stream ${key.as_str()} not found") }
     Graph.of_state(eng.state(), key, drip.engine.Clock.now())
+}
+
+/// A verified backup.
+@derive(std.Json)
+pub struct BackupDoc {
+    path: str
+    events: u64
+    bytes: u64
+    head: str
+    root: str
+}
+
+/// Backs up the database at `path` to the new file `dest`, as of now, and verifies the result.
+pub fn backup_db(path: str, dest: str) -> BackupDoc needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    if dest.is_empty() { fail CliError.usage("DEST must not be empty") }
+    if std.sys.Fs.exists(dest) ?? false { fail CliError.of(.Conflict, "already_exists", "${dest} already exists; a backup never replaces a file") }
+    let copy = copy_of(path)?
+    defer drip.store.ReadOnlyCopy.close(move copy)
+    let ran: Result<drip.store.BackupReport, drip.engine.StoreError> = try {
+        provide { sql.sqlite.Open(copy.path(), .{}) } { try drip.store.backup_to(dest) }
+    } catch { e => fail unreadable(path, "${e}") }
+    match move ran {
+        .Ok(r) => BackupDoc { path: r.path.clone(), events: r.events, bytes: r.bytes, head: r.head.to_hex(), root: r.root.to_hex() },
+        .Err(e) => fail CliError.of(.Failed, "storage_error", "cannot back up ${path} to ${dest}: ${e.why}"),
+    }
 }
 
 /// The stream meant when none is named and no profile chose one. `hint` ends the refusal to guess
