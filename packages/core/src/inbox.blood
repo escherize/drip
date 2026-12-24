@@ -1,0 +1,351 @@
+/// drip.inbox — What is new for one actor, derived from the log and stored nowhere.
+///
+/// An inbox is a question, not a queue: "what happened since event `after_seq` that concerns me?"
+/// The answer is computed from the folded state and the log, so there is nothing to mark as read
+/// and nothing to keep in step. The caller holds a cursor and passes the last one back.
+///
+/// Everything here goes through `drip.state.Reach`, so a scoped actor learns nothing about a node
+/// it could not open, not even that something happened to it.
+namespace drip.inbox
+
+/// Someone wrote the actor's `@handle` or principal id.
+pub const MENTION: str = "mention"
+
+/// Someone left a `comment@1` or `decision@1` on work the actor holds or created.
+pub const STEERING_NOTE: str = "steering_note"
+
+/// The node joined the Ready Frontier.
+pub const READY: str = "ready"
+
+/// Longest `InboxItem.snippet`, in bytes, before its ellipsis.
+pub const MAX_SNIPPET_BYTES: u64 = 160
+
+/// One node that wants the actor's attention, and why.
+@derive(Eq, Show, std.Json)
+pub struct InboxItem {
+    pub node: str
+    pub title: str
+    /// `MENTION`, `STEERING_NOTE` and `READY`, most pressing first, each at most once.
+    pub reasons: Vec<str>
+    /// The newest event behind `reasons` that the actor may see, and its time. It can precede the
+    /// cursor, when what readied the node was a lease running out or something out of scope.
+    pub latest_seq: u64
+    pub latest_at: u64
+    /// The start of the newest note behind `reasons`, on one line; empty when there is none.
+    pub snippet: str
+    pub status: str
+    pub ready: bool
+    /// Who holds the live claim.
+    pub claimed_by: Option<str>
+}
+
+/// What `eval_inbox` found.
+@derive(Eq, Show, std.Json)
+pub struct InboxView {
+    /// Nodes with a mention, then with a steering note, then those merely ready; within each, the
+    /// newest activity first.
+    pub items: Vec<InboxItem>
+    /// The `seq` of the newest event this answer covers: the next call's `after_seq`.
+    pub cursor: u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mentions
+// ---------------------------------------------------------------------------------------------
+
+/// Letters, digits, `_` and `-`: what an ASCII handle or id is made of.
+priv fn is_ascii_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+/// Whether byte `c` carries on the word before it. Bytes of non-ASCII letters do; those of U+2000 to
+/// U+2FFF, which all start with 0xE2, do not: they are dashes, quotes and symbols.
+priv fn is_word(c: u8) -> bool { is_ascii_word(c) || (c >= 128 && c != 0xE2) }
+
+priv fn as_handle(s: str) -> Option<str> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if !is_word(s.byte(i)) { return .None }
+    }
+    .Some(s.clone())
+}
+
+/// The handle in a display name: `Name (@handle)`, `@handle`, or a name that is a single word.
+/// Without the `@`, in its original case.
+pub fn extract_handle(display: str) -> Option<str> {
+    let t = display.trim()
+    if t.ends_with(")") && (try std.text.rsplit_once(t, "(@")).ok() is .Some(cut) {
+        return as_handle(cut.after[0..cut.after.len() - 1].clone())
+    }
+    if t.starts_with("@") { return as_handle(t[1..].clone()) }
+    as_handle(t)
+}
+
+/// Whether `needle` stands in `text` as a word of its own. Both in lower case.
+priv fn has_word(text: str, needle: str) -> bool {
+    let from: u64 = 0
+    while (try text.find_from(needle, from)).ok() is .Some(i) {
+        let end = i + needle.len()
+        if (i == 0 || !is_ascii_word(text.byte(i - 1))) && (end == text.len() || !is_word(text.byte(end))) { return true }
+        from = end
+    }
+    false
+}
+
+/// What a text must contain, in lower case, to mention `who`.
+priv fn names_of(st: drip.state.WorldState, who: drip.domain.PrincipalId) -> Vec<str> {
+    let out: Vec<str> = [std.text.ascii_lower_str(who.as_str())]
+    if st.principal(who) is .Some(p) && extract_handle(p.display) is .Some(h) { out.push("@${std.text.ascii_lower_str(h)}") }
+    out
+}
+
+/// `body` on one line, cut to `MAX_SNIPPET_BYTES`.
+priv fn snippet_of(body: str) -> str {
+    let line = std.text.join(std.text.split_whitespace(body), " ")
+    if line.len() <= MAX_SNIPPET_BYTES { return line }
+    "${line[0..line.floor_char_boundary(MAX_SNIPPET_BYTES)].trim()}…"
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Ready Frontier as it was
+// ---------------------------------------------------------------------------------------------
+
+/// A lease as of the cursor.
+priv struct OldLease {
+    cap: drip.domain.CapId
+    expires_at: u64
+}
+
+/// Just enough of the state after event `after_seq` to tell which nodes were ready then. It is
+/// folded without hashing anything, since the log it reads was verified when it was loaded.
+priv struct Before {
+    at: u64
+    status: Map<drip.domain.NodeKey, str>
+    /// What each node waits for: its blockers and its children.
+    waits: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
+    leases: Map<drip.domain.NodeKey, OldLease>
+    caps: Map<drip.domain.CapId, drip.ocap.Capability>
+    principals: Map<drip.domain.PrincipalId, drip.ocap.Principal>
+}
+
+/// For `drip.ocap.chain_unrevoked`, which looks only at capabilities and principals.
+impl drip.ocap.Authority for Before {
+    fn cap_of(a: Self, id: drip.domain.CapId) -> Option<drip.ocap.Capability> { a.caps.get_cloned(id) }
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> { a.principals.get_cloned(id) }
+    fn node_exists(a: Self, n: drip.domain.NodeKey) -> bool { a.status.contains(n) }
+    fn within(_a: Self, _node: drip.domain.NodeKey, _root: drip.domain.NodeKey) -> bool { false }
+}
+
+priv fn before(events: [drip.event.LogEvent], after_seq: u64) -> Before {
+    let b = Before { at: 0, status: Map.new(), waits: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
+    for e in events {
+        if e.seq > after_seq { break }
+        b.at = e.at
+        b.fold(e)
+    }
+    b
+}
+
+priv fn Before.fold(mut b: Before, e: drip.event.LogEvent) {
+    match e.kind {
+        .PrincipalCreated { principal, kind } => {
+            b.principals.insert(principal.clone(), drip.ocap.Principal { id: principal.clone(), kind: kind.clone(), display: "", revoked: false })
+        },
+        .PrincipalRevoked { principal } => { let _ = b.principals.modify(principal) { mut p => p.revoked = true } },
+        .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash } => {
+            b.caps.insert(cap.clone(), drip.ocap.Capability {
+                id: cap.clone(), holder: holder.clone(), parent_cap: parent.clone(), scope: scope.clone(), rights, max_bot_depth, expires_at,
+                revoked: false, token_hash: token_hash.clone(), minted_at: e.at,
+            })
+        },
+        .CapabilityRevoked { cap } => { let _ = b.caps.modify(cap) { mut c => c.revoked = true } },
+        .NodeCreated { node, parent, labels } => {
+            b.relabel(node, labels, [])
+            if parent is .Some(p) { b.waits.push_entry(p.clone(), node.clone()) }
+        },
+        .NodeUpdated { node, set, clear, .. } => b.relabel(node, set, clear),
+        .EdgeAdded { from, to, kind } => {
+            let (waiter, on) = waiting(from, to, kind)
+            b.waits.push_entry(waiter, on)
+        },
+        .EdgeRemoved { from, to, kind } => {
+            let (waiter, on) = waiting(from, to, kind)
+            let left = [k.clone() for k in b.waits.get_cloned(waiter) ?? [] if k != on]
+            b.waits.insert(waiter, left)
+        },
+        .ClaimAcquired { node, cap, expires_at, .. } => b.leases.insert(node.clone(), OldLease { cap: cap.clone(), expires_at }),
+        .ClaimRenewed { node, expires_at, .. } => { let _ = b.leases.modify(node) { mut l => l.expires_at = expires_at } },
+        .ClaimReleased { node, .. } => { let _ = b.leases.remove(node) },
+        _ => {},
+    }
+}
+
+/// Which end of an edge waits for which: a parent for its child, a blocked node for its blocker.
+priv fn waiting(from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> (drip.domain.NodeKey, drip.domain.NodeKey) {
+    match kind {
+        .ParentOf => (from.clone(), to.clone()),
+        .Blocks => (to.clone(), from.clone()),
+    }
+}
+
+priv fn Before.relabel(mut b: Before, k: drip.domain.NodeKey, set: Vec<drip.event.Label>, clear: Vec<str>) {
+    if !b.status.contains(k) { b.status.insert(k.clone(), drip.state.DEFAULT_STATUS.clone()) }
+    for l in set {
+        if l.key == "status" { b.status.insert(k.clone(), l.value.clone()) }
+    }
+    if clear.contains("status") { b.status.insert(k.clone(), drip.state.DEFAULT_STATUS.clone()) }
+}
+
+priv fn Before.is_open(b: Before, k: drip.domain.NodeKey) -> bool {
+    b.status.get_view(k) is .Some(s) && !drip.state.is_closed_status(s)
+}
+
+/// `WorldState.is_ready`, at the cursor.
+priv fn Before.is_ready(b: Before, k: drip.domain.NodeKey) -> bool {
+    let .Some(status) = b.status.get_view(k) else { return false }
+    if drip.state.is_closed_status(status) || drip.state.is_review_status(status) { return false }
+    if b.leases.get_view(k) is .Some(l) && b.at < l.expires_at && drip.ocap.chain_unrevoked(b, l.cap) { return false }
+    for w in b.waits.get_cloned(k) ?? [] {
+        if b.is_open(w) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// The inbox
+// ---------------------------------------------------------------------------------------------
+
+/// An event's place in the log.
+@derive(Copy)
+priv struct Moment {
+    seq: u64
+    at: u64
+}
+
+/// The last thing in `events` that may have made each node in reach ready: an event on the node
+/// itself, or a status change of something it waits for. What happens to a node out of reach is
+/// left out, so the time a hidden blocker closed does not show.
+priv fn stirred(st: drip.state.WorldState, r: drip.state.Reach, events: [drip.event.LogEvent]) -> Map<drip.domain.NodeKey, Moment> {
+    let out: Map<drip.domain.NodeKey, Moment> = Map.new()
+    for e in events {
+        let .Some(k) = e.kind.node() else { continue }
+        if !r.nodes.contains(k) { continue }
+        let m = Moment { seq: e.seq, at: e.at }
+        out.insert(k.clone(), m)
+        let .NodeUpdated { set, clear, .. } = e.kind else { continue }
+        if !clear.contains("status") && !set.any({ l => l.key == "status" }) { continue }
+        for next in st.dag().blocking(k) { out.insert(next.clone(), m) }
+        if st.dag().parent_of(k) is .Some(p) { out.insert(p, m) }
+    }
+    out
+}
+
+/// What was found out about one node.
+@derive(Copy)
+priv struct Found {
+    mention: bool = false
+    steering: bool = false
+    ready: bool = false
+    latest: Moment = Moment { seq: 0, at: 0 }
+    note: Option<merkle.Digest> = .None
+}
+
+/// Orders by the most pressing reason, then the newest activity, then the key.
+priv fn compare_items(a: InboxItem, b: InboxItem) -> Ordering {
+    let by_reason = urgency(a).cmp(urgency(b))
+    if by_reason != Ordering.Equal { return by_reason }
+    let by_time = b.latest_seq.cmp(a.latest_seq)
+    if by_time != Ordering.Equal { return by_time }
+    a.node.cmp(b.node)
+}
+
+priv fn urgency(x: InboxItem) -> u64 {
+    if x.reasons.contains(MENTION) { return 0 }
+    if x.reasons.contains(STEERING_NOTE) { 1 } else { 2 }
+}
+
+/// What concerns the holder of `eff` and happened after event `after_seq`, at `now`:
+///
+/// - `MENTION`: somebody else appended a block of any schema that names the holder, by `@handle`
+///   (`extract_handle` of their display name, in any case) or by principal id.
+/// - `STEERING_NOTE`: somebody else appended a `comment@1` or `decision@1` to a node the holder has a
+///   live claim on, or created and is still open.
+/// - `READY`: a node is ready now and was not at the cursor: it is new, or was unblocked, reopened,
+///   released, or freed by an expired or revoked lease. `stream` and `under` narrow this reason
+///   only, so that asking for work in one place never hides a message about another.
+///
+/// The holder's own notes are never news. Its own work may be: closing an issue readies the next.
+///
+/// `events` is the whole log `st` was folded from. With `after_seq` 0 nothing has been seen yet, so
+/// everything counts as new. Without `Read` there is nothing to see.
+pub fn eval_inbox(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    eff: drip.ocap.Effective,
+    now: u64,
+    after_seq: u64,
+    stream: Option<drip.domain.StreamKey>,
+    under: Option<drip.domain.NodeKey>,
+) -> InboxView {
+    let cursor = if st.seq() == 0 { 0 } else { st.seq() - 1 }
+    let items: Vec<InboxItem> = []
+    if !eff.rights.has(.Read) { return InboxView { items, cursor } }
+    let r = drip.state.Reach.of(st, eff)
+    let found: Map<drip.domain.NodeKey, Found> = Map.new()
+    let names = names_of(st, eff.holder)
+    for b in st.blocks() {
+        if b.seq <= after_seq || b.author == eff.holder || !r.nodes.contains(b.node) { continue }
+        let body = std.text.ascii_lower_str(blobs.text(b.payload) ?? "")
+        let mention = names.any { w => has_word(body, w) }
+        let steering = drip.engine.is_note(b.schema) && is_own(st, b.node, eff.holder, now)
+        if !mention && !steering { continue }
+        let f = found.get_cloned(b.node) ?? Found {}
+        // Blocks come in log order, so the last one is the newest.
+        found.insert(b.node.clone(), Found {
+            mention: f.mention || mention,
+            steering: f.steering || steering,
+            latest: Moment { seq: b.seq, at: b.at },
+            note: .Some(b.payload),
+        })
+    }
+    let old = before(events, after_seq)
+    let moments = stirred(st, r, events)
+    for k in st.ready_frontier(now) {
+        if !r.nodes.contains(k) || !drip.views.is_in_place(st, k, stream, under) || old.is_ready(k) { continue }
+        let f = found.get_cloned(k) ?? Found {}
+        f.ready = true
+        if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
+        found.insert(k.clone(), f)
+    }
+    for n in st.nodes() {
+        let .Some(f) = found.get_view(n.key) else { continue }
+        let reasons: Vec<str> = []
+        if f.mention { reasons.push(MENTION.clone()) }
+        if f.steering { reasons.push(STEERING_NOTE.clone()) }
+        if f.ready { reasons.push(READY.clone()) }
+        items.push(InboxItem {
+            node: n.key.as_str(),
+            title: n.title.clone(),
+            reasons,
+            latest_seq: f.latest.seq,
+            latest_at: f.latest.at,
+            snippet: match f.note {
+                .Some(d) => snippet_of(blobs.text(d) ?? ""),
+                .None => "",
+            },
+            status: n.status(),
+            ready: st.is_ready(n.key, now),
+            claimed_by: match st.live_claim(n.key, now) {
+                .Some(c) => .Some(c.holder.as_str()),
+                .None => .None,
+            },
+        })
+    }
+    items.sort_by { a, b => compare_items(a, b) }
+    InboxView { items, cursor }
+}
+
+/// Whether `k` is `who`'s to look after: claimed by them, or created by them and still open.
+priv fn is_own(st: drip.state.WorldState, k: drip.domain.NodeKey, who: drip.domain.PrincipalId, now: u64) -> bool {
+    if st.live_claim(k, now) is .Some(c) && c.holder == who { return true }
+    st.node(k) is .Some(n) && n.created_by == who && !n.is_closed()
+}

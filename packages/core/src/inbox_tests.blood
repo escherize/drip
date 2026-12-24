@@ -1,0 +1,297 @@
+/// Tests for the derived inbox (`drip.inbox`), against the real engine.
+namespace drip.tests
+
+priv fn inbox_of(
+    eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    after_seq: u64,
+    stream: Option<drip.domain.StreamKey>,
+    under: Option<drip.domain.NodeKey>,
+) -> drip.inbox.InboxView needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    drip.inbox.eval_inbox(eng.state(), eng.blobs(), eng.events()?, eng.whoami(token)?, drip.engine.Clock.now(), after_seq, stream, under)
+}
+
+/// The inbox of `token` since `after_seq`, unfiltered, as `KEY:reason+reason` words.
+priv fn inbox_line(eng: drip.engine.Engine, token: drip.domain.RawToken, after_seq: u64) -> str needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    line_of(inbox_of(eng, token, after_seq, .None, .None)?)
+}
+
+priv fn line_of(v: drip.inbox.InboxView) -> str {
+    std.text.join(["${i.node}:${std.text.join(i.reasons, "+")}" for i in v.items], " ")
+}
+
+/// The cursor of a reader who has seen everything so far.
+priv fn seen_all(eng: drip.engine.Engine) -> u64 { eng.seq() - 1 }
+
+priv fn say(mut eng: drip.engine.Engine, token: drip.domain.RawToken, node: drip.domain.NodeKey, tag: str, body: str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let _ = eng.run(token, .AppendBlock { node: node.clone(), schema: schema(tag)?, body: body.clone() })?
+}
+
+test "a handle is read from every shape of display name" {
+    assert drip.inbox.extract_handle("Ada Lovelace (@ada)") == .Some("ada")
+    assert drip.inbox.extract_handle(" @Ada-L ") == .Some("Ada-L")
+    assert drip.inbox.extract_handle("worker-drip-22") == .Some("worker-drip-22")
+    assert drip.inbox.extract_handle("Zoë") == .Some("Zoë")
+    for none in ["Ada Lovelace", "", "@", "Ada (@)", "Ada (@a b)", "Ada (ada)", drip.event.TOMBSTONE] {
+        assert drip.inbox.extract_handle(none) is .None
+    }
+}
+
+test "a mention is the handle or the id as a word of its own, in any case" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "Ann Smith (@ann)", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let me = fx.eng.whoami(ann.token)?.holder.as_str()
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Talk")?
+        for yes in ["@ann look", "ping @ANN.", "(@Ann)", "see @annex, then @ann", "@ann—now", "ask ${me}, please", "line\n@ann"] {
+            let from = seen_all(fx.eng)
+            say(mut fx.eng, fx.root, n, "finding@1", yes)?
+            assert inbox_line(fx.eng, ann.token, from)? == "DRIP-1:mention"
+        }
+        for no in ["ann look", "@annex", "@ann-bot", "@ann_2", "@annë", "x@ann.org", "${me}0", "cap${me}", ""] {
+            let from = seen_all(fx.eng)
+            say(mut fx.eng, fx.root, n, "finding@1", no)?
+            assert inbox_line(fx.eng, ann.token, from)? == ""
+        }
+    }
+}
+
+test "a steering note reaches whoever holds the claim or created the open issue, and nobody hears themselves" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let everywhere = drip.ocap.CapScope.stream_only(fx.stream)
+        let ann = invite(mut fx.eng, fx.root, "ann", everywhere, worker_rights(), 0)?
+        let bob = invite(mut fx.eng, fx.root, "bob", everywhere, worker_rights(), 0)?
+        let held = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Held")?
+        let made = mk_node(mut fx.eng, ann.token, fx.stream, .None, "Made")?
+        let other = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Other")?
+        let _ = fx.eng.run(ann.token, .AcquireClaim { node: held.clone(), ttl: 600 })?
+        let from = seen_all(fx.eng)
+        for n in [held.clone(), made.clone(), other] {
+            say(mut fx.eng, bob.token, n, "comment@1", "Use the\n  other  API")?
+            say(mut fx.eng, ann.token, n, "comment@1", "@ann note to self")?
+        }
+        let v = inbox_of(fx.eng, ann.token, from, .None, .None)?
+        assert line_of(v) == "DRIP-2:steering_note DRIP-1:steering_note"
+        assert v.items[1].snippet == "Use the other API" && v.items[1].latest_seq == from + 1 && v.items[1].status == "backlog"
+        assert v.items[1].claimed_by is .Some(who) && who == fx.eng.whoami(ann.token)?.holder.as_str() && !v.items[1].ready
+        // Bob holds and made nothing; the founder made two of them and is told of both authors.
+        assert inbox_line(fx.eng, bob.token, from)? == ""
+        assert inbox_line(fx.eng, fx.root, from)? == "DRIP-3:steering_note DRIP-1:steering_note"
+        // Work on the issue is not a note, and a finished issue needs no more steering.
+        from = seen_all(fx.eng)
+        say(mut fx.eng, bob.token, made, "finding@1", "Slow")?
+        assert inbox_line(fx.eng, ann.token, from)? == ""
+        say(mut fx.eng, bob.token, made, "decision@1", "Drop it")?
+        assert inbox_line(fx.eng, ann.token, from)? == "DRIP-2:steering_note"
+        set_status(mut fx.eng, fx.root, made, "done")?
+        assert inbox_line(fx.eng, ann.token, from)? == ""
+        // Nor does a note on a lease that ran out.
+        say(mut fx.eng, bob.token, held, "comment@1", "Hurry")?
+        from = seen_all(fx.eng) - 1
+        assert inbox_line(fx.eng, ann.token, from)? == "DRIP-1:steering_note"
+        drip.engine.ClockControl.advance(600)
+        assert inbox_line(fx.eng, ann.token, from)? == "DRIP-1:ready"
+    }
+}
+
+test "an issue is ready news when it is created, unblocked, reopened, released or its lease dies" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .None, "B")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: a.clone(), to: b.clone(), kind: .Blocks })?
+        // From the start, whatever is ready counts.
+        assert inbox_line(fx.eng, fx.root, 0)? == "DRIP-1:ready"
+        let from = seen_all(fx.eng)
+        assert inbox_line(fx.eng, fx.root, from)? == ""
+        // Relabelling what was ready already is no news.
+        set_status(mut fx.eng, fx.root, a, "todo")?
+        assert inbox_line(fx.eng, fx.root, from)? == ""
+        set_status(mut fx.eng, fx.root, a, "done")?
+        let v = inbox_of(fx.eng, fx.root, from, .None, .None)?
+        assert line_of(v) == "DRIP-2:ready" && v.items[0].latest_seq == seen_all(fx.eng) && v.items[0].ready && v.items[0].snippet == ""
+        from = seen_all(fx.eng)
+        set_status(mut fx.eng, fx.root, a, "in-review")?
+        assert inbox_line(fx.eng, fx.root, from)? == ""
+        from = seen_all(fx.eng)
+        set_status(mut fx.eng, fx.root, a, "todo")?
+        assert inbox_line(fx.eng, fx.root, from)? == "DRIP-1:ready"
+        // Release.
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: a.clone(), ttl: 60 })?
+        from = seen_all(fx.eng)
+        let _ = fx.eng.run(bot.token, .ReleaseClaim { node: a.clone() })?
+        assert inbox_line(fx.eng, fx.root, from)? == "DRIP-1:ready"
+        // Expiry, which leaves no event.
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: a.clone(), ttl: 60 })?
+        from = seen_all(fx.eng)
+        assert inbox_line(fx.eng, fx.root, from)? == ""
+        drip.engine.ClockControl.advance(60)
+        assert inbox_line(fx.eng, fx.root, from)? == "DRIP-1:ready"
+        // Revocation of the holder.
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: a.clone(), ttl: 60 })?
+        from = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: bot.bot.clone() })?
+        assert inbox_line(fx.eng, fx.root, from)? == "DRIP-1:ready"
+        assert inbox_line(fx.eng, fx.root, seen_all(fx.eng))? == ""
+        // An edge taken away.
+        from = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.root, .RemoveEdge { from: a, to: b, kind: .Blocks })?
+        assert inbox_line(fx.eng, fx.root, from)? == "DRIP-2:ready"
+    }
+}
+
+test "one row per issue, the most pressing reason first and the newest activity first within it" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let from = seen_all(fx.eng)
+        let nodes: Vec<drip.domain.NodeKey> = []
+        for t in ["One", "Two", "Three", "Four"] { nodes.push(mk_node(mut fx.eng, fx.root, fx.stream, .None, t)?) }
+        let mine = mk_node(mut fx.eng, ann.token, fx.stream, .None, "Mine")?
+        say(mut fx.eng, fx.root, nodes[1], "comment@1", "@ann first")?
+        say(mut fx.eng, fx.root, nodes[0], "comment@1", "@ann second")?
+        say(mut fx.eng, fx.root, mine, "comment@1", "@ann third")?
+        say(mut fx.eng, fx.root, mine, "comment@1", "plain")?
+        let again = mk_node(mut fx.eng, ann.token, fx.stream, .None, "Again")?
+        say(mut fx.eng, fx.root, again, "comment@1", "no name")?
+        let v = inbox_of(fx.eng, ann.token, from, .None, .None)?
+        assert line_of(v) == "DRIP-5:mention+steering_note+ready DRIP-1:mention+ready DRIP-2:mention+ready DRIP-6:steering_note+ready DRIP-4:ready DRIP-3:ready"
+        assert v.items[0].snippet == "plain" && v.items[0].title == "Mine"
+        // Filters narrow the work on offer, never the messages.
+        assert line_of(inbox_of(fx.eng, ann.token, from, .None, .Some(nodes[2].clone()))?) == "DRIP-5:mention+steering_note DRIP-1:mention DRIP-2:mention DRIP-6:steering_note DRIP-3:ready"
+        assert !line_of(inbox_of(fx.eng, ann.token, from, .Some(sk("OPS")?), .None)?).contains("ready")
+    }
+}
+
+test "the cursor covers what was shown: passing it back repeats nothing and skips nothing" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "N")?
+        let first = inbox_of(fx.eng, ann.token, 0, .None, .None)?
+        assert line_of(first) == "DRIP-1:ready" && first.cursor == seen_all(fx.eng)
+        let second = inbox_of(fx.eng, ann.token, first.cursor, .None, .None)?
+        assert second.items.is_empty() && second.cursor == first.cursor
+        // The very next event is past the cursor.
+        say(mut fx.eng, fx.root, n, "comment@1", "@ann")?
+        let third = inbox_of(fx.eng, ann.token, second.cursor, .None, .None)?
+        assert line_of(third) == "DRIP-1:mention" && third.items[0].latest_seq == second.cursor + 1 && third.cursor == second.cursor + 1
+        assert inbox_line(fx.eng, ann.token, third.cursor)? == ""
+        assert std.json.decode<drip.inbox.InboxView>(std.json.encode<drip.inbox.InboxView>(third))? == third
+    }
+}
+
+test "nothing out of scope shows: no issue, title, note, mention, or time a hidden blocker closed" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let inside = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Inside")?
+        let child = mk_node(mut fx.eng, fx.root, fx.stream, .Some(inside.clone()), "Child")?
+        let secret = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Secret plan")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: secret.clone(), to: child.clone(), kind: .Blocks })?
+        let ann = spawn(mut fx.eng, fx.root, "ann", drip.ocap.CapScope.subtree_of(inside), worker_rights(), 0)?
+        let from = seen_all(fx.eng)
+        say(mut fx.eng, fx.root, secret, "comment@1", "@ann the password is swordfish")?
+        assert inbox_line(fx.eng, ann.token, from)? == ""
+        // The founder, who made it and sees everything, is not told either: it was their own note.
+        assert inbox_line(fx.eng, fx.root, from)? == ""
+        set_status(mut fx.eng, fx.root, secret, "done")?
+        let v = inbox_of(fx.eng, ann.token, from, .None, .None)?
+        assert line_of(v) == "DRIP-2:ready"
+        assert v.items[0].latest_seq <= from
+        let json = std.json.encode<drip.inbox.InboxView>(v)
+        assert !json.contains("Secret") && !json.contains("DRIP-3") && !json.contains("swordfish")
+        // Asking for the hidden place by name gets nothing.
+        assert inbox_of(fx.eng, ann.token, 0, .None, .Some(secret.clone()))?.items.is_empty()
+        // Neither does a capability that cannot read.
+        let blind = spawn(mut fx.eng, fx.root, "blind", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { claim: true }, 0)?
+        say(mut fx.eng, fx.root, child, "comment@1", "@blind")?
+        assert inbox_of(fx.eng, blind.token, 0, .None, .None)?.items.is_empty()
+    }
+}
+
+test "a redacted note no longer mentions anyone or shows its text" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let n = mk_node(mut fx.eng, ann.token, fx.stream, .None, "N")?
+        let from = seen_all(fx.eng)
+        say(mut fx.eng, fx.root, n, "comment@1", "@ann hunter2")?
+        assert inbox_line(fx.eng, ann.token, from)? == "DRIP-1:mention+steering_note"
+        let payload = fx.eng.state().blocks()[0].payload
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload, reason: "leak" })?
+        let v = inbox_of(fx.eng, ann.token, from, .None, .None)?
+        assert line_of(v) == "DRIP-1:steering_note" && v.items[0].snippet == drip.event.TOMBSTONE
+    }
+}
+
+test "a long note is cut between characters" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let n = mk_node(mut fx.eng, ann.token, fx.stream, .None, "N")?
+        let from = seen_all(fx.eng)
+        let long: str = "x"
+        for _ in 0..200 { long.push("é") }
+        say(mut fx.eng, fx.root, n, "comment@1", long)?
+        let got = inbox_of(fx.eng, ann.token, from, .None, .None)?.items[0].snippet.clone()
+        assert got.ends_with("é…") && got.len() <= drip.inbox.MAX_SNIPPET_BYTES + 3
+    }
+}
+
+/// Compares the ready rows of `token`'s inbox with what replaying the log up to the cursor says,
+/// and every row with the scope. The first difference, or "".
+priv fn inbox_diverges(eng: drip.engine.Engine, token: drip.domain.RawToken, after_seq: u64) -> str
+    needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError, drip.state.ApplyError } {
+    let .Ok(eff) = try eng.whoami(token) else { return "" }
+    let events = eng.events()?
+    let past = drip.state.replay_all(events[0..after_seq + 1], eng.blobs())?
+    let then = events[after_seq].at
+    let now = drip.engine.Clock.now()
+    let st = eng.state()
+    let v = drip.inbox.eval_inbox(st, eng.blobs(), events, eff, now, after_seq, .None, .None)
+    let shown = [i.node.clone() for i in v.items if i.reasons.contains(drip.inbox.READY)]
+    shown.sort()
+    let want: Vec<str> = []
+    for n in st.nodes() {
+        let visible = eff.rights.read && drip.ocap.covers(st, eff.scope, .Node(n.key.clone()))
+        if !visible && v.items.any({ i => i.node == n.key.as_str() }) { return "leaked ${n.key.as_str()}" }
+        if visible && st.is_ready(n.key, now) && !past.is_ready(n.key, then) { want.push(n.key.as_str()) }
+    }
+    want.sort()
+    if shown != want { return "since ${after_seq}: ${shown} / ${want}" }
+    ""
+}
+
+priv fn inbox_history(mut t: std.Tape) -> str
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError, drip.state.ApplyError } {
+    let fx = setup()?
+    let tokens: Vec<drip.domain.RawToken> = [fx.root.clone()]
+    for _ in 0..t.uint_span(8, 50) {
+        if t.pick(5) == 0 { drip.engine.ClockControl.advance(t.uint_span(1, 60)) }
+        let who = if t.bool() { fx.root.clone() } else { tokens[t.pick(tokens.len())].clone() }
+        let .Some(cmd) = wider_command(fx.eng, fx.stream, mut t) else { continue }
+        match try fx.eng.run(who, cmd) {
+            .Ok(.Minted(m)) => tokens.push(m.token),
+            .Ok(.Spawned(s)) => tokens.push(s.token),
+            .Ok(.Invited(i)) => tokens.push(i.token),
+            _ => {},
+        }
+    }
+    for who in tokens {
+        let why = inbox_diverges(fx.eng, who, t.pick(fx.eng.seq()))?
+        if why != "" { return why }
+    }
+    ""
+}
+
+test "on random histories the inbox offers exactly what became ready since the cursor, within scope" {
+    verify.property(.{ name: "inbox_ready", seed: 20261225, trials: 200 }) { mut t =>
+        provide { drip.engine.TestKernel } {
+            let parted: Option<str> = try inbox_history(mut t)
+            parted == .Some("")
+        }
+    }
+}

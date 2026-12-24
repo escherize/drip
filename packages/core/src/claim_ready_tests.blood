@@ -1,0 +1,199 @@
+/// Tests for `Engine.claim_ready` and the `a|b` label predicates it shares with views.
+namespace drip.tests
+
+priv fn mk_labelled(mut eng: drip.engine.Engine, token: drip.domain.RawToken, stream: drip.domain.StreamKey, t: str, labels: Vec<drip.event.Label>) -> drip.domain.NodeKey
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match eng.run(token, .CreateNode { stream: stream.clone(), parent: .None, title: etitle(t)?, labels: labels.clone() })? {
+        .Node(k) => k,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a node" },
+    }
+}
+
+/// The key `cmd` claimed, or the refusal in brackets.
+priv fn claimed(mut eng: drip.engine.Engine, token: drip.domain.RawToken, cmd: drip.engine.Command) -> str
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    match try eng.run(token, cmd) {
+        .Ok(.Claimed(c)) => c.node.as_str(),
+        .Ok(_) => "[another outcome]",
+        .Err(.NotFound { what }) => "[no ${what}]",
+        .Err(.Auth(.MissingRight { right })) => "[needs ${right}]",
+        .Err(e) => "[${e}]",
+    }
+}
+
+priv fn any_ready() -> drip.engine.Command { .ClaimReady { stream: .None, under: .None, ttl: 60 } }
+
+priv fn ready_with(key: str, value: str) -> drip.engine.Command {
+    .ClaimReady { stream: .None, under: .None, labels: [drip.event.Label.of(key, value)], ttl: 60 }
+}
+
+test "claim_ready takes the most urgent issue first, then the oldest, until none is left" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.everywhere(), worker_rights(), 0)?
+        assert claimed(mut fx.eng, bot.token, any_ready()) == "[no ready issue]"
+        for p in ["", "4", "0", "2", "1", "2", "soon"] {
+            let labels: Vec<drip.event.Label> = if p == "" { [] } else { [drip.event.Label.of("priority", p)] }
+            let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, "N", labels)?
+        }
+        let before = fx.eng.seq()
+        let got: Vec<str> = []
+        for _ in 0..7 { got.push(claimed(mut fx.eng, bot.token, any_ready())) }
+        // 1; both 2s, oldest first; 4; then everything without a priority, oldest first.
+        assert got == ["DRIP-5", "DRIP-4", "DRIP-6", "DRIP-2", "DRIP-1", "DRIP-3", "DRIP-7"]
+        assert fx.eng.seq() == before + 7
+        assert claimed(mut fx.eng, bot.token, any_ready()) == "[no ready issue]"
+        assert fx.eng.seq() == before + 7
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "claim_ready returns the live fenced lease it committed" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "N")?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.everywhere(), worker_rights(), 0)?
+        let done = fx.eng.run_idempotent(bot.token, .Some("k"), any_ready())?
+        let .Some(.Claimed(c)) = done.outcome else { assert false; return }
+        assert c.node == n && c.holder == bot.bot && c.fence == done.seq
+        assert c.expires_at == drip.engine.Clock.now() + 60
+        assert fx.eng.state().live_claim(n, drip.engine.Clock.now()) == .Some(c.clone())
+        // The fence works, and a retry claims nothing more.
+        let _ = fx.eng.run(bot.token, .RenewClaim { node: n.clone(), ttl: 90, fence: .Some(c.fence) })?
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Next")?
+        let again = fx.eng.run_idempotent(bot.token, .Some("k"), any_ready())?
+        assert again.seq == done.seq && again.outcome is .None
+        assert fx.eng.state().live_claims(drip.engine.Clock.now()).len() == 1
+        // The key covers every argument.
+        assert (try fx.eng.run_idempotent(bot.token, .Some("k"), ready_with("area", "core"))) is .Err(.KeyReused)
+    }
+}
+
+test "claim_ready passes over what is blocked, in review, closed, claimed or has open children" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let urgent = drip.event.Label.of("priority", "1")
+        let blocker = mk_labelled(mut fx.eng, fx.root, fx.stream, "Blocker", [])?
+        let blocked = mk_labelled(mut fx.eng, fx.root, fx.stream, "Blocked", [urgent.clone()])?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: blocker.clone(), to: blocked, kind: .Blocks })?
+        for s in ["in-review", "done", "cancelled"] {
+            let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, s, [urgent.clone(), drip.event.Label.of("status", s)])?
+        }
+        let epic = mk_labelled(mut fx.eng, fx.root, fx.stream, "Epic", [urgent.clone()])?
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic), "Child")?
+        assert claimed(mut fx.eng, fx.root, any_ready()) == "DRIP-1"
+        assert claimed(mut fx.eng, fx.root, any_ready()) == "DRIP-7"
+        assert claimed(mut fx.eng, fx.root, any_ready()) == "[no ready issue]"
+        let _ = fx.eng.run(fx.root, .CompleteNode { node: blocker })?
+        assert claimed(mut fx.eng, fx.root, any_ready()) == "DRIP-2"
+        // Expired leases put issues back, most urgent first.
+        drip.engine.ClockControl.advance(60)
+        assert claimed(mut fx.eng, fx.root, any_ready()) == "DRIP-2"
+        assert claimed(mut fx.eng, fx.root, any_ready()) == "DRIP-7"
+    }
+}
+
+test "claim_ready keeps to the stream, the subtree and every label, any of whose values may match" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ops = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: title("Ops")? })?
+        let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, "A", [drip.event.Label.of("area", "web")])?
+        let b = mk_labelled(mut fx.eng, fx.root, fx.stream, "B", [drip.event.Label.of("area", "core"), drip.event.Label.of("status", "todo")])?
+        let _ = mk_labelled(mut fx.eng, fx.root, ops, "O", [drip.event.Label.of("status", "in-progress")])?
+        assert claimed(mut fx.eng, fx.root, ready_with("area", "cli|docs")) == "[no ready issue]"
+        assert claimed(mut fx.eng, fx.root, .ClaimReady {
+            stream: .None, under: .None, labels: [drip.event.Label.of("status", "todo"), drip.event.Label.of("area", "web")], ttl: 60,
+        }) == "[no ready issue]"
+        assert claimed(mut fx.eng, fx.root, .ClaimReady { stream: .Some(ops), under: .Some(b.clone()), ttl: 60 }) == "[no ready issue]"
+        assert claimed(mut fx.eng, fx.root, ready_with("status", "todo|in-progress")) == "DRIP-2"
+        assert claimed(mut fx.eng, fx.root, ready_with("status", "todo|in-progress")) == "OPS-1"
+        // No status label means backlog.
+        assert claimed(mut fx.eng, fx.root, ready_with("status", "backlog")) == "DRIP-1"
+        let _ = fx.eng.run(fx.root, .ReleaseClaim { node: b.clone() })?
+        let kid = mk_node(mut fx.eng, fx.root, fx.stream, .Some(b.clone()), "Kid")?
+        let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, "Elsewhere", [drip.event.Label.of("priority", "1")])?
+        let under = drip.engine.Command.ClaimReady { stream: .None, under: .Some(b.clone()), ttl: 60 }
+        assert claimed(mut fx.eng, fx.root, under) == kid.as_str()
+        let _ = fx.eng.run(fx.root, .CompleteNode { node: kid })?
+        // The root of the subtree counts too.
+        assert claimed(mut fx.eng, fx.root, under) == b.as_str()
+        for bad in [0u64, drip.engine.MAX_CLAIM_TTL + 1] {
+            assert (try fx.eng.run(fx.root, .ClaimReady { stream: .None, under: .None, ttl: bad })) is .Err(.Invalid { .. })
+        }
+        assert (try fx.eng.run(fx.root, ready_with(" ", "x"))) is .Err(.Invalid { .. })
+    }
+}
+
+test "claim_ready never leaves the capability's scope, and says the same of hidden and missing issues" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let near = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Near")?
+        let far = mk_labelled(mut fx.eng, fx.root, fx.stream, "Far", [drip.event.Label.of("priority", "1")])?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.subtree_of(near), worker_rights(), 0)?
+        assert claimed(mut fx.eng, bot.token, .ClaimReady { stream: .None, under: .Some(far), ttl: 60 }) == "[no ready issue]"
+        assert claimed(mut fx.eng, bot.token, .ClaimReady { stream: .None, under: .Some(nk("DRIP-99")?), ttl: 60 }) == "[no ready issue]"
+        assert claimed(mut fx.eng, bot.token, any_ready()) == "DRIP-1"
+        assert claimed(mut fx.eng, bot.token, any_ready()) == "[no ready issue]"
+    }
+}
+
+test "claim_ready needs both claim and read, and a fresh proof for all the capability reaches" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "N")?
+        let all = drip.ocap.CapScope.everywhere()
+        let reader = spawn(mut fx.eng, fx.root, "reader", all, drip.ocap.CapRights { read: true, write: true }, 0)?
+        let blind = spawn(mut fx.eng, fx.root, "blind", all, drip.ocap.CapRights { claim: true }, 0)?
+        assert claimed(mut fx.eng, reader.token, any_ready()) == "[needs claim]"
+        assert claimed(mut fx.eng, blind.token, any_ready()) == "[needs read]"
+        let narrow = fx.eng.authorize(fx.root, .Claim, .Node(n.clone()))?
+        assert (try fx.eng.claim_ready(move narrow, .None, .None, [], 60)) is .Err(.Forbidden { .. })
+        let wrong = fx.eng.authorize_any(fx.root, .Read)?
+        assert (try fx.eng.claim_ready(move wrong, .None, .None, [], 60)) is .Err(.Forbidden { .. })
+        let stale = fx.eng.authorize_any(fx.root, .Claim)?
+        let moved = try mk_node(mut fx.eng, fx.root, fx.stream, .None, "M")
+        assert (try fx.eng.claim_ready(move stale, .None, .None, [], 60)) is .Err(.Stale { .. })
+        assert moved.is_ok()
+        assert fx.eng.state().live_claims(drip.engine.Clock.now()).is_empty()
+        let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: blind.bot.clone() })?
+        assert (try fx.eng.run(blind.token, any_ready())) is .Err(.Auth(_))
+    }
+}
+
+test "a label predicate takes any of several values and leaves the old forms as they were" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let node = fx.eng.node(mk_labelled(mut fx.eng, fx.root, fx.stream, "N", [
+            drip.event.Label.of("status", "todo"), drip.event.Label.of("odd", "a|b"), drip.event.Label.of("blank", ""),
+        ])?)
+        let .Some(n) = node else { assert false; return }
+        let wrong: Vec<str> = []
+        for yes in [
+            "status=todo", "status=todo|in-progress", "status=in-progress | todo", "status!=done|cancelled", "status!=done", "gone!=a|b",
+            "odd=a|b", "status?", "!gone", "status=todo|", "blank=",
+        ] {
+            let f = drip.views.LabelFilter.parse(yes)?
+            if !f.matches(n) { wrong.push(yes.clone()) }
+            assert drip.views.LabelFilter.parse(f.text())? == f
+        }
+        for no in ["status=done|cancelled", "status!=todo|done", "status=to|do", "gone=a|b", "odd!=a|b", "odd=a", "blank=x|", "status=|", "gone?", "!status"] {
+            if drip.views.LabelFilter.parse(no)?.matches(n) { wrong.push(no.clone()) }
+        }
+        assert wrong == []
+    }
+}
+
+test "a saved view filters by alternatives" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        for s in ["todo", "done", "in-progress"] { let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, s, [drip.event.Label.of("status", s)])? }
+        let .Some(spec) = drip.views.builtin("list") else { assert false; return }
+        spec.slug = drip.domain.ViewSlug.parse("active")?
+        spec.filter = [drip.views.LabelFilter.parse("status=todo|in-progress")?]
+        let _ = fx.eng.run(fx.root, .SaveView { spec: spec.clone() })?
+        let saved = fx.eng.find_view(spec.slug)?
+        assert saved == spec
+        assert fx.eng.run_view(saved)?.row_count() == 2
+    }
+}
