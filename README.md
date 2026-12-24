@@ -54,7 +54,7 @@ Use the issue ID returned by `drip new` in the delegation command. This example 
 ./drip spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
 ```
 
-Deliver the emitted credential privately to the worker process. The worker checks `drip whoami`, claims the ready node, runs the acceptance checks, and attaches findings and proof. The reviewer checks the evidence and closes the node. The coordinator retires the capability.
+Deliver the emitted credential privately to the worker process. `DRIP_TOKEN` wins over `DRIP_PROFILE` and any saved profile, so the worker acts as itself. It checks `drip whoami`, claims the ready node, runs the acceptance checks, and attaches findings and proof. The reviewer checks the evidence and closes the node. The coordinator retires the capability.
 
 ## Views
 

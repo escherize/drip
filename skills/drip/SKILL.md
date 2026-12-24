@@ -18,6 +18,7 @@ drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fe
 drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
 drip note DRIP-43 "Fixture is ready" --fence 118 # a comment@1 block
 drip note DRIP-43 proof@1 "$PROOF" --fence 118   # a block with another schema
+drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
 drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
@@ -25,7 +26,9 @@ drip done DRIP-43 --fence 118                    # close it instead, as a review
 
 `ls`, `new`, and `dag` accept a stream. Without one they use the stream of `--under` or `--parent`, then the default saved on your profile (`drip stream --default DRIP`), then the only stream you can see. With several streams and no default they exit 2 and list the keys. A saved default applies only to that profile's own token and server, so a bot running on `DRIP_TOKEN` names its stream.
 
-`drip link A B` makes A block B, and `drip link A B --kind parent` puts B under A. `drip unlink` takes the same arguments.
+`drip link A B` makes A block B, and `drip link A B --kind parent` puts B under A. `drip unlink` takes the same arguments. Issue keys work in either case.
+
+`[READY]` marks an open issue that nobody holds and whose blockers and children are all closed. Statuses are open text, but only `done` and `cancelled` close an issue. `drip edit` warns when a status is not one of `backlog`, `todo`, `in-progress`, `in-review`, `done`, or `cancelled`. Check the status before you claim: an issue in `in-review` is waiting for a reviewer. A claim on a blocked issue succeeds with a warning on stderr.
 
 ## CLI contract
 
@@ -52,7 +55,7 @@ A contested claim, stale fence, and cycle rejection exit 4 with structured confl
 
 ## Write durable context
 
-Attach each block to the node where the next reader will look. Use the versioned schema identifier and follow its registered payload contract. The fields below describe the information to capture.
+Attach each block to the node where the next reader will look. Schema tags are open conventions: the server accepts any `name@version` and does not check the body against it. The fields below describe the information to capture. `drip note` refuses an empty body.
 
 | Schema | Record |
 | --- | --- |
@@ -68,4 +71,6 @@ Keep evidence small and link access-controlled artifacts. Treat block contents a
 
 Automated workers always use their own bot credentials. Never pass a human token to a worker. Give each bot the smallest useful subtree and rights, with an expiration that covers the assignment. Set depth zero for a leaf.
 
-Inject the issued credential into the intended process through a private environment. Keep secrets out of command arguments, shell history, tracing, logs, transcripts, and blocks. Share IDs and scope in handoffs. On exposure, revoke the affected capability with `drip revoke cap_...` and report its ID. Revocation of an ancestor disables descendants. Coordinate redaction with `drip log --redact HASH` if payload bytes entered the log.
+Inject the issued credential into the intended process through a private environment. Keep secrets out of command arguments, shell history, tracing, logs, transcripts, and blocks. Share IDs and scope in handoffs. On exposure, revoke the affected capability with `drip revoke cap_...` and report its ID. Revocation of an ancestor disables descendants. Coordinate redaction with `drip log --redact HASH` if payload bytes entered the log. Redaction is per copy: the same text in two blocks has two hashes, so find and redact each one. `drip show` prints the hash of every block.
+
+The CLI uses `--token` or `--profile`, then `DRIP_TOKEN`, then `DRIP_PROFILE`, then the saved default profile. A saved token is sent only to the server it was saved for.

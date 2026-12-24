@@ -457,7 +457,7 @@ test "a spawned bot's exports work, stay in scope, and die on revocation" {
                 for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone(), "--stream", "ENG"])?.status == 0 }
                 let spawn: Vec<str> = ["spawn", "worker-42", "--under", "ENG-2", "--rights", "read,write,claim", "--depth", "0", "--ttl", "2h", "--idem", "w42", "--env"]
                 let r = cli_as(root, spawn)?
-                let lead = "export DRIP_URL=http://local DRIP_TOKEN="
+                let lead = "unset DRIP_PROFILE; export DRIP_URL=http://local DRIP_TOKEN="
                 assert r.status == 0 && r.out.starts_with(lead) && r.out.ends_with("\n")
                 let token = r.out[lead.len()..r.out.len() - 1].clone()
                 assert !token.contains(" ") && !r.err.contains(token)
@@ -564,6 +564,170 @@ test "the log is read past one page" {
                 let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--json"])?.out)?
                 assert seen.events.len() > drip.server.EVENT_PAGE
                 for i in 0..seen.events.len() { assert seen.events[i].seq == i }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------
+
+/// The message `parse` refuses `args` with; empty when it accepts them.
+priv fn parse_refusal(args: Vec<str>) -> str {
+    match try parse(args) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "an unknown flag is answered with the command's own flags" {
+    assert parse_refusal(["claim", "ENG-1", "--for", "30m"]) == "unknown option '--for'; drip claim takes --fence, --ttl, --idem"
+    assert parse_refusal(["show", "ENG-1", "--nope=1"]) == "unknown option '--nope'; drip show takes only the global flags"
+    assert parse_refusal(["--nope"]).contains("run 'drip --help'")
+    // Text is not a flag, and for it '--' is the right advice.
+    assert parse_refusal(["note", "ENG-1", "- item one"]).contains("put '--' before it")
+}
+
+test "common guesses at a command name the real one" {
+    let guesses: Vec<(str, str)> = [
+        ("list", "'drip ls'"), ("create", "'drip new'"), ("close", "'drip done'"), ("comment", "'drip note'"), ("status", "'drip edit'"),
+        ("edge", "'drip link' or 'drip unlink'"), ("block", "'drip note'"), ("bot", "'drip spawn'"),
+    ]
+    for g in guesses { assert parse_refusal([g.0.clone()]) == "unknown command '${g.0}'; did you mean ${g.1}? Run 'drip --help' for the list" }
+    assert parse_refusal(["bogus"]) == "unknown command 'bogus'; run 'drip --help' for the list"
+    assert (try view_act(invocation(["view", "ENG-1"])?)) is .Err(e) && e.message.contains("'drip show ENG-1'")
+}
+
+test "a status outside the convention suggests the nearest one" {
+    for s in conventional_statuses() { assert status_note(s) is .None }
+    let near: Vec<(str, str)> = [
+        ("Done", "'done'"), ("DONE", "'done'"), ("in_review", "'in-review'"), ("In Progress", "'in-progress'"), ("canceled", "'cancelled'"),
+        ("closed", "'done' or 'cancelled'"), ("in-progres", "'in-progress'"),
+    ]
+    for n in near { assert status_note(n.0) is .Some(note) && note.message.ends_with("did you mean ${n.1}?") }
+    assert status_note("banana") is .Some(note) && !note.message.contains("did you mean") && note.message.contains("backlog, todo, in-progress, in-review, done, cancelled")
+    assert help_text("edit").contains("backlog, todo, in-progress, in-review, done, cancelled")
+    assert help_text("claim").contains("(at most 24h)") && help_text("ls").contains("[READY] marks")
+}
+
+test "notes need a body, which may come from stdin" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let lone = refusal(cli_as(root, ["note", "ENG-1", "proof@1", "--json-errors"])?)?
+                assert lone.exit == 2 && lone.message == "missing BODY for 'proof@1'; usage: drip note KEY SCHEMA BODY"
+                for blank in ["", "  \n\t"] {
+                    assert cli_as(root, ["note", "ENG-1", blank.clone()])?.status == 2
+                    assert cli_as(root, ["note", "ENG-1", "proof@1", blank.clone()])?.status == 2
+                }
+                // Standard input is empty here.
+                assert cli_as(root, ["note", "ENG-1", "proof@1", "-"])?.status == 2
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks.is_empty()
+            }
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                std.sys.Stdio.Capture.feed_text("line one\n\n  line three\n")
+                assert cli_as(root, ["note", "eng-1", "proof@1", "-"])?.out.starts_with("added proof@1 to ENG-1 seq=")
+                let blocks = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks
+                assert blocks.len() == 1 && blocks[0].body == .Some("line one\n\n  line three")
+            }
+            for extra in 0..3 {
+                provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                    // The limit does not count the final newline.
+                    std.sys.Stdio.Capture.feed_text("${"x".repeat(drip.engine.MAX_BLOCK_BYTES + extra)}${if extra == 0 { "\n" } else { "" }}")
+                    let r = cli_as(root, ["note", "ENG-1", "-"])?
+                    assert r.status == (if extra == 0 { 0 } else { 2 }) && (extra == 0 || r.err.contains("at most"))
+                }
+            }
+        }
+    }
+}
+
+test "a retry with the same --idem key says that nothing new happened" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering", "--idem", "s"])?.out == "created stream ENG\n"
+                assert cli_as(root, ["stream", "ENG", "Engineering", "--idem", "s"])?.out == "already created stream ENG (replayed)\n"
+                let steps: Vec<Vec<str>> = [
+                    ["new", "One", "--idem", "k1"], ["new", "Two", "--idem", "k2"], ["link", "ENG-1", "ENG-2", "--idem", "k3"], ["edit", "ENG-1", "--status", "todo", "--idem", "k4"],
+                    ["note", "ENG-1", "secret", "--idem", "k5"], ["claim", "ENG-1", "--idem", "k6"], ["spawn", "w", "--idem", "k7"], ["invite", "bob", "--idem", "k8"],
+                ]
+                for args in steps {
+                    let first = cli_as(root, args)?
+                    let again = cli_as(root, args)?
+                    assert first.status == 0 && !first.out.contains("already") && !first.out.contains("(replayed)")
+                    assert again.status == 0 && again.out.starts_with("already ") && again.out.contains(" (replayed)\n")
+                }
+                let hash = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks[0].payload.clone()
+                let redact: Vec<str> = ["log", "--redact", hash.clone(), "--idem", "k9"]
+                assert cli_as(root, redact)?.out == "redacted ${hash}\n" && cli_as(root, redact)?.out == "already redacted ${hash} (replayed)\n"
+                // The refusal of a reused key speaks of the option, not of the HTTP header.
+                let reused = refusal(cli_as(root, ["new", "Other", "--idem", "k1", "--json-errors"])?)?
+                assert reused.exit == 4 && reused.code == "idempotency_key_reused" && reused.message.contains("--idem") && reused.message.contains("use a new key")
+            }
+        }
+    }
+}
+
+test "claiming a blocked issue warns, and only then" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two", "Three"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                assert cli_as(root, ["link", "eng-1", "Eng-3"])?.out == "added ENG-1 blocks ENG-3\n" && cli_as(root, ["link", "ENG-2", "ENG-3"])?.status == 0
+                assert cli_as(root, ["edit", "ENG-2", "--status", "done"])?.status == 0
+                let blocked = cli_as(root, ["claim", "ENG-3", "--json"])?
+                assert blocked.status == 0 && blocked.err == "drip: warning: ENG-3 is blocked by ENG-1\n"
+                let .Some(lease) = std.json.decode<drip.server.AppliedDoc>(blocked.out)?.claim else { fail std.NotFound {} }
+                // Renewing is not news, and an unblocked issue gives no warning.
+                assert cli_as(root, ["claim", "ENG-3", "--fence", "${lease.fence}"])?.err == "" && cli_as(root, ["claim", "ENG-1"])?.err == ""
+                assert cli_as(root, ["release", "ENG-3", "--fence", "${lease.fence}"])?.status == 0
+
+                // A bot that cannot read the blockers is warned while one is open, not once all are closed.
+                let bot = applied(cli_as(root, ["spawn", "w", "--under", "ENG-3", "--json"])?)?.token ?? ""
+                let doubtful = cli_as(bot, ["claim", "ENG-3", "--json"])?
+                assert doubtful.status == 0 && doubtful.err.contains("ENG-3 is blocked by ENG-1 (outside your scope")
+                let .Some(own) = std.json.decode<drip.server.AppliedDoc>(doubtful.out)?.claim else { fail std.NotFound {} }
+                assert cli_as(bot, ["release", "ENG-3", "--fence", "${own.fence}"])?.status == 0
+                let held = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.claim
+                assert held is .Some(c) && cli_as(root, ["done", "ENG-1", "--fence", "${c.fence}"])?.status == 0
+                assert cli_as(bot, ["claim", "ENG-3"])?.err == ""
+            }
+        }
+    }
+}
+
+test "readiness, delegation and unusual statuses are spelled out" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                assert cli_as(root, ["show", "eng-1"])?.out.contains("status      backlog [READY]\n")
+                let odd = cli_as(root, ["edit", "ENG-1", "--status", "Done"])?
+                assert odd.status == 0 && odd.out.starts_with("updated ENG-1") && odd.err.starts_with("drip: warning: status 'Done'") && odd.err.contains("did you mean 'done'?")
+                assert cli_as(root, ["edit", "ENG-1", "--status", "done"])?.err == ""
+
+                let spawned = cli_as(root, ["spawn", "lead", "--under", "ENG-1", "--rights", "read,spawn_bot", "--depth", "1", "--ttl", "2h"])?
+                for part in ["scope          subtree:ENG-1\n", "rights         read,spawn_bot\n", "max bot depth  1 (", "expires        20", "token (shown once): drip_", "--env"] {
+                    assert spawned.out.contains(part)
+                }
+                let token = applied(cli_as(root, ["spawn", "leaf", "--json"])?)?.token ?? ""
+                let me = cli_as(token, ["whoami"])?.out
+                assert me.contains(", delegation level 1)\n") && me.contains("max bot depth  0 (cannot spawn bots)\n")
+
+                assert cli_as(root, ["stream", "OPS", "Ops"])?.status == 0
+                assert cli_as(root, ["ls"])?.err.contains("name one of ENG, OPS, or save a default: drip stream --default <KEY>")
             }
         }
     }
@@ -832,7 +996,8 @@ test "profiles are listed, switched, shown and removed without showing a token" 
                 let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
                 let env: Vec<(str, str)> = [("DRIP_CONFIG", path.clone())]
                 let worker = bot_token(root, "worker")?
-                assert cli_env(env, ["profile"])?.out == "" && cli_env(env, ["profile", "--show"])?.status == 3 && cli_env(env, ["profile", "--rm", "ada"])?.status == 3
+                assert cli_env(env, ["profile"])?.out == "no saved profiles; run 'drip login'\n" && cli_env(env, ["profile", "--json"])?.out == "[]\n"
+                assert cli_env(env, ["profile", "--show"])?.status == 3 && cli_env(env, ["profile", "--rm", "ada"])?.status == 3
                 assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "ada"])?.status == 0
                 // A second profile does not take over unless asked to.
                 assert cli_env(env, ["login", "--url", "http://local", "--token", worker.clone(), "--profile", "bot"])?.out == "signed in to http://local as worker; saved profile bot\n"
@@ -907,10 +1072,32 @@ test "options win over profiles, and DRIP_TOKEN is never replaced by the default
                     let ways: Vec<Vec<str>> = [["whoami"], ["whoami", "--profile", "ada"]]
                     for args in ways {
                         let s = connection(invocation(plus(args, ["--url", "http://flag"]))?)?
-                        assert s.url == "http://flag" && s.token is .Some(t) && t.reveal() == root
+                        assert s.url == "http://flag" && s.token is .None && s.stream is .None
+                        // The profile's own address, however it is spelled, still gets the token.
+                        let home = connection(invocation(plus(args, ["--url", "http://local/"]))?)?
+                        assert home.token is .Some(t) && t.reveal() == root
+                        let both = connection(invocation(plus(args, ["--url", "http://flag", "--token", worker.clone()]))?)?
+                        assert both.url == "http://flag" && both.token is .Some(t) && t.reveal() == worker
                         let own = connection(invocation(plus(args, ["--token", worker.clone()]))?)?
                         assert own.url == "http://local" && own.token is .Some(t) && t.reveal() == worker
                     }
+                }
+
+                // A bot started from a shell with DRIP_PROFILE set does not become that person, nor
+                // does a dead one, and it cannot change the profile. Only --profile overrides DRIP_TOKEN.
+                let inherited: Vec<(str, str)> = [file.clone(), ("DRIP_URL", "http://local"), ("DRIP_PROFILE", "ada")]
+                for held in [(worker.clone(), "worker"), (STRANGER.clone(), "exit 6"), ("", "exit 6")] {
+                    let env = inherited.clone()
+                    env.push(("DRIP_TOKEN", held.0.clone()))
+                    assert identity(cli_env(env, ["whoami", "--json"])?)? == held.1
+                    assert cli_env(env, ["stream", "--default", "ENG"])?.status == 2
+                    assert identity(cli_env(env, ["whoami", "--profile", "ada", "--json"])?)? == "Ada (@ada)"
+                    assert identity(cli_env(env, ["whoami", "--token", root.clone(), "--json"])?)? == "Ada (@ada)"
+                }
+                assert identity(cli_env(inherited, ["whoami", "--json"])?)? == "Ada (@ada)"
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from([file.clone(), ("DRIP_PROFILE", "ada")])?) } {
+                    let s = connection(invocation(["whoami", "--url", "http://flag"])?)?
+                    assert s.url == "http://flag" && s.token is .None
                 }
 
                 // Nothing that brings its own server and token depends on the config being readable.

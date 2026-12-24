@@ -1,4 +1,4 @@
-# drip — Architecture & First-Principles Specification
+# drip: Architecture & First-Principles Specification
 
 ## 1. Thesis: Working With the Bitter Lesson
 
@@ -7,14 +7,14 @@ Issue trackers fail coding agents in two opposite ways:
 - **Too loose:** Plain chat logs lack atomic coordination physics (exclusive claims, causal dependencies, cycle-free work trees, bounded blast radius when bots spawn sub-bots).
 
 **`drip` separates physics from policy:**
-- **The Kernel (Physics — permanent, tiny, formally checked):**
+- **The Kernel (Physics: permanent, tiny, formally checked):**
   1. **Semi-immutable hash-chained & Merkle-committed Event Log** with a **content-addressed redactable payload store**.
   2. **Causal Work DAG** (`parent_of` tree decomposition + `blocks` dependency edges, cycle-rejected via `pkg/graph`).
   3. **Atomic Exclusive Claims / Leases** with TTLs and CAS semantics.
   4. **Extensible Typed Schema Blocks** (`comment@1`, `finding@1`, `decision@1`, `proof@1`, `handoff@1`, or any user-defined `name@version` schema).
-  5. **Attenuable Object Capabilities (OCap)** for People, Bots, and Child-Bots — including **subtree-scoped capabilities** (`subtree:DRIP-42`).
+  5. **Attenuable Object Capabilities (OCap)** for People, Bots, and Child-Bots, including **subtree-scoped capabilities** (`subtree:DRIP-42`).
   6. **Linear Ghosts of Departed Proofs (GDP)** making unauthorized mutations, cyclic edges, unheld claim releases, and privilege escalation **compile-time unrepresentable** in Blood.
-- **Views & Skills (Policy — fluid, user-written, evolvable):**
+- **Views & Skills (Policy: fluid, user-written, evolvable):**
   - Linear-like baked-in views (`board`, `list`, `dag`, `agents`, `log`) plus **user-written declarative views** (`ViewSpec`) that let any team or agent define custom columns, grouping labels, filters, subtree slices, and layouts.
   - A full **skillfile suite** (`skills/`) encoding workflows like `pstack`/`poteto-mode`, coordinator decomposition, bounded worker loops, and verification gates.
 
@@ -23,17 +23,19 @@ Issue trackers fail coding agents in two opposite ways:
 ## 2. Object Capability Model (Replacing Legacy RBAC)
 
 Every actor is a `Principal`:
-- `Person` — human identity (bootstrap founder or invited teammate).
-- `Bot { owner, creator, depth }` — agent identity permanently attributed to its human `owner` and its immediate `creator` (human or parent bot), at delegation depth `depth >= 1`.
+- `Person`: human identity (bootstrap founder or invited teammate).
+- `Bot { owner, creator, depth }`: agent identity permanently attributed to its human `owner` and its immediate `creator` (human or parent bot), at delegation depth `depth >= 1`.
 
 **Zero ambient authority:** There is no "Admin" role or hidden superuser column on principals. Every request presents a bearer `CapToken` (or signed browser session cookie bound to a `CapId`). The server stores only `blake3(token)`.
+
+**Which credential the CLI uses:** `--token` or `--profile`, then `DRIP_TOKEN`, then `DRIP_PROFILE`, then the saved default profile. With `DRIP_TOKEN` set, even to nothing, `DRIP_PROFILE` and the default are ignored, so a bot never acts as the person whose shell started it. A saved token is sent only to the server it was saved for.
 
 A `Capability` carries:
 - `id: CapId`, `holder: PrincipalId`, `parent_cap: Option<CapId>`
 - `scope: CapScope { stream: Option<StreamKey>, subtree: Option<NodeKey> }`
 - `rights: CapRights { read, write, claim, spawn_issue, spawn_bot, grant, redact, manage_views }`
-- `max_bot_depth: u8` — maximum remaining delegation hops (`0` means leaf worker; cannot spawn child bots)
-- `expires_at: Option<u64>` — optional Unix epoch seconds expiration
+- `max_bot_depth: u8`: maximum remaining delegation hops (`0` means leaf worker; cannot spawn child bots)
+- `expires_at: Option<u64>`: optional Unix epoch seconds expiration
 - `revoked: bool`
 
 ### Attenuation Lattice (`child <= parent`)
@@ -82,25 +84,25 @@ In Blood, `linear struct` types have **compiler-sealed construction and destruct
                  | Merkle RootHasher             v
                  |                   +-------------------------------+
                  v                   | CONTENT-ADDRESSED BLOBS       |
-       drip verify-log               | hash -> bytes | redacted_at   |
+       drip log --verify             | hash -> bytes | redacted_at   |
        (deterministic replay)        +-------------------------------+
                                      (scrubbable on secret leak
                                       via PayloadRedacted event!)
 ```
 
 - All read state (`WorldState`: streams, principals, capabilities, nodes, DAG edges, claims, schema blocks, saved views) is a **pure deterministic fold** over the event log (`drip.state.apply_event`).
-- Redacting a leaked secret replaces the blob bytes with a tombstone and appends a `PayloadRedacted` event. Causal order, `prev_hash` chaining, and the Merkle tree remain verifiable.
+- Redacting a leaked secret replaces the blob bytes with a tombstone and appends a `PayloadRedacted` event. Payload hashes are salted per event, so each copy of a secret has its own hash and needs its own redaction. Causal order, `prev_hash` chaining, and the Merkle tree remain verifiable.
 
 ---
 
 ## 5. Baked-In Linear-Like Views & User-Written Views
 
-The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, str>` (conventionally `status=backlog|todo|in-progress|in-review|done|cancelled`, `priority=0..4`, plus arbitrary user/agent tags).
+The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, str>` (conventionally `status=backlog|todo|in-progress|in-review|done|cancelled`, `priority=0..4`, plus arbitrary user/agent tags). Any status is accepted, but only `done` and `cancelled` close a node, so the CLI warns on a status outside that list.
 
 - **Baked-in views:**
-  - `board` — dark instrument-panel Linear-style Kanban board
-  - `list` — compact scannable issue table with filters & Ready Frontier indicator
-  - `dag` — deterministic Sugiyama-layered SVG DAG (`parent_of` hierarchy + `blocks` arrows + Ready Frontier glow)
-  - `agents` — live People & Bots delegation tree showing every capability's scope, depth, rights, and revocation status
-  - `log` — live SSE tail of the hash-chained event log + Merkle root audit bar
-- **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view run <slug>`.
+  - `board`: dark instrument-panel Linear-style Kanban board
+  - `list`: compact scannable issue table with filters & Ready Frontier indicator
+  - `dag`: deterministic Sugiyama-layered SVG DAG (`parent_of` hierarchy + `blocks` arrows + Ready Frontier glow)
+  - `agents`: live People & Bots delegation tree showing every capability's scope, depth, rights, and revocation status
+  - `log`: live SSE tail of the hash-chained event log + Merkle root audit bar
+- **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view <slug>`.
