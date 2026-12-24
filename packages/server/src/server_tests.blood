@@ -357,7 +357,7 @@ test "a write-only bot cannot read" {
             plant_tree(root)?
             let writer = bot(root, "writer", "*", "\"write\"", 0)?.token ?? ""
             let cookie = signed_in(writer)?
-            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-1", "/nodes/ENG-1/blocks", "/nodes/ENG-1/edges", "/agents", "/views", "/views/board", "/events", "/events/stream", "/verify-log"] {
+            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-1", "/nodes/ENG-1/blocks", "/nodes/ENG-1/edges", "/agents", "/views", "/views/board", "/events", "/events/stream", "/inbox", "/wait?mode=inbox", "/verify-log"] {
                 let r = api(.Get, path, writer, "")?
                 assert r.status == 403 && r.code() == "missing_right"
             }
@@ -414,7 +414,7 @@ test "nothing a scoped caller can read mentions what is outside its scope" {
             let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
             let secrets = ["Secret branch", "nightjar", "Layoff", "swordfish", "rival-bot", rival.cap ?? "missing", "Severance", "hr-plan", "Root epic"]
             let cookie = signed_in(child)?
-            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-2", "/nodes/ENG-4", "/nodes/ENG-4/edges", "/nodes/ENG-4/blocks", "/agents", "/views", "/views/board", "/views/agents", "/views/log", "/events", "/events/stream"] {
+            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-2", "/nodes/ENG-4", "/nodes/ENG-4/edges", "/nodes/ENG-4/blocks", "/agents", "/views", "/views/board", "/views/agents", "/views/log", "/events", "/events/stream", "/inbox", "/wait?mode=inbox", "/wait?mode=ready", "/agents?all=1"] {
                 let r = api(.Get, path, child, "")?
                 assert r.status == 200
                 for x in secrets { assert !r.text.contains(x) }
@@ -752,6 +752,441 @@ test "the event stream frames events and resumes after Last-Event-ID" {
             assert frame_ids(api_with(.Get, "/events/stream", root, "", "Last-Event-ID", "${last}")?.text) == ["${last + 1}"]
             let feed = std.json.decode<EventsDoc>(api(.Get, "/events?after=${last}", root, "")?.text)?
             assert feed.events.len() == 1 && feed.events[0].kind == "BlockAppended" && feed.next_after == .Some(last + 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claiming the next ready issue
+// ---------------------------------------------------------------------------------------------
+
+/// `plant_tree`, plus 5 to 8 without a parent: priority 2, 1, 1 and 3; 7 is in progress, 8 on review.
+priv fn plant_queue(root: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    plant_tree(root)?
+    for labels in ["\"priority\":\"2\"", "\"priority\":\"1\",\"area\":\"web\"", "\"priority\":\"1\",\"status\":\"in-progress\"", "\"priority\":\"3\",\"area\":\"cli\""] {
+        assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Queued\",\"labels\":{${labels}}}")?.status == 201
+    }
+}
+
+/// The node that `/claim-ready` with `body` took, after checking that the answer hangs together.
+priv fn took(token: str, body: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/claim-ready", token, body)?
+    assert r.status == 200
+    let doc = r.applied()?
+    assert !doc.replayed && doc.claim is .Some(l) && doc.node == .Some(l.node.clone()) && l.fence == doc.seq
+    doc.node ?? ""
+}
+
+test "claim-ready takes the most urgent, then the oldest, until nothing is left" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            let a = bot(root, "worker-a", "stream:ENG", "\"read\",\"claim\"", 0)?.token ?? ""
+            let b = bot(root, "worker-b", "stream:ENG", "\"read\",\"claim\"", 0)?.token ?? ""
+            let taken: Set<str> = []
+            let order: Vec<str> = []
+            // Two callers taking turns never get the same one.
+            for i in 0..6 {
+                let k = took(if i % 2 == 0 { a } else { b }, "{}")?
+                assert taken.insert(k.clone())
+                order.push(k)
+            }
+            assert order == ["ENG-6", "ENG-7", "ENG-5", "ENG-8", "ENG-3", "ENG-4"]
+            let none = api(.Post, "/claim-ready", a, "{}")?
+            assert none.status == 404 && none.code() == "not_found"
+            // The default lease is an hour, after which the first one is up for grabs again.
+            drip.engine.ClockControl.advance(3601)
+            assert took(b, "{\"ttl\":60}")? == "ENG-6"
+        }
+    }
+}
+
+test "claim-ready keeps to the stream, subtree and labels asked for" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Ops\"}")?.status == 201
+            assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"Pager\"}")?.status == 201
+            assert took(root, "{\"stream\":\"OPS\"}")? == "OPS-1"
+            assert took(root, "{\"under\":\"ENG-2\"}")? == "ENG-4"
+            assert took(root, "{\"labels\":[\"status=todo|in-progress\"]}")? == "ENG-7"
+            assert took(root, "{\"labels\":[\"area=cli|docs\",\"priority=3\"]}")? == "ENG-8"
+            assert api(.Post, "/claim-ready", root, "{\"labels\":[\"area=cli|docs\"]}")?.status == 404
+            for bad in ["{\"labels\":[\"area\"]}", "{\"labels\":[\"area!=web\"]}", "{\"stream\":\"eng\"}", "{\"under\":\"ENG\"}", "{\"ttl\":0}", "{\"ttl\":${drip.engine.MAX_CLAIM_TTL + 1}}"] {
+                let r = api(.Post, "/claim-ready", root, bad)?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+            for missing in ["{\"stream\":\"NOPE\"}", "{\"under\":\"ENG-99\"}"] { assert api(.Post, "/claim-ready", root, missing)?.status == 404 }
+        }
+    }
+}
+
+test "retrying claim-ready repeats the node and claim, and takes nothing more" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            let first = api_with(.Post, "/claim-ready", root, "{\"ttl\":60}", "Idempotency-Key", "next-1")?.applied()?
+            let .Some(was) = first.claim else { fail ApiError.not_found("no claim") }
+            // What happened since does not leak into the answer.
+            assert api(.Post, "/nodes/ENG-6/renew", root, "{\"ttl\":600,\"fence\":${was.fence}}")?.status == 200
+            let before = log_len(root)?
+            let r = api_with(.Post, "/claim-ready", root, "{\"ttl\":60}", "Idempotency-Key", "next-1")?
+            let again = r.applied()?
+            let .Some(now) = again.claim else { fail ApiError.not_found("no claim on the retry") }
+            assert r.status == 200 && again.replayed && again.seq == first.seq && log_len(root)? == before
+            assert first.node == .Some("ENG-6") && again.node == first.node && again.updated_seq == first.updated_seq
+            assert now.node == was.node && now.fence == was.fence && now.lease == was.lease && now.expires_at == was.expires_at && now.holder == was.holder
+            let other = api_with(.Post, "/claim-ready", root, "{\"ttl\":61}", "Idempotency-Key", "next-1")?
+            assert other.status == 409 && other.code() == "idempotency_key_reused"
+        }
+    }
+}
+
+test "claim-ready stays inside the caller's scope and rights" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            for rights in ["\"read\"", "\"claim\"", "\"write\""] {
+                let r = api(.Post, "/claim-ready", bot(root, "partial", "*", rights, 0)?.token ?? "", "{}")?
+                assert r.status == 403 && r.code() == "missing_right"
+            }
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\",\"claim\"", 0)?.token ?? ""
+            // The same refusal whether or not the place exists.
+            for body in ["{\"under\":\"ENG-3\"}", "{\"under\":\"ENG-99\"}", "{\"stream\":\"OPS\"}", "{\"stream\":\"ENG\",\"under\":\"ENG-1\"}"] {
+                let r = api(.Post, "/claim-ready", child, body)?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            assert took(child, "{\"stream\":\"ENG\"}")? == "ENG-4"
+            // More urgent work lies outside, and is not even hinted at.
+            assert api(.Post, "/claim-ready", child, "{}")?.status == 404
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The inbox
+// ---------------------------------------------------------------------------------------------
+
+priv fn inbox(token: str, query: str) -> InboxDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/inbox${query}", token, "")?
+    assert r.status == 200
+    let doc = std.json.decode<InboxDoc>(r.text)?
+    assert doc.total == doc.items.len()
+    doc
+}
+
+/// `KEY:reason+reason` for each item, in order.
+priv fn gist(d: InboxDoc) -> Vec<str> { ["${x.node}:${std.text.join(x.reasons, "+")}" for x in d.items] }
+
+test "the inbox reports mentions, notes on held work and new ready work since the cursor" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let me = bot(root, "coder (@coder)", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let first = inbox(me, "")?
+            assert gist(first).contains("ENG-4:ready") && gist(first).contains("ENG-3:ready")
+            assert inbox(me, "?after=${first.cursor}")?.items.is_empty()
+            assert api(.Post, "/nodes/ENG-4/claim", me, "{}")?.status == 200
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"use the other API\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"ask @coder about this\"}")?.status == 201
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Fresh\"}")?.status == 201
+            let next = inbox(me, "?after=${first.cursor}")?
+            assert gist(next) == ["ENG-3:mention", "ENG-4:steering_note", "ENG-5:ready"]
+            assert next.items[1].snippet == "use the other API" && next.cursor > first.cursor && next.cursor == log_len(root)? - 1
+            assert inbox(me, "?after=${next.cursor}")?.items.is_empty()
+            // A place narrows ready work, never messages.
+            assert gist(inbox(me, "?after=${first.cursor}&under=ENG-2")?) == ["ENG-3:mention", "ENG-4:steering_note"]
+            assert gist(inbox(me, "?after=${first.cursor}&stream=ENG")?) == gist(next)
+            assert api(.Get, "/inbox?after=soon", me, "")?.status == 400 && api(.Get, "/inbox?stream=eng", me, "")?.status == 400
+        }
+    }
+}
+
+test "the inbox of a scoped caller holds nothing from outside, and says no when asked" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder (@coder)", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"@coder swordfish\"}")?.status == 201
+            let r = api(.Get, "/inbox", child, "")?
+            assert gist(std.json.decode<InboxDoc>(r.text)?) == ["ENG-4:ready"] && !r.text.contains("swordfish")
+            for query in ["under=ENG-3", "under=ENG-1", "under=ENG-99", "stream=OPS"] {
+                let no = api(.Get, "/inbox?${query}", child, "")?
+                assert no.status == 403 && no.code() == "out_of_scope"
+            }
+            let blind = api(.Get, "/inbox", bot(root, "writer", "*", "\"write\"", 0)?.token ?? "", "")?
+            assert blind.status == 403 && blind.code() == "missing_right"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------------
+
+/// The `WaitDoc` of the `event` frame that ends `body`.
+priv fn ending(body: str, event: str) -> WaitDoc fails { std.json.Bad } {
+    assert body.contains("event: ${event}\n") && body.ends_with("\n\n")
+    std.json.decode<WaitDoc>(between(body, "data: ", "\n"))?
+}
+
+test "a wait whose answer is already there gets it at once" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            let last = log_len(root)? - 1
+            let r = api(.Get, "/wait?mode=node&node=ENG-4", root, "")?
+            assert r.status == 200 && r.kind == "text/event-stream" && r.text.starts_with("retry: 1000\n\n")
+            let node = ending(r.text, "match")?
+            assert node.mode == "node" && node.cursor == last && node.node is .Some(n) && n.key == "ENG-4" && n.updated_seq == node.seq
+            assert frame_ids(r.text) == ["${last}"]
+            let ready = ending(api(.Get, "/wait?mode=ready&under=ENG-2&after=${last}", root, "")?.text, "match")?
+            assert ready.mode == "ready" && ready.node is .Some(n) && n.key == "ENG-4"
+            let both = ending(api(.Get, "/wait?mode=ready&label=priority%3D1&label=status%3Dtodo%7Cin-progress", root, "")?.text, "match")?
+            assert both.node is .Some(n) && n.key == "ENG-7"
+            let news = ending(api(.Get, "/wait?mode=inbox&stream=ENG", root, "")?.text, "match")?
+            assert news.mode == "inbox" && news.node is .None && news.items.len() == 6 && news.seq <= news.cursor
+            // Nothing new: with no time to wait that is a timeout, and otherwise not over yet.
+            for query in ["mode=node&node=ENG-4", "mode=inbox", "mode=ready&label=area%3Dnone"] {
+                let none = ending(api(.Get, "/wait?${query}&after=${last}&timeout=0", root, "")?.text, "timeout")?
+                assert none.cursor == last && none.node is .None && none.items.is_empty()
+                assert api(.Get, "/wait?${query}&after=${last}", root, "")?.text == "retry: 1000\n\n"
+            }
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.waits.is_empty() && s.wait_log.is_empty() })
+        }
+    }
+}
+
+test "a wait is refused before the stream opens" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for query in ["mode=node&node=ENG-3", "mode=node&node=ENG-99", "mode=inbox&under=ENG-3", "mode=inbox&stream=OPS", "mode=ready&under=ENG-1", "mode=ready&stream=OPS"] {
+                let r = api(.Get, "/wait?${query}", child, "")?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            let writer = bot(root, "writer", "*", "\"write\"", 0)?.token ?? ""
+            assert api(.Get, "/wait?mode=inbox", writer, "")?.code() == "missing_right"
+            for query in ["", "mode=all", "mode=node", "mode=node&node=eng", "mode=inbox&after=x", "mode=inbox&timeout=-1", "mode=ready&label=area"] {
+                let r = api(.Get, "/wait?${query}", root, "")?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+            assert api(.Get, "/wait?mode=node&node=ENG-99", root, "")?.status == 404
+            // Ready work outside the scope wakes nobody inside.
+            assert api(.Post, "/nodes/ENG-4/claim", root, "{}")?.status == 200
+            assert ending(api(.Get, "/wait?mode=ready&timeout=0", child, "")?.text, "timeout")?.node is .None
+        }
+    }
+}
+
+/// Holds wait 1 open as the event loop would.
+priv fn hold(h: view ServerHandle, token: str, want: WaitFor, after: u64) needs { drip.engine.Clock } fails { drip.domain.DomainError } {
+    let who = drip.domain.RawToken.parse(token)?
+    let now = drip.engine.Clock.now()
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        s.waits.insert(1, Waiter { token: who.clone(), session: .None, want: want.clone(), after, deadline: now + 40, beat_at: now + WAIT_BEAT })
+    })
+}
+
+/// What the held wait writes this turn, and whether that ends it.
+priv fn turn(h: view ServerHandle) -> (bool, str) needs { drip.engine.EventStore, drip.engine.Clock } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let over = Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.step_wait(1, mut out) })
+    (over, out.to_str()?)
+}
+
+test "a held wait stays quiet until its change, a lease running out, or its deadline" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let at = log_len(root)? - 1
+            let leaf = node_key("ENG-4")?
+            hold(h, root, .Node(leaf.clone()), at)?
+            assert turn(h)? == (false, "retry: 1000\n\n") && turn(h)? == (false, "")
+            // A change elsewhere is not it.
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"title\":\"Renamed\"}")?.status == 200
+            assert turn(h)? == (false, "")
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 201
+            let (over, said) = turn(h)?
+            assert over && ending(said, "match")?.seq == at + 2 && turn(h)? == (true, "")
+            // A lease that runs out readies its node without an event.
+            let place = Place { stream: .None, under: .Some(leaf.clone()) }
+            for want in [WaitFor.Ready { place: place.clone(), labels: [] }, WaitFor.Inbox(place.clone())] {
+                assert api(.Post, "/nodes/ENG-4/claim", root, "{\"ttl\":10}")?.status == 200
+                hold(h, root, want, log_len(root)? - 1)?
+                assert turn(h)? == (false, "retry: 1000\n\n")
+                drip.engine.ClockControl.advance(9)
+                assert turn(h)? == (false, "")
+                drip.engine.ClockControl.advance(1)
+                let (freed, news) = turn(h)?
+                assert freed && ending(news, "match")?.cursor == log_len(root)? - 1
+            }
+            hold(h, root, .Node(leaf), log_len(root)? - 1)?
+            let _ = turn(h)?
+            drip.engine.ClockControl.advance(WAIT_BEAT)
+            assert turn(h)? == (false, ": keepalive\n\n") && turn(h)? == (false, "")
+            drip.engine.ClockControl.advance(40 - WAIT_BEAT)
+            let (late, bye) = turn(h)?
+            assert late && ending(bye, "timeout")?.cursor == log_len(root)? - 1
+        }
+    }
+}
+
+test "a held inbox wait follows the log, and ends when its caller is revoked" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let me = bot(root, "coder (@coder)", "stream:ENG", "\"read\"", 0)?
+            let everywhere = Place { stream: .None, under: .None }
+            hold(h, me.token ?? "", .Inbox(everywhere.clone()), log_len(root)? - 1)?
+            assert turn(h)? == (false, "retry: 1000\n\n")
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"nothing much\"}")?.status == 201
+            assert turn(h)? == (false, "")
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"@coder look\"}")?.status == 201
+            let (over, said) = turn(h)?
+            let doc = ending(said, "match")?
+            assert over && doc.items.len() == 1 && doc.items[0].reasons == ["mention"] && doc.items[0].node == "ENG-3" && doc.seq == doc.cursor
+            hold(h, me.token ?? "", .Inbox(everywhere), doc.cursor)?
+            let _ = turn(h)?
+            assert api(.Post, "/caps/${me.cap ?? ""}/revoke", root, "")?.status == 200
+            let (gone, why) = turn(h)?
+            assert gone && why.contains("event: refused\n") && why.contains("capability_revoked")
+        }
+    }
+}
+
+/// Reads from `c` until `text` has come, or to the end of the response.
+priv fn read_to(c: std.os.Fd, mut got: std.bytes.Bytes, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    while text.is_empty() || !got.to_str()?.contains(text) {
+        if std.sys.Net.recv_upto(c, mut got, 4096)? == 0 { break }
+    }
+    got.to_str()?
+}
+
+priv fn dial(port: u16, request: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    std.sys.Net.send(c, request) catch {
+        e => {
+            std.sys.Net.close_quiet(move c)
+            fail e
+        },
+    }
+    c
+}
+
+/// A raw request as bearer `token`.
+priv fn wire(line: str, token: str, body: str) -> str { "${line} HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${body.len()}\r\n\r\n${body}" }
+
+/// Opens a wait and, while it is held, has other connections read, then write what it waits for;
+/// then opens another and stops the server. Returns all four responses.
+priv fn converse(port: u16, token: str, after: u64, server: http.ServerHandle) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let ask = wire("GET /api/v1/wait?mode=node&node=ENG-4&after=${after}&timeout=600", token, "")
+    let held = dial(port, ask)?
+    defer std.sys.Net.close_quiet(move held)
+    let heard = std.bytes.Bytes.new()
+    let _ = read_to(held, mut heard, "retry: 1000")?
+    let reader = dial(port, wire("GET /api/v1/whoami", token, ""))?
+    defer std.sys.Net.close_quiet(move reader)
+    let me = read_to(reader, mut std.bytes.Bytes.new(), "\"expires_at\"")?
+    let writer = dial(port, wire("POST /api/v1/nodes/ENG-4/blocks", token, "{\"schema\":\"note@1\",\"body\":\"x\"}"))?
+    defer std.sys.Net.close_quiet(move writer)
+    let wrote = read_to(writer, mut std.bytes.Bytes.new(), "\"claim\"")?
+    let matched = read_to(held, mut heard, "")?
+    let last = dial(port, std.text.replace(ask, "after=${after}", "after=${after + 1}"))?
+    defer std.sys.Net.close_quiet(move last)
+    let cut = std.bytes.Bytes.new()
+    let _ = read_to(last, mut cut, "retry: 1000")?
+    server.shutdown()
+    [me, wrote, matched, read_to(last, mut cut, "")?]
+}
+
+test "over real sockets a held wait stalls nobody, and ends on its match or with the server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h) } {
+            let after: u64 = provide { http.Call.Loopback } {
+                plant_tree(root)?
+                log_len(root)? - 1
+            }
+            let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(1000) })?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let (served, said) = scope {
+                let client = fork {
+                    let r: Option<Vec<str>> = try converse(port, root, after, theirs)
+                    theirs.shutdown()
+                    r ?? []
+                }
+                let ok = provide { DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let ran: Option<()> = try bound.run()
+                    ran is .Some(_)
+                }
+                let heard: Vec<str> = match std.tasks.Task.join(move client) {
+                    .Ok(v) => v,
+                    .Err(_) => [],
+                }
+                (ok, heard)
+            }
+            assert served && said.len() == 4
+            assert said[0].contains("200 OK") && said[1].contains("201 Created")
+            assert said[2].contains("Content-Type: text/event-stream") && said[2].contains("Cache-Control: no-store") && said[2].contains("event: match") && said[2].contains("\"key\":\"ENG-4\"")
+            assert said[2].ends_with("0\r\n\r\n")
+            // Cut off by the shutdown: complete as a response, without an event.
+            assert said[3].contains("retry: 1000") && !said[3].contains("event: ") && said[3].ends_with("0\r\n\r\n")
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.waits.is_empty() })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The agents list
+// ---------------------------------------------------------------------------------------------
+
+test "the agents list leaves out capabilities that ran out, unless asked for all" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let spawn = "{\"display\":\"b\",\"rights\":[\"read\"],\"ttl\":60}"
+            let expired = api(.Post, "/bots", root, spawn)?.applied()?.cap ?? ""
+            let revoked = api(.Post, "/bots", root, spawn)?.applied()?.cap ?? ""
+            let lasting = bot(root, "lasting", "*", "\"read\"", 0)?.cap ?? ""
+            assert api(.Post, "/caps/${revoked}/revoke", root, "")?.status == 200
+            drip.engine.ClockControl.advance(59)
+            assert api(.Get, "/agents", root, "")?.text.contains(expired)
+            drip.engine.ClockControl.advance(1)
+            for query in ["", "?all=0"] {
+                let shown = api(.Get, "/agents${query}", root, "")?.text
+                assert !shown.contains(expired) && shown.contains(revoked) && shown.contains(lasting)
+            }
+            for query in ["?all=1", "?all=true"] {
+                let shown = api(.Get, "/agents${query}", root, "")?.text
+                assert shown.contains(expired) && shown.contains(revoked) && shown.contains(lasting)
+            }
         }
     }
 }

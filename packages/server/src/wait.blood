@@ -1,0 +1,274 @@
+/// drip.server — `GET /api/v1/wait`: one connection held open until something happens.
+///
+/// A wait ends with exactly one event. `match` says that what was asked for is so, `timeout` that
+/// it was not in time, and `refused` that the caller lost the right to know. All but `refused`
+/// carry a `WaitDoc`, whose `cursor` is the `after` of the next call. A response that ends without
+/// one of them was cut off, by a server that is stopping, say: ask again.
+///
+/// Nothing here blocks. `DripExchange` answers with a stream the event loop pulls from: each turn
+/// asks every open wait for its next bytes, and most have none. A write wakes the loop, so the
+/// turn that commits it also answers whoever waited for it; the server's tick notices time passing.
+namespace drip.server
+
+/// How long a wait lasts unless the caller says, and at most, in seconds.
+pub const WAIT_TIMEOUT: u64 = 30
+pub const MAX_WAIT_TIMEOUT: u64 = 600
+
+/// The most waits open at once.
+pub const MAX_WAITS: u64 = 1000
+
+/// How long a wait stays silent before it sends a comment to keep proxies from dropping it.
+priv const WAIT_BEAT: u64 = 15
+
+/// What a wait found.
+@derive(std.Json)
+pub struct WaitDoc {
+    /// `node`, `inbox` or `ready`.
+    pub mode: str
+    /// The newest event behind the match; `cursor` on a timeout.
+    pub seq: u64
+    /// The newest event looked at.
+    pub cursor: u64
+    /// The node that changed, or one that is ready: the oldest, not always the one that
+    /// `claim-ready` would take.
+    pub node: Option<NodeDoc>
+    pub items: Vec<drip.inbox.InboxItem>
+}
+
+/// What a caller waits for.
+pub enum WaitFor {
+    /// A change to the node or a new block on it, after the cursor.
+    Node(drip.domain.NodeKey)
+    /// An inbox item from after the cursor.
+    Inbox(Place)
+    /// A ready node, new or not, with every label.
+    Ready { place: Place, labels: Vec<drip.event.Label> }
+}
+
+priv fn WaitFor.mode(w: WaitFor) -> str {
+    match w {
+        .Node(_) => "node",
+        .Inbox(_) => "inbox",
+        .Ready { .. } => "ready",
+    }
+}
+
+/// One open wait. It outlives the request that opened it, so it holds what identifies the caller
+/// rather than what they were allowed then.
+pub struct Waiter {
+    priv token: drip.domain.RawToken
+    /// The session cookie, for a caller who sent that instead of a token.
+    priv session: Option<str>
+    priv want: WaitFor
+    priv after: u64
+    priv deadline: u64
+    priv beat_at: u64
+    /// The log length at the last look, and when time alone calls for another.
+    priv seen: Option<u64> = .None
+    priv look_at: u64 = 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opening and closing
+// ---------------------------------------------------------------------------------------------
+
+/// Starts wait `id` as `req` asks, or refuses it while there is still a status line to do it with.
+pub fn ServerState.open_wait(mut s: ServerState, id: u64, req: http.Request) needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    let after = cursor_of(req)? ?? 0
+    let want: WaitFor = match value_of(q, "mode") ?? "" {
+        "node" => {
+            let .Some(raw) = value_of(q, "node") else { fail ApiError.bad("mode 'node' needs node=KEY") }
+            let k = node_key(raw)?
+            s.reach(c, k)?
+            .Node(k)
+        },
+        "inbox" => .Inbox(s.place(c, value_of(q, "stream"), value_of(q, "under"))?),
+        "ready" => .Ready { place: s.place(c, value_of(q, "stream"), value_of(q, "under"))?, labels: wanted_labels(values_of(q, "label"))? },
+        _ => fail ApiError.bad("mode must be 'node', 'inbox' or 'ready'"),
+    }
+    let timeout = match value_of(q, "timeout") {
+        .Some(t) => std.num.min(number("timeout", t)?, MAX_WAIT_TIMEOUT),
+        .None => WAIT_TIMEOUT,
+    }
+    if s.waits.len() >= MAX_WAITS { fail ApiError.of(503, "too_many_waits", "too many callers are waiting; retry shortly") }
+    let now = drip.engine.Clock.now()
+    let session: Option<str> = if c.csrf is .Some(_) { session_id(req) } else { .None }
+    s.waits.insert(id, Waiter { token: c.token.clone(), session, want, after, deadline: now + timeout, beat_at: now + WAIT_BEAT })
+}
+
+/// Forgets wait `id`, if it is still open.
+pub fn ServerState.end_wait(mut s: ServerState, id: u64) {
+    let _ = s.waits.remove(id)
+    if s.waits.is_empty() { s.wait_log = [] }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Looking
+// ---------------------------------------------------------------------------------------------
+
+/// Writes what wait `id` has to say now, if anything, and returns whether that was the last of it.
+pub fn ServerState.step_wait(mut s: ServerState, id: u64, mut out: std.bytes.Bytes) -> bool needs { drip.engine.EventStore, drip.engine.Clock } {
+    let .Some(w) = s.waits.get_cloned(id) else { return true }
+    if w.seen is .None { out.push_str("retry: ${SSE_RETRY_MS}\n\n") }
+    let now = drip.engine.Clock.now()
+    let found = match try s.look(w, now) {
+        .Ok(x) => x,
+        .Err(e) => {
+            http.sse_event(mut out, "refused", "", std.json.encode<ErrorDoc>(ErrorDoc { error: ErrorBody { code: e.code.clone(), message: e.message.clone() } }))
+            s.end_wait(id)
+            return true
+        },
+    }
+    let cursor = std.num.max(s.engine.seq(), 1) - 1
+    if found is .Some(doc) {
+        http.sse_event(mut out, "match", "${doc.cursor}", std.json.encode<WaitDoc>(doc))
+        s.end_wait(id)
+        return true
+    }
+    if now >= w.deadline {
+        http.sse_event(mut out, "timeout", "${cursor}", std.json.encode<WaitDoc>(WaitDoc { mode: w.want.mode(), seq: cursor, cursor, node: .None, items: [] }))
+        s.end_wait(id)
+        return true
+    }
+    if now >= w.beat_at {
+        http.sse_keepalive(mut out)
+        w.beat_at = now + WAIT_BEAT
+    }
+    if w.seen != .Some(s.engine.seq()) || now >= w.look_at { w.look_at = s.next_expiry(now) }
+    w.seen = .Some(s.engine.seq())
+    s.waits.insert(id, w)
+    false
+}
+
+/// When the next lease runs out: the one thing that can make a node ready without an event.
+priv fn ServerState.next_expiry(s: ServerState, now: u64) -> u64 {
+    let next = std.u64.MAX
+    for c in s.engine.state().live_claims(now) { next = std.num.min(next, c.expires_at) }
+    next
+}
+
+/// Who `w` belongs to, as of now: a grant can end while its holder waits.
+priv fn ServerState.waiting_caller(s: ServerState, w: Waiter) -> Caller needs { drip.engine.Clock } fails { ApiError } {
+    if w.session is .Some(cookie) { return s.session_caller(cookie)? }
+    Caller { token: w.token.clone(), eff: s.grant(w.token)?, csrf: .None }
+}
+
+/// What `w` waits for, if it is so. Looks only when an event or a lease running out can have
+/// changed the answer since the last time.
+priv fn ServerState.look(mut s: ServerState, w: Waiter, now: u64) -> Option<WaitDoc> needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let c = s.waiting_caller(w)?
+    if w.seen == .Some(s.engine.seq()) && now < w.look_at { return .None }
+    let cursor = std.num.max(s.engine.seq(), 1) - 1
+    match w.want {
+        .Node(k) => {
+            s.reach(c, k)?
+            // Every write to a node moves `updated_seq`, a block on it included.
+            if !(s.engine.node(k) is .Some(n) && n.updated_seq > w.after) { return .None }
+            .Some(s.found_node(c, "node", k, cursor)?)
+        },
+        .Inbox(p) => {
+            s.catch_up()?
+            let view = drip.inbox.eval_inbox(s.engine.state(), s.engine.blobs(), s.wait_log, c.eff, now, w.after, p.stream, p.under)
+            if view.items.is_empty() { return .None }
+            let seq: u64 = 0
+            for x in view.items { seq = std.num.max(seq, x.latest_seq) }
+            .Some(WaitDoc { mode: "inbox", seq, cursor: view.cursor, node: .None, items: view.items.clone() })
+        },
+        .Ready { place, labels } => {
+            let filters: Vec<drip.views.LabelFilter> = [drip.views.LabelFilter.Is { key: l.key.clone(), value: l.value.clone() } for l in labels]
+            for k in s.engine.state().ready_frontier(now) {
+                if !drip.views.is_in_place(s.engine.state(), k, place.stream, place.under) { continue }
+                if !drip.ocap.covers(s.engine.state(), c.eff.scope, .Node(k.clone())) { continue }
+                let .Some(n) = s.engine.node(k) else { continue }
+                if filters.any({ f => !f.matches(n) }) { continue }
+                return .Some(s.found_node(c, "ready", k, cursor)?)
+            }
+            .None
+        },
+    }
+}
+
+priv fn ServerState.found_node(s: ServerState, c: Caller, mode: str, k: drip.domain.NodeKey, cursor: u64) -> WaitDoc
+    needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let w = s.world(c, false)?
+    let n = w.node(k)?
+    WaitDoc { mode: mode.clone(), seq: n.updated_seq, cursor, node: .Some(w.node_doc(n)), items: [] }
+}
+
+/// Brings the copy of the log that inbox waits share up to date, reading only what is new: every
+/// event wakes them all, and each would otherwise read the whole log again.
+priv fn ServerState.catch_up(mut s: ServerState) needs { drip.engine.EventStore } fails { ApiError } {
+    let end = s.engine.seq()
+    if s.wait_log.len() > end { s.wait_log = [] }
+    while s.wait_log.len() < end {
+        let more = s.engine.events_from(s.wait_log.len(), end - s.wait_log.len()) catch { e => fail ApiError.from_engine(e) }
+        if more.is_empty() { fail ApiError.of(500, "storage_error", "the event log is shorter than its state") }
+        s.wait_log.append_move(move more)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serving
+// ---------------------------------------------------------------------------------------------
+
+/// The id of a wait that one call opens and closes. The ids of held ones start at 1.
+priv const ONE_LOOK: u64 = 0
+
+/// `/wait` where no stream can be held open, as under a bare `DripApp`: one look. When there is
+/// nothing to report yet the response ends without an event, and `retry` says when to come back.
+pub fn ServerState.wait_once(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    s.open_wait(ONE_LOOK, req)?
+    let out = std.bytes.Bytes.new()
+    let _ = s.step_wait(ONE_LOOK, mut out)
+    s.end_wait(ONE_LOOK)
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("text/event-stream").with_header("X-Accel-Buffering", "no")
+}
+
+priv fn ServerHandle.open_wait(h: view ServerHandle, id: u64, req: http.Request) -> Result<(), ApiError> from {} needs { drip.engine.Clock } {
+    Shared.with_mutex<ServerState, Result<(), ApiError>>(h.state, { mut s: ServerState => try s.open_wait(id, req) })
+}
+
+priv fn ServerHandle.step_wait(h: view ServerHandle, id: u64, mut out: std.bytes.Bytes) -> bool needs { drip.engine.EventStore, drip.engine.Clock } {
+    Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.step_wait(id, mut out) })
+}
+
+priv fn ServerHandle.end_wait(h: view ServerHandle, id: u64) {
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.end_wait(id) })
+}
+
+priv fn is_wait(req: http.Request) -> bool {
+    if !(req.method() is .Get) || http.unmatched_response(req) is .Some(_) { return false }
+    let table = routes_table()
+    table.get_view(req.route_id.to_u64()) is .Some(r) && r.action is .Api(.Wait)
+}
+
+priv fn stream_head() -> http.ResponseHead {
+    let head = http.ResponseHead.sse()
+    for g in GUARDS {
+        let (name, value) = g
+        head.headers.set(name, value) ?? ()
+    }
+    head.headers.set("X-Accel-Buffering", "no") ?? ()
+    head
+}
+
+/// The `http.App` in scope, with `/wait` held open. `running` is the server it runs in: once that
+/// is stopping, open waits end at once instead of holding up its exit.
+pub layer DripExchange(h: view ServerHandle, running: view http.ServerHandle): http.Exchange
+    needs { http.App, drip.engine.EventStore, drip.engine.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !is_wait(req) { return .Reply(http.App.handle(mut req)) }
+        match h.open_wait(meta.request_id, req) {
+            .Ok(_) => .Pull { head: stream_head(), flight: http.FlightId.new(meta.request_id) },
+            .Err(e) => .Reply(guarded(error_json(e))),
+        }
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if running.is_stopping() || h.step_wait(flight.raw(), mut out) { .Done } else { .Wait }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { h.end_wait(meta.request_id) }
+}

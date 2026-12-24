@@ -205,6 +205,15 @@ pub struct AppliedDoc {
     pub claim: Option<ClaimDoc>
 }
 
+/// What concerns the caller (`drip.inbox.eval_inbox`).
+@derive(std.Json)
+pub struct InboxDoc {
+    pub items: Vec<drip.inbox.InboxItem>
+    /// Pass as `?after=` to see only what is newer.
+    pub cursor: u64
+    pub total: u64
+}
+
 @derive(std.Json)
 pub struct RedeemedDoc {
     pub token: str
@@ -256,6 +265,15 @@ pub struct BlockBody {
 pub struct LeaseBody {
     pub ttl: Option<u64>
     pub fence: Option<u64>
+}
+
+/// Where to look for work, and what kind. `labels` are `key=value`, where the value may be `a|b`.
+@derive(std.Json)
+pub struct ClaimReadyBody {
+    pub stream: Option<str> = .None
+    pub under: Option<str> = .None
+    pub labels: Vec<str> = []
+    pub ttl: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -330,6 +348,17 @@ priv fn labels_of(m: Option<Map<str, str>>) -> Vec<drip.event.Label> fails { Api
     let .Some(given) = m else { return [] }
     let out: Vec<drip.event.Label> = []
     for k in given.keys() { out.push(label(k, given.get_cloned(k) ?? "")?) }
+    out
+}
+
+/// Labels to look for, each written `key=value` or `key=a|b`.
+pub fn wanted_labels(texts: Vec<str>) -> Vec<drip.event.Label> fails { ApiError } {
+    let out: Vec<drip.event.Label> = []
+    for t in texts {
+        let kv = std.text.splitn(t, "=", 2)
+        if kv.len() != 2 { fail ApiError.bad("label '${t}' is not key=value") }
+        out.push(label(kv[0], kv[1])?)
+    }
     out
 }
 
@@ -437,8 +466,19 @@ priv fn cursor_of(req: http.Request) -> Option<u64> fails { ApiError } {
 // ---------------------------------------------------------------------------------------------
 
 /// Headers every answer carries: nothing here may be cached, framed or sniffed.
+priv const GUARDS: [(str, str); 4] = [
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "same-origin"),
+]
+
 pub fn guarded(move r: http.Response) -> http.Response {
-    r.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff").with_header("X-Frame-Options", "DENY").with_header("Referrer-Policy", "same-origin")
+    for g in GUARDS {
+        let (name, value) = g
+        r = r.with_header(name, value)
+    }
+    r
 }
 
 priv fn json<T: std.Json>(status: u16, doc: T) -> http.Response {
@@ -470,7 +510,7 @@ priv fn claim_doc(c: drip.state.Claim) -> ClaimDoc {
     ClaimDoc { node: c.node.as_str(), holder: c.holder.as_str(), cap: c.cap.as_str(), lease: c.lease, fence: c.fence, expires_at: c.expires_at }
 }
 
-priv fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc {
+pub fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc {
     let dag = w.st.dag()
     let labels: Map<str, str> = Map.new()
     for l in n.labels { labels.insert(l.key.clone(), l.value.clone()) }
@@ -513,7 +553,9 @@ pub fn event_doc(e: drip.event.LogEvent) -> EventDoc {
     }
 }
 
-priv fn agent_doc(r: drip.views.AgentRow) -> AgentDoc {
+/// `r` as a document. Without `all`, capabilities that merely ran out are left out: every bot
+/// session leaves one behind. Revoked ones stay, since somebody decided that.
+priv fn agent_doc(r: drip.views.AgentRow, all: bool, now: u64) -> AgentDoc {
     AgentDoc {
         principal: r.id.as_str(),
         display: r.display.clone(),
@@ -534,14 +576,14 @@ priv fn agent_doc(r: drip.views.AgentRow) -> AgentDoc {
             expires_at: c.expires_at,
             revoked: c.revoked,
             live: c.live,
-        } for c in r.caps],
+        } for c in r.caps if all || c.revoked || !(c.expires_at is .Some(t) && t <= now)],
         claims: keys_of(r.claims),
     }
 }
 
-priv fn World.agent_docs(w: World) -> Vec<AgentDoc> {
+priv fn World.agent_docs(w: World, all: bool) -> Vec<AgentDoc> {
     match drip.views.eval_agents(w.st, w.now) {
-        .Agents { rows } => [agent_doc(r) for r in rows],
+        .Agents { rows } => [agent_doc(r, all, w.now) for r in rows],
         _ => [],
     }
 }
@@ -685,7 +727,11 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
                 doc.token = .Some(b.token.reveal())
             },
             .Node(n) => doc.node = .Some(n.as_str()),
-            .Claimed(l) => doc.claim = .Some(claim_doc(l)),
+            .Claimed(l) => {
+                // `ClaimReady` names no node; the claim says which one it took.
+                doc.node = .Some(l.node.as_str())
+                doc.claim = .Some(claim_doc(l))
+            },
         },
     }
     if doc.node is .Some(k) && s.engine.node(node_key(k)?) is .Some(n) { doc.updated_seq = .Some(n.updated_seq) }
@@ -698,7 +744,7 @@ priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.eng
     let events = all_events(s.engine)?
     let .Some(first) = events.get_cloned(doc.seq) else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
     match first.kind {
-        .NodeCreated { node, .. } => doc.node = .Some(node.as_str()),
+        .NodeCreated { node, .. } | .ClaimAcquired { node, .. } => doc.node = .Some(node.as_str()),
         .PrincipalCreated { principal, .. } => {
             doc.principal = .Some(principal.as_str())
             // The same command minted their first capability right after.
@@ -775,6 +821,7 @@ pub enum ApiOp {
     Blocks
     AppendBlock
     Claim
+    ClaimReady
     Renew
     Release
     Complete
@@ -791,6 +838,8 @@ pub enum ApiOp {
     DeleteView
     Events
     EventStream
+    Inbox
+    Wait
     VerifyLog
 }
 
@@ -819,6 +868,7 @@ priv fn ServerState.api_call(mut s: ServerState, op: ApiOp, req: http.Request) -
         if !drip.ocap.covers(s.engine.state(), c.eff.scope, .Workspace) { fail ApiError.outside(c.eff.scope, "workspace") }
         return json<VerifyDoc>(200, s.verify()?)
     }
+    if op == ApiOp.Wait { return s.wait_once(req)? }
     if req.method() is .Get | .Head { return s.api_read(op, req, c)? }
     c.check_csrf(req.header(CSRF_HEADER))?
     if op == ApiOp.Invite {
@@ -878,6 +928,13 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
             .AppendBlock { node: s.target(req, c)?, schema: schema_tag(b.schema)?, body: b.body.clone(), expected_seq: b.expected_node_seq, fence: b.fence }
         },
         .Claim => .AcquireClaim { node: s.target(req, c)?, ttl: lease_ttl(req)? },
+        .ClaimReady => {
+            c.need(.Read)?
+            c.need(.Claim)?
+            let b = body_of<ClaimReadyBody>(req)?
+            let Place { stream, under } = s.place(c, b.stream, b.under)?
+            .ClaimReady { stream, under, labels: wanted_labels(b.labels)?, ttl: b.ttl ?? DEFAULT_LEASE }
+        },
         .Renew => .RenewClaim { node: s.target(req, c)?, ttl: lease_ttl(req)?, fence: .Some(lease_fence(req)?) },
         .Release => .ReleaseClaim { node: s.target(req, c)?, fence: .Some(lease_fence(req)?) },
         .Complete => .CompleteNode { node: s.target(req, c)?, fence: .Some(lease_fence(req)?) },
@@ -908,6 +965,29 @@ pub fn ServerState.reach(s: ServerState, c: Caller, k: drip.domain.NodeKey) fail
     fail ApiError.outside(c.eff.scope, k.as_str())
 }
 
+/// A part of the workspace the caller asked about, known to be in reach.
+pub struct Place {
+    pub stream: Option<drip.domain.StreamKey>
+    pub under: Option<drip.domain.NodeKey>
+}
+
+/// Parses `stream` and `under`, refusing either when it is out of the caller's scope.
+pub fn ServerState.place(s: ServerState, c: Caller, stream: Option<str>, under: Option<str>) -> Place fails { ApiError } {
+    let out = Place { stream: .None, under: .None }
+    if stream is .Some(t) {
+        let k = stream_key(t)?
+        if c.eff.scope.stream is .Some(mine) && mine != k { fail ApiError.outside(c.eff.scope, k.as_str()) }
+        if s.engine.state().stream(k) is .None { fail ApiError.not_found("stream ${k.as_str()}") }
+        out.stream = .Some(k)
+    }
+    if under is .Some(t) {
+        let k = node_key(t)?
+        s.reach(c, k)?
+        out.under = .Some(k)
+    }
+    out
+}
+
 /// The node in the path, once it is known to be in reach.
 priv fn ServerState.target(s: ServerState, req: http.Request, c: Caller) -> drip.domain.NodeKey fails { ApiError } {
     let k = node_key(segment(req, 0))?
@@ -934,7 +1014,11 @@ priv fn ServerState.edge(s: ServerState, req: http.Request, c: Caller) -> (drip.
     }
 }
 
-priv fn lease_ttl(req: http.Request) -> u64 fails { ApiError } { body_of<LeaseBody>(req)?.ttl ?? 3600 }
+/// How long a lease lasts unless the caller says, in seconds. The kernel refuses one above
+/// `drip.engine.MAX_CLAIM_TTL`.
+priv const DEFAULT_LEASE: u64 = 3600
+
+priv fn lease_ttl(req: http.Request) -> u64 fails { ApiError } { body_of<LeaseBody>(req)?.ttl ?? DEFAULT_LEASE }
 
 priv fn lease_fence(req: http.Request) -> u64 fails { ApiError } {
     let .Some(f) = body_of<LeaseBody>(req)?.fence else {
@@ -998,7 +1082,22 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
                 body: s.engine.payload_text(b.payload),
             } for b in w.st.blocks_of(n.key)])
         },
-        .Agents => json<Vec<AgentDoc>>(200, s.world(c, false)?.agent_docs()),
+        .Agents => {
+            let all = value_of(query_of(req)?, "all") is .Some(v) && (v == "1" || v == "true")
+            json<Vec<AgentDoc>>(200, s.world(c, false)?.agent_docs(all))
+        },
+        .Inbox => {
+            c.need(.Read)?
+            let q = query_of(req)?
+            let Place { stream, under } = s.place(c, value_of(q, "stream"), value_of(q, "under"))?
+            let after = match value_of(q, "after") {
+                .Some(v) => number("after", v)?,
+                .None => 0,
+            }
+            let events = all_events(s.engine)?
+            let found = drip.inbox.eval_inbox(s.engine.state(), s.engine.blobs(), events, c.eff, drip.engine.Clock.now(), after, stream, under)
+            json<InboxDoc>(200, InboxDoc { items: found.items.clone(), cursor: found.cursor, total: found.items.len() })
+        },
         .Views => {
             let w = s.world(c, false)?
             let out: Vec<drip.views.ViewDoc> = []
@@ -1014,7 +1113,7 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
             let spec = w.view(s.engine.blobs(), view_slug(segment(req, 0))?)?
             let doc = ViewRunDoc { spec: spec.to_doc(), groups: [], agents: [], events: [] }
             match spec.layout {
-                .Agents => doc.agents = w.agent_docs(),
+                .Agents => doc.agents = w.agent_docs(true),
                 .Log => doc.events = [event_doc(e) for e in s.world(c, true)?.events],
                 _ => doc.groups = w.run(spec),
             }
