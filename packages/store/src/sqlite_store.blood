@@ -61,6 +61,12 @@ priv struct IdemRow {
     command_hash: str
 }
 
+/// A key from before requests were fingerprinted stands for no request.
+priv fn idem_of(r: IdemRow) -> drip.engine.IdemRecord fails { drip.engine.StoreError } {
+    let request = if r.command_hash.is_empty() { drip.event.genesis_prev() } else { digest(r.command_hash)? }
+    drip.engine.IdemRecord { seq: number(r.seq)?, request }
+}
+
 @derive(sql.Row)
 priv struct InviteRow {
     id: str
@@ -172,6 +178,65 @@ priv fn write(writer: Shared<Mutex<()>>, query: sql.Query) -> i64 needs { sql.Db
     }
 }
 
+priv fn addresses(query: sql.Query) -> Vec<merkle.Digest> needs { sql.Db } fails { drip.engine.StoreError } {
+    let rows = query.query_as<AddressRow>() catch { err => fail storage_error(err) }
+    let out: Vec<merkle.Digest> = []
+    for r in rows { out.push(digest(r.address)?) }
+    out
+}
+
+priv fn log_rows() -> Vec<drip.event.LogEvent> needs { sql.Db } fails { drip.engine.StoreError } {
+    let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events ORDER BY seq".query_as<EventRow>() catch { err => fail storage_error(err) }
+    let out: Vec<drip.event.LogEvent> = []
+    for row in rows { out.push(decode_event(row)?) }
+    out
+}
+
+priv fn log_rows_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> needs { sql.Db } fails { drip.engine.StoreError } {
+    let from = ordinal(first)
+    let most = std.num.min(limit, i64.MAX.to_u64()).to_i64()
+    let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events WHERE seq >= $from ORDER BY seq LIMIT $most".query_as<EventRow>() catch { err => fail storage_error(err) }
+    let out: Vec<drip.event.LogEvent> = []
+    for row in rows { out.push(decode_event(row)?) }
+    out
+}
+
+priv fn blob_rows() -> drip.event.BlobStore needs { sql.Db } fails { drip.engine.StoreError } {
+    let rows = sql"SELECT address, content, redacted_at FROM blobs ORDER BY rowid".query_as<BlobRow>() catch { err => fail storage_error(err) }
+    let out = drip.event.BlobStore.new()
+    for row in rows {
+        let redacted_at: Option<u64> = match row.redacted_at {
+            .Some(s) => .Some(number(s)?),
+            .None => .None,
+        }
+        if redacted_at.is_some() && !row.content.is_empty() { fail malformed() }
+        let blob = drip.event.Blob { bytes: row.content.clone(), redacted_at }
+        out.restore(digest(row.address)?, move blob)
+    }
+    out
+}
+
+priv fn invite_rows() -> Vec<drip.engine.PendingInvite> needs { sql.Db } fails { drip.engine.StoreError } {
+    let rows = sql"SELECT id, cap, sealed FROM pending_invites".query_as<InviteRow>() catch { err => fail storage_error(err) }
+    let out: Vec<drip.engine.PendingInvite> = []
+    for r in rows { out.push(invite_of(r)?) }
+    out
+}
+
+priv fn invite_row(id: str) -> Option<drip.engine.PendingInvite> needs { sql.Db } fails { drip.engine.StoreError } {
+    let row = sql"SELECT id, cap, sealed FROM pending_invites WHERE id = $id".query_opt<InviteRow>() catch { err => fail storage_error(err) }
+    match row {
+        .Some(r) => .Some(invite_of(r)?),
+        .None => .None,
+    }
+}
+
+priv fn newest_point(version: u64) -> Option<Checkpoint> needs { sql.Db } fails { drip.engine.StoreError } {
+    let row = sql"SELECT seq, head, root FROM checkpoints WHERE version = $version ORDER BY seq DESC LIMIT 1".query_opt<PointRow>() catch { err => fail storage_error(err) }
+    let .Some(r) = row else { return .None }
+    .Some(Checkpoint { version, seq: number(r.seq)?, head: digest(r.head)?, root: digest(r.root)? })
+}
+
 /// Provide after sql.sqlite.Open(path, .{}) for WAL or sql.sqlite.Memory
 /// for an isolated database. The outer layer closes the pool on scope exit.
 pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
@@ -203,41 +268,16 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
 
     fn append(e: drip.event.LogEvent) fails { drip.engine.StoreError } { write_all(writer, [insert_event(e)?], [e.clone()])? }
 
-    fn events() -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
-        let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events ORDER BY seq".query_as<EventRow>() catch { err => fail storage_error(err) }
-        let out: Vec<drip.event.LogEvent> = []
-        for row in rows { out.push(decode_event(row)?) }
-        out
-    }
+    fn events() -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } { log_rows()? }
 
-    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
-        let from = ordinal(first)
-        let most = std.num.min(limit, i64.MAX.to_u64()).to_i64()
-        let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events WHERE seq >= $from ORDER BY seq LIMIT $most".query_as<EventRow>() catch { err => fail storage_error(err) }
-        let out: Vec<drip.event.LogEvent> = []
-        for row in rows { out.push(decode_event(row)?) }
-        out
-    }
+    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } { log_rows_from(first, limit)? }
 
     fn put_blob(seq: u64, text: str) -> merkle.Digest fails { drip.engine.StoreError } {
         let _ = write(writer, insert_blob(seq, text))?
         drip.event.payload_digest(seq, text)
     }
 
-    fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } {
-        let rows = sql"SELECT address, content, redacted_at FROM blobs ORDER BY rowid".query_as<BlobRow>() catch { err => fail storage_error(err) }
-        let out = drip.event.BlobStore.new()
-        for row in rows {
-            let redacted_at: Option<u64> = match row.redacted_at {
-                .Some(s) => .Some(number(s)?),
-                .None => .None,
-            }
-            if redacted_at.is_some() && !row.content.is_empty() { fail malformed() }
-            let blob = drip.event.Blob { bytes: row.content.clone(), redacted_at }
-            out.restore(digest(row.address)?, move blob)
-        }
-        out
-    }
+    fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } { blob_rows()? }
 
     fn redact_blob(d: merkle.Digest, at: u64) fails { drip.engine.StoreError } {
         let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () =>
@@ -254,10 +294,7 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
     }
 
     fn pending_purges() -> Vec<merkle.Digest> fails { drip.engine.StoreError } {
-        let rows = sql"SELECT address FROM pending_purges".query_as<AddressRow>() catch { err => fail storage_error(err) }
-        let out: Vec<merkle.Digest> = []
-        for r in rows { out.push(digest(r.address)?) }
-        out
+        addresses(sql"SELECT address FROM pending_purges")?
     }
 
     fn finish_purges() fails { drip.engine.StoreError } {
@@ -265,20 +302,9 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
         if done is .Err(err) { fail storage_error(err) }
     }
 
-    fn invites() -> Vec<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
-        let rows = sql"SELECT id, cap, sealed FROM pending_invites".query_as<InviteRow>() catch { err => fail storage_error(err) }
-        let out: Vec<drip.engine.PendingInvite> = []
-        for r in rows { out.push(invite_of(r)?) }
-        out
-    }
+    fn invites() -> Vec<drip.engine.PendingInvite> fails { drip.engine.StoreError } { invite_rows()? }
 
-    fn invite(id: str) -> Option<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
-        let row = sql"SELECT id, cap, sealed FROM pending_invites WHERE id = $id".query_opt<InviteRow>() catch { err => fail storage_error(err) }
-        match row {
-            .Some(r) => .Some(invite_of(r)?),
-            .None => .None,
-        }
-    }
+    fn invite(id: str) -> Option<drip.engine.PendingInvite> fails { drip.engine.StoreError } { invite_row(id)? }
 
     fn drop_invite(id: str) -> bool fails { drip.engine.StoreError } { write(writer, sql"DELETE FROM pending_invites WHERE id = $id")? > 0 }
 
@@ -286,8 +312,7 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
         let id = actor.as_str()
         let row = sql"SELECT seq, command_hash FROM idempotency_keys WHERE actor = $id AND request_key = $key".query_opt<IdemRow>() catch { err => fail storage_error(err) }
         let .Some(r) = row else { return .None }
-        let request = if r.command_hash.is_empty() { drip.event.genesis_prev() } else { digest(r.command_hash)? }
-        .Some(drip.engine.IdemRecord { seq: number(r.seq)?, request })
+        .Some(idem_of(r)?)
     }
 
     fn record_idem(actor: drip.domain.PrincipalId, key: str, record: drip.engine.IdemRecord) fails { drip.engine.StoreError } {
@@ -302,12 +327,325 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
         let pos = ordinal(point.seq)
         let head = point.head.to_hex()
         let root = point.root.to_hex()
-        let _ = write(writer, sql"INSERT OR REPLACE INTO checkpoints(version, seq, head, root) VALUES($version, $pos, $head, $root)")?
+        // Only the newest row of a version is ever read. Pruning against the stored maximum, and not
+        // against this point, keeps a late save of an older one from displacing it.
+        write_all(writer, [
+            sql"INSERT OR REPLACE INTO checkpoints(version, seq, head, root) VALUES($version, $pos, $head, $root)",
+            sql"DELETE FROM checkpoints WHERE version = $version AND seq < (SELECT MAX(seq) FROM checkpoints WHERE version = $version)",
+        ], [])?
     }
 
-    fn latest(version: u64) -> Option<Checkpoint> fails { drip.engine.StoreError } {
-        let row = sql"SELECT seq, head, root FROM checkpoints WHERE version = $version ORDER BY seq DESC LIMIT 1".query_opt<PointRow>() catch { err => fail storage_error(err) }
+    fn latest(version: u64) -> Option<Checkpoint> fails { drip.engine.StoreError } { newest_point(version)? }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only access
+// ---------------------------------------------------------------------------------------------
+
+/// The stored definition of `table`, or "" when there is none. Writes nothing.
+priv fn definition_of(table: str) -> str needs { sql.Db } fails { drip.engine.StoreError } {
+    let found = sql"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = $table".scalar_opt<str>() catch { err => fail storage_error(err) }
+    found ?? ""
+}
+
+priv fn read_only() -> drip.engine.StoreError { drip.engine.StoreError { why: "store is read-only" } }
+
+/// Reads a workspace without a single write or schema change, whatever version wrote it: tables and
+/// columns it predates read as empty. Every operation that would write fails.
+///
+/// `sql.sqlite.Open` itself needs a writable file, and turns WAL on in it. To read a file that must
+/// not change, or cannot, provide this over a `ReadOnlyCopy` of it.
+pub layer SqliteStoreReadOnly: drip.engine.EventStore, Checkpoints needs { sql.Db } fails { sql.Error } {
+    fn commit(_batch: drip.engine.Batch) fails { drip.engine.StoreError } { fail read_only() }
+
+    fn append(_e: drip.event.LogEvent) fails { drip.engine.StoreError } { fail read_only() }
+
+    fn events() -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } { log_rows()? }
+
+    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } { log_rows_from(first, limit)? }
+
+    fn put_blob(_seq: u64, _text: str) -> merkle.Digest fails { drip.engine.StoreError } { fail read_only() }
+
+    fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } { blob_rows()? }
+
+    fn redact_blob(_d: merkle.Digest, _at: u64) fails { drip.engine.StoreError } { fail read_only() }
+
+    // Before purges were tracked, any redaction may have left its text behind.
+    fn pending_purges() -> Vec<merkle.Digest> fails { drip.engine.StoreError } {
+        if definition_of("pending_purges")?.is_empty() { addresses(sql"SELECT address FROM blobs WHERE redacted_at IS NOT NULL")? } else { addresses(sql"SELECT address FROM pending_purges")? }
+    }
+
+    fn finish_purges() fails { drip.engine.StoreError } { fail read_only() }
+
+    fn invites() -> Vec<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
+        if definition_of("pending_invites")?.is_empty() { [] } else { invite_rows()? }
+    }
+
+    fn invite(id: str) -> Option<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
+        if definition_of("pending_invites")?.is_empty() { .None } else { invite_row(id)? }
+    }
+
+    fn drop_invite(_id: str) -> bool fails { drip.engine.StoreError } { fail read_only() }
+
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<drip.engine.IdemRecord> fails { drip.engine.StoreError } {
+        let table = definition_of("idempotency_keys")?
+        if table.is_empty() { return .None }
+        let id = actor.as_str()
+        let query = if table.contains("command_hash") {
+            sql"SELECT seq, command_hash FROM idempotency_keys WHERE actor = $id AND request_key = $key"
+        } else {
+            sql"SELECT seq, '' AS command_hash FROM idempotency_keys WHERE actor = $id AND request_key = $key"
+        }
+        let row = query.query_opt<IdemRow>() catch { err => fail storage_error(err) }
         let .Some(r) = row else { return .None }
-        .Some(Checkpoint { version, seq: number(r.seq)?, head: digest(r.head)?, root: digest(r.root)? })
+        .Some(idem_of(r)?)
+    }
+
+    fn record_idem(_actor: drip.domain.PrincipalId, _key: str, _record: drip.engine.IdemRecord) fails { drip.engine.StoreError } { fail read_only() }
+
+    fn save(_point: Checkpoint) fails { drip.engine.StoreError } { fail read_only() }
+
+    fn latest(version: u64) -> Option<Checkpoint> fails { drip.engine.StoreError } {
+        if definition_of("checkpoints")?.is_empty() { .None } else { newest_point(version)? }
+    }
+}
+
+priv const PRIVATE_DIR: u32 = 448
+priv const PRIVATE_FILE: u32 = 384
+
+/// How often `ReadOnlyCopy.open` reads a file that is being checkpointed before it gives up.
+priv const COPY_ATTEMPTS: u64 = 20
+
+priv fn file_error(err: std.sys.IoError) -> drip.engine.StoreError { drip.engine.StoreError { why: "${err}" } }
+
+/// Creates a directory that only this user can enter, named after `prefix`.
+priv fn private_dir(prefix: str) -> str needs { std.sys.Fs } fails { drip.engine.StoreError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    let dir = "${prefix}.${pid}-${nonce}"
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR) catch { e => fail file_error(e) }
+    dir
+}
+
+/// Best effort: what is left behind stays readable by this user only.
+priv fn discard(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(dir) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Creates `path`, which must not exist, for this user only.
+priv fn create_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, PRIVATE_FILE)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+}
+
+/// A private copy of a database file and its WAL, for reading one that must not be touched: a
+/// chmod 0444 snapshot, or a live database. The original is only ever read, and nothing is created
+/// next to it. `close` deletes the copy.
+pub linear struct ReadOnlyCopy {
+    priv dir: str
+}
+
+/// Copies the database at `path` into a fresh directory under `scratch`.
+pub fn ReadOnlyCopy.open(path: str, scratch: str) -> ReadOnlyCopy needs { std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError } {
+    if std.sys.Fs.exists("${path}-journal") catch { e => fail file_error(e) } {
+        fail drip.engine.StoreError { why: "${path} has an unfinished rollback journal" }
+    }
+    let (main, wal) = read_settled(path)?
+    let dir = private_dir(std.path.join(scratch, "drip-read"))?
+    let wrote: Result<(), std.sys.IoError> = try {
+        create_private(std.path.join(dir, "copy.db"), main)?
+        if !wal.is_empty() { create_private(std.path.join(dir, "copy.db-wal"), wal)? }
+    }
+    if wrote is .Err(e) {
+        discard(dir)
+        fail file_error(e)
+    }
+    ReadOnlyCopy { dir }
+}
+
+/// The path to give `sql.sqlite.Open`.
+pub fn ReadOnlyCopy.path(c: ReadOnlyCopy) -> str { std.path.join(c.dir, "copy.db") }
+
+pub fn ReadOnlyCopy.close(move c: ReadOnlyCopy) needs { std.sys.Fs } {
+    let ReadOnlyCopy { dir } = move c
+    discard(dir)
+}
+
+/// The main file and the WAL as of one moment. Only a checkpoint writes to the main file, so if it
+/// reads the same before and after the WAL, the two belong together; SQLite drops a torn WAL tail.
+priv fn read_settled(path: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError } {
+    let wal_path = "${path}-wal"
+    for _ in 0..COPY_ATTEMPTS {
+        let main = std.sys.Fs.read(path) catch { e => fail file_error(e) }
+        // The last connection to close deletes the WAL, possibly right now.
+        let wal: Vec<u8> = std.sys.Fs.read(wal_path) catch { e => if e.kind is .NotFound { [] } else { fail file_error(e) } }
+        let again = std.sys.Fs.read(path) catch { e => fail file_error(e) }
+        if main == again { return (main, wal) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail drip.engine.StoreError { why: "${path} kept changing while it was read" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backup
+// ---------------------------------------------------------------------------------------------
+
+/// A finished, verified backup.
+@derive(Eq, Show)
+pub struct BackupReport {
+    pub path: str
+    pub events: u64
+    pub head: merkle.Digest
+    pub root: merkle.Digest
+    pub bytes: u64
+}
+
+@derive(sql.Row)
+priv struct MasterRow {
+    name: str
+    sql: str
+}
+
+@derive(sql.Row)
+priv struct TipRow {
+    event_hash: str
+    merkle_root: str
+}
+
+priv struct TableCopy {
+    name: str
+    ddl: str
+    rows: Vec<sql.Record>
+}
+
+/// Everything in the database at one moment, and the tip its log claims.
+priv struct Snapshot {
+    tables: Vec<TableCopy>
+    /// Definitions of indexes, triggers and views.
+    others: Vec<str>
+    events: u64
+    tip: Option<TipRow>
+}
+
+priv fn quoted(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// Reads the whole database in one read transaction, which other connections can write past.
+priv fn snapshot() -> Snapshot needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> Snapshot {
+        let tables: Vec<TableCopy> = []
+        for t in tx.query_as<MasterRow>(sql"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_' ORDER BY rowid")? {
+            let .Rows { rows } = sql.Db.run(.In(tx.id()), .Query, "SELECT * FROM ${quoted(t.name)} ORDER BY rowid", [], 0)? else { fail sql.Error.Internal }
+            tables.push(TableCopy { name: t.name.clone(), ddl: t.sql.clone(), rows: rows.items.clone() })
+        }
+        let others = tx.query_as<MasterRow>(sql"SELECT name, sql FROM sqlite_master WHERE type != 'table' AND sql IS NOT NULL ORDER BY rowid")?
+        Snapshot {
+            tables,
+            others: [o.sql.clone() for o in others],
+            events: tx.scalar<i64>(sql"SELECT COUNT(*) FROM events")?.to_u64(),
+            tip: tx.query_opt<TipRow>(sql"SELECT event_hash, merkle_root FROM events ORDER BY seq DESC LIMIT 1")?,
+        }
+    })?
+}
+
+/// Writes `snap` into the empty file at `path`, leaving a database that needs no WAL to be read.
+priv fn restore(snap: Snapshot, path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let scope = sql.TxScope.In(tx.id())
+            for t in snap.tables {
+                let _ = sql.Db.run(scope, .Exec, t.ddl, [], 0)?
+                for r in t.rows {
+                    let marks = std.text.join(["?" for _ in r.vals], ", ")
+                    let _ = sql.Db.run(scope, .Exec, "INSERT INTO ${quoted(t.name)} VALUES(${marks})", r.vals, 0)?
+                }
+            }
+            for ddl in snap.others { let _ = sql.Db.run(scope, .Exec, ddl, [], 0)? }
+        })?
+    }
+}
+
+priv fn unverified(why: str) -> drip.engine.StoreError { drip.engine.StoreError { why: "backup failed verification: ${why}" } }
+
+/// Replays the log this store holds, and checks it against its newest checkpoint.
+priv fn replay_checked() -> drip.event.ChainReport needs { drip.engine.EventStore, Checkpoints } fails { drip.engine.StoreError } {
+    let rep = verify_full_replay() catch { e => fail unverified("${e}") }
+    if latest_checkpoint()? is .Some(point) && point.seq > 0 {
+        let at = drip.engine.EventStore.events_from(point.seq - 1, 1)?
+        if at.is_empty() || at[0].hash != point.head || at[0].root != point.root {
+            fail unverified("the log does not match its checkpoint at ${point.seq} events")
+        }
+    }
+    rep
+}
+
+/// Opens the backup at `path` on its own and checks that it is `snap`, event for event.
+priv fn verify_backup(snap: Snapshot, path: str, scratch: str) -> drip.event.ChainReport needs { std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError } {
+    let copy = ReadOnlyCopy.open(path, scratch)?
+    defer ReadOnlyCopy.close(move copy)
+    let ran: Result<drip.event.ChainReport, drip.engine.StoreError> = try {
+        provide { sql.sqlite.Open(copy.path(), .{}), SqliteStoreReadOnly } { try replay_checked() }
+    } catch { e => fail storage_error(e) }
+    let rep = match move ran {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let same = rep.len == snap.events && match snap.tip {
+        .Some(t) => rep.head.to_hex() == t.event_hash && rep.root.to_hex() == t.merkle_root,
+        .None => rep.len == 0,
+    }
+    if !same { fail unverified("it does not match the live log") }
+    rep
+}
+
+/// Builds, verifies and syncs the backup inside `stage`, then moves it to `dest`.
+priv fn build_backup(snap: Snapshot, stage: str, dest: str) -> BackupReport needs { std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError, std.sys.IoError } {
+    let file = std.path.join(stage, "backup.db")
+    create_private(file, [])?
+    restore(snap, file) catch { e => fail storage_error(e) }
+    if std.sys.Fs.list(stage)?.len() != 1 { fail unverified("it is more than one file") }
+    let rep = verify_backup(snap, file, stage)?
+    let bytes = std.sys.Fs.stat(file)?.len
+    let fd = std.sys.Fs.open(file, .ReadWrite)?
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    if synced is .Err(e) { fail e }
+    // Renaming replaces, so `dest` is claimed first: this fails if it has appeared meanwhile.
+    create_private(dest, [])?
+    let parent = std.path.parent(dest) catch { std.NotFound => "." }
+    let moved: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(file, dest)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    }
+    if moved is .Err(e) {
+        std.sys.Fs.remove(dest) catch { left => fail drip.engine.StoreError { why: "${e}; and the unfinished ${dest} could not be removed: ${left}" } }
+        fail e
+    }
+    BackupReport { path: dest.clone(), events: rep.len, head: rep.head, root: rep.root, bytes }
+}
+
+/// Writes a consistent, standalone copy of the live database to `dest`, readable by this user only.
+///
+/// `dest` must not exist, and appears only once the backup has been opened on its own, replayed
+/// from genesis and found to hold exactly the live log; on any failure it is not created. Only live
+/// rows are copied, so text that was redacted but not yet purged stays out of the backup.
+///
+/// This SQLite port has no `VACUUM INTO`; one read transaction over every table stands in for it.
+pub fn backup_to(dest: str) -> BackupReport needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError } {
+    // A stale side file would be taken for the backup's own.
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = "${dest}${suffix}"
+        if std.sys.Fs.exists(path) catch { e => fail file_error(e) } { fail drip.engine.StoreError { why: "${path} already exists" } }
+    }
+    let snap = snapshot() catch { e => fail storage_error(e) }
+    let stage = private_dir("${dest}.partial")?
+    defer discard(stage)
+    build_backup(snap, stage, dest) catch {
+        std.sys.IoError { path, kind } => fail file_error(std.sys.IoError { path, kind }),
+        drip.engine.StoreError { why } => fail drip.engine.StoreError { why },
     }
 }

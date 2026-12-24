@@ -406,3 +406,252 @@ test "a redaction that a reader keeps from purging the WAL is an error, and is f
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------------------------
+// Read-only access, backups and checkpoint pruning
+// ---------------------------------------------------------------------------------------------
+
+/// Writes `bytes` to a new file that nobody may write to: mode 0444.
+priv fn freeze(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 292)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e }
+}
+
+priv fn permissions(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode % 512 }
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    out.sort()
+    out
+}
+
+priv fn is_refusal<T>(done: Result<T, drip.engine.StoreError>) -> bool { done is .Err(e) && e.why == "store is read-only" }
+
+/// Reads all of the 0444 database `frozen`, whose log is that of `live`, and tries to write to it.
+/// Returns where the private copy was.
+priv fn inspect_frozen(frozen: str, top: str, live: drip.engine.Engine) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { drip.engine.StoreError, drip.engine.EngineError, drip.domain.DomainError, sql.Error, std.sys.IoError } {
+    let copy = ReadOnlyCopy.open(frozen, top)?
+    defer ReadOnlyCopy.close(move copy)
+    let copied_to = copy.path()
+    assert permissions(copied_to)? == 384
+    provide { sql.sqlite.Open(copied_to, .{}), SqliteStoreReadOnly } {
+        let before = sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()?
+        let rep = verify_full_replay()?
+        assert rep.len == live.seq() && rep.head == live.head() && rep.root == live.root()
+        assert latest_checkpoint()? is .Some(p) && p.seq == live.seq() && p.head == live.head() && p.root == live.root()
+        let eng = drip.engine.Engine.open()?
+        assert eng.state() == live.state() && eng.blobs() == live.blobs()
+        let all = drip.engine.EventStore.events()?
+        assert drip.engine.EventStore.events_from(1, 2)? == [all[1].clone(), all[2].clone()]
+        assert drip.engine.EventStore.pending_purges()?.is_empty() && drip.engine.EventStore.invites()?.is_empty()
+
+        let who = drip.domain.PrincipalId.parse("p_who")?
+        let record = drip.engine.IdemRecord { seq: 1, request: rep.head }
+        assert is_refusal(try drip.engine.EventStore.commit(drip.engine.Batch { entries: [], idem: .None, invite: .None }))
+        assert is_refusal(try drip.engine.EventStore.append(all[0]))
+        assert is_refusal(try drip.engine.EventStore.put_blob(0, "x"))
+        assert is_refusal(try drip.engine.EventStore.redact_blob(all[0].payload_hash, 1))
+        assert is_refusal(try drip.engine.EventStore.finish_purges())
+        assert is_refusal(try drip.engine.EventStore.drop_invite("x"))
+        assert is_refusal(try drip.engine.EventStore.record_idem(who, "k", record))
+        assert is_refusal(try save_checkpoint(eng))
+        assert drip.engine.EventStore.lookup_idem(who, "k")? is .None
+        assert sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()? == before && drip.engine.EventStore.events()? == all
+    }
+    copied_to
+}
+
+test "a chmod 0444 database is verified in place without a single write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.r#test.TempDir.path(dir)
+        let path = std.path.join(top, "events.db")
+        let live = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = workflow()?
+            save_checkpoint(eng)?
+            eng
+        }
+        let vault = std.path.join(top, "vault")
+        std.sys.Fs.make_dir_all(vault)?
+        let frozen = std.path.join(vault, "events.db")
+        let bytes = std.sys.Fs.read(path)?
+        freeze(frozen, bytes)?
+        assert permissions(frozen)? == 292
+        // Why a copy is needed at all: the driver only opens files it can write to.
+        let direct: Result<i64, sql.Error> = try { provide { sql.sqlite.Open(frozen, .{ busy_ms: 50 }) } { sql"SELECT COUNT(*) FROM events".scalar<i64>()? } }
+        assert direct is .Err(_)
+
+        let copied_to = inspect_frozen(frozen, top, live)?
+        assert !std.sys.Fs.exists(copied_to)? && names(top)? == ["events.db", "vault"]
+        assert names(vault)? == ["events.db"] && std.sys.Fs.read(frozen)? == bytes && permissions(frozen)? == 292
+    }
+}
+
+test "a live database is read through its WAL without disturbing it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.r#test.TempDir.path(dir)
+        let path = std.path.join(top, "events.db")
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = workflow()?
+            let wal = std.sys.Fs.read("${path}-wal")?
+            assert !wal.is_empty()
+            let copy = ReadOnlyCopy.open(path, top)?
+            defer ReadOnlyCopy.close(move copy)
+            let rep = provide { sql.sqlite.Open(copy.path(), .{}), SqliteStoreReadOnly } { verify_full_replay()? }
+            assert rep.len == eng.seq() && rep.root == eng.root()
+            assert std.sys.Fs.read("${path}-wal")? == wal && eng.verify_log()?.root == rep.root
+        }
+    }
+}
+
+test "a read-only store reads what older versions wrote and adds nothing to it" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStoreReadOnly } {
+        let who = drip.domain.PrincipalId.parse("p_old")?
+        assert sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()? == 0
+        // Without its tables a file is no workspace: that is an error, never an empty log.
+        assert (try verify_full_replay()).is_err()
+        assert latest_checkpoint()? is .None && drip.engine.EventStore.lookup_idem(who, "retry")? is .None
+        assert drip.engine.EventStore.invites()?.is_empty() && drip.engine.EventStore.invite("x")? is .None
+
+        let _ = sql"CREATE TABLE idempotency_keys(actor TEXT NOT NULL, request_key TEXT NOT NULL, seq TEXT NOT NULL, PRIMARY KEY(actor, request_key))".exec()?
+        let _ = sql"CREATE TABLE blobs(address TEXT PRIMARY KEY NOT NULL, content BLOB NOT NULL, redacted_at TEXT)".exec()?
+        let _ = sql"INSERT INTO idempotency_keys VALUES('p_old', 'retry', '3')".exec()?
+        let (gone, kept) = (drip.event.payload_digest(0, "gone"), drip.event.payload_digest(1, "kept"))
+        let (a, b, none, text) = (gone.to_hex(), kept.to_hex(), std.bytes.of_str(""), std.bytes.of_str("kept"))
+        let _ = sql"INSERT INTO blobs VALUES($a, $none, '5'), ($b, $text, NULL)".exec()?
+        let before = sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()?
+        assert drip.engine.EventStore.lookup_idem(who, "retry")? == .Some(drip.engine.IdemRecord { seq: 3, request: drip.event.genesis_prev() })
+        assert drip.engine.EventStore.pending_purges()? == [gone]
+        assert drip.engine.EventStore.blobs()?.blob(kept) is .Some(x) && x.bytes == text
+        assert sql"SELECT COUNT(*) FROM sqlite_master".scalar<i64>()? == before
+    }
+}
+
+test "a backup of a live WAL database is one private file that stands alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.r#test.TempDir.path(dir)
+        let path = std.path.join(top, "events.db")
+        let vault = std.path.join(top, "vault")
+        std.sys.Fs.make_dir_all(vault)?
+        let dest = std.path.join(vault, "it's a backup.db")
+        let (live, counts, invites) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let (token, node) = one_node(mut eng)?
+            let gone = post(mut eng, token, node, big_secret())?
+            let _ = eng.run(token, .RedactPayload { payload: gone, reason: "leaked" })?
+            save_checkpoint(eng)?
+            let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+            // From here on everything is in the WAL alone.
+            let _ = post(mut eng, token, node, "only in the WAL: ${MARKER}")?
+            let cmd = invitation()?
+            let _ = eng.run_invite(token, .Some("k"), cmd.fingerprint(), cmd, "inv_code")?
+            let (in_db, in_wal) = on_disk(path)?
+            assert in_db == 0 && in_wal > 0
+
+            let rep = backup_to(dest)?
+            assert rep.path == dest && rep.events == eng.seq() && rep.head == eng.head() && rep.root == eng.root()
+            assert rep.bytes == std.sys.Fs.stat(dest)?.len && permissions(dest)? == 384
+            assert names(vault)? == ["it's a backup.db"]
+            assert on_disk(dest)? == (1, 0)
+
+            // It is never overwritten, not even by the same state.
+            let kept = std.sys.Fs.read(dest)?
+            assert (try backup_to(dest)) is .Err(e) && e.why.contains("already exists")
+            assert std.sys.Fs.read(dest)? == kept && names(vault)? == ["it's a backup.db"]
+
+            // The live store goes on, and the backup does not follow.
+            let counts = rows()?
+            let invites = drip.engine.EventStore.invites()?
+            let at_backup = drip.engine.Engine.open()?
+            let _ = post(mut eng, token, node, "later")?
+            assert eng.verify_log()?.len == rep.events + 1 && std.sys.Fs.read(dest)? == kept
+            (at_backup, counts, invites)
+        }
+        // Without the original.
+        std.sys.Fs.remove(path)?
+        let copy = ReadOnlyCopy.open(dest, top)?
+        defer ReadOnlyCopy.close(move copy)
+        provide { sql.sqlite.Open(copy.path(), .{}), SqliteStoreReadOnly } {
+            assert verify_full_replay()?.root == live.root()
+            let eng = drip.engine.Engine.open()?
+            assert eng.state() == live.state() && eng.blobs() == live.blobs()
+            assert rows()? == counts && drip.engine.EventStore.invites()? == invites && invites.len() == 1
+            assert latest_checkpoint()? is .Some(_)
+        }
+        // And it is a workspace like any other.
+        provide { sql.sqlite.Open(dest, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            assert eng.redeem_invite("inv_code")? is .Some(_) && eng.verify_log()?.len == eng.seq()
+        }
+    }
+}
+
+test "a backup that does not verify is not left behind" {
+    for damage in ["events", "checkpoint", "tail"] {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let dir = std.r#test.TempDir.with_prefix("drip-store")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let vault = std.path.join(std.r#test.TempDir.path(dir), "vault")
+            std.sys.Fs.make_dir_all(vault)?
+            provide { sql.sqlite.Memory, SqliteStore } {
+                let eng = drip.engine.Engine.open()?
+                let _ = one_node(mut eng)?
+                save_checkpoint(eng)?
+                let _ = backup_to(std.path.join(vault, "good.db"))?
+                let zero = drip.event.genesis_prev().to_hex()
+                let _ = match damage {
+                    "events" => sql"UPDATE events SET event_hash = $zero".exec()?,
+                    "checkpoint" => sql"UPDATE checkpoints SET root = $zero".exec()?,
+                    _ => sql"DELETE FROM events WHERE seq = (SELECT MAX(seq) FROM events)".exec()?,
+                }
+                assert (try backup_to(std.path.join(vault, "bad.db"))) is .Err(e) && e.why.starts_with("backup failed verification")
+                assert names(vault)? == ["good.db"]
+                // A leftover WAL would be read as part of the backup.
+                std.sys.Fs.write(std.path.join(vault, "new.db-wal"), [1])?
+                assert (try backup_to(std.path.join(vault, "new.db"))) is .Err(e) && e.why.contains("already exists")
+                assert (try backup_to(std.path.join(vault, "missing/new.db"))).is_err()
+                assert names(vault)? == ["good.db", "new.db-wal"]
+            }
+        }
+    }
+}
+
+test "an empty log can be backed up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rep = backup_to(std.path.join(std.r#test.TempDir.path(dir), "empty.db"))?
+        assert rep.events == 0 && rep.head == drip.event.genesis_prev()
+    }
+}
+
+test "only the newest checkpoint of each version is kept" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
+        let d = drip.event.payload_digest(0, "x")
+        for version in [2u64, 3] { Checkpoints.save(Checkpoint { version, seq: 7, head: d, root: d })? }
+        // Rows from before pruning go with the first save.
+        for old in ["00000000000000000001", "00000000000000000002"] {
+            let _ = sql"INSERT INTO checkpoints(version, seq, head, root) VALUES(1, $old, 'x', 'x')".exec()?
+        }
+        for seq in 3u64..13 {
+            Checkpoints.save(Checkpoint { version: 1, seq, head: d, root: d })?
+            assert sql"SELECT COUNT(*) FROM checkpoints WHERE version = 1".scalar<i64>()? == 1
+        }
+        assert Checkpoints.latest(1)? == .Some(Checkpoint { version: 1, seq: 12, head: d, root: d })
+        // Neither a repeat nor a late, older point changes that.
+        for seq in [12u64, 5] { Checkpoints.save(Checkpoint { version: 1, seq, head: d, root: d })? }
+        assert Checkpoints.latest(1)? is .Some(p) && p.seq == 12
+        for version in [2u64, 3] { assert Checkpoints.latest(version)? is .Some(p) && p.seq == 7 }
+        assert sql"SELECT COUNT(*) FROM checkpoints".scalar<i64>()? == 3
+    }
+}
