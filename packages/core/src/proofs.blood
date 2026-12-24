@@ -1,0 +1,254 @@
+/// drip.proofs — Ghosts of Departed Proofs, made structural with Blood's `linear struct`.
+///
+/// Construction and destructuring of a `linear struct` is sealed by the compiler to its home
+/// `(package, namespace)`: only the functions in this namespace can mint or open the four
+/// witnesses below, and a linear value must be consumed exactly once (`linear_not_consumed`).
+/// Every mutating `drip.engine` operation takes the witnesses it needs by `move`, so an
+/// unauthorized mutation, a cyclic edge, a release by a non-holder or an escalating grant cannot
+/// be expressed: there is no value to pass.
+///
+/// Each witness also records the `(seq, head)` of the state it was proven against. The engine
+/// rejects a witness proven against any other state, so a proof can neither go stale between
+/// minting and use nor be minted against a forged `WorldState`.
+namespace drip.proofs
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Why an edge could not be proven acyclic.
+@derive(Eq, Show)
+pub enum DagError {
+    UnknownNode { node: str }
+    UnknownStream { stream: str }
+    SelfLoop { node: str }
+    Duplicate { from: str, to: str }
+    Cycle { from: str, to: str }
+    SecondParent { node: str }
+    CrossStreamParent { parent: str, stream: str }
+}
+
+/// Why a claim could not be proven held.
+@derive(Eq, Show)
+pub enum ClaimError {
+    NotClaimed { node: str }
+    NotHolder { node: str, holder: str }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AuthProof
+// ---------------------------------------------------------------------------------------------
+
+/// Witness that, at state `(seq, head)`, a bearer token resolved to a live capability chain
+/// whose effective rights include `right` and whose effective scope covers `target`.
+pub linear struct AuthProof {
+    priv seq: u64
+    priv head: merkle.Digest
+    priv effective: drip.ocap.Effective
+    priv right: drip.ocap.Right
+    priv target: drip.ocap.Target
+}
+
+/// What a consumed `AuthProof` established.
+@derive(Eq, Show)
+pub struct AuthGrant {
+    pub seq: u64
+    pub head: merkle.Digest
+    pub actor: drip.domain.PrincipalId
+    pub cap: drip.domain.CapId
+    pub effective: drip.ocap.Effective
+    pub right: drip.ocap.Right
+    pub target: drip.ocap.Target
+}
+
+/// Mints an `AuthProof`: the token must open a capability whose whole chain is live at `now`
+/// (`drip.ocap.resolve`), holding `right`, with a scope covering `target` in the live DAG.
+pub fn authorize(
+    st: drip.state.WorldState,
+    token: drip.domain.RawToken,
+    right: drip.ocap.Right,
+    target: drip.ocap.Target,
+    now: u64,
+) -> AuthProof fails { drip.ocap.AuthError } {
+    let .Some(cap) = st.cap_for_token(token.hash()) else { fail drip.ocap.AuthError.BadToken }
+    let eff = drip.ocap.resolve(st, cap, now)?
+    if !eff.rights.has(right) { fail drip.ocap.AuthError.MissingRight { right: right.name() } }
+    if !drip.ocap.covers(st, eff.scope, target) {
+        fail drip.ocap.AuthError.OutOfScope { why: "${eff.scope.label()} does not cover ${target.label()}" }
+    }
+    AuthProof { seq: st.seq(), head: st.head(), effective: eff, right, target: target.clone() }
+}
+
+/// Consumes the witness, yielding what it proved.
+pub fn consume_auth(move p: AuthProof) -> AuthGrant {
+    let AuthProof { seq, head, effective, right, target } = p
+    AuthGrant { seq, head, actor: effective.holder.clone(), cap: effective.cap.clone(), effective, right, target }
+}
+
+pub fn AuthProof.actor(p: AuthProof) -> drip.domain.PrincipalId { p.effective.holder.clone() }
+
+pub fn AuthProof.cap(p: AuthProof) -> drip.domain.CapId { p.effective.cap.clone() }
+
+pub fn AuthProof.right(p: AuthProof) -> drip.ocap.Right { p.right }
+
+pub fn AuthProof.seq(p: AuthProof) -> u64 { p.seq }
+
+// ---------------------------------------------------------------------------------------------
+// AcyclicEdgeProof
+// ---------------------------------------------------------------------------------------------
+
+/// Witness that adding the edge `from -> to` of `kind` keeps the union DAG acyclic at state
+/// `(seq, head)`. A `fresh` witness places a node that does not exist yet (`to` is the next key
+/// of its stream, under the optional parent `from`).
+pub linear struct AcyclicEdgeProof {
+    priv seq: u64
+    priv head: merkle.Digest
+    priv from: Option<drip.domain.NodeKey>
+    priv to: drip.domain.NodeKey
+    priv kind: drip.event.EdgeKind
+    priv fresh: bool
+}
+
+/// What a consumed `AcyclicEdgeProof` established.
+@derive(Eq, Show)
+pub struct EdgeGrant {
+    pub seq: u64
+    pub head: merkle.Digest
+    pub from: Option<drip.domain.NodeKey>
+    pub to: drip.domain.NodeKey
+    pub kind: drip.event.EdgeKind
+    pub fresh: bool
+}
+
+/// Proves an edge between two existing nodes is safe: both exist, it is not a self-loop or a
+/// duplicate, a `parent_of` target has no parent yet, and `pkg/graph` finds no path `to ~> from`.
+pub fn prove_acyclic(
+    st: drip.state.WorldState,
+    from: drip.domain.NodeKey,
+    to: drip.domain.NodeKey,
+    kind: drip.event.EdgeKind,
+) -> AcyclicEdgeProof fails { DagError } {
+    if st.node(from) is .None { fail DagError.UnknownNode { node: from.as_str() } }
+    if st.node(to) is .None { fail DagError.UnknownNode { node: to.as_str() } }
+    if from == to { fail DagError.SelfLoop { node: from.as_str() } }
+    let dag = st.dag()
+    if dag.has_edge(from, to, kind) { fail DagError.Duplicate { from: from.as_str(), to: to.as_str() } }
+    if kind is .ParentOf {
+        if dag.parent_of(to) is .Some(_) { fail DagError.SecondParent { node: to.as_str() } }
+        if from.stream() != to.stream() { fail DagError.CrossStreamParent { parent: from.as_str(), stream: to.stream().as_str() } }
+    }
+    if dag.would_cycle(from, to) { fail DagError.Cycle { from: from.as_str(), to: to.as_str() } }
+    AcyclicEdgeProof { seq: st.seq(), head: st.head(), from: .Some(from.clone()), to: to.clone(), kind, fresh: false }
+}
+
+/// Proves placing a brand-new node in `stream` (optionally under `parent`) is acyclic: a fresh
+/// node has no edges, so a single `parent_of` edge into it can never close a cycle.
+pub fn prove_fresh_node(
+    st: drip.state.WorldState,
+    stream: drip.domain.StreamKey,
+    parent: Option<drip.domain.NodeKey>,
+) -> AcyclicEdgeProof fails { DagError } {
+    let .Some(info) = st.stream(stream) else { fail DagError.UnknownStream { stream: stream.as_str() } }
+    if parent is .Some(p) {
+        if st.node(p) is .None { fail DagError.UnknownNode { node: p.as_str() } }
+        if p.stream() != stream { fail DagError.CrossStreamParent { parent: p.as_str(), stream: stream.as_str() } }
+    }
+    let to = drip.domain.NodeKey.of(stream, info.next_number)
+    AcyclicEdgeProof { seq: st.seq(), head: st.head(), from: parent.clone(), to, kind: drip.event.EdgeKind.ParentOf, fresh: true }
+}
+
+pub fn consume_acyclic(move p: AcyclicEdgeProof) -> EdgeGrant {
+    let AcyclicEdgeProof { seq, head, from, to, kind, fresh } = p
+    EdgeGrant { seq, head, from, to, kind, fresh }
+}
+
+pub fn AcyclicEdgeProof.to(p: AcyclicEdgeProof) -> drip.domain.NodeKey { p.to.clone() }
+
+// ---------------------------------------------------------------------------------------------
+// HeldClaimProof
+// ---------------------------------------------------------------------------------------------
+
+/// Witness that, at state `(seq, head)` and time `now`, the actor of an `AuthProof` holds the
+/// live lease on `node`.
+pub linear struct HeldClaimProof {
+    priv seq: u64
+    priv head: merkle.Digest
+    priv node: drip.domain.NodeKey
+    priv holder: drip.domain.PrincipalId
+    priv lease: u64
+}
+
+@derive(Eq, Show)
+pub struct ClaimGrant {
+    pub seq: u64
+    pub head: merkle.Digest
+    pub node: drip.domain.NodeKey
+    pub holder: drip.domain.PrincipalId
+    pub lease: u64
+}
+
+/// Proves `auth`'s actor holds the live claim on `node` at `now`.
+pub fn prove_claim_held(
+    st: drip.state.WorldState,
+    auth: AuthProof,
+    node: drip.domain.NodeKey,
+    now: u64,
+) -> HeldClaimProof fails { ClaimError } {
+    let .Some(c) = st.live_claim(node, now) else { fail ClaimError.NotClaimed { node: node.as_str() } }
+    if c.holder != auth.effective.holder {
+        fail ClaimError.NotHolder { node: node.as_str(), holder: c.holder.as_str() }
+    }
+    HeldClaimProof { seq: st.seq(), head: st.head(), node: node.clone(), holder: c.holder.clone(), lease: c.lease }
+}
+
+pub fn consume_claim(move p: HeldClaimProof) -> ClaimGrant {
+    let HeldClaimProof { seq, head, node, holder, lease } = p
+    ClaimGrant { seq, head, node, holder, lease }
+}
+
+// ---------------------------------------------------------------------------------------------
+// AttenuationProof
+// ---------------------------------------------------------------------------------------------
+
+/// Witness that `request` attenuates the capability behind an `AuthProof` (`C' <= C`) at state
+/// `(seq, head)`.
+pub linear struct AttenuationProof {
+    priv seq: u64
+    priv head: merkle.Digest
+    priv parent: drip.domain.CapId
+    priv request: drip.ocap.CapRequest
+}
+
+@derive(Eq, Show)
+pub struct AttenuationGrant {
+    pub seq: u64
+    pub head: merkle.Digest
+    pub parent: drip.domain.CapId
+    pub request: drip.ocap.CapRequest
+}
+
+/// Proves `request` may be minted from `auth`'s capability: a delegation needs an `AuthProof`
+/// for `Grant`, a bot spawn one for `SpawnBot`, and the request must sit below the effective
+/// parent in the attenuation lattice (`drip.ocap.check_attenuation`).
+pub fn prove_attenuation(
+    st: drip.state.WorldState,
+    auth: AuthProof,
+    request: drip.ocap.CapRequest,
+    now: u64,
+) -> AttenuationProof fails { drip.ocap.AuthError } {
+    let needed = match request.kind {
+        .Delegate => drip.ocap.Right.Grant,
+        .BotSpawn => drip.ocap.Right.SpawnBot,
+    }
+    if auth.right != needed { fail drip.ocap.AuthError.MissingRight { right: needed.name() } }
+    if auth.seq != st.seq() || auth.head != st.head() {
+        fail drip.ocap.AuthError.StaleProof { minted_at_seq: auth.seq, current_seq: st.seq() }
+    }
+    drip.ocap.check_attenuation(st, auth.effective, request, now)?
+    AttenuationProof { seq: st.seq(), head: st.head(), parent: auth.effective.cap.clone(), request: request.clone() }
+}
+
+pub fn consume_attenuation(move p: AttenuationProof) -> AttenuationGrant {
+    let AttenuationProof { seq, head, parent, request } = p
+    AttenuationGrant { seq, head, parent, request }
+}

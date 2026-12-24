@@ -1,0 +1,437 @@
+/// drip.ocap — True object capabilities with zero ambient authority.
+///
+/// There is no admin flag anywhere: every request presents a capability, every capability chains
+/// back to a root grant through `parent_cap`, every link must strictly attenuate its parent
+/// (`C' <= C` in scope, rights, bot depth and expiry), and the chain is re-verified live on every
+/// check, so revoking any ancestor capability or principal kills every descendant at once.
+namespace drip.ocap
+
+/// The longest capability chain the kernel will walk (a guard against corrupted parent links).
+pub const MAX_CHAIN: u64 = 64
+
+/// What a principal is.
+@derive(Eq, Show)
+pub enum PrincipalKind {
+    /// A human identity.
+    Person
+    /// An agent permanently attributed to its human `owner` and immediate `creator` (a person or
+    /// a parent bot), at delegation depth `depth >= 1`.
+    Bot { owner: drip.domain.PrincipalId, creator: drip.domain.PrincipalId, depth: u8 }
+}
+
+/// A person or a bot.
+@derive(Eq, Show)
+pub struct Principal {
+    pub id: drip.domain.PrincipalId
+    pub kind: PrincipalKind
+    pub display: str
+    pub revoked: bool
+}
+
+pub fn Principal.is_bot(p: Principal) -> bool { p.kind is .Bot { .. } }
+
+/// Delegation depth: `0` for a person, `depth` for a bot.
+pub fn Principal.depth(p: Principal) -> u8 {
+    match p.kind {
+        .Person => 0,
+        .Bot { depth, .. } => depth,
+    }
+}
+
+/// The human ultimately accountable for `p`: itself for a person, its owner for a bot.
+pub fn Principal.owner(p: Principal) -> drip.domain.PrincipalId {
+    match p.kind {
+        .Person => p.id.clone(),
+        .Bot { owner, .. } => owner.clone(),
+    }
+}
+
+/// One capability right.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Right {
+    Read
+    Write
+    Claim
+    SpawnIssue
+    SpawnBot
+    Grant
+    Redact
+    ManageViews
+}
+
+pub fn Right.name(r: Right) -> str {
+    match r {
+        .Read => "read",
+        .Write => "write",
+        .Claim => "claim",
+        .SpawnIssue => "spawn_issue",
+        .SpawnBot => "spawn_bot",
+        .Grant => "grant",
+        .Redact => "redact",
+        .ManageViews => "manage_views",
+    }
+}
+
+/// Every right, in a fixed order (the bit order of `CapRights.bits`).
+pub fn all_rights() -> Vec<Right> {
+    [Right.Read, Right.Write, Right.Claim, Right.SpawnIssue, Right.SpawnBot, Right.Grant, Right.Redact, Right.ManageViews]
+}
+
+/// The rights a capability carries.
+@derive(Copy, Eq, Hash, Show)
+pub struct CapRights {
+    pub read: bool = false
+    pub write: bool = false
+    pub claim: bool = false
+    pub spawn_issue: bool = false
+    pub spawn_bot: bool = false
+    pub grant: bool = false
+    pub redact: bool = false
+    pub manage_views: bool = false
+}
+
+pub fn CapRights.none() -> CapRights { CapRights {} }
+
+pub fn CapRights.all() -> CapRights { CapRights.from_bits(255) }
+
+pub fn CapRights.has(r: CapRights, right: Right) -> bool {
+    match right {
+        .Read => r.read,
+        .Write => r.write,
+        .Claim => r.claim,
+        .SpawnIssue => r.spawn_issue,
+        .SpawnBot => r.spawn_bot,
+        .Grant => r.grant,
+        .Redact => r.redact,
+        .ManageViews => r.manage_views,
+    }
+}
+
+/// One bit per right, in `all_rights()` order.
+pub fn CapRights.bits(r: CapRights) -> u8 {
+    let out: u8 = 0
+    let rights = all_rights()
+    for i in 0..rights.len() {
+        if r.has(rights[i]) { out = out | (1u8 << i.to_u8()) }
+    }
+    out
+}
+
+pub fn CapRights.from_bits(bits: u8) -> CapRights {
+    CapRights {
+        read: (bits & 1) != 0,
+        write: (bits & 2) != 0,
+        claim: (bits & 4) != 0,
+        spawn_issue: (bits & 8) != 0,
+        spawn_bot: (bits & 16) != 0,
+        grant: (bits & 32) != 0,
+        redact: (bits & 64) != 0,
+        manage_views: (bits & 128) != 0,
+    }
+}
+
+/// `r` with `right` added.
+pub fn CapRights.with(r: CapRights, right: Right) -> CapRights {
+    let b: u8 = right_bit(right)
+    CapRights.from_bits(r.bits() | b)
+}
+
+priv fn right_bit(right: Right) -> u8 { CapRights.none().with_bit(right) }
+
+priv fn CapRights.with_bit(_r: CapRights, right: Right) -> u8 {
+    let rights = all_rights()
+    let out: u8 = 0
+    for i in 0..rights.len() {
+        if rights[i] == right { out = 1u8 << i.to_u8() }
+    }
+    out
+}
+
+/// `child <= parent` in the rights lattice: every right of `child` is held by `parent`.
+pub fn CapRights.is_subset_of(child: CapRights, parent: CapRights) -> bool {
+    (child.bits() & parent.bits()) == child.bits()
+}
+
+/// The meet of two right sets.
+pub fn CapRights.intersect(a: CapRights, b: CapRights) -> CapRights {
+    CapRights.from_bits(a.bits() & b.bits())
+}
+
+/// Comma-separated right names, for display.
+pub fn CapRights.names(r: CapRights) -> str {
+    let names: Vec<str> = []
+    for right in all_rights() {
+        if r.has(right) { names.push(right.name()) }
+    }
+    std.text.join(names, ",")
+}
+
+/// Where a capability reaches: an optional stream and an optional subtree root.
+@derive(Eq, Hash, Show)
+pub struct CapScope {
+    pub stream: Option<drip.domain.StreamKey> = .None
+    pub subtree: Option<drip.domain.NodeKey> = .None
+}
+
+/// The whole workspace.
+pub fn CapScope.everywhere() -> CapScope { CapScope {} }
+
+pub fn CapScope.stream_only(s: drip.domain.StreamKey) -> CapScope { CapScope { stream: .Some(s.clone()) } }
+
+/// The subtree rooted at `n` (its stream is implied by the key).
+pub fn CapScope.subtree_of(n: drip.domain.NodeKey) -> CapScope {
+    CapScope { stream: .Some(n.stream()), subtree: .Some(n.clone()) }
+}
+
+/// Display form: `*`, `stream:DRIP` or `subtree:DRIP-42`.
+pub fn CapScope.label(s: CapScope) -> str {
+    if s.subtree is .Some(n) { return "subtree:${n.as_str()}" }
+    if s.stream is .Some(k) { return "stream:${k.as_str()}" }
+    "*"
+}
+
+/// A capability: an unforgeable, attenuable grant held by one principal.
+@derive(Eq, Show)
+pub struct Capability {
+    pub id: drip.domain.CapId
+    pub holder: drip.domain.PrincipalId
+    pub parent_cap: Option<drip.domain.CapId>
+    pub scope: CapScope
+    pub rights: CapRights
+    /// Remaining delegation hops (`0`: a leaf worker that cannot spawn child bots).
+    pub max_bot_depth: u8
+    /// Unix epoch seconds after which the capability is dead.
+    pub expires_at: Option<u64>
+    pub revoked: bool
+    pub token_hash: drip.domain.TokenHash
+    pub minted_at: u64
+}
+
+/// Whether the capability itself (ignoring its chain) is usable at `now`.
+pub fn Capability.self_live(c: Capability, now: u64) -> bool {
+    if c.revoked { return false }
+    if c.expires_at is .Some(t) && now >= t { return false }
+    true
+}
+
+/// Why an authorization or attenuation was refused.
+@derive(Eq, Show)
+pub enum AuthError {
+    BadToken
+    UnknownCap { cap: str }
+    CapRevoked { cap: str }
+    CapExpired { cap: str }
+    PrincipalRevoked { principal: str }
+    UnknownPrincipal { principal: str }
+    BrokenChain { why: str }
+    MissingRight { right: str }
+    OutOfScope { why: str }
+    Escalation { why: str }
+    StaleProof { minted_at_seq: u64, current_seq: u64 }
+    Mismatch { why: str }
+}
+
+/// The live world an authorization is checked against: capabilities, principals and the DAG.
+pub trait Authority {
+    fn cap_of(a: Self, id: drip.domain.CapId) -> Option<Capability>;
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<Principal>;
+    fn node_exists(a: Self, n: drip.domain.NodeKey) -> bool;
+    /// `node == root` or `node` is a descendant of `root` through `parent_of` edges.
+    fn within(a: Self, node: drip.domain.NodeKey, root: drip.domain.NodeKey) -> bool;
+}
+
+/// The result of walking and re-verifying a capability's whole chain at one instant.
+@derive(Eq, Show)
+pub struct Effective {
+    pub cap: drip.domain.CapId
+    pub holder: drip.domain.PrincipalId
+    /// Intersection of every link's rights.
+    pub rights: CapRights
+    /// The narrowest scope along the chain (the leaf's, after narrowing is verified).
+    pub scope: CapScope
+    /// Minimum remaining bot depth along the chain.
+    pub max_bot_depth: u8
+    /// Earliest expiry along the chain.
+    pub expires_at: Option<u64>
+    /// Leaf first, root last.
+    pub chain: Vec<drip.domain.CapId>
+}
+
+priv fn principal_live<A: Authority>(a: A, id: drip.domain.PrincipalId) fails { AuthError } {
+    let .Some(p) = Authority.principal_of(a, id) else { fail AuthError.UnknownPrincipal { principal: id.as_str() } }
+    if p.revoked { fail AuthError.PrincipalRevoked { principal: id.as_str() } }
+    if p.kind is .Bot { owner, creator, .. } {
+        let .Some(o) = Authority.principal_of(a, owner) else { fail AuthError.UnknownPrincipal { principal: owner.as_str() } }
+        if o.revoked { fail AuthError.PrincipalRevoked { principal: owner.as_str() } }
+        let .Some(c) = Authority.principal_of(a, creator) else { fail AuthError.UnknownPrincipal { principal: creator.as_str() } }
+        if c.revoked { fail AuthError.PrincipalRevoked { principal: creator.as_str() } }
+    }
+}
+
+priv fn min_expiry(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+/// `child` scope is inside `parent` scope in the live DAG.
+pub fn scope_within<A: Authority>(a: A, child: CapScope, parent: CapScope) -> bool {
+    if parent.stream is .Some(ps) {
+        if !(child.stream is .Some(cs) && cs == ps) { return false }
+    }
+    if parent.subtree is .Some(root) {
+        let .Some(n) = child.subtree else { return false }
+        if !Authority.within(a, n, root) { return false }
+    }
+    if child.subtree is .Some(n) {
+        if !Authority.node_exists(a, n) { return false }
+        if !(child.stream is .Some(cs) && cs == n.stream()) { return false }
+    }
+    true
+}
+
+/// Walks `cap -> parent_cap -> ... -> root`, checking at `now` that every link is unrevoked and
+/// unexpired, that every holder (and every bot's owner and creator) is live, and that every link
+/// still attenuates its parent in the current DAG. Returns the effective grant.
+pub fn resolve<A: Authority>(a: A, cap: drip.domain.CapId, now: u64) -> Effective fails { AuthError } {
+    let chain: Vec<Capability> = []
+    let cur: drip.domain.CapId = cap.clone()
+    loop {
+        if chain.len() >= MAX_CHAIN { fail AuthError.BrokenChain { why: "chain longer than ${MAX_CHAIN}" } }
+        let .Some(c) = Authority.cap_of(a, cur) else { fail AuthError.UnknownCap { cap: cur.as_str() } }
+        if c.revoked { fail AuthError.CapRevoked { cap: c.id.as_str() } }
+        if c.expires_at is .Some(t) && now >= t { fail AuthError.CapExpired { cap: c.id.as_str() } }
+        principal_live(a, c.holder)?
+        let next: Option<drip.domain.CapId> = c.parent_cap.clone()
+        chain.push(c)
+        match next {
+            .None => break,
+            .Some(p) => { cur = p },
+        }
+    }
+    let rights = CapRights.all()
+    let depth: u8 = 255
+    let expires: Option<u64> = .None
+    let ids: Vec<drip.domain.CapId> = []
+    for i in 0..chain.len() {
+        let c = chain[i]
+        rights = rights.intersect(c.rights)
+        depth = std.num.min(depth, c.max_bot_depth)
+        expires = min_expiry(expires, c.expires_at)
+        ids.push(c.id.clone())
+        if i + 1 < chain.len() {
+            let p = chain[i + 1]
+            if !c.rights.is_subset_of(p.rights) { fail AuthError.BrokenChain { why: "${c.id.as_str()} widens rights" } }
+            if c.max_bot_depth > p.max_bot_depth { fail AuthError.BrokenChain { why: "${c.id.as_str()} widens bot depth" } }
+            if p.expires_at is .Some(tp) {
+                if !(c.expires_at is .Some(tc) && tc <= tp) { fail AuthError.BrokenChain { why: "${c.id.as_str()} outlives its parent" } }
+            }
+            if !scope_within(a, c.scope, p.scope) { fail AuthError.BrokenChain { why: "${c.id.as_str()} escapes its parent scope" } }
+        }
+    }
+    let leaf = chain[0]
+    Effective {
+        cap: leaf.id.clone(),
+        holder: leaf.holder.clone(),
+        rights,
+        scope: leaf.scope.clone(),
+        max_bot_depth: depth,
+        expires_at: expires,
+        chain: ids,
+    }
+}
+
+/// What a mutation touches.
+@derive(Eq, Hash, Show)
+pub enum Target {
+    /// Workspace-wide (streams, people, root grants): needs an unscoped capability.
+    Workspace
+    /// A whole stream (root-level nodes): needs no subtree restriction.
+    Stream(drip.domain.StreamKey)
+    /// One node and what hangs under it.
+    Node(drip.domain.NodeKey)
+}
+
+pub fn Target.label(t: Target) -> str {
+    match t {
+        .Workspace => "*",
+        .Stream(s) => "stream:${s.as_str()}",
+        .Node(n) => "node:${n.as_str()}",
+    }
+}
+
+/// Whether effective scope `s` reaches `target` in the live DAG.
+pub fn covers<A: Authority>(a: A, s: CapScope, target: Target) -> bool {
+    match target {
+        .Workspace => s.stream is .None && s.subtree is .None,
+        .Stream(k) => {
+            let stream_ok = match s.stream {
+                .None => true,
+                .Some(ks) => ks == k,
+            }
+            stream_ok && s.subtree is .None
+        },
+        .Node(n) => {
+            let stream_ok = match s.stream {
+                .None => true,
+                .Some(ks) => ks == n.stream(),
+            }
+            let subtree_ok = match s.subtree {
+                .None => true,
+                .Some(root) => Authority.within(a, n, root),
+            }
+            stream_ok && subtree_ok && Authority.node_exists(a, n)
+        },
+    }
+}
+
+/// How a child capability is being minted.
+@derive(Copy, Eq, Hash, Show)
+pub enum MintKind {
+    /// Granting to an existing principal (an invited person, a personal bot).
+    Delegate
+    /// A bot spawning a child bot: depth must strictly decrease.
+    BotSpawn
+}
+
+/// A requested child capability, before it is proven to attenuate its parent.
+@derive(Eq, Show)
+pub struct CapRequest {
+    pub scope: CapScope
+    pub rights: CapRights
+    pub max_bot_depth: u8
+    pub expires_at: Option<u64>
+    pub kind: MintKind
+}
+
+/// The attenuation lattice: `child <= parent`. Legal iff the parent is live (already resolved
+/// into `parent`), the scope narrows in the live DAG, rights narrow, bot depth narrows (strictly
+/// for a bot spawn, from a parent that still has depth), and expiry narrows.
+pub fn check_attenuation<A: Authority>(a: A, parent: Effective, req: CapRequest, now: u64) fails { AuthError } {
+    if !scope_within(a, req.scope, parent.scope) {
+        fail AuthError.Escalation { why: "scope ${req.scope.label()} is not within ${parent.scope.label()}" }
+    }
+    if !req.rights.is_subset_of(parent.rights) {
+        fail AuthError.Escalation { why: "rights ${req.rights.names()} exceed ${parent.rights.names()}" }
+    }
+    match req.kind {
+        .BotSpawn => {
+            if parent.max_bot_depth == 0 { fail AuthError.Escalation { why: "parent has no bot depth left" } }
+            if req.max_bot_depth >= parent.max_bot_depth {
+                fail AuthError.Escalation { why: "bot depth ${req.max_bot_depth} must be below ${parent.max_bot_depth}" }
+            }
+        },
+        .Delegate => {
+            if req.max_bot_depth > parent.max_bot_depth {
+                fail AuthError.Escalation { why: "bot depth ${req.max_bot_depth} exceeds ${parent.max_bot_depth}" }
+            }
+        },
+    }
+    if parent.expires_at is .Some(tp) {
+        if !(req.expires_at is .Some(tc) && tc <= tp) { fail AuthError.Escalation { why: "expiry must not outlive the parent" } }
+    }
+    if req.expires_at is .Some(tc) && tc <= now { fail AuthError.Escalation { why: "expiry is already in the past" } }
+}

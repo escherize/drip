@@ -1,0 +1,504 @@
+/// drip.event — The semi-immutable, hash-chained, Merkle-committed event log and its
+/// content-addressed, redactable payload store.
+///
+/// Every event header (sequence, time, actor, capability, structural kind, payload hash and the
+/// previous event's hash) is hashed with BLAKE3 into `hash`; `prev_hash` links it to its
+/// predecessor; and `root` is the RFC 6962-style Merkle root (BLAKE3, `pkg/merkle`) over every
+/// event hash so far. Free text (titles, block bodies, view specs) lives outside the header in a
+/// blob addressed by `payload_hash`, so a leaked secret can be scrubbed (`PayloadRedacted`)
+/// without breaking the chain or the Merkle tree.
+namespace drip.event
+
+/// Domain separator mixed into every event hash.
+pub const EVENT_DOMAIN: str = "drip.event.v1"
+
+/// What a redacted blob reads as.
+pub const TOMBSTONE: str = "[redacted]"
+
+/// An open `key=value` node label (`status=todo`, `priority=1`, any user/agent tag).
+@derive(Eq, Ord, Hash, Show)
+pub struct Label {
+    pub key: str
+    pub value: str
+}
+
+pub fn Label.of(key: str, value: str) -> Label { Label { key: key.clone(), value: value.clone() } }
+
+/// The two DAG relations: tree decomposition and dependency.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EdgeKind {
+    /// `from` is the parent of `to`.
+    ParentOf
+    /// `from` must be finished before `to` is ready.
+    Blocks
+}
+
+pub fn EdgeKind.name(k: EdgeKind) -> str {
+    match k {
+        .ParentOf => "parent_of",
+        .Blocks => "blocks",
+    }
+}
+
+/// The structural part of an event (hashed into the header). Free text lives in the payload.
+@derive(Eq, Show)
+pub enum EventKind {
+    /// Payload: the stream title.
+    StreamCreated { stream: drip.domain.StreamKey }
+    /// Payload: the display name.
+    PrincipalCreated { principal: drip.domain.PrincipalId, kind: drip.ocap.PrincipalKind }
+    PrincipalRevoked { principal: drip.domain.PrincipalId }
+    CapabilityMinted {
+        cap: drip.domain.CapId,
+        holder: drip.domain.PrincipalId,
+        parent: Option<drip.domain.CapId>,
+        scope: drip.ocap.CapScope,
+        rights: drip.ocap.CapRights,
+        max_bot_depth: u8,
+        expires_at: Option<u64>,
+        token_hash: drip.domain.TokenHash,
+    }
+    CapabilityRevoked { cap: drip.domain.CapId }
+    /// Payload: the node title.
+    NodeCreated { node: drip.domain.NodeKey, parent: Option<drip.domain.NodeKey>, labels: Vec<Label> }
+    /// Payload: the new title when `retitled`, else empty.
+    NodeUpdated { node: drip.domain.NodeKey, set: Vec<Label>, clear: Vec<str>, retitled: bool }
+    EdgeAdded { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: EdgeKind }
+    EdgeRemoved { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: EdgeKind }
+    /// Payload: the block body.
+    BlockAppended { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag }
+    ClaimAcquired { node: drip.domain.NodeKey, holder: drip.domain.PrincipalId, cap: drip.domain.CapId, lease: u64, expires_at: u64 }
+    ClaimRenewed { node: drip.domain.NodeKey, holder: drip.domain.PrincipalId, lease: u64, expires_at: u64 }
+    ClaimReleased { node: drip.domain.NodeKey, holder: drip.domain.PrincipalId, lease: u64 }
+    /// Payload: the reason.
+    PayloadRedacted { payload: merkle.Digest }
+    /// Payload: the view spec text.
+    ViewSaved { slug: drip.domain.ViewSlug }
+    ViewDeleted { slug: drip.domain.ViewSlug }
+}
+
+pub fn EventKind.name(k: EventKind) -> str {
+    match k {
+        .StreamCreated { .. } => "StreamCreated",
+        .PrincipalCreated { .. } => "PrincipalCreated",
+        .PrincipalRevoked { .. } => "PrincipalRevoked",
+        .CapabilityMinted { .. } => "CapabilityMinted",
+        .CapabilityRevoked { .. } => "CapabilityRevoked",
+        .NodeCreated { .. } => "NodeCreated",
+        .NodeUpdated { .. } => "NodeUpdated",
+        .EdgeAdded { .. } => "EdgeAdded",
+        .EdgeRemoved { .. } => "EdgeRemoved",
+        .BlockAppended { .. } => "BlockAppended",
+        .ClaimAcquired { .. } => "ClaimAcquired",
+        .ClaimRenewed { .. } => "ClaimRenewed",
+        .ClaimReleased { .. } => "ClaimReleased",
+        .PayloadRedacted { .. } => "PayloadRedacted",
+        .ViewSaved { .. } => "ViewSaved",
+        .ViewDeleted { .. } => "ViewDeleted",
+    }
+}
+
+/// The node an event is about, if any.
+pub fn EventKind.node(k: EventKind) -> Option<drip.domain.NodeKey> {
+    match k {
+        .NodeCreated { node, .. } => .Some(node.clone()),
+        .NodeUpdated { node, .. } => .Some(node.clone()),
+        .EdgeAdded { to, .. } => .Some(to.clone()),
+        .EdgeRemoved { to, .. } => .Some(to.clone()),
+        .BlockAppended { node, .. } => .Some(node.clone()),
+        .ClaimAcquired { node, .. } => .Some(node.clone()),
+        .ClaimRenewed { node, .. } => .Some(node.clone()),
+        .ClaimReleased { node, .. } => .Some(node.clone()),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Canonical encoding
+// ---------------------------------------------------------------------------------------------
+
+/// Appends `s` as `<len>:<bytes>;`, so no field value can forge a field boundary.
+priv fn field(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64(s.len())
+    b.push_byte(':')
+    b.push_str(s)
+    b.push_byte(';')
+}
+
+priv fn field_u64(mut b: std.bytes.Bytes, n: u64) {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    field(mut b, s)
+}
+
+priv fn field_opt_u64(mut b: std.bytes.Bytes, n: Option<u64>) {
+    match n {
+        .Some(v) => {
+            field(mut b, "some")
+            field_u64(mut b, v)
+        },
+        .None => field(mut b, "none"),
+    }
+}
+
+priv fn field_opt(mut b: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => {
+            field(mut b, "some")
+            field(mut b, v)
+        },
+        .None => field(mut b, "none"),
+    }
+}
+
+priv fn field_labels(mut b: std.bytes.Bytes, labels: Vec<Label>) {
+    field_u64(mut b, labels.len())
+    for l in labels {
+        field(mut b, l.key)
+        field(mut b, l.value)
+    }
+}
+
+priv fn opt_cap(c: Option<drip.domain.CapId>) -> Option<str> {
+    match c {
+        .Some(v) => .Some(v.as_str()),
+        .None => .None,
+    }
+}
+
+priv fn opt_node(n: Option<drip.domain.NodeKey>) -> Option<str> {
+    match n {
+        .Some(v) => .Some(v.as_str()),
+        .None => .None,
+    }
+}
+
+priv fn opt_stream(n: Option<drip.domain.StreamKey>) -> Option<str> {
+    match n {
+        .Some(v) => .Some(v.as_str()),
+        .None => .None,
+    }
+}
+
+priv fn field_kind(mut b: std.bytes.Bytes, k: drip.ocap.PrincipalKind) {
+    match k {
+        .Person => field(mut b, "person"),
+        .Bot { owner, creator, depth } => {
+            field(mut b, "bot")
+            field(mut b, owner.as_str())
+            field(mut b, creator.as_str())
+            field_u64(mut b, depth.to_u64())
+        },
+    }
+}
+
+/// Appends the canonical encoding of `k` to `b`.
+pub fn EventKind.encode_into(k: EventKind, mut b: std.bytes.Bytes) {
+    field(mut b, k.name())
+    match k {
+        .StreamCreated { stream } => field(mut b, stream.as_str()),
+        .PrincipalCreated { principal, kind } => {
+            field(mut b, principal.as_str())
+            field_kind(mut b, kind)
+        },
+        .PrincipalRevoked { principal } => field(mut b, principal.as_str()),
+        .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash } => {
+            field(mut b, cap.as_str())
+            field(mut b, holder.as_str())
+            field_opt(mut b, opt_cap(parent))
+            field_opt(mut b, opt_stream(scope.stream))
+            field_opt(mut b, opt_node(scope.subtree))
+            field_u64(mut b, rights.bits().to_u64())
+            field_u64(mut b, max_bot_depth.to_u64())
+            field_opt_u64(mut b, expires_at)
+            field(mut b, token_hash.as_str())
+        },
+        .CapabilityRevoked { cap } => field(mut b, cap.as_str()),
+        .NodeCreated { node, parent, labels } => {
+            field(mut b, node.as_str())
+            field_opt(mut b, opt_node(parent))
+            field_labels(mut b, labels)
+        },
+        .NodeUpdated { node, set, clear, retitled } => {
+            field(mut b, node.as_str())
+            field_labels(mut b, set)
+            field_u64(mut b, clear.len())
+            for c in clear { field(mut b, c) }
+            field(mut b, if retitled { "retitled" } else { "same-title" })
+        },
+        .EdgeAdded { from, to, kind } => {
+            field(mut b, from.as_str())
+            field(mut b, to.as_str())
+            field(mut b, kind.name())
+        },
+        .EdgeRemoved { from, to, kind } => {
+            field(mut b, from.as_str())
+            field(mut b, to.as_str())
+            field(mut b, kind.name())
+        },
+        .BlockAppended { node, schema } => {
+            field(mut b, node.as_str())
+            field(mut b, schema.as_str())
+        },
+        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+            field(mut b, node.as_str())
+            field(mut b, holder.as_str())
+            field(mut b, cap.as_str())
+            field_u64(mut b, lease)
+            field_u64(mut b, expires_at)
+        },
+        .ClaimRenewed { node, holder, lease, expires_at } => {
+            field(mut b, node.as_str())
+            field(mut b, holder.as_str())
+            field_u64(mut b, lease)
+            field_u64(mut b, expires_at)
+        },
+        .ClaimReleased { node, holder, lease } => {
+            field(mut b, node.as_str())
+            field(mut b, holder.as_str())
+            field_u64(mut b, lease)
+        },
+        .PayloadRedacted { payload } => field(mut b, payload.to_hex()),
+        .ViewSaved { slug } => field(mut b, slug.as_str()),
+        .ViewDeleted { slug } => field(mut b, slug.as_str()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Digests
+// ---------------------------------------------------------------------------------------------
+
+/// The BLAKE3 digest of `bytes`.
+pub fn digest_of(bytes: [u8]) -> merkle.Digest {
+    merkle.Digest { bytes: std.hash.blake3(bytes) }
+}
+
+/// The content address of a text payload.
+pub fn payload_digest(text: str) -> merkle.Digest {
+    digest_of(std.bytes.of_str(text))
+}
+
+/// The all-zero digest that precedes the first event.
+pub fn genesis_prev() -> merkle.Digest { merkle.Digest.zero() }
+
+/// The fields an event is born with, before it is sealed into the chain.
+@derive(Eq, Show)
+pub struct Draft {
+    pub at: u64
+    pub actor: drip.domain.PrincipalId
+    pub cap: Option<drip.domain.CapId>
+    pub kind: EventKind
+    pub payload_hash: merkle.Digest
+}
+
+/// One sealed log entry.
+@derive(Eq, Show)
+pub struct LogEvent {
+    pub seq: u64
+    pub at: u64
+    pub actor: drip.domain.PrincipalId
+    pub cap: Option<drip.domain.CapId>
+    pub kind: EventKind
+    pub payload_hash: merkle.Digest
+    pub prev_hash: merkle.Digest
+    /// BLAKE3 of the canonical header.
+    pub hash: merkle.Digest
+    /// Merkle root over the hashes of events `0..=seq`.
+    pub root: merkle.Digest
+}
+
+/// The canonical header bytes hashed into `LogEvent.hash`.
+pub fn header_bytes(seq: u64, d: Draft, prev: merkle.Digest) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256)
+    field(mut b, EVENT_DOMAIN)
+    field_u64(mut b, seq)
+    field_u64(mut b, d.at)
+    field(mut b, d.actor.as_str())
+    field_opt(mut b, opt_cap(d.cap))
+    d.kind.encode_into(mut b)
+    field(mut b, d.payload_hash.to_hex())
+    field(mut b, prev.to_hex())
+    b
+}
+
+pub fn header_hash(seq: u64, d: Draft, prev: merkle.Digest) -> merkle.Digest {
+    let b = header_bytes(seq, d, prev)
+    digest_of(b)
+}
+
+/// A fresh BLAKE3 Merkle accumulator for the log.
+pub fn new_hasher() -> merkle.RootHasher { merkle.RootHasher.new(merkle.HashAlg.Blake3) }
+
+/// Seals `d` as event `seq` after `prev`, extending `hasher` (which must hold events `0..seq`).
+pub fn seal(seq: u64, move d: Draft, prev: merkle.Digest, mut hasher: merkle.RootHasher) -> LogEvent {
+    let hash = header_hash(seq, d, prev)
+    hasher.push_leaf(hash.bytes)
+    LogEvent {
+        seq,
+        at: d.at,
+        actor: d.actor,
+        cap: d.cap,
+        kind: d.kind,
+        payload_hash: d.payload_hash,
+        prev_hash: prev,
+        hash,
+        root: hasher.root(),
+    }
+}
+
+/// The draft an event was sealed from.
+pub fn LogEvent.draft(e: LogEvent) -> Draft {
+    Draft { at: e.at, actor: e.actor.clone(), cap: e.cap.clone(), kind: e.kind.clone(), payload_hash: e.payload_hash }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chain verification
+// ---------------------------------------------------------------------------------------------
+
+/// Why a log failed verification.
+@derive(Copy, Eq, Show)
+pub enum ChainError {
+    SeqGap { expected: u64, found: u64 }
+    PrevMismatch { seq: u64 }
+    HashMismatch { seq: u64 }
+    RootMismatch { seq: u64 }
+    PayloadMissing { seq: u64 }
+    PayloadCorrupt { seq: u64 }
+    RedactedWithoutEvent { seq: u64 }
+}
+
+/// What a verified log commits to.
+@derive(Eq, Show)
+pub struct ChainReport {
+    pub len: u64
+    pub head: merkle.Digest
+    pub root: merkle.Digest
+}
+
+/// Recomputes every header hash, `prev_hash` link and Merkle root. Payload redaction does not
+/// affect this check: only payload *hashes* are committed.
+pub fn verify_chain(events: [LogEvent]) -> ChainReport fails { ChainError } {
+    let hasher = new_hasher()
+    let prev = genesis_prev()
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.seq != i { fail ChainError.SeqGap { expected: i, found: e.seq } }
+        if e.prev_hash != prev { fail ChainError.PrevMismatch { seq: i } }
+        let h = header_hash(i, e.draft(), prev)
+        if h != e.hash { fail ChainError.HashMismatch { seq: i } }
+        hasher.push_leaf(h.bytes)
+        if hasher.root() != e.root { fail ChainError.RootMismatch { seq: i } }
+        prev = h
+    }
+    ChainReport { len: events.len(), head: prev, root: hasher.root() }
+}
+
+/// Checks every payload: present and intact, or tombstoned by a `PayloadRedacted` event.
+pub fn verify_payloads(events: [LogEvent], blobs: BlobStore) fails { ChainError } {
+    let redacted: Set<str> = []
+    for e in events {
+        if e.kind is .PayloadRedacted { payload } { redacted.insert(payload.to_hex()) }
+    }
+    for e in events {
+        match blobs.status(e.payload_hash) {
+            .Intact => {},
+            .Missing => fail ChainError.PayloadMissing { seq: e.seq },
+            .Corrupt => fail ChainError.PayloadCorrupt { seq: e.seq },
+            .Redacted => {
+                if !redacted.contains(e.payload_hash.to_hex()) { fail ChainError.RedactedWithoutEvent { seq: e.seq } }
+            },
+        }
+    }
+}
+
+/// The full Merkle tree over `events`, for inclusion proofs.
+pub fn merkle_tree(events: [LogEvent]) -> merkle.Tree {
+    let b = merkle.Builder.with_capacity(merkle.HashAlg.Blake3, events.len())
+    for e in events { b.push_leaf(e.hash.bytes) }
+    b.finish()
+}
+
+/// Proves event `seq` is committed by the root of `events`.
+pub fn inclusion_proof(events: [LogEvent], seq: u64) -> merkle.Proof fails { merkle.Error } {
+    let t = merkle_tree(events)
+    t.proof(seq)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Content-addressed, redactable blobs
+// ---------------------------------------------------------------------------------------------
+
+/// One stored payload.
+@derive(Eq, Show)
+pub struct Blob {
+    pub bytes: Vec<u8>
+    pub redacted_at: Option<u64>
+}
+
+/// The state of one payload in the store.
+@derive(Copy, Eq, Show)
+pub enum BlobStatus {
+    Intact
+    Redacted
+    Missing
+    Corrupt
+}
+
+/// A content-addressed blob store: `hex(blake3(bytes)) -> bytes`. Redaction replaces the bytes
+/// with a tombstone while keeping the address.
+@derive(Eq, Show)
+pub struct BlobStore {
+    priv blobs: Map<str, Blob>
+}
+
+pub fn BlobStore.new() -> BlobStore { BlobStore { blobs: Map.new() } }
+
+pub fn BlobStore.len(s: BlobStore) -> u64 { s.blobs.len() }
+
+/// Stores `text` and returns its address. Storing the same content twice is a no-op, and a
+/// redacted address stays redacted.
+pub fn BlobStore.put(mut s: BlobStore, text: str) -> merkle.Digest {
+    let d = payload_digest(text)
+    let key = d.to_hex()
+    if !s.blobs.contains(key) {
+        s.blobs.insert(key, Blob { bytes: std.bytes.of_str(text), redacted_at: .None })
+    }
+    d
+}
+
+/// Inserts a blob exactly as stored elsewhere (used when loading a persisted store).
+pub fn BlobStore.restore(mut s: BlobStore, d: merkle.Digest, move b: Blob) {
+    s.blobs.insert(d.to_hex(), b)
+}
+
+pub fn BlobStore.contains(s: BlobStore, d: merkle.Digest) -> bool { s.blobs.contains(d.to_hex()) }
+
+pub fn BlobStore.blob(s: BlobStore, d: merkle.Digest) -> Option<Blob> { s.blobs.get_cloned(d.to_hex()) }
+
+/// The payload text: `.None` when missing, `TOMBSTONE` when redacted.
+pub fn BlobStore.text(s: BlobStore, d: merkle.Digest) -> Option<str> {
+    let .Some(b) = s.blobs.get_view(d.to_hex()) else { return .None }
+    if b.redacted_at is .Some(_) { return .Some(TOMBSTONE) }
+    (try std.text.from_utf8(b.bytes.clone())).ok()
+}
+
+pub fn BlobStore.is_redacted(s: BlobStore, d: merkle.Digest) -> bool {
+    let .Some(b) = s.blobs.get_view(d.to_hex()) else { return false }
+    b.redacted_at is .Some(_)
+}
+
+/// Scrubs the bytes stored at `d`, keeping the address.
+pub fn BlobStore.redact(mut s: BlobStore, d: merkle.Digest, at: u64) fails { NotFound } {
+    let key = d.to_hex()
+    if !s.blobs.contains(key) { fail NotFound {} }
+    s.blobs.insert(key, Blob { bytes: [], redacted_at: .Some(at) })
+}
+
+pub fn BlobStore.status(s: BlobStore, d: merkle.Digest) -> BlobStatus {
+    let .Some(b) = s.blobs.get_view(d.to_hex()) else { return .Missing }
+    if b.redacted_at is .Some(_) { return .Redacted }
+    if digest_of(b.bytes) == d { .Intact } else { .Corrupt }
+}
+
+/// Every stored address, hex-encoded, in insertion order.
+pub fn BlobStore.addresses(s: BlobStore) -> Vec<str> { s.blobs.keys() }

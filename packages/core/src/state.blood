@@ -1,0 +1,751 @@
+/// drip.state — The read model: a pure, deterministic fold over the event log, plus the causal
+/// work DAG built on `pkg/graph`.
+///
+/// `WorldState` has only `priv` fields: the one way to change it is `apply_event`, which
+/// re-verifies each event's `prev_hash` link, header hash and Merkle root before folding it in.
+/// A forged state therefore cannot share the head of a real one, which is what lets proofs in
+/// `drip.proofs` bind to `(seq, head)`.
+namespace drip.state
+
+/// Statuses that close a node (by convention of the `status` label).
+pub fn is_closed_status(s: str) -> bool { s == "done" || s == "cancelled" }
+
+/// The default status of a node with no `status` label.
+pub const DEFAULT_STATUS: str = "backlog"
+
+// ---------------------------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct StreamInfo {
+    pub key: drip.domain.StreamKey
+    pub title: str
+    pub title_payload: merkle.Digest
+    pub created_at: u64
+    pub created_by: drip.domain.PrincipalId
+    /// The number the next node of this stream gets.
+    pub next_number: u64
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub key: drip.domain.NodeKey
+    pub title: str
+    pub title_payload: merkle.Digest
+    /// Sorted by key, one value per key.
+    pub labels: Vec<drip.event.Label>
+    pub created_at: u64
+    pub updated_at: u64
+    pub created_by: drip.domain.PrincipalId
+}
+
+pub fn Node.label(n: Node, key: str) -> Option<str> {
+    for l in n.labels {
+        if l.key == key { return .Some(l.value.clone()) }
+    }
+    .None
+}
+
+pub fn Node.status(n: Node) -> str { n.label("status") ?? DEFAULT_STATUS }
+
+pub fn Node.is_closed(n: Node) -> bool { is_closed_status(n.status()) }
+
+/// An exclusive lease on a node.
+@derive(Eq, Show)
+pub struct Claim {
+    pub node: drip.domain.NodeKey
+    pub holder: drip.domain.PrincipalId
+    pub cap: drip.domain.CapId
+    pub lease: u64
+    pub acquired_at: u64
+    pub expires_at: u64
+}
+
+pub fn Claim.is_live(c: Claim, now: u64) -> bool { now < c.expires_at }
+
+/// A typed schema block appended to a node.
+@derive(Eq, Show)
+pub struct Block {
+    pub seq: u64
+    pub node: drip.domain.NodeKey
+    pub schema: drip.domain.SchemaTag
+    pub author: drip.domain.PrincipalId
+    pub at: u64
+    pub payload: merkle.Digest
+}
+
+/// A user-written view, saved by `ViewSaved`.
+@derive(Eq, Show)
+pub struct SavedView {
+    pub slug: drip.domain.ViewSlug
+    pub spec_payload: merkle.Digest
+    pub saved_by: drip.domain.PrincipalId
+    pub at: u64
+}
+
+/// Why an event could not be folded.
+@derive(Eq, Show)
+pub enum ApplyError {
+    Chain { seq: u64, why: str }
+    Invalid { seq: u64, why: str }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The DAG
+// ---------------------------------------------------------------------------------------------
+
+/// The causal work graph: a `parent_of` forest plus `blocks` dependencies, acyclic as a union.
+@derive(Eq, Show)
+pub struct Dag {
+    priv order: Vec<drip.domain.NodeKey>
+    priv parent: Map<drip.domain.NodeKey, drip.domain.NodeKey>
+    priv children: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
+    priv blocks_out: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
+    priv blocks_in: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
+}
+
+pub fn Dag.new() -> Dag {
+    Dag { order: [], parent: Map.new(), children: Map.new(), blocks_out: Map.new(), blocks_in: Map.new() }
+}
+
+pub fn Dag.len(d: Dag) -> u64 { d.order.len() }
+
+/// Every node, in creation order.
+pub fn Dag.nodes(d: Dag) -> Vec<drip.domain.NodeKey> { d.order.clone() }
+
+pub fn Dag.contains(d: Dag, k: drip.domain.NodeKey) -> bool { d.children.contains(k) }
+
+/// Adds an isolated node (a no-op when present).
+pub fn Dag.insert_node(mut d: Dag, k: drip.domain.NodeKey) { d.add_node(k) }
+
+/// The one checked way to add an edge: refuses unknown endpoints, self-loops, duplicates, a
+/// second parent and any edge that would close a cycle in the union graph. Returns whether the
+/// edge was added.
+pub fn Dag.try_link(mut d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> bool {
+    if !d.contains(from) || !d.contains(to) || from == to { return false }
+    if d.has_edge(from, to, kind) { return false }
+    if kind is .ParentOf && d.parent.contains(to) { return false }
+    if d.would_cycle(from, to) { return false }
+    d.link(from, to, kind)
+    true
+}
+
+/// Removes an edge; returns whether it existed.
+pub fn Dag.try_unlink(mut d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> bool {
+    if !d.has_edge(from, to, kind) { return false }
+    d.unlink(from, to, kind)
+    true
+}
+
+priv fn Dag.add_node(mut d: Dag, k: drip.domain.NodeKey) {
+    if d.children.contains(k) { return }
+    d.order.push(k.clone())
+    d.children.insert(k.clone(), [])
+    d.blocks_out.insert(k.clone(), [])
+    d.blocks_in.insert(k.clone(), [])
+}
+
+priv fn list_of(m: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    m.get_cloned(k) ?? []
+}
+
+pub fn Dag.parent_of(d: Dag, k: drip.domain.NodeKey) -> Option<drip.domain.NodeKey> { d.parent.get_cloned(k) }
+
+pub fn Dag.children(d: Dag, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> { list_of(d.children, k) }
+
+/// Nodes that block `k` (incoming `blocks` edges).
+pub fn Dag.blockers(d: Dag, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> { list_of(d.blocks_in, k) }
+
+/// Nodes `k` blocks (outgoing `blocks` edges).
+pub fn Dag.blocking(d: Dag, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> { list_of(d.blocks_out, k) }
+
+pub fn Dag.has_edge(d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> bool {
+    match kind {
+        .ParentOf => match d.parent.get_view(to) {
+            .Some(p) => p == from,
+            .None => false,
+        },
+        .Blocks => list_of(d.blocks_out, from).contains(to),
+    }
+}
+
+/// Every edge as `(from, to, kind)`, `parent_of` edges first, in creation order.
+pub fn Dag.edges(d: Dag) -> Vec<(drip.domain.NodeKey, drip.domain.NodeKey, drip.event.EdgeKind)> {
+    let out: Vec<(drip.domain.NodeKey, drip.domain.NodeKey, drip.event.EdgeKind)> = []
+    for k in d.order {
+        for c in list_of(d.children, k) { out.push((k.clone(), c.clone(), drip.event.EdgeKind.ParentOf)) }
+    }
+    for k in d.order {
+        for b in list_of(d.blocks_out, k) { out.push((k.clone(), b.clone(), drip.event.EdgeKind.Blocks)) }
+    }
+    out
+}
+
+priv fn Dag.link(mut d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) {
+    match kind {
+        .ParentOf => {
+            d.parent.insert(to.clone(), from.clone())
+            d.children.push_entry(from.clone(), to.clone())
+        },
+        .Blocks => {
+            d.blocks_out.push_entry(from.clone(), to.clone())
+            d.blocks_in.push_entry(to.clone(), from.clone())
+        },
+    }
+}
+
+priv fn without(xs: Vec<drip.domain.NodeKey>, x: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for y in xs {
+        if y != x { out.push(y.clone()) }
+    }
+    out
+}
+
+priv fn Dag.unlink(mut d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) {
+    match kind {
+        .ParentOf => {
+            let _ = d.parent.shift_remove(to)
+            let kids = without(list_of(d.children, from), to)
+            d.children.insert(from.clone(), kids)
+        },
+        .Blocks => {
+            let outs = without(list_of(d.blocks_out, from), to)
+            d.blocks_out.insert(from.clone(), outs)
+            let ins = without(list_of(d.blocks_in, to), from)
+            d.blocks_in.insert(to.clone(), ins)
+        },
+    }
+}
+
+/// The union of both relations as a `pkg/graph` digraph, with node ids in creation order.
+pub fn Dag.to_digraph(d: Dag) -> graph.DiGraph<drip.domain.NodeKey, drip.event.EdgeKind> fails { graph.Error } {
+    let g = graph.DiGraph.with_capacity<drip.domain.NodeKey, drip.event.EdgeKind>(d.order.len(), d.order.len())
+    for k in d.order { let _ = g.add_node(k.clone())? }
+    let edges = d.edges()
+    for e in edges {
+        let (from, to, kind) = e
+        let fi = d.index_of(from)
+        let ti = d.index_of(to)
+        let _ = g.add_edge(graph.NodeId.new(fi)?, graph.NodeId.new(ti)?, kind)?
+    }
+    g
+}
+
+/// The creation index of `k` (its `graph.NodeId`), or the node count when absent.
+pub fn Dag.index_of(d: Dag, k: drip.domain.NodeKey) -> u64 {
+    for i in 0..d.order.len() {
+        if d.order[i] == k { return i }
+    }
+    d.order.len()
+}
+
+/// Whether adding `from -> to` would close a cycle in the union graph (or is a self-loop).
+/// Fails closed: any graph error counts as a cycle.
+pub fn Dag.would_cycle(d: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey) -> bool {
+    if from == to { return true }
+    if !d.contains(from) || !d.contains(to) { return true }
+    let r = try {
+        let g = d.to_digraph()?
+        g.has_path(graph.NodeId.new(d.index_of(to))?, graph.NodeId.new(d.index_of(from))?)?
+    }
+    match r {
+        .Ok(reaches) => reaches,
+        .Err(_) => true,
+    }
+}
+
+/// Whether the union graph has no directed cycle (checked by `pkg/graph`).
+pub fn Dag.is_acyclic(d: Dag) -> bool {
+    match try d.to_digraph() {
+        .Ok(g) => g.is_acyclic(),
+        .Err(_) => false,
+    }
+}
+
+/// `node == root` or `root` is an ancestor of `node` through `parent_of` edges.
+pub fn Dag.is_within(d: Dag, node: drip.domain.NodeKey, root: drip.domain.NodeKey) -> bool {
+    if node == root { return d.contains(node) }
+    let cur: drip.domain.NodeKey = node.clone()
+    for _ in 0..d.order.len() + 1 {
+        let .Some(p) = d.parent.get_cloned(cur) else { return false }
+        if p == root { return true }
+        cur = p
+    }
+    false
+}
+
+/// Strict descendant: `node != root` and `root` is an ancestor of `node`.
+pub fn Dag.is_descendant(d: Dag, node: drip.domain.NodeKey, root: drip.domain.NodeKey) -> bool {
+    node != root && d.is_within(node, root)
+}
+
+/// Ancestors of `k`, nearest first.
+pub fn Dag.ancestors(d: Dag, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    let cur: drip.domain.NodeKey = k.clone()
+    for _ in 0..d.order.len() + 1 {
+        let .Some(p) = d.parent.get_cloned(cur) else { break }
+        out.push(p.clone())
+        cur = p
+    }
+    out
+}
+
+/// `root` and every descendant, in preorder (children in creation order).
+pub fn Dag.subtree(d: Dag, root: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    if !d.contains(root) { return out }
+    let stack: Vec<drip.domain.NodeKey> = [root.clone()]
+    while (try stack.pop()).ok() is .Some(k) {
+        out.push(k.clone())
+        let kids = list_of(d.children, k)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i].clone())
+        }
+    }
+    out
+}
+
+/// A topological order of the union graph (via `pkg/graph`).
+pub fn Dag.topo_order(d: Dag) -> Vec<drip.domain.NodeKey> fails { graph.Error } {
+    let g = d.to_digraph()?
+    let ids = g.toposort()?
+    let out: Vec<drip.domain.NodeKey> = []
+    for id in ids { out.push(d.order[id.index()].clone()) }
+    out
+}
+
+/// Longest-path layering for a Sugiyama drawing: every node sits one layer below its deepest
+/// predecessor (parent or blocker), so every edge points strictly downward. Layer 0 holds the
+/// sources; within a layer, nodes keep creation order.
+pub fn Dag.layers(d: Dag) -> Vec<Vec<drip.domain.NodeKey>> fails { graph.Error } {
+    let topo = d.topo_order()?
+    let depth: Map<drip.domain.NodeKey, u64> = Map.new()
+    let max_depth: u64 = 0
+    for k in topo {
+        let lvl: u64 = 0
+        if d.parent.get_view(k) is .Some(p) { lvl = std.num.max(lvl, (depth.get_cloned(p) ?? 0) + 1) }
+        for b in list_of(d.blocks_in, k) { lvl = std.num.max(lvl, (depth.get_cloned(b) ?? 0) + 1) }
+        depth.insert(k.clone(), lvl)
+        max_depth = std.num.max(max_depth, lvl)
+    }
+    let out: Vec<Vec<drip.domain.NodeKey>> = []
+    if d.order.is_empty() { return out }
+    for _ in 0..max_depth + 1 { out.push([]) }
+    for k in d.order {
+        let lvl = depth.get_cloned(k) ?? 0
+        let row: Vec<drip.domain.NodeKey> = std.mem.take(mut out[lvl])
+        row.push(k.clone())
+        out[lvl] = row
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// WorldState
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the log implies, folded deterministically.
+@derive(Eq, Show)
+pub struct WorldState {
+    priv seq: u64
+    priv head: merkle.Digest
+    priv root: merkle.Digest
+    priv streams: Map<drip.domain.StreamKey, StreamInfo>
+    priv principals: Map<drip.domain.PrincipalId, drip.ocap.Principal>
+    priv principal_payloads: Map<drip.domain.PrincipalId, merkle.Digest>
+    priv caps: Map<drip.domain.CapId, drip.ocap.Capability>
+    priv token_index: Map<drip.domain.TokenHash, drip.domain.CapId>
+    priv nodes: Map<drip.domain.NodeKey, Node>
+    priv dag: Dag
+    priv claims: Map<drip.domain.NodeKey, Claim>
+    priv blocks: Vec<Block>
+    priv views: Map<drip.domain.ViewSlug, SavedView>
+    priv redacted: Set<str>
+    priv next_lease: u64
+}
+
+pub fn WorldState.new() -> WorldState {
+    WorldState {
+        seq: 0,
+        head: drip.event.genesis_prev(),
+        root: merkle.HashAlg.Blake3.empty_root(),
+        streams: Map.new(),
+        principals: Map.new(),
+        principal_payloads: Map.new(),
+        caps: Map.new(),
+        token_index: Map.new(),
+        nodes: Map.new(),
+        dag: Dag.new(),
+        claims: Map.new(),
+        blocks: [],
+        views: Map.new(),
+        redacted: [],
+        next_lease: 1,
+    }
+}
+
+/// How many events have been folded in (the next event's `seq`).
+pub fn WorldState.seq(s: WorldState) -> u64 { s.seq }
+
+/// The hash of the last folded event (`genesis_prev()` when empty).
+pub fn WorldState.head(s: WorldState) -> merkle.Digest { s.head }
+
+/// The Merkle root over every folded event.
+pub fn WorldState.root(s: WorldState) -> merkle.Digest { s.root }
+
+pub fn WorldState.dag(s: WorldState) -> Dag { s.dag.clone() }
+
+pub fn WorldState.stream(s: WorldState, k: drip.domain.StreamKey) -> Option<StreamInfo> { s.streams.get_cloned(k) }
+
+pub fn WorldState.streams(s: WorldState) -> Vec<StreamInfo> { s.streams.values() }
+
+pub fn WorldState.principal(s: WorldState, p: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> { s.principals.get_cloned(p) }
+
+pub fn WorldState.principals(s: WorldState) -> Vec<drip.ocap.Principal> { s.principals.values() }
+
+pub fn WorldState.capability(s: WorldState, c: drip.domain.CapId) -> Option<drip.ocap.Capability> { s.caps.get_cloned(c) }
+
+pub fn WorldState.capabilities(s: WorldState) -> Vec<drip.ocap.Capability> { s.caps.values() }
+
+/// The capability a bearer token opens, if any.
+pub fn WorldState.cap_for_token(s: WorldState, h: drip.domain.TokenHash) -> Option<drip.domain.CapId> { s.token_index.get_cloned(h) }
+
+/// Capabilities held by `p`, in mint order.
+pub fn WorldState.caps_held_by(s: WorldState, p: drip.domain.PrincipalId) -> Vec<drip.ocap.Capability> {
+    let out: Vec<drip.ocap.Capability> = []
+    for c in s.caps.values_view() {
+        if c.holder == p { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Capabilities minted directly from `c`.
+pub fn WorldState.child_caps(s: WorldState, c: drip.domain.CapId) -> Vec<drip.ocap.Capability> {
+    let out: Vec<drip.ocap.Capability> = []
+    for x in s.caps.values_view() {
+        if x.parent_cap is .Some(p) && p == c { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Whether `c` is `ancestor` or descends from it through `parent_cap`.
+pub fn WorldState.cap_descends_from(s: WorldState, c: drip.domain.CapId, ancestor: drip.domain.CapId) -> bool {
+    let cur: drip.domain.CapId = c.clone()
+    for _ in 0..drip.ocap.MAX_CHAIN {
+        if cur == ancestor { return true }
+        let .Some(x) = s.caps.get_view(cur) else { return false }
+        let .Some(p) = x.parent_cap.clone() else { return false }
+        cur = p
+    }
+    false
+}
+
+pub fn WorldState.node(s: WorldState, k: drip.domain.NodeKey) -> Option<Node> { s.nodes.get_cloned(k) }
+
+/// Every node, in creation order.
+pub fn WorldState.nodes(s: WorldState) -> Vec<Node> { s.nodes.values() }
+
+/// The nodes of one stream, in number order.
+pub fn WorldState.stream_nodes(s: WorldState, k: drip.domain.StreamKey) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for n in s.nodes.values_view() {
+        if n.key.stream() == k { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The claim record on `k` (live or expired).
+pub fn WorldState.claim(s: WorldState, k: drip.domain.NodeKey) -> Option<Claim> { s.claims.get_cloned(k) }
+
+/// The claim on `k` if it is live at `now`.
+pub fn WorldState.live_claim(s: WorldState, k: drip.domain.NodeKey, now: u64) -> Option<Claim> {
+    let .Some(c) = s.claims.get_cloned(k) else { return .None }
+    if c.is_live(now) { .Some(c) } else { .None }
+}
+
+/// Every claim live at `now`.
+pub fn WorldState.live_claims(s: WorldState, now: u64) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    for c in s.claims.values_view() {
+        if c.is_live(now) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The lease number the next claim gets.
+pub fn WorldState.next_lease(s: WorldState) -> u64 { s.next_lease }
+
+pub fn WorldState.blocks(s: WorldState) -> Vec<Block> { s.blocks.clone() }
+
+pub fn WorldState.blocks_of(s: WorldState, k: drip.domain.NodeKey) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for b in s.blocks {
+        if b.node == k { out.push(b.clone()) }
+    }
+    out
+}
+
+pub fn WorldState.view(s: WorldState, slug: drip.domain.ViewSlug) -> Option<SavedView> { s.views.get_cloned(slug) }
+
+pub fn WorldState.views(s: WorldState) -> Vec<SavedView> { s.views.values() }
+
+/// Whether the payload at `d` has been redacted.
+pub fn WorldState.is_redacted(s: WorldState, d: merkle.Digest) -> bool { s.redacted.contains(d.to_hex()) }
+
+/// The payload digest of `p`'s display name.
+pub fn WorldState.principal_payload(s: WorldState, p: drip.domain.PrincipalId) -> Option<merkle.Digest> { s.principal_payloads.get_cloned(p) }
+
+/// The stream a payload belongs to (for scoping redaction), searching titles and blocks.
+pub fn WorldState.payload_node(s: WorldState, d: merkle.Digest) -> Option<drip.domain.NodeKey> {
+    for n in s.nodes.values_view() {
+        if n.title_payload == d { return .Some(n.key.clone()) }
+    }
+    for b in s.blocks {
+        if b.payload == d { return .Some(b.node.clone()) }
+    }
+    .None
+}
+
+/// The Ready Frontier at `now`: open nodes whose blockers and children are all closed and that
+/// nobody holds a live claim on. These are the nodes a worker can pick up next.
+pub fn WorldState.ready_frontier(s: WorldState, now: u64) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for n in s.nodes.values_view() {
+        if s.is_ready(n.key, now) { out.push(n.key.clone()) }
+    }
+    out
+}
+
+pub fn WorldState.is_ready(s: WorldState, k: drip.domain.NodeKey, now: u64) -> bool {
+    let .Some(n) = s.nodes.get_view(k) else { return false }
+    if n.is_closed() { return false }
+    if s.live_claim(k, now) is .Some(_) { return false }
+    for b in s.dag.blockers(k) {
+        if !s.node_closed(b) { return false }
+    }
+    for c in s.dag.children(k) {
+        if !s.node_closed(c) { return false }
+    }
+    true
+}
+
+priv fn WorldState.node_closed(s: WorldState, k: drip.domain.NodeKey) -> bool {
+    match s.nodes.get_view(k) {
+        .Some(n) => n.is_closed(),
+        .None => true,
+    }
+}
+
+impl drip.ocap.Authority for WorldState {
+    fn cap_of(a: Self, id: drip.domain.CapId) -> Option<drip.ocap.Capability> { a.caps.get_cloned(id) }
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> { a.principals.get_cloned(id) }
+    fn node_exists(a: Self, n: drip.domain.NodeKey) -> bool { a.nodes.contains(n) }
+    fn within(a: Self, node: drip.domain.NodeKey, root: drip.domain.NodeKey) -> bool { a.dag.is_within(node, root) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fold
+// ---------------------------------------------------------------------------------------------
+
+priv fn invalid(seq: u64, why: str) -> ApplyError { ApplyError.Invalid { seq, why: why.clone() } }
+
+priv fn text_of(blobs: drip.event.BlobStore, d: merkle.Digest) -> str { blobs.text(d) ?? "" }
+
+/// Labels with `set` merged in (replacing by key) and `clear` keys removed, sorted by key.
+pub fn merge_labels(base: Vec<drip.event.Label>, set: Vec<drip.event.Label>, clear: Vec<str>) -> Vec<drip.event.Label> {
+    let m: Map<str, str> = Map.new()
+    for l in base { m.insert(l.key.clone(), l.value.clone()) }
+    for l in set { m.insert(l.key.clone(), l.value.clone()) }
+    for k in clear { let _ = m.shift_remove(k) }
+    let out: Vec<drip.event.Label> = []
+    m.for_each { k, v => out.push(drip.event.Label { key: k.clone(), value: v.clone() }) }
+    out.sort()
+    out
+}
+
+/// Folds one event into `s`. The event must extend `s` exactly: its `seq` is `s.seq()`, its
+/// `prev_hash` is `s.head()`, and its recomputed header hash and Merkle root match. Then the
+/// event must make sense against the current state (referential integrity, no cycles, no
+/// double claims). `hasher` must hold the leaves of every event already folded into `s`.
+pub fn apply_event(mut s: WorldState, mut hasher: merkle.RootHasher, e: drip.event.LogEvent, blobs: drip.event.BlobStore) fails { ApplyError } {
+    if e.seq != s.seq { fail ApplyError.Chain { seq: e.seq, why: "expected seq ${s.seq}" } }
+    if e.prev_hash != s.head { fail ApplyError.Chain { seq: e.seq, why: "prev_hash does not match head" } }
+    let h = drip.event.header_hash(e.seq, e.draft(), e.prev_hash)
+    if h != e.hash { fail ApplyError.Chain { seq: e.seq, why: "header hash mismatch" } }
+    if hasher.len() != s.seq { fail ApplyError.Chain { seq: e.seq, why: "merkle accumulator out of step" } }
+    let probe = hasher.clone()
+    probe.push_leaf(h.bytes)
+    if probe.root() != e.root { fail ApplyError.Chain { seq: e.seq, why: "merkle root mismatch" } }
+    fold_kind(mut s, e, blobs)?
+    hasher.push_leaf(h.bytes)
+    s.seq = e.seq + 1
+    s.head = h
+    s.root = e.root
+}
+
+priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.BlobStore) fails { ApplyError } {
+    let seq = e.seq
+    match e.kind {
+        .StreamCreated { stream } => {
+            if s.streams.contains(stream) { fail invalid(seq, "stream ${stream.as_str()} exists") }
+            s.streams.insert(stream.clone(), StreamInfo {
+                key: stream.clone(),
+                title: text_of(blobs, e.payload_hash),
+                title_payload: e.payload_hash,
+                created_at: e.at,
+                created_by: e.actor.clone(),
+                next_number: 1,
+            })
+        },
+        .PrincipalCreated { principal, kind } => {
+            if s.principals.contains(principal) { fail invalid(seq, "principal ${principal.as_str()} exists") }
+            if kind is .Bot { owner, creator, depth } {
+                if !s.principals.contains(owner) || !s.principals.contains(creator) { fail invalid(seq, "bot owner or creator unknown") }
+                if depth == 0 { fail invalid(seq, "bot depth must be at least 1") }
+            }
+            s.principals.insert(principal.clone(), drip.ocap.Principal {
+                id: principal.clone(),
+                kind: kind.clone(),
+                display: text_of(blobs, e.payload_hash),
+                revoked: false,
+            })
+            s.principal_payloads.insert(principal.clone(), e.payload_hash)
+        },
+        .PrincipalRevoked { principal } => {
+            let found = s.principals.modify(principal) { mut p => p.revoked = true }
+            if !found { fail invalid(seq, "unknown principal ${principal.as_str()}") }
+        },
+        .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash } => {
+            if s.caps.contains(cap) { fail invalid(seq, "capability ${cap.as_str()} exists") }
+            if !s.principals.contains(holder) { fail invalid(seq, "unknown holder ${holder.as_str()}") }
+            if parent is .Some(p) && !s.caps.contains(p) { fail invalid(seq, "unknown parent capability") }
+            if s.token_index.contains(token_hash) { fail invalid(seq, "token reuse") }
+            s.caps.insert(cap.clone(), drip.ocap.Capability {
+                id: cap.clone(),
+                holder: holder.clone(),
+                parent_cap: parent.clone(),
+                scope: scope.clone(),
+                rights,
+                max_bot_depth,
+                expires_at,
+                revoked: false,
+                token_hash: token_hash.clone(),
+                minted_at: e.at,
+            })
+            s.token_index.insert(token_hash.clone(), cap.clone())
+        },
+        .CapabilityRevoked { cap } => {
+            let found = s.caps.modify(cap) { mut c => c.revoked = true }
+            if !found { fail invalid(seq, "unknown capability ${cap.as_str()}") }
+        },
+        .NodeCreated { node, parent, labels } => {
+            let stream = node.stream()
+            let .Some(info) = s.streams.get_cloned(stream) else { fail invalid(seq, "unknown stream ${stream.as_str()}") }
+            if node.number() != info.next_number { fail invalid(seq, "node ${node.as_str()} is not the next number") }
+            if s.nodes.contains(node) { fail invalid(seq, "node ${node.as_str()} exists") }
+            if parent is .Some(p) && !s.nodes.contains(p) { fail invalid(seq, "unknown parent node") }
+            let _ = s.streams.modify(stream) { mut st => st.next_number = st.next_number + 1 }
+            s.nodes.insert(node.clone(), Node {
+                key: node.clone(),
+                title: text_of(blobs, e.payload_hash),
+                title_payload: e.payload_hash,
+                labels: merge_labels([], labels, []),
+                created_at: e.at,
+                updated_at: e.at,
+                created_by: e.actor.clone(),
+            })
+            s.dag.add_node(node)
+            if parent is .Some(p) {
+                if !s.dag.try_link(p, node, drip.event.EdgeKind.ParentOf) { fail invalid(seq, "parent edge refused") }
+            }
+        },
+        .NodeUpdated { node, set, clear, retitled } => {
+            let .Some(n) = s.nodes.get_cloned(node) else { fail invalid(seq, "unknown node ${node.as_str()}") }
+            let title: str = if retitled { text_of(blobs, e.payload_hash) } else { n.title.clone() }
+            let payload = if retitled { e.payload_hash } else { n.title_payload }
+            s.nodes.insert(node.clone(), Node {
+                key: node.clone(),
+                title,
+                title_payload: payload,
+                labels: merge_labels(n.labels, set, clear),
+                created_at: n.created_at,
+                updated_at: e.at,
+                created_by: n.created_by.clone(),
+            })
+        },
+        .EdgeAdded { from, to, kind } => {
+            if !s.nodes.contains(from) || !s.nodes.contains(to) { fail invalid(seq, "edge endpoint unknown") }
+            if s.dag.has_edge(from, to, kind) { fail invalid(seq, "duplicate edge") }
+            if kind is .ParentOf && s.dag.parent_of(to) is .Some(_) { fail invalid(seq, "node already has a parent") }
+            if !s.dag.try_link(from, to, kind) { fail invalid(seq, "edge would close a cycle") }
+        },
+        .EdgeRemoved { from, to, kind } => {
+            if !s.dag.try_unlink(from, to, kind) { fail invalid(seq, "no such edge") }
+        },
+        .BlockAppended { node, schema } => {
+            if !s.nodes.contains(node) { fail invalid(seq, "unknown node ${node.as_str()}") }
+            s.blocks.push(Block { seq, node: node.clone(), schema: schema.clone(), author: e.actor.clone(), at: e.at, payload: e.payload_hash })
+        },
+        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+            if !s.nodes.contains(node) { fail invalid(seq, "unknown node ${node.as_str()}") }
+            if s.live_claim(node, e.at) is .Some(_) { fail invalid(seq, "node ${node.as_str()} is already claimed") }
+            if lease < s.next_lease { fail invalid(seq, "lease number reused") }
+            if expires_at <= e.at { fail invalid(seq, "lease already expired") }
+            s.claims.insert(node.clone(), Claim { node: node.clone(), holder: holder.clone(), cap: cap.clone(), lease, acquired_at: e.at, expires_at })
+            s.next_lease = lease + 1
+        },
+        .ClaimRenewed { node, holder, lease, expires_at } => {
+            let .Some(c) = s.live_claim(node, e.at) else { fail invalid(seq, "no live claim to renew") }
+            if c.holder != holder || c.lease != lease { fail invalid(seq, "renewal by a non-holder") }
+            if expires_at <= e.at { fail invalid(seq, "renewal already expired") }
+            let _ = s.claims.modify(node) { mut x => x.expires_at = expires_at }
+        },
+        .ClaimReleased { node, holder, lease } => {
+            let .Some(c) = s.live_claim(node, e.at) else { fail invalid(seq, "no live claim to release") }
+            if c.holder != holder || c.lease != lease { fail invalid(seq, "release by a non-holder") }
+            let _ = s.claims.shift_remove(node)
+        },
+        .PayloadRedacted { payload } => {
+            s.redacted.insert(payload.to_hex())
+            redact_sweep(mut s, payload)
+        },
+        .ViewSaved { slug } => {
+            s.views.insert(slug.clone(), SavedView { slug: slug.clone(), spec_payload: e.payload_hash, saved_by: e.actor.clone(), at: e.at })
+        },
+        .ViewDeleted { slug } => {
+            if s.views.shift_remove(slug) is .None { fail invalid(seq, "unknown view ${slug.as_str()}") }
+        },
+    }
+}
+
+/// Replaces every current title or display name stored at `d` with the tombstone, so the live
+/// state matches what a replay over the scrubbed blob store produces.
+priv fn redact_sweep(mut s: WorldState, d: merkle.Digest) {
+    s.nodes.for_each_mut { _k, mut n =>
+        if n.title_payload == d { n.title = drip.event.TOMBSTONE }
+    }
+    s.streams.for_each_mut { _k, mut st =>
+        if st.title_payload == d { st.title = drip.event.TOMBSTONE }
+    }
+    let ids: Vec<drip.domain.PrincipalId> = []
+    s.principal_payloads.for_each { k, v =>
+        if v == d { ids.push(k.clone()) }
+    }
+    for id in ids {
+        let _ = s.principals.modify(id) { mut p => p.display = drip.event.TOMBSTONE }
+    }
+}
+
+/// The state a whole log folds to, from empty. Deterministic: the same events and blobs always
+/// give an equal state.
+pub fn replay_all(events: [drip.event.LogEvent], blobs: drip.event.BlobStore) -> WorldState fails { ApplyError } {
+    let s = WorldState.new()
+    let hasher = drip.event.new_hasher()
+    for e in events { apply_event(mut s, mut hasher, e, blobs)? }
+    s
+}

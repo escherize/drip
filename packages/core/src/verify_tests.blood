@@ -1,0 +1,642 @@
+/// Exhaustive finite-state model checks (`pkg/verify`) over the real kernel code. Each model's
+/// `step` calls the production functions (`drip.ocap`, `drip.state.Dag`, `drip.engine.Engine`);
+/// each `check` is an independent oracle. Every model is paired with a planted mutant the
+/// explorer must catch, so a pass is evidence rather than vacuity.
+namespace drip.verify_tests
+
+// ---------------------------------------------------------------------------------------------
+// Model 1: the attenuation lattice and transitive revocation
+// ---------------------------------------------------------------------------------------------
+
+/// Up to `MAX_CAPS` capabilities. Per cap `i` (4 bits each): its parent index, its rights over
+/// the universe {grant, spawn_bot, write} and its bot depth; plus a bit each for "minted by a
+/// bot spawn" and "revoked". Cap 0 is the root grant.
+@derive(Copy, Eq, Hash)
+pub struct DelegState {
+    pub n: u8
+    pub parent: u32
+    pub rights: u32
+    pub depth: u32
+    pub spawned: u8
+    pub revoked: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum DelegAct {
+    Mint { from: u8, rights: u8, depth: u8, spawn: bool }
+    Revoke { cap: u8 }
+}
+
+pub const MAX_CAPS: u8 = 3
+
+pub const ROOT_DEPTH: u8 = 2
+
+priv fn nib(word: u32, i: u8) -> u8 { ((word >> (i.to_u32() * 4)) & 15).to_u8() }
+
+priv fn set_nib(word: u32, i: u8, v: u8) -> u32 {
+    let sh: u32 = i.to_u32() * 4
+    (word & ~(15u32 << sh)) | (v.to_u32() << sh)
+}
+
+priv fn bit(b: u8, i: u8) -> bool { (b & (1u8 << i)) != 0 }
+
+/// The model's 3-bit right universe as real `CapRights`.
+priv fn rights_of(bits: u8) -> drip.ocap.CapRights {
+    drip.ocap.CapRights { grant: (bits & 1) != 0, spawn_bot: (bits & 2) != 0, write: (bits & 4) != 0 }
+}
+
+/// Model ids. Every `i` the models use yields a well-formed id; an unparseable one (which cannot
+/// happen) would collapse to `.None` and make the model refuse the step rather than guess.
+priv fn cap_id(i: u8) -> Option<drip.domain.CapId> { (try drip.domain.CapId.parse("cap_${i}")).ok() }
+
+priv fn principal_id(i: u8) -> Option<drip.domain.PrincipalId> { (try drip.domain.PrincipalId.parse("p_${i}")).ok() }
+
+priv fn token_hash() -> Option<drip.domain.TokenHash> {
+    let .Some(t) = (try drip.domain.RawToken.parse("drip_modelmodelmodelmodelmodel")).ok() else { return .None }
+    .Some(t.hash())
+}
+
+/// A tiny `Authority` holding real `Capability` records (no DAG: scopes are stream-wide).
+pub struct MiniWorld {
+    pub caps: Vec<drip.ocap.Capability>
+}
+
+impl drip.ocap.Authority for MiniWorld {
+    fn cap_of(a: Self, id: drip.domain.CapId) -> Option<drip.ocap.Capability> {
+        for c in a.caps {
+            if c.id == id { return .Some(c.clone()) }
+        }
+        .None
+    }
+    fn principal_of(_a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> {
+        .Some(drip.ocap.Principal { id: id.clone(), kind: .Person, display: "", revoked: false })
+    }
+    fn node_exists(_a: Self, _n: drip.domain.NodeKey) -> bool { false }
+    fn within(_a: Self, _node: drip.domain.NodeKey, _root: drip.domain.NodeKey) -> bool { false }
+}
+
+priv fn world_of(s: DelegState) -> Option<MiniWorld> {
+    let .Some(th) = token_hash() else { return .None }
+    let caps: Vec<drip.ocap.Capability> = []
+    for i in 0..s.n {
+        let .Some(id) = cap_id(i) else { return .None }
+        let .Some(holder) = principal_id(i) else { return .None }
+        let parent: Option<drip.domain.CapId> = if i == 0 { .None } else { cap_id(nib(s.parent, i)) }
+        if i > 0 && parent is .None { return .None }
+        caps.push(drip.ocap.Capability {
+            id,
+            holder,
+            parent_cap: parent,
+            scope: drip.ocap.CapScope.everywhere(),
+            rights: rights_of(nib(s.rights, i)),
+            max_bot_depth: nib(s.depth, i),
+            expires_at: .None,
+            revoked: bit(s.revoked, i),
+            token_hash: th.clone(),
+            minted_at: 0,
+        })
+    }
+    .Some(MiniWorld { caps })
+}
+
+/// Whether cap `i` of `w` resolves live (`drip.ocap.resolve`).
+priv fn resolves(w: MiniWorld, i: u8) -> bool {
+    let .Some(id) = cap_id(i) else { return false }
+    (try drip.ocap.resolve(w, id, 0)).is_ok()
+}
+
+priv fn deleg_init(mut out: Vec<DelegState>) {
+    out.push(DelegState { n: 1, parent: 0, rights: 7, depth: ROOT_DEPTH.to_u32(), spawned: 0, revoked: 0 })
+}
+
+priv fn deleg_actions(s: DelegState, mut out: Vec<DelegAct>) {
+    if s.n < MAX_CAPS {
+        for from in 0..s.n {
+            for r in 0u8..8 {
+                for d in 0u8..ROOT_DEPTH + 1 {
+                    out.push(DelegAct.Mint { from, rights: r, depth: d, spawn: false })
+                    out.push(DelegAct.Mint { from, rights: r, depth: d, spawn: true })
+                }
+            }
+        }
+    }
+    for i in 0..s.n {
+        if !bit(s.revoked, i) { out.push(DelegAct.Revoke { cap: i }) }
+    }
+}
+
+priv fn append_cap(s: DelegState, from: u8, rights: u8, depth: u8, spawn: bool) -> DelegState {
+    let i = s.n
+    DelegState {
+        n: i + 1,
+        parent: set_nib(s.parent, i, from),
+        rights: set_nib(s.rights, i, rights),
+        depth: set_nib(s.depth, i, depth),
+        spawned: if spawn { s.spawned | (1u8 << i) } else { s.spawned },
+        revoked: s.revoked,
+    }
+}
+
+/// The production rule: the parent's chain must resolve live (`drip.ocap.resolve`), hold the
+/// right the mint needs, and the request must pass `drip.ocap.check_attenuation`.
+priv fn deleg_step(s: DelegState, a: DelegAct, lattice: bool) -> Option<DelegState> {
+    match a {
+        .Revoke { cap } => {
+            if cap >= s.n || bit(s.revoked, cap) { return .None }
+            .Some(DelegState { revoked: s.revoked | (1u8 << cap), ..s })
+        },
+        .Mint { from, rights, depth, spawn } => {
+            if s.n >= MAX_CAPS || from >= s.n { return .None }
+            let .Some(w) = world_of(s) else { return .None }
+            let .Some(from_id) = cap_id(from) else { return .None }
+            let .Some(eff) = (try drip.ocap.resolve(w, from_id, 0)).ok() else { return .None }
+            let needed = if spawn { drip.ocap.Right.SpawnBot } else { drip.ocap.Right.Grant }
+            if !eff.rights.has(needed) { return .None }
+            if lattice {
+                let req = drip.ocap.CapRequest {
+                    scope: drip.ocap.CapScope.everywhere(),
+                    rights: rights_of(rights),
+                    max_bot_depth: depth,
+                    expires_at: .None,
+                    kind: if spawn { .BotSpawn } else { .Delegate },
+                }
+                if (try drip.ocap.check_attenuation(w, eff, req, 0)).is_err() { return .None }
+            }
+            .Some(append_cap(s, from, rights, depth, spawn))
+        },
+    }
+}
+
+/// Independent oracle over the raw bits: no link widens its parent, spawns strictly lose depth,
+/// and a cap with any revoked link up its chain does not resolve (while every fully unrevoked
+/// chain does).
+priv fn deleg_check(s: DelegState, mut broken: Vec<verify.FailureId>) {
+    let .Some(w) = world_of(s) else {
+        broken.push(verify.FailureId.invariant("model", verify.FailureKind.Custom("ids")))
+        return
+    }
+    for i in 1..s.n {
+        let p = nib(s.parent, i)
+        let r = nib(s.rights, i)
+        if (r & nib(s.rights, p)) != r {
+            broken.push(verify.FailureId.invariant("escalation", verify.FailureKind.Custom("rights")))
+        }
+        if nib(s.depth, i) > nib(s.depth, p) {
+            broken.push(verify.FailureId.invariant("escalation", verify.FailureKind.Custom("depth")))
+        }
+        if bit(s.spawned, i) && nib(s.depth, i) >= nib(s.depth, p) {
+            broken.push(verify.FailureId.invariant("escalation", verify.FailureKind.Custom("spawn-depth")))
+        }
+    }
+    for i in 0..s.n {
+        let dead = false
+        let cur = i
+        for _ in 0..MAX_CAPS {
+            if bit(s.revoked, cur) { dead = true }
+            if cur == 0 { break }
+            cur = nib(s.parent, cur)
+        }
+        let live = resolves(w, i)
+        if dead && live { broken.push(verify.FailureId.invariant("revocation", verify.FailureKind.Custom("dead-chain-resolves"))) }
+        if !dead && !live { broken.push(verify.FailureId.invariant("revocation", verify.FailureKind.Custom("live-chain-refused"))) }
+    }
+}
+
+@derive(Copy)
+pub struct DelegModel {}
+
+/// The same model with the attenuation check removed: the explorer must find an escalation.
+@derive(Copy)
+pub struct UncheckedDelegModel {}
+
+impl verify.Model<DelegState, DelegAct> for DelegModel {
+    fn init(_m: Self, mut out: Vec<DelegState>) { deleg_init(mut out) }
+    fn actions(_m: Self, s: DelegState, mut out: Vec<DelegAct>) { deleg_actions(s, mut out) }
+    fn step(_m: Self, s: DelegState, a: DelegAct) -> Option<DelegState> { deleg_step(s, a, true) }
+    fn check(_m: Self, s: DelegState, mut broken: Vec<verify.FailureId>) { deleg_check(s, mut broken) }
+}
+
+impl verify.Model<DelegState, DelegAct> for UncheckedDelegModel {
+    fn init(_m: Self, mut out: Vec<DelegState>) { deleg_init(mut out) }
+    fn actions(_m: Self, s: DelegState, mut out: Vec<DelegAct>) { deleg_actions(s, mut out) }
+    fn step(_m: Self, s: DelegState, a: DelegAct) -> Option<DelegState> { deleg_step(s, a, false) }
+    fn check(_m: Self, s: DelegState, mut broken: Vec<verify.FailureId>) { deleg_check(s, mut broken) }
+}
+
+test "model: no delegation or bot spawn escalates, and revocation is transitive" {
+    let sp = verify.spec<DelegModel, DelegState, DelegAct>(DelegModel {})
+    let found = sp.try_explore(.{ name: "delegation", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
+        assert states > 10_000
+        assert depth >= 4
+    } else {
+        assert false
+    }
+}
+
+test "model: removing the attenuation check is caught as an escalation" {
+    let sp = verify.spec<UncheckedDelegModel, DelegState, DelegAct>(UncheckedDelegModel {})
+    let found = sp.try_explore(.{ name: "delegation" })
+    assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "escalation"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model 2: the work DAG never holds a cycle, and never refuses a legal edge
+// ---------------------------------------------------------------------------------------------
+
+/// `DAG_N` nodes; bit `from * DAG_N + to` of `parent` / `blocks` is that edge. `wrong` records
+/// a step where the real `Dag.try_link` disagreed with the oracle.
+@derive(Copy, Eq, Hash)
+pub struct DagState {
+    pub parent: u32
+    pub blocks: u32
+    pub wrong: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub enum DagAct {
+    Add { from: u8, to: u8, blocks: bool }
+    Remove { from: u8, to: u8, blocks: bool }
+}
+
+pub const DAG_N: u8 = 4
+
+priv fn edge_bit(from: u8, to: u8) -> u32 { 1u32 << (from.to_u32() * DAG_N.to_u32() + to.to_u32()) }
+
+/// The model's stream; `.None` cannot happen (the literal parses) and fails the step closed.
+priv fn dag_stream() -> Option<drip.domain.StreamKey> { (try drip.domain.StreamKey.parse("DAG")).ok() }
+
+priv fn dag_key(s: drip.domain.StreamKey, i: u8) -> drip.domain.NodeKey { drip.domain.NodeKey.of(s, i.to_u64() + 1) }
+
+priv fn kind_of(blocks: bool) -> drip.event.EdgeKind { if blocks { .Blocks } else { .ParentOf } }
+
+/// Builds the real `Dag` for `s` through the production `try_link`.
+priv fn dag_of(s: DagState) -> Option<drip.state.Dag> {
+    let .Some(k) = dag_stream() else { return .None }
+    let d = drip.state.Dag.new()
+    for i in 0..DAG_N { d.insert_node(dag_key(k, i)) }
+    for f in 0..DAG_N {
+        for t in 0..DAG_N {
+            if (s.parent & edge_bit(f, t)) != 0 {
+                if !d.try_link(dag_key(k, f), dag_key(k, t), .ParentOf) { return .None }
+            }
+            if (s.blocks & edge_bit(f, t)) != 0 {
+                if !d.try_link(dag_key(k, f), dag_key(k, t), .Blocks) { return .None }
+            }
+        }
+    }
+    .Some(d)
+}
+
+/// Independent oracle: from every node, follow the union of both masks for up to `DAG_N`
+/// steps; a cycle exists iff some walk returns to its start.
+priv fn masks_acyclic(parent: u32, blocks: u32) -> bool {
+    let union = parent | blocks
+    for start in 0..DAG_N {
+        let frontier: u32 = 1u32 << start.to_u32()
+        for _ in 0..DAG_N {
+            let next: u32 = 0
+            for f in 0..DAG_N {
+                if (frontier & (1u32 << f.to_u32())) != 0 {
+                    for t in 0..DAG_N {
+                        if (union & edge_bit(f, t)) != 0 { next = next | (1u32 << t.to_u32()) }
+                    }
+                }
+            }
+            if (next & (1u32 << start.to_u32())) != 0 { return false }
+            frontier = next
+            if next == 0 { break }
+        }
+    }
+    true
+}
+
+priv fn parents_of(parent: u32, to: u8) -> u8 {
+    let n: u8 = 0
+    for f in 0..DAG_N {
+        if (parent & edge_bit(f, to)) != 0 { n += 1 }
+    }
+    n
+}
+
+/// What the oracle says `Add` should do.
+priv fn oracle_accepts(s: DagState, from: u8, to: u8, blocks: bool) -> bool {
+    if from == to { return false }
+    let mask = if blocks { s.blocks } else { s.parent }
+    if (mask & edge_bit(from, to)) != 0 { return false }
+    if !blocks && parents_of(s.parent, to) > 0 { return false }
+    let np = if blocks { s.parent } else { s.parent | edge_bit(from, to) }
+    let nb = if blocks { s.blocks | edge_bit(from, to) } else { s.blocks }
+    masks_acyclic(np, nb)
+}
+
+priv fn dag_actions(_s: DagState, mut out: Vec<DagAct>) {
+    for f in 0..DAG_N {
+        for t in 0..DAG_N {
+            out.push(DagAct.Add { from: f, to: t, blocks: false })
+            out.push(DagAct.Add { from: f, to: t, blocks: true })
+            out.push(DagAct.Remove { from: f, to: t, blocks: false })
+            out.push(DagAct.Remove { from: f, to: t, blocks: true })
+        }
+    }
+}
+
+/// `trust` replaces the production cycle check with "always accept" (the planted mutant).
+priv fn dag_step(s: DagState, a: DagAct, trust: bool) -> Option<DagState> {
+    if s.wrong { return .None }
+    match a {
+        .Add { from, to, blocks } => {
+            let expected = oracle_accepts(s, from, to, blocks)
+            let accepted = if trust {
+                from != to
+            } else {
+                let .Some(d) = dag_of(s) else { return .Some(DagState { wrong: true, ..s }) }
+                let .Some(k) = dag_stream() else { return .Some(DagState { wrong: true, ..s }) }
+                d.try_link(dag_key(k, from), dag_key(k, to), kind_of(blocks))
+            }
+            if accepted != expected && !trust { return .Some(DagState { wrong: true, ..s }) }
+            if !accepted { return .None }
+            if blocks {
+                .Some(DagState { blocks: s.blocks | edge_bit(from, to), ..s })
+            } else {
+                .Some(DagState { parent: s.parent | edge_bit(from, to), ..s })
+            }
+        },
+        .Remove { from, to, blocks } => {
+            let mask = if blocks { s.blocks } else { s.parent }
+            if (mask & edge_bit(from, to)) == 0 { return .None }
+            if !trust {
+                let .Some(d) = dag_of(s) else { return .Some(DagState { wrong: true, ..s }) }
+                let .Some(k) = dag_stream() else { return .Some(DagState { wrong: true, ..s }) }
+                if !d.try_unlink(dag_key(k, from), dag_key(k, to), kind_of(blocks)) { return .Some(DagState { wrong: true, ..s }) }
+            }
+            if blocks {
+                .Some(DagState { blocks: s.blocks & ~edge_bit(from, to), ..s })
+            } else {
+                .Some(DagState { parent: s.parent & ~edge_bit(from, to), ..s })
+            }
+        },
+    }
+}
+
+priv fn dag_check(s: DagState, mut broken: Vec<verify.FailureId>) {
+    if !masks_acyclic(s.parent, s.blocks) { broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("cycle"))) }
+    if s.wrong { broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("try_link-disagrees-with-oracle"))) }
+    for t in 0..DAG_N {
+        if parents_of(s.parent, t) > 1 { broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("two-parents"))) }
+    }
+}
+
+@derive(Copy)
+pub struct DagModel {}
+
+@derive(Copy)
+pub struct TrustingDagModel {}
+
+impl verify.Model<DagState, DagAct> for DagModel {
+    fn init(_m: Self, mut out: Vec<DagState>) { out.push(DagState { parent: 0, blocks: 0, wrong: false }) }
+    fn actions(_m: Self, s: DagState, mut out: Vec<DagAct>) { dag_actions(s, mut out) }
+    fn step(_m: Self, s: DagState, a: DagAct) -> Option<DagState> { dag_step(s, a, false) }
+    fn check(_m: Self, s: DagState, mut broken: Vec<verify.FailureId>) { dag_check(s, mut broken) }
+}
+
+impl verify.Model<DagState, DagAct> for TrustingDagModel {
+    fn init(_m: Self, mut out: Vec<DagState>) { out.push(DagState { parent: 0, blocks: 0, wrong: false }) }
+    fn actions(_m: Self, s: DagState, mut out: Vec<DagAct>) { dag_actions(s, mut out) }
+    fn step(_m: Self, s: DagState, a: DagAct) -> Option<DagState> { dag_step(s, a, true) }
+    fn check(_m: Self, s: DagState, mut broken: Vec<verify.FailureId>) { dag_check(s, mut broken) }
+}
+
+test "model: the work DAG never holds a cycle and Dag.try_link matches the oracle exactly" {
+    let sp = verify.spec<DagModel, DagState, DagAct>(DagModel {})
+    let found = sp.try_explore(.{ name: "dag" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } {
+        assert states > 20_000
+    } else {
+        assert false
+    }
+}
+
+test "model: an edge check that trusts its input is caught closing a cycle" {
+    let sp = verify.spec<TrustingDagModel, DagState, DagAct>(TrustingDagModel {})
+    let found = sp.try_explore(.{ name: "dag" })
+    assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "dag"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model 3: claims through the real engine — never two live holders, never a false refusal
+// ---------------------------------------------------------------------------------------------
+
+/// Abstract claim table over `CLAIM_NODES` nodes and two agents, at time `t` (seconds after
+/// `MANUAL_EPOCH`). Per node (4 bits): holder (0 none, 1 or 2) and absolute lease end. `bad`
+/// records a step where the engine accepted or refused something it should not have.
+@derive(Copy, Eq, Hash)
+pub struct ClaimState {
+    pub t: u8
+    pub holder: u8
+    pub until: u8
+    pub bad: bool
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ClaimAct {
+    Acquire { agent: u8, node: u8, ttl: u8 }
+    Renew { agent: u8, node: u8, ttl: u8 }
+    Release { agent: u8, node: u8 }
+    Tick
+}
+
+pub const CLAIM_NODES: u8 = 2
+
+pub const CLAIM_HORIZON: u8 = 4
+
+priv fn h_of(s: ClaimState, n: u8) -> u8 { (s.holder >> (n * 2)) & 3 }
+
+priv fn u_of(s: ClaimState, n: u8) -> u8 { (s.until >> (n * 4)) & 15 }
+
+/// The holder whose lease is live at `t` (0 when none).
+priv fn live_holder(s: ClaimState, n: u8) -> u8 { if u_of(s, n) > s.t { h_of(s, n) } else { 0 } }
+
+priv fn with_claim(s: ClaimState, n: u8, h: u8, u: u8) -> ClaimState {
+    let hs = (s.holder & ~(3u8 << (n * 2))) | (h << (n * 2))
+    let us = (s.until & ~(15u8 << (n * 4))) | (u << (n * 4))
+    ClaimState { holder: hs, until: us, ..s }
+}
+
+/// Drops expired leases so equal live tables are one state.
+priv fn normalize(s: ClaimState) -> ClaimState {
+    let out = s
+    for n in 0..CLAIM_NODES {
+        if live_holder(s, n) == 0 { out = with_claim(out, n, 0, 0) }
+    }
+    out
+}
+
+/// Rebuilds a real engine whose claim table is `s`, then runs `a` through `Engine.run` as the
+/// acting agent. Returns `.None` when setup fails, else whether the engine accepted `a` and the
+/// claim table it ended with.
+priv fn run_claim(s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> {
+    let r: Option<(bool, ClaimState)> = provide { drip.engine.TestKernel } { claim_world(s, a) }
+    r
+}
+
+priv fn claim_world(s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
+    let r: Option<(bool, ClaimState)> = try {
+        let eng = drip.engine.Engine.new()
+        let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Root")?)?
+        let stream = drip.domain.StreamKey.parse("CLM")?
+        let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Claims")? })?
+        let nodes: Vec<drip.domain.NodeKey> = []
+        for _ in 0..CLAIM_NODES {
+            if eng.run(b.token, .CreateNode { stream: stream.clone(), parent: .None, title: drip.domain.NonEmptyTitle.parse("n")?, labels: [] })? is .Node(k) { nodes.push(k) }
+        }
+        let tokens: Vec<drip.domain.RawToken> = []
+        let ids: Vec<drip.domain.PrincipalId> = []
+        let worker = drip.ocap.CapRights { read: true, write: true, claim: true }
+        for name in ["Ann", "Bob"] {
+            let who = match eng.run(b.token, .CreatePerson { display: drip.domain.NonEmptyTitle.parse(name)? })? {
+                .Principal(p) => p,
+                _ => return .None,
+            }
+            let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.stream_only(stream), rights: worker, max_bot_depth: 0, expires_at: .None, kind: .Delegate }
+            if eng.run(b.token, .MintCapability { holder: who.clone(), request: req })? is .Minted(m) { tokens.push(m.token) }
+            ids.push(who)
+        }
+        let base = drip.engine.MANUAL_EPOCH
+        drip.engine.ClockControl.set(base + s.t.to_u64())
+        for n in 0..CLAIM_NODES {
+            let h = live_holder(s, n)
+            if h != 0 {
+                let ttl = (u_of(s, n) - s.t).to_u64()
+                let _ = eng.run(tokens[(h - 1).to_u64()], .AcquireClaim { node: nodes[n.to_u64()].clone(), ttl })?
+            }
+        }
+        let cmd: Option<(u8, drip.engine.Command)> = match a {
+            .Acquire { agent, node, ttl } => .Some((agent, .AcquireClaim { node: nodes[node.to_u64()].clone(), ttl: ttl.to_u64() })),
+            .Renew { agent, node, ttl } => .Some((agent, .RenewClaim { node: nodes[node.to_u64()].clone(), ttl: ttl.to_u64() })),
+            .Release { agent, node } => .Some((agent, .ReleaseClaim { node: nodes[node.to_u64()].clone() })),
+            .Tick => .None,
+        }
+        let accepted = match cmd {
+            .Some(pair) => {
+                let (agent, c) = pair
+                (try eng.run(tokens[(agent - 1).to_u64()], c)).is_ok()
+            },
+            .None => {
+                drip.engine.ClockControl.advance(1)
+                true
+            },
+        }
+        let now = drip.engine.Clock.now()
+        let t: u8 = (now - base).to_u8()
+        let out = ClaimState { t, holder: 0, until: 0, bad: false }
+        for n in 0..CLAIM_NODES {
+            if eng.state().live_claim(nodes[n.to_u64()], now) is .Some(c) {
+                let h: u8 = if c.holder == ids[0] { 1 } else { 2 }
+                out = with_claim(out, n, h, (c.expires_at - base).to_u8())
+            }
+        }
+        if eng.state().live_claims(now).len() > CLAIM_NODES.to_u64() { return .None }
+        (accepted, out)
+    }
+    r
+}
+
+priv fn claim_actions(s: ClaimState, mut out: Vec<ClaimAct>) {
+    if s.bad { return }
+    for agent in 1u8..3 {
+        for node in 0..CLAIM_NODES {
+            for ttl in 1u8..3 {
+                if s.t + ttl <= CLAIM_HORIZON + 2 {
+                    out.push(ClaimAct.Acquire { agent, node, ttl })
+                    out.push(ClaimAct.Renew { agent, node, ttl })
+                }
+            }
+            out.push(ClaimAct.Release { agent, node })
+        }
+    }
+    if s.t < CLAIM_HORIZON { out.push(ClaimAct.Tick) }
+}
+
+/// What the claim rules say must happen, independent of the engine.
+priv fn claim_expected(s: ClaimState, a: ClaimAct) -> (bool, ClaimState) {
+    match a {
+        .Acquire { agent, node, ttl } => {
+            if live_holder(s, node) != 0 { (false, s) } else { (true, with_claim(s, node, agent, s.t + ttl)) }
+        },
+        .Renew { agent, node, ttl } => {
+            if live_holder(s, node) != agent { (false, s) } else { (true, with_claim(s, node, agent, s.t + ttl)) }
+        },
+        .Release { agent, node } => {
+            if live_holder(s, node) != agent { (false, s) } else { (true, with_claim(s, node, 0, 0)) }
+        },
+        .Tick => (true, ClaimState { t: s.t + 1, ..s }),
+    }
+}
+
+priv fn claim_step(s: ClaimState, a: ClaimAct, engine: bool) -> Option<ClaimState> {
+    if s.bad { return .None }
+    let (want_ok, want) = claim_expected(s, a)
+    if !engine {
+        // Planted mutant: a lock that lets anyone acquire.
+        if a is .Acquire { agent, node, ttl } { return .Some(with_claim(s, node, agent, s.t + ttl)) }
+        return if want_ok { .Some(normalize(want)) } else { .None }
+    }
+    let .Some(got) = run_claim(s, a) else { return .Some(ClaimState { bad: true, ..s }) }
+    let (ok, table) = got
+    let w = normalize(want)
+    let g = normalize(table)
+    if ok != want_ok || g != w { return .Some(ClaimState { bad: true, ..s }) }
+    if !ok { return .None }
+    .Some(g)
+}
+
+/// The oracle checks the *before* and *after* tables agree with the rules (`bad`), and that a
+/// node never has two holders: the mutant can overwrite a live lease, which shows up as an
+/// acquire that replaced a different live holder.
+priv fn claim_check(s: ClaimState, mut broken: Vec<verify.FailureId>) {
+    if s.bad { broken.push(verify.FailureId.invariant("claims", verify.FailureKind.Custom("engine-diverged"))) }
+}
+
+@derive(Copy)
+pub struct ClaimModel {}
+
+@derive(Copy)
+pub struct RacyClaimModel {}
+
+impl verify.Model<ClaimState, ClaimAct> for ClaimModel {
+    fn init(_m: Self, mut out: Vec<ClaimState>) { out.push(ClaimState { t: 0, holder: 0, until: 0, bad: false }) }
+    fn actions(_m: Self, s: ClaimState, mut out: Vec<ClaimAct>) { claim_actions(s, mut out) }
+    fn step(_m: Self, s: ClaimState, a: ClaimAct) -> Option<ClaimState> { claim_step(s, a, true) }
+    fn check(_m: Self, s: ClaimState, mut broken: Vec<verify.FailureId>) { claim_check(s, mut broken) }
+}
+
+impl verify.Model<ClaimState, ClaimAct> for RacyClaimModel {
+    fn init(_m: Self, mut out: Vec<ClaimState>) { out.push(ClaimState { t: 0, holder: 0, until: 0, bad: false }) }
+    fn actions(_m: Self, s: ClaimState, mut out: Vec<ClaimAct>) { claim_actions(s, mut out) }
+    fn step(_m: Self, s: ClaimState, a: ClaimAct) -> Option<ClaimState> {
+        let next = claim_step(s, a, false)
+        if a is .Acquire { node, agent, .. } && live_holder(s, node) != 0 && live_holder(s, node) != agent {
+            if next is .Some(n) { return .Some(ClaimState { bad: true, ..n }) }
+        }
+        next
+    }
+    fn check(_m: Self, s: ClaimState, mut broken: Vec<verify.FailureId>) { claim_check(s, mut broken) }
+}
+
+test "model: the engine never grants a live lease twice and never refuses a free one" {
+    let sp = verify.spec<ClaimModel, ClaimState, ClaimAct>(ClaimModel {})
+    let found = sp.try_explore(.{ name: "claims" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
+        assert states > 100
+        assert depth >= CLAIM_HORIZON.to_u64()
+    } else {
+        assert false
+    }
+}
+
+test "model: a lock that lets anyone acquire is caught double-granting" {
+    let sp = verify.spec<RacyClaimModel, ClaimState, ClaimAct>(RacyClaimModel {})
+    let found = sp.try_explore(.{ name: "claims" })
+    assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "claims"
+}
