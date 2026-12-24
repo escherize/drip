@@ -1,0 +1,201 @@
+/// Tests for the DDIA mechanisms: fencing tokens on claims (ch. 8), causal compare-and-set on
+/// nodes (ch. 7), idempotency keys (ch. 11) and monotonic event cursors (ch. 5).
+namespace drip.tests
+
+/// The fencing token of the claim record on `n`.
+priv fn fence_of(eng: drip.engine.Engine, n: drip.domain.NodeKey) -> u64 fails { drip.engine.EngineError } {
+    let .Some(c) = eng.state().claim(n) else { fail drip.engine.EngineError.NotFound { what: "claim" } }
+    c.fence
+}
+
+/// The causal version (`updated_seq`) of node `n`.
+priv fn version_of(eng: drip.engine.Engine, n: drip.domain.NodeKey) -> u64 fails { drip.engine.EngineError } {
+    node_of(eng, n)?.updated_seq
+}
+
+priv fn is_stale_fence(r: Result<drip.engine.Outcome, drip.engine.EngineError>, expected: u64, actual: u64) -> bool {
+    match r {
+        .Err(.Claim(.StaleFence { expected: e, actual: a, .. })) => e == expected && a == actual,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fencing tokens
+// ---------------------------------------------------------------------------------------------
+
+test "a claim's fence is the seq of the event that acquired it" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let f = fence_of(fx.eng, n)?
+        assert f == fx.eng.seq() - 1
+        assert fx.eng.event_at(f)? is .Some(e) && e.kind is .ClaimAcquired { .. }
+        let _ = fx.eng.run(fx.root, .RenewClaim { node: n.clone(), ttl: 60, fence: .Some(f) })?
+        assert fence_of(fx.eng, n)? == f
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a zombie with a stale fence cannot renew, release, write or complete after a takeover" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let bob = invite(mut fx.eng, fx.root, "Bob", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let _ = fx.eng.run(ann.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let old = fence_of(fx.eng, n)?
+        // Ann's first worker stalls past its lease; a second worker of the same principal takes over.
+        drip.engine.ClockControl.advance(61)
+        let _ = fx.eng.run(ann.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let cur = fence_of(fx.eng, n)?
+        assert cur > old
+        let before = fx.eng.seq()
+        assert is_stale_fence(try fx.eng.run(ann.token, .RenewClaim { node: n.clone(), ttl: 60, fence: .Some(old) }), old, cur)
+        assert is_stale_fence(try fx.eng.run(ann.token, .ReleaseClaim { node: n.clone(), fence: .Some(old) }), old, cur)
+        assert is_stale_fence(try fx.eng.run(ann.token, .CompleteNode { node: n.clone(), fence: .Some(old) }), old, cur)
+        let write = drip.engine.Command.UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [], fence: .Some(old) }
+        assert is_stale_fence(try fx.eng.run(ann.token, write), old, cur)
+        assert fx.eng.seq() == before
+        assert node_of(fx.eng, n)?.status() == drip.state.DEFAULT_STATUS
+        // The live worker's fence is accepted for every operation.
+        let _ = fx.eng.run(ann.token, .UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("status", "in-progress")], clear: [], fence: .Some(cur) })?
+        let _ = fx.eng.run(ann.token, .RenewClaim { node: n.clone(), ttl: 60, fence: .Some(cur) })?
+        let _ = fx.eng.run(ann.token, .ReleaseClaim { node: n.clone(), fence: .Some(cur) })?
+        // A takeover by another principal fences out the previous holder before the holder check.
+        let _ = fx.eng.run(bob.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let bobs = fence_of(fx.eng, n)?
+        assert bobs > cur
+        assert is_stale_fence(try fx.eng.run(ann.token, .RenewClaim { node: n.clone(), ttl: 60, fence: .Some(cur) }), cur, bobs)
+        let _ = fx.eng.run(bob.token, .CompleteNode { node: n.clone(), fence: .Some(bobs) })?
+        assert node_of(fx.eng, n)?.status() == "done"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a fenced write needs the live lease even with a fresh fence" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: n.clone(), ttl: 10 })?
+        let f = fence_of(fx.eng, n)?
+        drip.engine.ClockControl.advance(11)
+        let late = try fx.eng.run(fx.root, .UpdateNode { node: n.clone(), title: .None, set: [], clear: [], fence: .Some(f) })
+        assert late is .Err(.Claim(.NotClaimed { .. }))
+        let auth = fx.eng.authorize(fx.root, .Claim, .Node(n.clone()))?
+        let direct = try drip.proofs.prove_claim_held_fenced(fx.eng.state(), auth, n, .Some(f + 1), drip.engine.Clock.now())
+        let _ = drip.proofs.consume_auth(move auth)
+        let refused = match move direct {
+            .Ok(h) => {
+                let _ = drip.proofs.consume_claim(move h)
+                false
+            },
+            .Err(e) => e is .NotClaimed { .. },
+        }
+        assert refused
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Causal compare-and-set
+// ---------------------------------------------------------------------------------------------
+
+test "a compare-and-set write against a stale node version is a conflict" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let v0 = version_of(fx.eng, n)?
+        assert v0 == fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("priority", "1")], clear: [], expected_seq: .Some(v0) })?
+        let v1 = version_of(fx.eng, n)?
+        assert v1 > v0 && v1 == fx.eng.seq() - 1
+        let before = fx.eng.seq()
+        let lost = try fx.eng.run(fx.root, .UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("priority", "3")], clear: [], expected_seq: .Some(v0) })
+        assert lost is .Err(.Conflict { .. })
+        let stale_block = try fx.eng.run(fx.root, .AppendBlock { node: n.clone(), schema: schema("comment@1")?, body: "late", expected_seq: .Some(v0) })
+        assert stale_block is .Err(.Conflict { .. })
+        assert fx.eng.seq() == before
+        assert node_of(fx.eng, n)?.label("priority") is .Some(p) && p == "1"
+        let _ = fx.eng.run(fx.root, .AppendBlock { node: n.clone(), schema: schema("comment@1")?, body: "fresh", expected_seq: .Some(v1) })?
+        let v2 = version_of(fx.eng, n)?
+        assert v2 > v1
+        // Claims are not writes to the node: they leave its version alone.
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        assert version_of(fx.eng, n)? == v2
+        // Without an expected version, writes stay last-writer-wins.
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: n.clone(), title: .None, set: [], clear: ["priority"] })?
+        assert version_of(fx.eng, n)? == fx.eng.seq() - 1
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Idempotency keys and cursors
+// ---------------------------------------------------------------------------------------------
+
+test "a retried command with the same idempotency key returns the original seq and writes nothing" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let create = drip.engine.Command.CreateNode { stream: fx.stream.clone(), parent: .None, title: title("Once")?, labels: [] }
+        let first = fx.eng.run_idempotent(fx.root, .Some("req-1"), create)?
+        assert first.outcome is .Some(.Node(_))
+        assert fx.eng.event_at(first.seq)? is .Some(e) && e.kind is .NodeCreated { .. }
+        let after = fx.eng.seq()
+        let retry = fx.eng.run_idempotent(fx.root, .Some("req-1"), create)?
+        assert retry.seq == first.seq && retry.outcome is .None
+        assert fx.eng.seq() == after && fx.eng.nodes().len() == 1
+        // Keys are per actor: Ann's "req-1" is a different request.
+        let theirs = fx.eng.run_idempotent(ann.token, .Some("req-1"), create)?
+        assert theirs.seq == after && theirs.outcome is .Some(_)
+        assert fx.eng.nodes().len() == 2
+        // Without a key, a retry is a duplicate write.
+        let _ = fx.eng.run_idempotent(fx.root, .None, create)?
+        assert fx.eng.nodes().len() == 3
+        assert (try fx.eng.run_idempotent(fx.root, .Some(""), create)) is .Err(.Invalid { .. })
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a failed idempotent command records nothing and can be retried under the same key" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let v = version_of(fx.eng, n)?
+        let stale = drip.engine.Command.UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("status", "todo")], clear: [], expected_seq: .Some(v + 100) }
+        assert (try fx.eng.run_idempotent(fx.root, .Some("edit"), stale)) is .Err(.Conflict { .. })
+        let good = drip.engine.Command.UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("status", "todo")], clear: [], expected_seq: .Some(v) }
+        let done = fx.eng.run_idempotent(fx.root, .Some("edit"), good)?
+        assert done.outcome is .Some(.Done) && done.seq == v + 1
+        // The retry is answered from the record, so the stale CAS is never re-evaluated.
+        let again = fx.eng.run_idempotent(fx.root, .Some("edit"), good)?
+        assert again.seq == done.seq && again.outcome is .None
+        let fake = drip.domain.RawToken.parse("drip_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        assert (try fx.eng.run_idempotent(fake, .Some("edit"), good)) is .Err(.Auth(.BadToken))
+    }
+}
+
+test "events_after resumes a session cursor without gaps or repeats" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let seen = fx.eng.events()?
+        let cursor = seen[seen.len() - 1].seq
+        assert fx.eng.events_after(cursor)?.is_empty()
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "B")?
+        set_status(mut fx.eng, fx.root, a, "todo")?
+        let fresh = fx.eng.events_after(cursor)?
+        assert fresh.len() == 3
+        for i in 0..fresh.len() { assert fresh[i].seq == cursor + 1 + i }
+        let all = fx.eng.events()?
+        for e in fresh { assert all[e.seq] == e }
+        let next = fresh[fresh.len() - 1].seq
+        assert next == fx.eng.seq() - 1
+        assert fx.eng.events_after(next)?.is_empty()
+        assert fx.eng.events_after(std.u64.MAX)?.is_empty()
+        assert fx.eng.events_after(0)?.len() == all.len() - 1
+        assert fx.eng.event_at(next)? is .Some(e) && e == all[next]
+        assert fx.eng.event_at(fx.eng.seq())? is .None
+    }
+}

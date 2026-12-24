@@ -640,3 +640,261 @@ test "model: a lock that lets anyone acquire is caught double-granting" {
     let found = sp.try_explore(.{ name: "claims" })
     assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "claims"
 }
+
+// ---------------------------------------------------------------------------------------------
+// Model 4: fencing tokens through the real engine — no stale fence ever renews, releases or
+// writes after a takeover
+// ---------------------------------------------------------------------------------------------
+
+/// One node and three worker sessions: sessions 1 and 2 both run as Ann (a zombie and its
+/// replacement share a principal, so only the fence tells them apart), session 3 runs as Bob.
+/// Per session (2 bits of `tags`): 0 has never held the lease, 1 holds the live lease's fence,
+/// 2 holds a fence from a lease that has since expired, been released or been taken over.
+/// `bad` records a step where the engine accepted a stale fence (1) or otherwise diverged from
+/// the rules (2).
+@derive(Copy, Eq, Hash)
+pub struct FenceState {
+    pub t: u8
+    pub holder: u8
+    pub until: u8
+    pub tags: u8
+    pub bad: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum FenceAct {
+    Acquire { session: u8, ttl: u8 }
+    Renew { session: u8, ttl: u8 }
+    Release { session: u8 }
+    Write { session: u8 }
+    Tick
+}
+
+pub const FENCE_SESSIONS: u8 = 3
+
+pub const FENCE_HORIZON: u8 = 4
+
+pub const TAG_NONE: u8 = 0
+
+pub const TAG_LIVE: u8 = 1
+
+pub const TAG_STALE: u8 = 2
+
+priv fn tag_of(s: FenceState, i: u8) -> u8 { (s.tags >> ((i - 1) * 2)) & 3 }
+
+priv fn with_tag(s: FenceState, i: u8, tag: u8) -> FenceState {
+    let sh = (i - 1) * 2
+    FenceState { tags: (s.tags & ~(3u8 << sh)) | (tag << sh), ..s }
+}
+
+/// Drops an expired lease: its holder's fence goes stale.
+priv fn fence_normalize(s: FenceState) -> FenceState {
+    if s.holder == 0 || s.until > s.t { return s }
+    let out = FenceState { holder: 0, until: 0, ..s }
+    for i in 1..FENCE_SESSIONS + 1 {
+        if tag_of(out, i) == TAG_LIVE { out = with_tag(out, i, TAG_STALE) }
+    }
+    out
+}
+
+/// What the fencing rules say must happen, independent of the engine: only the session holding
+/// the live lease's fence may renew, release or write.
+priv fn fence_expected(s: FenceState, a: FenceAct) -> (bool, FenceState) {
+    match a {
+        .Acquire { session, ttl } => {
+            if s.holder != 0 { return (false, s) }
+            (true, with_tag(FenceState { holder: session, until: s.t + ttl, ..s }, session, TAG_LIVE))
+        },
+        .Renew { session, ttl } => {
+            if s.holder != session { return (false, s) }
+            (true, FenceState { until: s.t + ttl, ..s })
+        },
+        .Release { session } => {
+            if s.holder != session { return (false, s) }
+            (true, with_tag(FenceState { holder: 0, until: 0, ..s }, session, TAG_STALE))
+        },
+        .Write { session } => (s.holder == session, s),
+        .Tick => (true, fence_normalize(FenceState { t: s.t + 1, ..s })),
+    }
+}
+
+priv fn fence_actions(s: FenceState, mut out: Vec<FenceAct>) {
+    if s.bad != 0 { return }
+    for session in 1u8..FENCE_SESSIONS + 1 {
+        for ttl in 1u8..3 {
+            if s.t + ttl <= FENCE_HORIZON + 2 {
+                out.push(FenceAct.Acquire { session, ttl })
+                if tag_of(s, session) != TAG_NONE { out.push(FenceAct.Renew { session, ttl }) }
+            }
+        }
+        if tag_of(s, session) != TAG_NONE {
+            out.push(FenceAct.Release { session })
+            out.push(FenceAct.Write { session })
+        }
+    }
+    if s.t < FENCE_HORIZON { out.push(FenceAct.Tick) }
+}
+
+/// The fence session `i` presents: its own, or none at all in the unfenced mutant.
+priv fn presented(fences: Vec<u64>, i: u8, fenced: bool) -> Option<u64> {
+    if fenced { .Some(fences[i.to_u64()]) } else { .None }
+}
+
+/// Rebuilds a real engine in state `s` with genuine fences, runs `a` through `Engine.run` as the
+/// acting session (presenting its fence, or none when `fenced` is false), and reads back whether
+/// the engine accepted it and the state it ended in. `.None` means setup failed.
+priv fn run_fence(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, FenceState)> {
+    let r: Option<(bool, FenceState)> = provide { drip.engine.TestKernel } { fence_world(s, a, fenced) }
+    r
+}
+
+priv fn fence_world(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, FenceState)> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
+    let r: Option<(bool, FenceState)> = try {
+        let eng = drip.engine.Engine.new()
+        let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Root")?)?
+        let stream = drip.domain.StreamKey.parse("FNC")?
+        let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Fences")? })?
+        let node = match eng.run(b.token, .CreateNode { stream: stream.clone(), parent: .None, title: drip.domain.NonEmptyTitle.parse("n")?, labels: [] })? {
+            .Node(k) => k,
+            _ => return .None,
+        }
+        let worker = drip.ocap.CapRights { read: true, write: true, claim: true }
+        let people: Vec<drip.domain.RawToken> = []
+        for name in ["Ann", "Bob"] {
+            let who = match eng.run(b.token, .CreatePerson { display: drip.domain.NonEmptyTitle.parse(name)? })? {
+                .Principal(p) => p,
+                _ => return .None,
+            }
+            let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.stream_only(stream), rights: worker, max_bot_depth: 0, expires_at: .None, kind: .Delegate }
+            match eng.run(b.token, .MintCapability { holder: who, request: req })? {
+                .Minted(m) => people.push(m.token),
+                _ => return .None,
+            }
+        }
+        // Index 0 is unused so sessions index directly; sessions 1 and 2 share Ann's token.
+        let tokens: Vec<drip.domain.RawToken> = [people[0].clone(), people[0].clone(), people[0].clone(), people[1].clone()]
+        let fences: Vec<u64> = [0, 0, 0, 0]
+        let base = drip.engine.MANUAL_EPOCH
+        drip.engine.ClockControl.set(base)
+        // A stale fence is a real one: the session held a lease that then expired.
+        for i in 1u8..FENCE_SESSIONS + 1 {
+            if tag_of(s, i) == TAG_STALE {
+                let _ = eng.run(tokens[i.to_u64()], .AcquireClaim { node: node.clone(), ttl: 1 })?
+                let .Some(c) = eng.state().claim(node) else { return .None }
+                fences[i.to_u64()] = c.fence
+                drip.engine.ClockControl.advance(2)
+            }
+        }
+        let start = base + 50
+        drip.engine.ClockControl.set(start + s.t.to_u64())
+        if s.holder != 0 {
+            let _ = eng.run(tokens[s.holder.to_u64()], .AcquireClaim { node: node.clone(), ttl: (s.until - s.t).to_u64() })?
+            let .Some(c) = eng.state().claim(node) else { return .None }
+            fences[s.holder.to_u64()] = c.fence
+        }
+        let cmd: Option<(u8, drip.engine.Command)> = match a {
+            .Acquire { session, ttl } => .Some((session, .AcquireClaim { node: node.clone(), ttl: ttl.to_u64() })),
+            .Renew { session, ttl } => .Some((session, .RenewClaim { node: node.clone(), ttl: ttl.to_u64(), fence: presented(fences, session, fenced) })),
+            .Release { session } => .Some((session, .ReleaseClaim { node: node.clone(), fence: presented(fences, session, fenced) })),
+            .Write { session } => .Some((session, .UpdateNode { node: node.clone(), title: .None, set: [], clear: [], fence: presented(fences, session, fenced) })),
+            .Tick => .None,
+        }
+        let accepted = match cmd {
+            .Some(pair) => {
+                let (session, c) = pair
+                let ok = (try eng.run(tokens[session.to_u64()], c)).is_ok()
+                if ok && a is .Acquire { .. } {
+                    let .Some(got) = eng.state().claim(node) else { return .None }
+                    fences[session.to_u64()] = got.fence
+                }
+                ok
+            },
+            .None => {
+                drip.engine.ClockControl.advance(1)
+                true
+            },
+        }
+        let now = drip.engine.Clock.now()
+        let out = FenceState { t: (now - start).to_u8(), holder: 0, until: 0, tags: 0, bad: 0 }
+        let live_fence: u64 = 0
+        if eng.state().live_claim(node, now) is .Some(c) {
+            live_fence = c.fence
+            out = FenceState { until: (c.expires_at - start).to_u8(), ..out }
+        }
+        for i in 1u8..FENCE_SESSIONS + 1 {
+            let f = fences[i.to_u64()]
+            if f != 0 && f == live_fence {
+                out = with_tag(FenceState { holder: i, ..out }, i, TAG_LIVE)
+            } else if f != 0 {
+                out = with_tag(out, i, TAG_STALE)
+            }
+        }
+        if live_fence != 0 && out.holder == 0 { return .None }
+        (accepted, out)
+    }
+    r
+}
+
+priv fn fence_step(s: FenceState, a: FenceAct, fenced: bool) -> Option<FenceState> {
+    if s.bad != 0 { return .None }
+    let (want_ok, want) = fence_expected(s, a)
+    let .Some(got) = run_fence(s, a, fenced) else { return .Some(FenceState { bad: 2, ..s }) }
+    let (ok, table) = got
+    let stale_actor = match a {
+        .Renew { session, .. } => tag_of(s, session) == TAG_STALE,
+        .Release { session } => tag_of(s, session) == TAG_STALE,
+        .Write { session } => tag_of(s, session) == TAG_STALE,
+        _ => false,
+    }
+    if ok && stale_actor { return .Some(FenceState { bad: 1, ..s }) }
+    if ok != want_ok || fence_normalize(table) != fence_normalize(want) { return .Some(FenceState { bad: 2, ..s }) }
+    if !ok { return .None }
+    .Some(fence_normalize(table))
+}
+
+/// The oracle: a stale fence was never honored, and the engine never left the fencing rules.
+priv fn fence_check(s: FenceState, mut broken: Vec<verify.FailureId>) {
+    if s.bad == 1 { broken.push(verify.FailureId.invariant("stale-fence", verify.FailureKind.Custom("stale-fence-accepted"))) }
+    if s.bad == 2 { broken.push(verify.FailureId.invariant("fencing", verify.FailureKind.Custom("engine-diverged"))) }
+}
+
+priv fn fence_init(mut out: Vec<FenceState>) { out.push(FenceState { t: 0, holder: 0, until: 0, tags: 0, bad: 0 }) }
+
+@derive(Copy)
+pub struct FenceModel {}
+
+/// The same workers without fencing tokens (holder checks only): the explorer must find a
+/// zombie session of the same principal renewing or releasing its replacement's lease.
+@derive(Copy)
+pub struct UnfencedModel {}
+
+impl verify.Model<FenceState, FenceAct> for FenceModel {
+    fn init(_m: Self, mut out: Vec<FenceState>) { fence_init(mut out) }
+    fn actions(_m: Self, s: FenceState, mut out: Vec<FenceAct>) { fence_actions(s, mut out) }
+    fn step(_m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> { fence_step(s, a, true) }
+    fn check(_m: Self, s: FenceState, mut broken: Vec<verify.FailureId>) { fence_check(s, mut broken) }
+}
+
+impl verify.Model<FenceState, FenceAct> for UnfencedModel {
+    fn init(_m: Self, mut out: Vec<FenceState>) { fence_init(mut out) }
+    fn actions(_m: Self, s: FenceState, mut out: Vec<FenceAct>) { fence_actions(s, mut out) }
+    fn step(_m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> { fence_step(s, a, false) }
+    fn check(_m: Self, s: FenceState, mut broken: Vec<verify.FailureId>) { fence_check(s, mut broken) }
+}
+
+test "model: after any takeover no stale fence ever renews, releases or writes" {
+    let sp = verify.spec<FenceModel, FenceState, FenceAct>(FenceModel {})
+    let found = sp.try_explore(.{ name: "fencing" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
+        assert states > 100
+        assert depth >= FENCE_HORIZON.to_u64()
+    } else {
+        assert false
+    }
+}
+
+test "model: claims without fencing tokens are caught letting a zombie act on its successor's lease" {
+    let sp = verify.spec<UnfencedModel, FenceState, FenceAct>(UnfencedModel {})
+    let found = sp.try_explore(.{ name: "fencing" })
+    assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "stale-fence"
+}

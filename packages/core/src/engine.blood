@@ -21,6 +21,9 @@ pub const MAX_CLAIM_TTL: u64 = 86_400
 /// Largest block body, in bytes.
 pub const MAX_BLOCK_BYTES: u64 = 65_536
 
+/// Longest idempotency key `Engine.run_idempotent` accepts, in bytes.
+pub const MAX_IDEM_KEY_BYTES: u64 = 256
+
 /// Where `Clock.Manual` starts: 2023-11-14T22:13:20Z.
 pub const MANUAL_EPOCH: u64 = 1_700_000_000
 
@@ -81,6 +84,11 @@ pub service EventStore {
     fn put_blob(text: str) -> merkle.Digest fails { StoreError };
     fn blobs() -> drip.event.BlobStore fails { StoreError };
     fn redact_blob(d: merkle.Digest, at: u64) fails { StoreError };
+    /// The `seq` recorded for `actor`'s idempotency `key`, if any (DDIA ch. 11).
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<u64> fails { StoreError };
+    /// Records that `actor`'s request `key` produced event `seq`. The first record wins: a later
+    /// call with the same `(actor, key)` keeps the original `seq`.
+    fn record_idem(actor: drip.domain.PrincipalId, key: str, seq: u64) fails { StoreError };
 }
 
 /// Wall time in Unix epoch seconds.
@@ -105,6 +113,15 @@ pub service IdGen {
 pub struct MemLog {
     pub events: Vec<drip.event.LogEvent>
     pub blobs: drip.event.BlobStore
+    /// Idempotency records, keyed by `idem_slot(actor, key)`.
+    pub idem: Map<str, u64> = Map.new()
+}
+
+/// One map key per `(actor, key)` pair; the length prefix keeps the two parts from running
+/// into each other.
+priv fn idem_slot(actor: drip.domain.PrincipalId, key: str) -> str {
+    let a = actor.as_str()
+    "${a.len()}:${a}${key}"
 }
 
 /// An in-memory `EventStore`; each `provide` starts empty.
@@ -125,6 +142,16 @@ pub layer EventStore.Memory: EventStore {
     fn redact_blob(d: merkle.Digest, at: u64) fails { StoreError } {
         let ok = Shared.with_mutex<MemLog, bool>(state, { mut m: MemLog => (try m.blobs.redact(d, at)).is_ok() })
         if !ok { fail StoreError { why: "no blob ${d.to_hex()}" } }
+    }
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<u64> fails { StoreError } {
+        let slot = idem_slot(actor, key)
+        Shared.with_mutex<MemLog, Option<u64>>(state, { mut m: MemLog => m.idem.get_cloned(slot) })
+    }
+    fn record_idem(actor: drip.domain.PrincipalId, key: str, seq: u64) fails { StoreError } {
+        let slot = idem_slot(actor, key)
+        Shared.with_mutex<MemLog, ()>(state, { mut m: MemLog =>
+            if !m.idem.contains(slot) { m.idem.insert(slot.clone(), seq) }
+        })
     }
 }
 
@@ -344,6 +371,17 @@ pub fn Engine.prove_claim_held(
     node: drip.domain.NodeKey,
 ) -> drip.proofs.HeldClaimProof needs { Clock } fails { EngineError } {
     drip.proofs.prove_claim_held(eng.state, auth, node, eng.stamp()) catch { e => fail claim_err(e) }
+}
+
+/// `drip.proofs.prove_claim_held_fenced`: with `expected_fence`, a zombie whose lease was taken
+/// over is refused with `ClaimError.StaleFence`.
+pub fn Engine.prove_claim_held_fenced(
+    eng: Engine,
+    auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    expected_fence: Option<u64>,
+) -> drip.proofs.HeldClaimProof needs { Clock } fails { EngineError } {
+    drip.proofs.prove_claim_held_fenced(eng.state, auth, node, expected_fence, eng.stamp()) catch { e => fail claim_err(e) }
 }
 
 pub fn Engine.prove_attenuation(
@@ -573,9 +611,75 @@ pub fn Engine.update_node(
     set: Vec<drip.event.Label>,
     clear: Vec<str>,
 ) needs { EventStore, Clock } fails { EngineError } {
+    eng.update_node_cas(move auth, node, title, set, clear, .None)?
+}
+
+/// `update_node` as a causal compare-and-set (DDIA ch. 7): with `expected_node_seq`, the write
+/// lands only if the node's `updated_seq` still equals it, else `EngineError.Conflict`.
+pub fn Engine.update_node_cas(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    title: Option<drip.domain.NonEmptyTitle>,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+    expected_node_seq: Option<u64>,
+) needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
+    eng.write_node(g, node, title, set, clear, expected_node_seq)?
+}
+
+/// A fenced write (DDIA ch. 8): `update_node_cas` by the live lease holder, consuming a
+/// `HeldClaimProof` (minted with `prove_claim_held_fenced`) for the same node. A zombie whose
+/// lease was taken over cannot mint that proof, so its write never lands.
+pub fn Engine.update_node_fenced(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+    title: Option<drip.domain.NonEmptyTitle>,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+    expected_node_seq: Option<u64>,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let h = drip.proofs.consume_claim(move held)
+    eng.fresh(g.seq, g.head)?
+    eng.fresh(h.seq, h.head)?
+    need(g, .Write, .Node(h.node.clone()))?
+    if h.holder != g.actor { fail EngineError.Forbidden { why: "claim proof belongs to another principal" } }
+    eng.check_fence(h)?
+    eng.write_node(g, h.node, title, set, clear, expected_node_seq)?
+}
+
+/// Refuses `expected` unless it is the node's current `updated_seq`.
+priv fn Engine.check_version(eng: Engine, node: drip.domain.NodeKey, expected: Option<u64>) fails { EngineError } {
+    let .Some(want) = expected else { return }
+    let .Some(n) = eng.state.node(node) else { fail EngineError.NotFound { what: "node ${node.as_str()}" } }
+    if n.updated_seq != want {
+        fail EngineError.Conflict { why: "${node.as_str()} is at seq ${n.updated_seq}, expected ${want}" }
+    }
+}
+
+/// The lease a claim grant was proven against must still be the live one.
+priv fn Engine.check_fence(eng: Engine, h: drip.proofs.ClaimGrant) fails { EngineError } {
+    let .Some(c) = eng.state.claim(h.node) else { fail claim_err(.NotClaimed { node: h.node.as_str() }) }
+    if c.fence != h.fence {
+        fail claim_err(.StaleFence { node: h.node.as_str(), expected: h.fence, actual: c.fence })
+    }
+}
+
+priv fn Engine.write_node(
+    mut eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    title: Option<drip.domain.NonEmptyTitle>,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+    expected_node_seq: Option<u64>,
+) needs { EventStore, Clock } fails { EngineError } {
+    eng.check_version(node, expected_node_seq)?
     for l in set {
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
@@ -634,9 +738,23 @@ pub fn Engine.append_block(
     schema: drip.domain.SchemaTag,
     body: str,
 ) needs { EventStore, Clock } fails { EngineError } {
+    eng.append_block_cas(move auth, node, schema, body, .None)?
+}
+
+/// `append_block` as a causal compare-and-set: with `expected_node_seq`, the block lands only
+/// if the node's `updated_seq` still equals it, else `EngineError.Conflict`.
+pub fn Engine.append_block_cas(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    schema: drip.domain.SchemaTag,
+    body: str,
+    expected_node_seq: Option<u64>,
+) needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
+    eng.check_version(node, expected_node_seq)?
     if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
 }
@@ -681,6 +799,7 @@ priv fn Engine.held_grant(
     eng.fresh(h.seq, h.head)?
     need(g, .Claim, .Node(h.node.clone()))?
     if h.holder != g.actor { fail EngineError.Forbidden { why: "claim proof belongs to another principal" } }
+    eng.check_fence(h)?
     (g, h)
 }
 
@@ -809,14 +928,24 @@ pub enum Command {
     RevokePrincipal { principal: drip.domain.PrincipalId }
     SpawnBot { display: drip.domain.NonEmptyTitle, request: drip.ocap.CapRequest }
     CreateNode { stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, title: drip.domain.NonEmptyTitle, labels: Vec<drip.event.Label> }
-    UpdateNode { node: drip.domain.NodeKey, title: Option<drip.domain.NonEmptyTitle>, set: Vec<drip.event.Label>, clear: Vec<str> }
+    /// `expected_seq`: causal compare-and-set against the node's `updated_seq`. `fence`: a fenced
+    /// write by the live lease holder.
+    UpdateNode {
+        node: drip.domain.NodeKey,
+        title: Option<drip.domain.NonEmptyTitle>,
+        set: Vec<drip.event.Label>,
+        clear: Vec<str>,
+        expected_seq: Option<u64> = .None,
+        fence: Option<u64> = .None,
+    }
     AddEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
     RemoveEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
-    AppendBlock { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag, body: str }
+    AppendBlock { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag, body: str, expected_seq: Option<u64> = .None }
     AcquireClaim { node: drip.domain.NodeKey, ttl: u64 }
-    RenewClaim { node: drip.domain.NodeKey, ttl: u64 }
-    ReleaseClaim { node: drip.domain.NodeKey }
-    CompleteNode { node: drip.domain.NodeKey }
+    /// `fence`, when given, must be the live lease's fencing token (`Claim.fence`).
+    RenewClaim { node: drip.domain.NodeKey, ttl: u64, fence: Option<u64> = .None }
+    ReleaseClaim { node: drip.domain.NodeKey, fence: Option<u64> = .None }
+    CompleteNode { node: drip.domain.NodeKey, fence: Option<u64> = .None }
     RedactPayload { payload: merkle.Digest, reason: str }
     SaveView { spec: drip.views.ViewSpec }
     DeleteView { slug: drip.domain.ViewSlug }
@@ -838,14 +967,16 @@ priv fn forfeit(move p: drip.proofs.AuthProof) {
     let _ = drip.proofs.consume_auth(move p)
 }
 
-/// Authorizes `token` for the claim on `node` and proves it is held.
+/// Authorizes `token` for `right` on `node` and proves it holds the lease (with `fence`, if given).
 priv fn Engine.claim_proofs(
     eng: Engine,
     token: drip.domain.RawToken,
+    right: drip.ocap.Right,
     node: drip.domain.NodeKey,
+    fence: Option<u64>,
 ) -> (drip.proofs.AuthProof, drip.proofs.HeldClaimProof) needs { Clock } fails { EngineError } {
-    let auth = eng.authorize(token, .Claim, .Node(node.clone()))?
-    let held = match move (try eng.prove_claim_held(auth, node)) {
+    let auth = eng.authorize(token, right, .Node(node.clone()))?
+    let held = match move (try eng.prove_claim_held_fenced(auth, node, fence)) {
         .Ok(h) => h,
         .Err(e) => {
             forfeit(move auth)
@@ -929,9 +1060,14 @@ pub fn Engine.run(
             }
             .Node(eng.create_node(move auth, move place, title, labels)?)
         },
-        .UpdateNode { node, title, set, clear } => {
-            let auth = eng.authorize(token, .Write, .Node(node.clone()))?
-            eng.update_node(move auth, node, title, set, clear)?
+        .UpdateNode { node, title, set, clear, expected_seq, fence } => {
+            if fence is .Some(_) {
+                let (auth, held) = eng.claim_proofs(token, .Write, node, fence)?
+                eng.update_node_fenced(move auth, move held, title, set, clear, expected_seq)?
+            } else {
+                let auth = eng.authorize(token, .Write, .Node(node.clone()))?
+                eng.update_node_cas(move auth, node, title, set, clear, expected_seq)?
+            }
             .Done
         },
         .AddEdge { from, to, kind } => {
@@ -951,26 +1087,26 @@ pub fn Engine.run(
             eng.remove_edge(move auth, from, to, kind)?
             .Done
         },
-        .AppendBlock { node, schema, body } => {
+        .AppendBlock { node, schema, body, expected_seq } => {
             let auth = eng.authorize(token, .Write, .Node(node.clone()))?
-            eng.append_block(move auth, node, schema, body)?
+            eng.append_block_cas(move auth, node, schema, body, expected_seq)?
             .Done
         },
         .AcquireClaim { node, ttl } => {
             let auth = eng.authorize(token, .Claim, .Node(node.clone()))?
             .Claimed(eng.acquire_claim(move auth, node, ttl)?)
         },
-        .RenewClaim { node, ttl } => {
-            let (auth, held) = eng.claim_proofs(token, node)?
+        .RenewClaim { node, ttl, fence } => {
+            let (auth, held) = eng.claim_proofs(token, .Claim, node, fence)?
             .Claimed(eng.renew_claim(move auth, move held, ttl)?)
         },
-        .ReleaseClaim { node } => {
-            let (auth, held) = eng.claim_proofs(token, node)?
+        .ReleaseClaim { node, fence } => {
+            let (auth, held) = eng.claim_proofs(token, .Claim, node, fence)?
             eng.release_claim(move auth, move held)?
             .Done
         },
-        .CompleteNode { node } => {
-            let (auth, held) = eng.claim_proofs(token, node)?
+        .CompleteNode { node, fence } => {
+            let (auth, held) = eng.claim_proofs(token, .Claim, node, fence)?
             eng.complete_node(move auth, move held)?
             .Done
         },
@@ -990,6 +1126,43 @@ pub fn Engine.run(
             .Done
         },
     }
+}
+
+/// What `Engine.run_idempotent` did.
+@derive(Eq)
+pub struct Applied {
+    /// The `seq` of the first event the command appended; on a retry, the original one.
+    pub seq: u64
+    /// The command's outcome, or `.None` when a retry was answered from the idempotency record
+    /// without running the command again.
+    pub outcome: Option<Outcome>
+}
+
+/// `run` with an idempotency key (DDIA ch. 11): the first successful run of `(actor, key)`
+/// records the `seq` of its first event in the `EventStore`; a retry with the same key returns
+/// that `seq` and appends nothing. The actor is the principal behind `token`, so a dead token is
+/// refused before any lookup. A failed run records nothing, so it can be retried. Without a key
+/// this is plain `run`.
+pub fn Engine.run_idempotent(
+    mut eng: Engine,
+    token: drip.domain.RawToken,
+    idem_key: Option<str>,
+    cmd: Command,
+) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let .Some(key) = idem_key else {
+        let first = eng.seq()
+        return Applied { seq: first, outcome: .Some(eng.run(token, cmd)?) }
+    }
+    if key.is_empty() || key.len() > MAX_IDEM_KEY_BYTES {
+        fail EngineError.Invalid { why: "idempotency key must be 1..=${MAX_IDEM_KEY_BYTES} bytes" }
+    }
+    let actor = eng.whoami(token)?.holder
+    let prior = EventStore.lookup_idem(actor, key) catch { e => fail store_err(e) }
+    if prior is .Some(seq) { return Applied { seq, outcome: .None } }
+    let first = eng.seq()
+    let out = eng.run(token, cmd)?
+    EventStore.record_idem(actor, key, first) catch { e => fail store_err(e) }
+    Applied { seq: first, outcome: .Some(out) }
 }
 
 /// Authorizes `token` for `right` on the narrowest target its own capability covers (its
@@ -1045,6 +1218,21 @@ pub fn Engine.payload_text(eng: Engine, d: merkle.Digest) -> Option<str> { eng.b
 /// Every event, from the store.
 pub fn Engine.events(_eng: Engine) -> Vec<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
     EventStore.events() catch { e => fail store_err(e) }
+}
+
+/// The events after cursor `after_seq` (every event with `seq > after_seq`), oldest first. A
+/// session keeps the `seq` of the last event it saw as its cursor, so reads resume monotonically
+/// and never skip or repeat an event (DDIA ch. 5). Read from the start with `events()`.
+pub fn Engine.events_after(_eng: Engine, after_seq: u64) -> Vec<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
+    let events = EventStore.events() catch { e => fail store_err(e) }
+    if after_seq >= events.len() { return [] }
+    events.slice(after_seq + 1, events.len())
+}
+
+/// Event `seq`, if the log holds it.
+pub fn Engine.event_at(_eng: Engine, seq: u64) -> Option<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
+    let events = EventStore.events() catch { e => fail store_err(e) }
+    events.get_cloned(seq)
 }
 
 /// `drip verify-log`: re-verifies every header hash, `prev_hash` link and Merkle root, every
