@@ -58,7 +58,11 @@ Deliver the emitted credential privately to the worker process. `DRIP_TOKEN` win
 
 ## Views
 
-Use the built-in board or list for triage, the DAG to trace blocked work, the agents view to inspect delegation, and the log to follow events. A saved ViewSpec can show one subtree, group by your status labels, or filter by a schema such as `proof@1`. Run it with `drip view <slug>` or open it in the web UI.
+Use the built-in board or list for triage, the DAG to trace blocked work (with `kind=milestone` release roots/gates, collapsible subtrees, `drip dag --depth N`, and `drip dag --milestones`), the agents view to inspect delegation, and the log to follow events. A saved ViewSpec can show one subtree, group by your status labels, or filter by a schema such as `proof@1`. Run it with `drip view <slug>` or open it in the web UI.
+
+## Hosting and Sign-In
+
+For a persistent user service on Linux, run `scripts/install-systemd.sh --dry-run` to inspect the generated `systemd` unit. Human web sign-in supports capability tokens by default, plus optional GitHub OAuth (`DRIP_GITHUB_CLIENT_ID`, `DRIP_GITHUB_CLIENT_SECRET`, explicit `DRIP_GITHUB_MAP`, and a dedicated revocable `DRIP_AUTH_ROOT_TOKEN`) and Tailscale Serve (`DRIP_TRUST_TAILSCALE=1` on isolated loopback hosts that do not run untrusted local bots).
 
 ## Skills
 

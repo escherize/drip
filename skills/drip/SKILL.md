@@ -11,13 +11,16 @@ Run `drip -h` for the full list on one screen and `drip COMMAND -h` for a comman
 
 ```sh
 drip dag --under DRIP-42                         # work tree and Ready Frontier
+drip dag --depth 0                               # top-level tree with rolled-up counts
+drip dag --milestones                            # kind=milestone release roots and gates
 drip ls --ready                                  # issues that can start now
 drip show DRIP-42                                # an issue and its blocks
-drip new "Verify the importer" --parent DRIP-42
+drip new "Verify the importer" --parent DRIP-42 --body "Acceptance criteria"
+drip new "Ship v0.2.0" --milestone               # label kind=milestone
 drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fence
 drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
-drip note DRIP-43 "Fixture is ready" --fence 118 # a comment@1 block
-drip note DRIP-43 proof@1 "$PROOF" --fence 118   # a block with another schema
+drip note DRIP-43 "Steering note"                # comment@1 or decision@1 need no fence
+drip note DRIP-43 proof@1 "$PROOF" --fence 118   # work blocks stay fenced to the holder
 drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
 drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
@@ -51,7 +54,7 @@ A contested claim, stale fence, and cycle rejection exit 4 with structured confl
 1. Run `drip whoami --json --json-errors`. Check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment.
 2. Use `drip dag` to inspect the authorized graph. Follow `parent_of` from goals to work units and `blocks` from prerequisites to dependents. Find the Ready Frontier and inspect the selected node's blockers and active claim.
 3. Read the selected node's blocks and visible parent, sibling, and prerequisite context. Search visible `finding@1` blocks for exact repo-relative paths and enclosing directories before opening files. Check each finding's revision against the current checkout. Ask for a scoped handoff when context is outside your subtree.
-4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, blocks, renewals, release, and completion while the node is claimed. Renew with `drip claim KEY --fence N` ahead of expiry. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
+4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, work blocks (`proof@1`, `finding@1`, `handoff@1`, `body@1`), renewals, release, and completion while the node is claimed; any authorized writer may append unfenced `comment@1` or `decision@1` steering notes on a claimed issue (if `--fence` is passed, it is still strictly checked). Renew with `drip claim KEY --fence N` ahead of expiry. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
 
 ## Write durable context
 

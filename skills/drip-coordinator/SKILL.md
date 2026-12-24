@@ -9,7 +9,7 @@ Use [drip](../drip/SKILL.md) for the CLI contract and [drip-worker](../drip-work
 
 ## Build the issue DAG
 
-- Put the outcome and acceptance checks on the root. Give each child a deliverable, a write boundary, a verification command or procedure, and an expected result.
+- Put the outcome and acceptance checks on the root. Mark structural release roots and release gates with `--milestone` (`kind=milestone`); rollups count `parent_of` descendants on roots and incoming `blocks` prerequisites on childless gates. Give each child a deliverable, a write boundary, a verification command or procedure, and an expected result.
 - Use `parent_of` from goal to unit (`drip new TITLE --parent GOAL`). Use `blocks` from prerequisite to dependent (`drip link PREREQUISITE DEPENDENT`) only where the dependent needs that result. Decomposition alone establishes no execution order.
 - Check for a return path from destination to source before adding an edge. On cycle rejection, reread the graph and correct the dependency or split the unit. Preserve any already-created node and inspect its edges before retrying.
 - Record cross-unit choices as `decision@1` and make the relevant context available on each delegated node. Give concurrent units separate write boundaries and worktrees where needed.
@@ -18,7 +18,7 @@ For example, DRIP-40 can parent DRIP-41 (publish fixture) and DRIP-42 (verify im
 
 ## Dispatch the Ready Frontier
 
-Use `drip dag` to check eligible open nodes with satisfied prerequisites and no live claim. Apply team conventions for review and parking on top. Refresh after claims, acceptance decisions, dependency changes, and lease expiry. A ready snapshot reserves nothing.
+Use `drip dag` (or `drip dag --milestones` / `--depth 0` for high-level progress) to check eligible open nodes with satisfied prerequisites and no live claim. Apply team conventions for review and parking on top. Refresh after claims, acceptance decisions, dependency changes, and lease expiry. A ready snapshot reserves nothing. You can leave unfenced `comment@1` or `decision@1` steering notes on a claimed issue without revoking the worker's lease.
 
 From the authorized coordinator identity, mint a leaf capability for DRIP-42:
 
