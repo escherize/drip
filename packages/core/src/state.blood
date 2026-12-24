@@ -68,7 +68,9 @@ pub struct Claim {
     pub fence: u64
 }
 
-pub fn Claim.is_live(c: Claim, now: u64) -> bool { now < c.expires_at }
+/// Whether the lease has time left. Its holder may have been revoked since: ask
+/// `WorldState.is_claim_live` whether it still binds anyone.
+pub fn Claim.unexpired(c: Claim, now: u64) -> bool { now < c.expires_at }
 
 /// A typed schema block appended to a node.
 @derive(Eq, Show)
@@ -373,6 +375,8 @@ pub struct WorldState {
     priv views: Map<drip.domain.ViewSlug, SavedView>
     priv redacted: Set<str>
     priv next_lease: u64
+    /// The node each payload was written to; `.None` for payloads of no node or of several.
+    priv payload_nodes: Map<str, Option<drip.domain.NodeKey>>
 }
 
 pub fn WorldState.new() -> WorldState {
@@ -392,6 +396,7 @@ pub fn WorldState.new() -> WorldState {
         views: Map.new(),
         redacted: [],
         next_lease: 1,
+        payload_nodes: Map.new(),
     }
 }
 
@@ -465,20 +470,26 @@ pub fn WorldState.stream_nodes(s: WorldState, k: drip.domain.StreamKey) -> Vec<N
     out
 }
 
-/// The claim record on `k` (live or expired).
+/// Whether claim `c` binds others at `now`: its lease has time left, and neither its holder nor
+/// anything in the chain of the capability that acquired it has been revoked.
+pub fn WorldState.is_claim_live(s: WorldState, c: Claim, now: u64) -> bool {
+    c.unexpired(now) && drip.ocap.chain_unrevoked(s, c.cap)
+}
+
+/// The claim record on `k` (live or dead).
 pub fn WorldState.claim(s: WorldState, k: drip.domain.NodeKey) -> Option<Claim> { s.claims.get_cloned(k) }
 
 /// The claim on `k` if it is live at `now`.
 pub fn WorldState.live_claim(s: WorldState, k: drip.domain.NodeKey, now: u64) -> Option<Claim> {
     let .Some(c) = s.claims.get_cloned(k) else { return .None }
-    if c.is_live(now) { .Some(c) } else { .None }
+    if s.is_claim_live(c, now) { .Some(c) } else { .None }
 }
 
 /// Every claim live at `now`.
 pub fn WorldState.live_claims(s: WorldState, now: u64) -> Vec<Claim> {
     let out: Vec<Claim> = []
     for c in s.claims.values_view() {
-        if c.is_live(now) { out.push(c.clone()) }
+        if s.is_claim_live(c, now) { out.push(c.clone()) }
     }
     out
 }
@@ -506,15 +517,11 @@ pub fn WorldState.is_redacted(s: WorldState, d: merkle.Digest) -> bool { s.redac
 /// The payload digest of `p`'s display name.
 pub fn WorldState.principal_payload(s: WorldState, p: drip.domain.PrincipalId) -> Option<merkle.Digest> { s.principal_payloads.get_cloned(p) }
 
-/// The stream a payload belongs to (for scoping redaction), searching titles and blocks.
+/// The one node whose title (current or superseded) or block payload `d` is, for scoping
+/// redaction. `.None` when it belongs to no node, or to more than one: logs written before
+/// addresses were salted can share a payload, and only the workspace may then redact it.
 pub fn WorldState.payload_node(s: WorldState, d: merkle.Digest) -> Option<drip.domain.NodeKey> {
-    for n in s.nodes.values_view() {
-        if n.title_payload == d { return .Some(n.key.clone()) }
-    }
-    for b in s.blocks {
-        if b.payload == d { return .Some(b.node.clone()) }
-    }
-    .None
+    s.payload_nodes.get_cloned(d.to_hex()) ?? .None
 }
 
 /// The Ready Frontier at `now`: open nodes whose blockers and children are all closed and that
@@ -588,10 +595,27 @@ pub fn apply_event(mut s: WorldState, mut hasher: merkle.RootHasher, e: drip.eve
     probe.push_leaf(h.bytes)
     if probe.root() != e.root { fail ApplyError.Chain { seq: e.seq, why: "merkle root mismatch" } }
     fold_kind(mut s, e, blobs)?
+    own_payload(mut s, e.payload_hash, e.kind.node())
     hasher.push_leaf(h.bytes)
     s.seq = e.seq + 1
     s.head = h
     s.root = e.root
+}
+
+/// The unexpired lease on `k`, even one whose capability was revoked. The engine no longer renews
+/// or releases those, but older logs hold such events and must still replay; whether the lease
+/// binds anyone is always `is_claim_live`'s call.
+priv fn WorldState.leased(s: WorldState, k: drip.domain.NodeKey, now: u64) -> Option<Claim> {
+    let .Some(c) = s.claims.get_cloned(k) else { return .None }
+    if c.unexpired(now) { .Some(c) } else { .None }
+}
+
+/// Records that the payload at `d` was written to `owner`.
+priv fn own_payload(mut s: WorldState, d: merkle.Digest, owner: Option<drip.domain.NodeKey>) {
+    if d == drip.event.empty_payload() { return }
+    let key = d.to_hex()
+    let shared = s.payload_nodes.get_view(key) is .Some(prior) && prior != owner
+    s.payload_nodes.insert(key, if shared { .None } else { owner.clone() })
 }
 
 priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.BlobStore) fails { ApplyError } {
@@ -709,13 +733,13 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
             s.next_lease = lease + 1
         },
         .ClaimRenewed { node, holder, lease, expires_at } => {
-            let .Some(c) = s.live_claim(node, e.at) else { fail invalid(seq, "no live claim to renew") }
+            let .Some(c) = s.leased(node, e.at) else { fail invalid(seq, "no live claim to renew") }
             if c.holder != holder || c.lease != lease { fail invalid(seq, "renewal by a non-holder") }
             if expires_at <= e.at { fail invalid(seq, "renewal already expired") }
             let _ = s.claims.modify(node) { mut x => x.expires_at = expires_at }
         },
         .ClaimReleased { node, holder, lease } => {
-            let .Some(c) = s.live_claim(node, e.at) else { fail invalid(seq, "no live claim to release") }
+            let .Some(c) = s.leased(node, e.at) else { fail invalid(seq, "no live claim to release") }
             if c.holder != holder || c.lease != lease { fail invalid(seq, "release by a non-holder") }
             let _ = s.claims.shift_remove(node)
         },

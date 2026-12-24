@@ -4,9 +4,11 @@
 /// type or a `drip.engine.Command`; the kernel then authorizes and proves the command. Refusals
 /// are always `{"error":{"code":"...","message":"..."}}`.
 ///
-/// Writes accept an `Idempotency-Key` header: a retry with the same key answers from the first
-/// run's event and appends nothing. Node writes accept `expected_node_seq` (compare-and-set
-/// against the node's `updated_seq`), and lease writes require the claim's `fence`.
+/// Writes accept an `Idempotency-Key` header: repeating the same request with the same key
+/// answers from the first run's event and appends nothing, and any other request under that key
+/// is a 409. Node writes accept `expected_node_seq` (compare-and-set against the node's
+/// `updated_seq`). Lease writes require the claim's `fence`, and so does every other write to a
+/// node while it is claimed.
 namespace drip.server
 
 /// The longest a capability may be asked to live, in seconds (ten years).
@@ -37,7 +39,6 @@ pub struct ErrorDoc {
 pub struct HealthDoc {
     pub status: str
     pub version: str
-    pub seq: u64
 }
 
 @derive(std.Json)
@@ -247,6 +248,7 @@ pub struct BlockBody {
     pub schema: str
     pub body: str
     pub expected_node_seq: Option<u64>
+    pub fence: Option<u64>
 }
 
 @derive(std.Json, Copy)
@@ -575,57 +577,73 @@ priv fn World.run(w: World, spec: drip.views.ViewSpec) -> Vec<GroupDoc> {
 // Running commands
 // ---------------------------------------------------------------------------------------------
 
-/// The kind of the first event `cmd` appends, and the node it is about.
-priv fn footprint(cmd: drip.engine.Command) -> (str, Option<drip.domain.NodeKey>) {
+/// The existing node `cmd` is about, if any.
+priv fn subject(cmd: drip.engine.Command) -> Option<drip.domain.NodeKey> {
     match cmd {
-        .CreateStream { .. } => ("StreamCreated", .None),
-        .CreatePerson { .. } => ("PrincipalCreated", .None),
-        .MintCapability { .. } => ("CapabilityMinted", .None),
-        .RevokeCapability { .. } => ("CapabilityRevoked", .None),
-        .RevokePrincipal { .. } => ("PrincipalRevoked", .None),
-        .SpawnBot { .. } => ("PrincipalCreated", .None),
-        .CreateNode { .. } => ("NodeCreated", .None),
-        .UpdateNode { node, .. } => ("NodeUpdated", .Some(node.clone())),
-        .AddEdge { to, .. } => ("EdgeAdded", .Some(to.clone())),
-        .RemoveEdge { to, .. } => ("EdgeRemoved", .Some(to.clone())),
-        .AppendBlock { node, .. } => ("BlockAppended", .Some(node.clone())),
-        .AcquireClaim { node, .. } => ("ClaimAcquired", .Some(node.clone())),
-        .RenewClaim { node, .. } => ("ClaimRenewed", .Some(node.clone())),
-        .ReleaseClaim { node, .. } => ("ClaimReleased", .Some(node.clone())),
-        .CompleteNode { node, .. } => ("NodeUpdated", .Some(node.clone())),
-        .RedactPayload { .. } => ("PayloadRedacted", .None),
-        .SaveView { .. } => ("ViewSaved", .None),
-        .DeleteView { .. } => ("ViewDeleted", .None),
+        .UpdateNode { node, .. } | .AppendBlock { node, .. } | .AcquireClaim { node, .. } | .RenewClaim { node, .. } | .ReleaseClaim { node, .. } | .CompleteNode { node, .. } => .Some(node.clone()),
+        .AddEdge { to, .. } | .RemoveEdge { to, .. } => .Some(to.clone()),
+        _ => .None,
     }
 }
 
-/// The longest `Idempotency-Key` accepted: the kernel's limit less room for the suffix that
-/// keeps the two steps of an invite apart.
-priv const MAX_KEY: u64 = drip.engine.MAX_IDEM_KEY_BYTES - 8
+/// An `Idempotency-Key` and the request it was sent with.
+pub struct Retry {
+    pub key: str
+    pub request: merkle.Digest
+}
 
-pub fn idempotency_key(req: http.Request) -> Option<str> fails { ApiError } {
-    let .Some(k) = req.header("idempotency-key") else { return .None }
-    if k.is_empty() || k.len() > MAX_KEY { fail ApiError.bad("Idempotency-Key must be 1..=${MAX_KEY} bytes") }
-    .Some(k)
+/// Domain separator mixed into every request fingerprint.
+priv const REQUEST_DOMAIN: str = "drip.request.v1"
+
+priv fn field_bytes(mut b: std.bytes.Bytes, raw: [u8]) {
+    drip.event.field_u64(mut b, raw.len())
+    b.push_bytes(raw)
+}
+
+/// The `Idempotency-Key` of `req` with a digest of its method, path, query and body. The digest
+/// is of the request as sent, not of the parsed command, whose expiry times move with the clock.
+pub fn retry_of(req: http.Request) -> Option<Retry> fails { ApiError } {
+    let .Some(key) = req.header("idempotency-key") else { return .None }
+    if key.is_empty() || key.len() > drip.engine.MAX_IDEM_KEY_BYTES { fail ApiError.bad("Idempotency-Key must be 1..=${drip.engine.MAX_IDEM_KEY_BYTES} bytes") }
+    let b = std.bytes.Bytes.with_capacity(req.body_bytes().len() + 128)
+    drip.event.field(mut b, REQUEST_DOMAIN)
+    drip.event.field(mut b, "${req.method()}")
+    field_bytes(mut b, req.path())
+    field_bytes(mut b, req.query())
+    field_bytes(mut b, req.body_bytes())
+    .Some(Retry { key, request: drip.event.digest_of(b) })
 }
 
 /// Runs `cmd` for `c` and describes what it did.
-pub fn ServerState.apply(mut s: ServerState, c: Caller, key: Option<str>, cmd: drip.engine.Command) -> AppliedDoc
+pub fn ServerState.apply(mut s: ServerState, c: Caller, retry: Option<Retry>, cmd: drip.engine.Command) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
-    let done = s.engine.run_idempotent(c.token, key, cmd) catch { e => fail ApiError.from_engine(e) }
-    let (_, about) = footprint(cmd)
+    let key: Option<str> = .None
+    let request = cmd.fingerprint()
+    if retry is .Some(r) {
+        key = .Some(r.key.clone())
+        request = r.request
+    }
+    let done = s.engine.run_request(c.token, key, request, cmd) catch { e => fail ApiError.from_engine(e) }
     let doc = AppliedDoc {
-        seq: done.seq, replayed: done.outcome is .None, node: opt_node(about), updated_seq: .None, principal: .None,
+        seq: done.seq, replayed: done.outcome is .None, node: opt_node(subject(cmd)), updated_seq: .None, principal: .None,
         cap: .None, token: .None, invite: .None, invite_url: .None, claim: .None,
     }
     match done.outcome {
-        .None => s.recall(cmd, mut doc)?,
+        .None => {
+            s.recall(mut doc)?
+            return doc
+        },
         .Some(out) => match out {
             .Done => {},
             .Principal(p) => doc.principal = .Some(p.as_str()),
             .Minted(m) => {
                 doc.cap = .Some(m.cap.as_str())
                 doc.token = .Some(m.token.reveal())
+            },
+            .Invited(i) => {
+                doc.principal = .Some(i.person.as_str())
+                doc.cap = .Some(i.cap.as_str())
+                doc.token = .Some(i.token.reveal())
             },
             .Spawned(b) => {
                 doc.principal = .Some(b.bot.as_str())
@@ -636,61 +654,60 @@ pub fn ServerState.apply(mut s: ServerState, c: Caller, key: Option<str>, cmd: d
             .Claimed(l) => doc.claim = .Some(claim_doc(l)),
         },
     }
-    if doc.node is .Some(k) && (try drip.domain.NodeKey.parse(k)).ok() is .Some(nk) && s.engine.node(nk) is .Some(n) {
-        doc.updated_seq = .Some(n.updated_seq)
-    }
+    if doc.node is .Some(k) && s.engine.node(node_key(k)?) is .Some(n) { doc.updated_seq = .Some(n.updated_seq) }
     doc
 }
 
-/// Fills `doc` for a retry from the event its first run appended. A key that was first used for
-/// a different write is refused rather than answered with that write's result.
-priv fn ServerState.recall(s: ServerState, cmd: drip.engine.Command, mut doc: AppliedDoc) needs { drip.engine.EventStore } fails { ApiError } {
-    let first = s.engine.event_at(doc.seq) catch { e => fail ApiError.from_engine(e) }
-    let .Some(e) = first else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
-    let (kind, about) = footprint(cmd)
-    if e.kind.name() != kind || (about is .Some(_) && e.kind.node() != about) {
-        fail ApiError.of(409, "idempotency_key_reused", "this Idempotency-Key was first used for a different request")
-    }
-    match e.kind {
+/// Fills `doc` for a retry from the log as it stood when the first run ended, never from the
+/// current state: a version or a fence from later writes would let the retry overwrite them.
+priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.engine.EventStore } fails { ApiError } {
+    let events = all_events(s.engine)?
+    let .Some(first) = events.get_cloned(doc.seq) else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
+    match first.kind {
         .NodeCreated { node, .. } => doc.node = .Some(node.as_str()),
         .PrincipalCreated { principal, .. } => {
             doc.principal = .Some(principal.as_str())
-            if s.engine.state().caps_held_by(principal).get_cloned(0) is .Some(held) { doc.cap = .Some(held.id.as_str()) }
+            // The same command minted their first capability right after.
+            if events.get_cloned(doc.seq + 1) is .Some(next) && next.kind is .CapabilityMinted { cap, holder, .. } && holder == principal { doc.cap = .Some(cap.as_str()) }
         },
         .CapabilityMinted { cap, holder, .. } => {
             doc.cap = .Some(cap.as_str())
             doc.principal = .Some(holder.as_str())
         },
-        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
-            doc.claim = .Some(ClaimDoc { node: node.as_str(), holder: holder.as_str(), cap: cap.as_str(), lease, fence: e.seq, expires_at })
-        },
-        .ClaimRenewed { node, .. } => {
-            if s.engine.state().claim(node) is .Some(l) { doc.claim = .Some(claim_doc(l)) }
-        },
         _ => {},
     }
+    let .Some(k) = doc.node.clone() else { return }
+    let about = node_key(k)?
+    let claim: Option<ClaimDoc> = .None
+    for i in 0..doc.seq + 1 {
+        let e = events[i]
+        if e.kind.node() is .Some(n) && n != about { continue }
+        match e.kind {
+            .NodeCreated { .. } | .NodeUpdated { .. } | .BlockAppended { .. } => doc.updated_seq = .Some(e.seq),
+            .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+                claim = .Some(ClaimDoc { node: node.as_str(), holder: holder.as_str(), cap: cap.as_str(), lease, fence: e.seq, expires_at })
+            },
+            .ClaimRenewed { expires_at, .. } => {
+                if claim is .Some(l) { claim = .Some(ClaimDoc { expires_at, ..l.clone() }) }
+            },
+            _ => {},
+        }
+    }
+    if first.kind is .ClaimAcquired { .. } | .ClaimRenewed { .. } { doc.claim = claim }
 }
 
-/// Invites a person: creates the principal, mints their capability, and files the token under a
-/// single-use code. The grant is checked first, so a refused one leaves no principal behind.
-pub fn ServerState.invite(mut s: ServerState, c: Caller, key: Option<str>, ask: GrantAsk) -> AppliedDoc
+/// Invites a person: one command creates them and their capability, whose token is filed under a
+/// single-use code.
+pub fn ServerState.invite(mut s: ServerState, c: Caller, retry: Option<Retry>, ask: GrantAsk) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
-    c.need(.Grant)?
-    let now = drip.engine.Clock.now()
-    let request = ask.request(c.eff, .Delegate, now)?
-    drip.ocap.check_attenuation(s.engine.state(), c.eff, request, now) catch { e => fail from_auth(e) }
-    let mint_key: Option<str> = match key {
-        .Some(k) => .Some("${k}#mint"),
-        .None => .None,
-    }
-    let made = s.apply(c, key, .CreatePerson { display: ask.display.clone() })?
-    let holder = principal_id(made.principal ?? "")?
-    let doc = s.apply(c, mint_key, .MintCapability { holder, request })?
+    let request = ask.request(c.eff, .Delegate, drip.engine.Clock.now())?
+    let doc = s.apply(c, retry, .InvitePerson { display: ask.display.clone(), request })?
     if doc.token.clone() is .Some(raw) {
         let token = drip.domain.RawToken.parse(raw) catch { e => fail from_domain(e) }
+        doc.token = .None
         doc.invite = .Some(s.add_invite(token)?)
     }
-    AppliedDoc { seq: made.seq, principal: made.principal.clone(), token: .None, ..doc }
+    doc
 }
 
 /// `scheme://host` as the client addressed this server.
@@ -755,7 +772,7 @@ pub fn ServerState.api(mut s: ServerState, op: ApiOp, req: http.Request) -> http
 priv fn ServerState.api_call(mut s: ServerState, op: ApiOp, req: http.Request) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     // The two public operations.
-    if op == ApiOp.Health { return json<HealthDoc>(200, HealthDoc { status: "ok", version: server_version(), seq: s.engine.seq() }) }
+    if op == ApiOp.Health { return json<HealthDoc>(200, HealthDoc { status: "ok", version: server_version() }) }
     if op == ApiOp.RedeemInvite {
         let .Some(t) = s.redeem_invite(body_of<RedeemBody>(req)?.code) else { fail ApiError.not_found("invite") }
         return json<RedeemedDoc>(200, RedeemedDoc { token: t.reveal() })
@@ -764,12 +781,12 @@ priv fn ServerState.api_call(mut s: ServerState, op: ApiOp, req: http.Request) -
     if req.method() is .Get | .Head { return s.api_read(op, req, c)? }
     c.check_csrf(req.header(CSRF_HEADER))?
     if op == ApiOp.Invite {
-        let doc = s.invite(c, idempotency_key(req)?, grant_ask(req)?)?
+        let doc = s.invite(c, retry_of(req)?, grant_ask(req)?)?
         if doc.invite is .Some(code) { doc.invite_url = .Some("${origin_of(req)}${invite_path(code)}") }
         return json<AppliedDoc>(if doc.replayed { 200 } else { 201 }, doc)
     }
     let cmd = s.command(op, req, c)?
-    let doc = s.apply(c, idempotency_key(req)?, cmd)?
+    let doc = s.apply(c, retry_of(req)?, cmd)?
     json<AppliedDoc>(if doc.replayed { 200 } else { success_status(op) }, doc)
 }
 
@@ -817,7 +834,7 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
         },
         .AppendBlock => {
             let b = body_of<BlockBody>(req)?
-            .AppendBlock { node: s.target(req, c)?, schema: schema_tag(b.schema)?, body: b.body.clone(), expected_seq: b.expected_node_seq }
+            .AppendBlock { node: s.target(req, c)?, schema: schema_tag(b.schema)?, body: b.body.clone(), expected_seq: b.expected_node_seq, fence: b.fence }
         },
         .Claim => .AcquireClaim { node: s.target(req, c)?, ttl: lease_ttl(req)? },
         .Renew => .RenewClaim { node: s.target(req, c)?, ttl: lease_ttl(req)?, fence: .Some(lease_fence(req)?) },
@@ -847,7 +864,7 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
 pub fn ServerState.reach(s: ServerState, c: Caller, k: drip.domain.NodeKey) fails { ApiError } {
     if drip.ocap.covers(s.engine.state(), c.eff.scope, .Node(k.clone())) { return }
     if c.eff.scope.stream is .None && c.eff.scope.subtree is .None { fail ApiError.not_found("node ${k.as_str()}") }
-    fail ApiError.of(403, "out_of_scope", "node ${k.as_str()} is outside ${c.eff.scope.label()}")
+    fail ApiError.outside()
 }
 
 /// The node in the path, once it is known to be in reach.

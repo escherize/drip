@@ -6,11 +6,15 @@
 /// predecessor; and `root` is the RFC 6962-style Merkle root (BLAKE3, `pkg/merkle`) over every
 /// event hash so far. Free text (titles, block bodies, view specs) lives outside the header in a
 /// blob addressed by `payload_hash`, so a leaked secret can be scrubbed (`PayloadRedacted`)
-/// without breaking the chain or the Merkle tree.
+/// without breaking the chain or the Merkle tree. The address is salted with the event's `seq`,
+/// so each event owns its payload: redacting one never touches equal text written elsewhere.
 namespace drip.event
 
 /// Domain separator mixed into every event hash.
 pub const EVENT_DOMAIN: str = "drip.event.v1"
+
+/// Domain separator mixed into every payload address.
+pub const PAYLOAD_DOMAIN: str = "drip.payload.v2"
 
 /// What a redacted blob reads as.
 pub const TOMBSTONE: str = "[redacted]"
@@ -118,20 +122,22 @@ pub fn EventKind.node(k: EventKind) -> Option<drip.domain.NodeKey> {
 // ---------------------------------------------------------------------------------------------
 
 /// Appends `s` as `<len>:<bytes>;`, so no field value can forge a field boundary.
-priv fn field(mut b: std.bytes.Bytes, s: str) {
+pub fn field(mut b: std.bytes.Bytes, s: str) {
     b.push_u64(s.len())
     b.push_byte(':')
     b.push_str(s)
     b.push_byte(';')
 }
 
-priv fn field_u64(mut b: std.bytes.Bytes, n: u64) {
+/// Appends `n` in decimal as one field.
+pub fn field_u64(mut b: std.bytes.Bytes, n: u64) {
     let s: str = ""
     std.text.push_u64(mut s, n)
     field(mut b, s)
 }
 
-priv fn field_opt_u64(mut b: std.bytes.Bytes, n: Option<u64>) {
+/// Appends `n` with a presence tag.
+pub fn field_opt_u64(mut b: std.bytes.Bytes, n: Option<u64>) {
     match n {
         .Some(v) => {
             field(mut b, "some")
@@ -141,7 +147,8 @@ priv fn field_opt_u64(mut b: std.bytes.Bytes, n: Option<u64>) {
     }
 }
 
-priv fn field_opt(mut b: std.bytes.Bytes, s: Option<str>) {
+/// Appends `s` with a presence tag.
+pub fn field_opt(mut b: std.bytes.Bytes, s: Option<str>) {
     match s {
         .Some(v) => {
             field(mut b, "some")
@@ -151,7 +158,8 @@ priv fn field_opt(mut b: std.bytes.Bytes, s: Option<str>) {
     }
 }
 
-priv fn field_labels(mut b: std.bytes.Bytes, labels: Vec<Label>) {
+/// Appends a counted list of labels.
+pub fn field_labels(mut b: std.bytes.Bytes, labels: Vec<Label>) {
     field_u64(mut b, labels.len())
     for l in labels {
         field(mut b, l.key)
@@ -273,9 +281,22 @@ pub fn digest_of(bytes: [u8]) -> merkle.Digest {
     merkle.Digest { bytes: std.hash.blake3(bytes) }
 }
 
-/// The content address of a text payload.
-pub fn payload_digest(text: str) -> merkle.Digest {
-    digest_of(std.bytes.of_str(text))
+/// The address of the payload `text` of event `seq`. Salting with `seq` gives every event a blob
+/// of its own while replay and `verify_payloads` stay deterministic.
+pub fn payload_digest(seq: u64, text: str) -> merkle.Digest {
+    if text.is_empty() { return empty_payload() }
+    salted(seq, std.bytes.of_str(text))
+}
+
+/// The one address every event without text shares. It holds nothing, so it is never redacted.
+pub fn empty_payload() -> merkle.Digest { digest_of([]) }
+
+priv fn salted(seq: u64, content: [u8]) -> merkle.Digest {
+    let b = std.bytes.Bytes.with_capacity(content.len() + 48)
+    field(mut b, PAYLOAD_DOMAIN)
+    field_u64(mut b, seq)
+    b.push_bytes(content)
+    digest_of(b)
 }
 
 /// The all-zero digest that precedes the first event.
@@ -400,7 +421,7 @@ pub fn verify_payloads(events: [LogEvent], blobs: BlobStore) fails { ChainError 
         if e.kind is .PayloadRedacted { payload } { redacted.insert(payload.to_hex()) }
     }
     for e in events {
-        match blobs.status(e.payload_hash) {
+        match blobs.status(e.seq, e.payload_hash) {
             .Intact => {},
             .Missing => fail ChainError.PayloadMissing { seq: e.seq },
             .Corrupt => fail ChainError.PayloadCorrupt { seq: e.seq },
@@ -425,7 +446,7 @@ pub fn inclusion_proof(events: [LogEvent], seq: u64) -> merkle.Proof fails { mer
 }
 
 // ---------------------------------------------------------------------------------------------
-// Content-addressed, redactable blobs
+// Event-addressed, redactable blobs
 // ---------------------------------------------------------------------------------------------
 
 /// One stored payload.
@@ -444,8 +465,8 @@ pub enum BlobStatus {
     Corrupt
 }
 
-/// A content-addressed blob store: `hex(blake3(bytes)) -> bytes`. Redaction replaces the bytes
-/// with a tombstone while keeping the address.
+/// A blob store keyed by `payload_digest(seq, text)`. Redaction replaces the bytes with a
+/// tombstone while keeping the address.
 @derive(Eq, Show)
 pub struct BlobStore {
     priv blobs: Map<str, Blob>
@@ -455,10 +476,10 @@ pub fn BlobStore.new() -> BlobStore { BlobStore { blobs: Map.new() } }
 
 pub fn BlobStore.len(s: BlobStore) -> u64 { s.blobs.len() }
 
-/// Stores `text` and returns its address. Storing the same content twice is a no-op, and a
-/// redacted address stays redacted.
-pub fn BlobStore.put(mut s: BlobStore, text: str) -> merkle.Digest {
-    let d = payload_digest(text)
+/// Stores `text` as the payload of event `seq` and returns its address. Storing it twice is a
+/// no-op, and a redacted address stays redacted.
+pub fn BlobStore.put(mut s: BlobStore, seq: u64, text: str) -> merkle.Digest {
+    let d = payload_digest(seq, text)
     let key = d.to_hex()
     if !s.blobs.contains(key) {
         s.blobs.insert(key, Blob { bytes: std.bytes.of_str(text), redacted_at: .None })
@@ -494,10 +515,12 @@ pub fn BlobStore.redact(mut s: BlobStore, d: merkle.Digest, at: u64) fails { Not
     s.blobs.insert(key, Blob { bytes: [], redacted_at: .Some(at) })
 }
 
-pub fn BlobStore.status(s: BlobStore, d: merkle.Digest) -> BlobStatus {
+/// The state of event `seq`'s payload at `d`. Logs written before addresses were salted hold
+/// plain content hashes, which prove integrity just as well.
+pub fn BlobStore.status(s: BlobStore, seq: u64, d: merkle.Digest) -> BlobStatus {
     let .Some(b) = s.blobs.get_view(d.to_hex()) else { return .Missing }
     if b.redacted_at is .Some(_) { return .Redacted }
-    if digest_of(b.bytes) == d { .Intact } else { .Corrupt }
+    if salted(seq, b.bytes) == d || digest_of(b.bytes) == d { .Intact } else { .Corrupt }
 }
 
 /// Every stored address, hex-encoded, in insertion order.

@@ -275,6 +275,17 @@ priv fn with_session(move r: http.Response, req: http.Request, id: Option<str>) 
 // Signing in and out
 // ---------------------------------------------------------------------------------------------
 
+/// Refuses a form another site submitted, judged by its `Origin`. The two forms that open a
+/// session have none to hold an anti-forgery token, and a forged one would sign the visitor into
+/// somebody else's account. Clients other than browsers send no `Origin`.
+priv fn same_origin(req: http.Request) fails { ApiError } {
+    let .Some(from) = req.header("origin") else { return }
+    let parts = std.text.splitn(from, "://", 2)
+    // `null`, which sandboxed and redirected forms send, has no host and matches nothing.
+    if parts.len() == 2 && req.header("host") is .Some(host) && parts[1].eq_ignore_ascii_case(host) { return }
+    fail ApiError.of(403, "csrf", "cross-site form submission refused")
+}
+
 /// The decoded form body of a POST. A browser labels a form another site submitted, and those
 /// are refused outright; this also protects the sign-in forms, which have no session to check.
 priv fn form_of(req: http.Request) -> Vec<(str, str)> fails { ApiError } {
@@ -284,6 +295,7 @@ priv fn form_of(req: http.Request) -> Vec<(str, str)> fails { ApiError } {
 }
 
 priv fn ServerState.signin(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    same_origin(req)?
     let raw = value_of(form_of(req)?, "token") ?? ""
     let .Some(token) = (try drip.domain.RawToken.parse(raw)).ok() else {
         return html(401, drip.web.render_signin_page(.Some("That is not a capability token.")))
@@ -321,6 +333,7 @@ priv fn ServerState.invite_page(s: ServerState, req: http.Request) -> http.Respo
 
 /// Spends an invite code (or takes a live token) and signs its holder in.
 priv fn ServerState.accept_invite(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    same_origin(req)?
     let code = value_of(form_of(req)?, "token") ?? ""
     let given = s.redeem_invite(code)
     if given is .None { given = (try drip.domain.RawToken.parse(code)).ok() }
@@ -552,6 +565,12 @@ priv fn ServerState.submit(mut s: ServerState, op: FormOp, req: http.Request) ->
     }
 }
 
+/// The fence a lease form must carry, so that a page left open cannot act on a later lease.
+priv fn held_fence(given: Option<u64>) -> u64 fails { ApiError } {
+    let .Some(f) = given else { fail ApiError.of(400, "fence_required", "this page has no live claim to act on; reload it and retry") }
+    f
+}
+
 /// The forms posted to `/n/{key}/...`.
 priv fn ServerState.submit_node(mut s: ServerState, op: FormOp, req: http.Request, form: [(str, str)], c: Caller, now: u64) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
@@ -563,7 +582,11 @@ priv fn ServerState.submit_node(mut s: ServerState, op: FormOp, req: http.Reques
         return s.spawn_from_form(c, ask, now)?
     }
     let ttl = number("lease seconds", value_of(form, "ttl") ?? "3600")?
-    // The kernel still requires the caller to hold the lease; a form has no fence to present.
+    // The page put the live fence in each form of a claimed node; the kernel requires it there.
+    let fence: Option<u64> = match value_of(form, "fence") {
+        .Some(f) => .Some(number("fence", f)?),
+        .None => .None,
+    }
     let cmd: drip.engine.Command = match op {
         .Status => .UpdateNode {
             node: k.clone(),
@@ -571,18 +594,19 @@ priv fn ServerState.submit_node(mut s: ServerState, op: FormOp, req: http.Reques
             set: [label("status", value_of(form, "status") ?? "")?],
             clear: [],
             expected_seq: .None,
-            fence: .None,
+            fence,
         },
         .Block => .AppendBlock {
             node: k.clone(),
             schema: schema_tag(value_of(form, "schema") ?? "")?,
             body: http.Form.get_cloned(form, "body") ?? "",
             expected_seq: .None,
+            fence,
         },
         .Claim => .AcquireClaim { node: k.clone(), ttl },
-        .Renew => .RenewClaim { node: k.clone(), ttl, fence: .None },
-        .Release => .ReleaseClaim { node: k.clone(), fence: .None },
-        .Complete => .CompleteNode { node: k.clone(), fence: .None },
+        .Renew => .RenewClaim { node: k.clone(), ttl, fence: .Some(held_fence(fence)?) },
+        .Release => .ReleaseClaim { node: k.clone(), fence: .Some(held_fence(fence)?) },
+        .Complete => .CompleteNode { node: k.clone(), fence: .Some(held_fence(fence)?) },
         _ => fail ApiError.not_found("form"),
     }
     let _ = s.apply(c, .None, cmd)?
