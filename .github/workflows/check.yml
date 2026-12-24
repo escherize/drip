@@ -1,0 +1,114 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: 0.0.22
+  # From the release's SHA256SUMS.txt; change it together with the version.
+  BLOOD_SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+  BLOOD_CC: clang
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        # With pipefail, which the default shell lacks.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+          clang --version
+
+      - name: Install Blood
+        run: |
+          archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          # blood finds its standard library beside itself, so the two stay together.
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Lint
+        run: blood lint packages/core packages/store packages/web packages/server packages/cli
+
+      - name: Build
+        run: blood build drip.cli.main -o drip
+
+      - name: Verify the binary end to end
+        run: scripts/verify-drip.sh --bin ./drip --pages "$RUNNER_TEMP/pages"
+
+      - name: Check the scripts in the landing and app pages
+        run: |
+          mkdir "$RUNNER_TEMP/js"
+          python3 - "$RUNNER_TEMP/js" docs/index.html "$RUNNER_TEMP"/pages/*.html <<'PY'
+          import pathlib, sys
+          from html.parser import HTMLParser
+
+          class Scripts(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.found, self.inside = [], False
+
+              def handle_starttag(self, tag, attrs):
+                  kind = dict(attrs).get("type") or "text/javascript"
+                  if tag == "script" and kind in ("text/javascript", "module"):
+                      self.found.append("")
+                      self.inside = True
+
+              def handle_endtag(self, tag):
+                  if tag == "script":
+                      self.inside = False
+
+              def handle_data(self, data):
+                  if self.inside:
+                      self.found[-1] += data
+
+          out = pathlib.Path(sys.argv[1])
+          for name in sys.argv[2:]:
+              page = pathlib.Path(name)
+              scripts = Scripts()
+              scripts.feed(page.read_text())
+              if not scripts.found:
+                  sys.exit(f"{name} has no scripts, which is unexpected")
+              for i, text in enumerate(scripts.found):
+                  (out / f"{page.stem}-{i}.js").write_text(text)
+          PY
+          for script in "$RUNNER_TEMP"/js/*.js; do
+            echo "node --check ${script##*/}"
+            node --check "$script"
+          done
+
+      - name: Check the systemd installer
+        run: |
+          bash -n scripts/install-systemd.sh
+          scripts/install-systemd.sh --dry-run --bin ./drip
