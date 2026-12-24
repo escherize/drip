@@ -1,0 +1,300 @@
+/// drip.cli — Saved sign-ins: named profiles in a private config file, and which server and token
+/// a command uses.
+namespace drip.cli
+
+// ---------------------------------------------------------------------------------------------
+// The config file
+// ---------------------------------------------------------------------------------------------
+
+/// The profile `drip login` saves when none is named.
+priv const FIRST_PROFILE: str = "default"
+
+priv const MAX_PROFILE_NAME: u64 = 48
+
+/// Longer than any token line.
+priv const MAX_TOKEN_LINE: u64 = 1024
+
+/// Owner read and write only (`0600`): the file holds tokens.
+priv const CONFIG_MODE: u32 = 384
+
+/// A profile's name: 1..=48 characters of `A-Z a-z 0-9 . _ -`, starting with a letter or digit.
+@derive(Eq, Show)
+pub struct ProfileName {
+    priv raw: str
+}
+
+pub fn ProfileName.parse(raw: str) -> ProfileName fails { CliError } {
+    let ok = !raw.is_empty() && raw.len() <= MAX_PROFILE_NAME && std.text.is_ascii_alnum(raw.byte(0))
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { ok = false }
+    }
+    if !ok { fail CliError.usage("a profile name is 1 to ${MAX_PROFILE_NAME} letters, digits, '.', '_' or '-', starting with a letter or digit") }
+    ProfileName { raw: raw.clone() }
+}
+
+pub fn ProfileName.as_str(n: ProfileName) -> str { n.raw.clone() }
+
+/// One sign-in as stored. Holds a live token, so it is never printed: output goes through `ProfileDoc`.
+@derive(std.Json)
+priv struct StoredProfile {
+    url: str
+    token: str
+    principal: Option<str>
+    display: Option<str>
+}
+
+@derive(std.Json)
+priv struct StoredConfig {
+    default: Option<str>
+    profiles: Map<str, StoredProfile>
+}
+
+/// Where profiles are kept: `DRIP_CONFIG`, else under `XDG_CONFIG_HOME`, else under `HOME`. With
+/// none of them set there is no config, and nothing on disk is touched.
+priv fn config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("DRIP_CONFIG") is .Some(path) { return .Some(path.clone()) }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) { return .Some(std.path.join(dir, "drip/config.json")) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return .Some(std.path.join(home, ".config/drip/config.json")) }
+    .None
+}
+
+/// The config path, for a command that must have one.
+priv fn need_config_path() -> str needs { std.sys.Env } fails { CliError } {
+    let .Some(path) = config_path() else { fail CliError.usage("no place to keep profiles: set DRIP_CONFIG, XDG_CONFIG_HOME or HOME") }
+    path
+}
+
+/// The saved config; an absent file is an empty one.
+priv fn load_config() -> StoredConfig needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let empty = StoredConfig { default: .None, profiles: Map.new() }
+    let .Some(path) = config_path() else { return empty }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return empty }
+            fail CliError.of(.Failed, "io_error", "cannot read ${path}: ${kind}")
+        },
+        std.Malformed { .. } => fail CliError.of(.Failed, "bad_config", "${path} is not UTF-8"),
+    }
+    std.json.decode<StoredConfig>(text) catch { e => fail CliError.of(.Failed, "bad_config", "${path} is not a drip config: ${e}") }
+}
+
+priv fn cannot_save(path: str, e: std.sys.IoError) -> CliError { CliError.of(.Failed, "io_error", "cannot write ${path}: ${e.kind}") }
+
+priv fn make_config_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { e => fail cannot_save(dir, e) }
+}
+
+/// Replaces the config in one step, so a reader never sees half of it or a file others can read.
+priv fn save_config(path: str, c: StoredConfig) needs { std.sys.Fs } fails { CliError } {
+    make_config_dir(path)?
+    let f = std.sys.AtomicFile.create(path, CONFIG_MODE) catch { e => fail cannot_save(path, e) }
+    match try std.sys.AtomicFile.write_all(f, std.bytes.of_str("${std.json.encode<StoredConfig>(c)}\n")) {
+        .Ok(_) => std.sys.AtomicFile.commit(move f) catch { e => fail cannot_save(path, e) },
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail cannot_save(path, e)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Choosing a server and a token
+// ---------------------------------------------------------------------------------------------
+
+/// The profile asked for by `--profile`, else `DRIP_PROFILE`.
+priv fn asked_profile(inv: Invocation) -> Option<ProfileName> needs { std.sys.Env } fails { CliError } {
+    let raw = inv.value("--profile")
+    if raw is .None { raw = std.sys.Env.var_non_empty("DRIP_PROFILE") }
+    match raw {
+        .Some(name) => .Some(ProfileName.parse(name)?),
+        .None => .None,
+    }
+}
+
+priv fn saved_profile(c: StoredConfig, name: str) -> StoredProfile fails { CliError } {
+    let .Some(p) = c.profiles.get_view(name) else { fail CliError.of(.NotFound, "not_found", "profile ${name} not found") }
+    StoredProfile { url: p.url.clone(), token: p.token.clone(), principal: p.principal.clone(), display: p.display.clone() }
+}
+
+/// The name of the default profile.
+priv fn default_name(c: StoredConfig) -> str fails { CliError } {
+    let .Some(name) = c.default else { fail CliError.of(.NotFound, "not_found", "there is no default profile; run 'drip login' or 'drip profile use NAME'") }
+    name.clone()
+}
+
+/// The server and token `inv` runs with.
+///
+/// Options win, then a profile asked for by name, then the environment, then the default profile.
+/// With `DRIP_TOKEN` set, even to nothing, the default profile is not even read: a bot must never
+/// act as the person whose machine it runs on.
+priv fn connection(inv: Invocation) -> Server needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let url = inv.value("--url")
+    let token = inv.value("--token")
+    if asked_profile(inv)? is .Some(name) {
+        let p = saved_profile(load_config()?, name.as_str())?
+        return Server.at(url ?? p.url, .Some(token ?? p.token))?
+    }
+    let env_url = std.sys.Env.var_non_empty("DRIP_URL")
+    let env_token = std.sys.Env.var("DRIP_TOKEN")
+    // An invocation that says both needs no config, even a broken one.
+    let complete = token is .Some(_) && (url is .Some(_) || env_url is .Some(_))
+    if env_token is .None && !complete {
+        let c = load_config()?
+        if c.default is .Some(name) {
+            let p = saved_profile(c, name)?
+            // DRIP_URL may be left over from another workspace, so it alone never decides where a
+            // saved token is sent.
+            let elsewhere = url is .None && env_url is .Some(u) && Server.at(u, .None)?.url != p.url
+            if token is .None && !elsewhere { token = .Some(p.token.clone()) }
+            return Server.at(url ?? (env_url ?? p.url), token)?
+        }
+    }
+    if token is .None { token = env_token }
+    Server.at(url ?? (env_url ?? DEFAULT_URL), token)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+/// What may be shown of a profile. It says nothing about the token.
+@derive(std.Json)
+priv struct ProfileDoc {
+    name: str
+    url: str
+    principal: Option<str>
+    display: Option<str>
+    is_default: bool
+}
+
+@derive(std.Json)
+priv struct ProfileShowDoc {
+    name: str
+    url: str
+    principal: Option<str>
+    display: Option<str>
+    is_default: bool
+    config: str
+}
+
+@derive(std.Json)
+priv struct ProfileRemovedDoc {
+    removed: str
+    default: Option<str>
+}
+
+priv fn profile_doc(c: StoredConfig, name: str) -> ProfileDoc fails { CliError } {
+    let p = saved_profile(c, name)?
+    ProfileDoc { name: name.clone(), url: p.url, principal: p.principal, display: p.display, is_default: c.default == .Some(name.clone()) }
+}
+
+/// Who a profile signs in as.
+priv fn who(d: ProfileDoc) -> str { terminal_text(d.display ?? (d.principal ?? "-")) }
+
+/// The first line of standard input. Someone at a terminal is told what is awaited.
+priv fn token_line() -> str needs { std.sys.Stdio } fails { CliError } {
+    if std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("Paste the token and press Enter (it will be visible):") }
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while bytes.len() < MAX_TOKEN_LINE && std.bytes.find_byte_opt(bytes.view_of(), '\n') is .None {
+            if std.sys.Stdio.read_in_max(mut bytes, MAX_TOKEN_LINE - bytes.len())? == 0 { break }
+        }
+    } catch { e => fail CliError.of(.Failed, "io_error", "cannot read the token from stdin: ${e.kind}") }
+    let text = bytes.to_str() catch { _ => fail CliError.usage("the token on stdin is not text") }
+    std.text.splitn(text, "\n", 2)[0].trim()
+}
+
+/// Signs in: checks the token against the server, and only then saves it.
+priv fn login(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let name = match asked_profile(inv)? {
+        .Some(n) => n.as_str(),
+        .None => FIRST_PROFILE.clone(),
+    }
+    let url = inv.value("--url") ?? (std.sys.Env.var_non_empty("DRIP_URL") ?? DEFAULT_URL)
+    let anonymous = Server.at(url, .None)?
+    let invite = inv.value("--invite")
+    if invite is .Some(_) && inv.has("--token") { fail CliError.usage("--token and --invite both supply the token; give one") }
+    // Whatever can fail locally fails before a single-use invite is spent.
+    let path = need_config_path()?
+    let c = load_config()?
+    make_config_dir(path)?
+    let token = match invite {
+        .Some(code) => {
+            if code.trim().is_empty() { fail CliError.usage("--invite must not be empty") }
+            anonymous.redeem(code.trim())?
+        },
+        .None => match inv.value("--token") {
+            .Some(t) => t.trim(),
+            .None => token_line()?,
+        },
+    }
+    if token.is_empty() { fail CliError.usage("no token given: pass --token or --invite, or write the token to stdin") }
+    let doc = checked_and_saved(url, token, name, inv.has("--default"), path, mut c) catch {
+        e => fail if invite is .Some(_) { CliError.of(e.exit, e.code, "the invite was used, but its sign-in was not saved: ${e.message}; ask for a new invite") } else { e.clone() },
+    }
+    either<ProfileDoc>(as_json, doc, "signed in to ${doc.url} as ${who(doc)}; saved profile ${name}${if doc.is_default { " (default)" } else { "" }}\n")
+}
+
+priv fn checked_and_saved(url: str, token: str, name: str, make_default: bool, path: str, mut c: StoredConfig) -> ProfileDoc
+    needs { http.Call, std.sys.Fs } fails { CliError } {
+    let s = Server.at(url, .Some(token.clone()))?
+    let .Some(live) = s.token else { fail CliError.usage("no token given") }
+    let me = whoami_doc(s)?
+    c.profiles.insert(name.clone(), StoredProfile { url: s.url.clone(), token: live.reveal(), principal: .Some(me.principal.clone()), display: .Some(me.display.clone()) })
+    if make_default || c.default is .None { c.default = .Some(name.clone()) }
+    save_config(path, c)?
+    profile_doc(c, name)?
+}
+
+/// Forgets the profile `name`, or the default one.
+priv fn profile_remove(name: Option<ProfileName>, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let c = load_config()?
+    let gone = match name {
+        .Some(n) => n.as_str(),
+        .None => default_name(c)?,
+    }
+    if c.profiles.shift_remove(gone) is .None { fail CliError.of(.NotFound, "not_found", "profile ${gone} not found") }
+    if c.default == .Some(gone.clone()) { c.default = .None }
+    save_config(need_config_path()?, c)?
+    either<ProfileRemovedDoc>(as_json, ProfileRemovedDoc { removed: gone.clone(), default: c.default.clone() }, "removed profile ${gone}\n")
+}
+
+priv fn profile_list(as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let c = load_config()?
+    let docs: Vec<ProfileDoc> = []
+    let text = ""
+    for name in c.profiles.keys_view() {
+        let d = profile_doc(c, name)?
+        text.push("${if d.is_default { "*" } else { " " }} ${terminal_text(d.name)}  ${terminal_text(d.url)}  ${who(d)}\n")
+        docs.push(d)
+    }
+    either<Vec<ProfileDoc>>(as_json, docs, text)
+}
+
+priv fn profile_use(raw: str, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let name = ProfileName.parse(raw)?.as_str()
+    let c = load_config()?
+    c.default = .Some(name.clone())
+    let doc = profile_doc(c, name)?
+    save_config(need_config_path()?, c)?
+    either<ProfileDoc>(as_json, doc, "default profile is now ${name}\n")
+}
+
+priv fn profile_show(name: Option<ProfileName>, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let c = load_config()?
+    let shown = match name {
+        .Some(n) => n.as_str(),
+        .None => default_name(c)?,
+    }
+    let d = profile_doc(c, shown)?
+    let path = need_config_path()?
+    let text = "profile    ${terminal_text(d.name)}${if d.is_default { " (default)" } else { "" }}\n"
+    text.push("url        ${terminal_text(d.url)}\n")
+    text.push("principal  ${terminal_text(d.principal ?? "-")}\n")
+    text.push("display    ${terminal_text(d.display ?? "-")}\n")
+    text.push("config     ${terminal_text(path)}\n")
+    either<ProfileShowDoc>(as_json, ProfileShowDoc { name: d.name, url: d.url, principal: d.principal, display: d.display, is_default: d.is_default, config: path }, text)
+}
