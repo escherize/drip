@@ -1,0 +1,1039 @@
+/// drip.server — The JSON REST API under `/api/v1`.
+///
+/// Every request body, path segment and query value is parsed once, here, into a `drip.domain`
+/// type or a `drip.engine.Command`; the kernel then authorizes and proves the command. Refusals
+/// are always `{"error":{"code":"...","message":"..."}}`.
+///
+/// Writes accept an `Idempotency-Key` header: a retry with the same key answers from the first
+/// run's event and appends nothing. Node writes accept `expected_node_seq` (compare-and-set
+/// against the node's `updated_seq`), and lease writes require the claim's `fence`.
+namespace drip.server
+
+/// The longest a capability may be asked to live, in seconds (ten years).
+pub const MAX_CAP_TTL: u64 = 315_360_000
+
+/// The most events one `/events` page or event-stream response carries.
+pub const EVENT_PAGE: u64 = 500
+
+/// How long an event-stream client waits before reconnecting for more, in milliseconds.
+pub const SSE_RETRY_MS: u64 = 1000
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+pub struct ErrorDoc {
+    pub error: ErrorBody
+}
+
+@derive(std.Json)
+pub struct HealthDoc {
+    pub status: str
+    pub version: str
+    pub seq: u64
+}
+
+@derive(std.Json)
+pub struct WhoamiDoc {
+    pub principal: str
+    pub display: str
+    pub is_bot: bool
+    pub owner: str
+    pub depth: u8
+    pub cap: str
+    pub scope: str
+    pub rights: Vec<str>
+    pub max_bot_depth: u8
+    pub expires_at: Option<u64>
+}
+
+@derive(std.Json)
+pub struct StreamDoc {
+    pub key: str
+    pub title: str
+    pub created_at: u64
+}
+
+@derive(std.Json)
+pub struct ClaimDoc {
+    pub node: str
+    pub holder: str
+    pub cap: str
+    pub lease: u64
+    /// The fencing token: send it back with renew, release, complete and fenced updates.
+    pub fence: u64
+    pub expires_at: u64
+}
+
+@derive(std.Json)
+pub struct NodeDoc {
+    pub key: str
+    pub title: str
+    pub status: str
+    pub labels: Map<str, str>
+    pub parent: Option<str>
+    pub children: Vec<str>
+    pub blocked_by: Vec<str>
+    pub blocks: Vec<str>
+    pub ready: bool
+    pub claim: Option<ClaimDoc>
+    /// The causal version to send back as `expected_node_seq`.
+    pub updated_seq: u64
+    pub created_by: str
+    pub created_at: u64
+    pub updated_at: u64
+}
+
+@derive(std.Json)
+pub struct BlockDoc {
+    pub seq: u64
+    pub schema: str
+    pub author: str
+    pub at: u64
+    pub payload: str
+    pub redacted: bool
+    pub body: Option<str>
+}
+
+@derive(std.Json)
+pub struct EdgeDoc {
+    pub from: str
+    pub to: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct DagDoc {
+    pub nodes: Vec<NodeDoc>
+    pub edges: Vec<EdgeDoc>
+    /// Node keys by Sugiyama layer.
+    pub layers: Vec<Vec<str>>
+    pub ready: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CapDoc {
+    pub cap: str
+    pub parent: Option<str>
+    pub scope: str
+    pub rights: str
+    pub max_bot_depth: u8
+    pub expires_at: Option<u64>
+    pub revoked: bool
+    pub live: bool
+}
+
+@derive(std.Json)
+pub struct AgentDoc {
+    pub principal: str
+    pub display: str
+    pub is_bot: bool
+    pub owner: str
+    pub creator: Option<str>
+    pub depth: u8
+    pub revoked: bool
+    pub caps: Vec<CapDoc>
+    pub claims: Vec<str>
+}
+
+/// One log entry; also the `data` of a `drip-event` stream frame.
+@derive(std.Json)
+pub struct EventDoc {
+    pub seq: u64
+    pub at: u64
+    pub actor: str
+    pub cap: Option<str>
+    pub kind: str
+    pub node: Option<str>
+    pub payload_hash: str
+    pub prev_hash: str
+    pub hash: str
+    pub root: str
+}
+
+@derive(std.Json)
+pub struct EventsDoc {
+    pub events: Vec<EventDoc>
+    /// Pass as `?after=` to read on; `null` until there is an event.
+    pub next_after: Option<u64>
+}
+
+@derive(std.Json)
+pub struct GroupDoc {
+    pub key: str
+    pub nodes: Vec<NodeDoc>
+}
+
+@derive(std.Json)
+pub struct ViewRunDoc {
+    pub spec: drip.views.ViewDoc
+    pub groups: Vec<GroupDoc>
+    pub agents: Vec<AgentDoc>
+    pub events: Vec<EventDoc>
+}
+
+@derive(std.Json)
+pub struct VerifyDoc {
+    pub ok: bool
+    pub len: u64
+    pub head: str
+    pub root: str
+}
+
+/// What a write did. `seq` is its first event. A `replayed` answer reports the original run,
+/// without secrets: tokens and invite codes are shown exactly once.
+@derive(std.Json)
+pub struct AppliedDoc {
+    pub seq: u64
+    pub replayed: bool
+    pub node: Option<str>
+    pub updated_seq: Option<u64>
+    pub principal: Option<str>
+    pub cap: Option<str>
+    pub token: Option<str>
+    pub invite: Option<str>
+    pub invite_url: Option<str>
+    pub claim: Option<ClaimDoc>
+}
+
+@derive(std.Json)
+pub struct RedeemedDoc {
+    pub token: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request bodies
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct StreamBody {
+    pub key: str
+    pub title: str
+}
+
+@derive(std.Json)
+pub struct NodeBody {
+    pub title: str
+    pub parent: Option<str>
+    pub labels: Option<Map<str, str>>
+}
+
+@derive(std.Json)
+pub struct UpdateBody {
+    pub title: Option<str>
+    pub labels: Option<Map<str, str>>
+    pub clear: Option<Vec<str>>
+    pub expected_node_seq: Option<u64>
+    pub fence: Option<u64>
+}
+
+/// Exactly one of `from` and `to`; the node in the path is the other end.
+@derive(std.Json)
+pub struct EdgeBody {
+    pub kind: str
+    pub from: Option<str>
+    pub to: Option<str>
+}
+
+@derive(std.Json)
+pub struct BlockBody {
+    pub schema: str
+    pub body: str
+    pub expected_node_seq: Option<u64>
+}
+
+@derive(std.Json, Copy)
+pub struct LeaseBody {
+    pub ttl: Option<u64>
+    pub fence: Option<u64>
+}
+
+@derive(std.Json)
+pub struct GrantBody {
+    pub display: str
+    /// `*`, `stream:KEY` or `subtree:KEY-1`; the caller's own scope when absent.
+    pub scope: Option<str>
+    pub rights: Vec<str>
+    pub max_bot_depth: u8 = 0
+    /// Seconds to live; the caller's own expiry when absent.
+    pub ttl: Option<u64>
+}
+
+@derive(std.Json)
+pub struct RedeemBody {
+    pub code: str
+}
+
+@derive(std.Json)
+pub struct RedactBody {
+    pub reason: str
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------
+
+/// Decodes the JSON body; an empty one reads as `{}`.
+priv fn body_of<T: std.Json>(req: http.Request) -> T fails { ApiError } {
+    let raw = req.body_bytes()
+    if raw.len() == 0 {
+        return std.json.decode<T>("{}") catch { e => fail ApiError.of(400, "invalid_json", "request body: ${e}") }
+    }
+    std.json.decode_bytes<T>(raw) catch { e => fail ApiError.of(400, "invalid_json", "request body: ${e}") }
+}
+
+/// Path parameter `i` (the route table guarantees it is there).
+pub fn segment(req: http.Request, i: u64) -> str { req.param(i) ?? "" }
+
+pub fn node_key(s: str) -> drip.domain.NodeKey fails { ApiError } { drip.domain.NodeKey.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn stream_key(s: str) -> drip.domain.StreamKey fails { ApiError } { drip.domain.StreamKey.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn title_of(s: str) -> drip.domain.NonEmptyTitle fails { ApiError } { drip.domain.NonEmptyTitle.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn view_slug(s: str) -> drip.domain.ViewSlug fails { ApiError } { drip.domain.ViewSlug.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn schema_tag(s: str) -> drip.domain.SchemaTag fails { ApiError } { drip.domain.SchemaTag.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn cap_id(s: str) -> drip.domain.CapId fails { ApiError } { drip.domain.CapId.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn principal_id(s: str) -> drip.domain.PrincipalId fails { ApiError } { drip.domain.PrincipalId.parse(s) catch { e => fail from_domain(e) } }
+
+pub fn number(what: str, s: str) -> u64 fails { ApiError } {
+    std.num.parse_u64(s.trim()) catch { _ => fail ApiError.bad("${what} must be a non-negative integer") }
+}
+
+/// A label key: 1..=64 bytes, no spaces, `=`, `!`, `?` or commas (they would not round-trip
+/// through a view filter), with a single-line value of at most 256 bytes.
+pub fn label(key: str, value: str) -> drip.event.Label fails { ApiError } {
+    let (k, v) = (key.trim(), value.trim())
+    if k.is_empty() || k.len() > 64 { fail ApiError.bad("label key must be 1..=64 bytes") }
+    for i in 0..k.len() {
+        let c: u8 = k.byte(i)
+        if c <= ' ' || c == '=' || c == '!' || c == '?' || c == ',' { fail ApiError.bad("label key '${k}' holds a reserved character") }
+    }
+    if v.len() > 256 || v.contains("\n") || v.contains("\r") { fail ApiError.bad("label '${k}' must be one line of at most 256 bytes") }
+    drip.event.Label.of(k, v)
+}
+
+priv fn labels_of(m: Option<Map<str, str>>) -> Vec<drip.event.Label> fails { ApiError } {
+    let .Some(given) = m else { return [] }
+    let out: Vec<drip.event.Label> = []
+    for k in given.keys() { out.push(label(k, given.get_cloned(k) ?? "")?) }
+    out
+}
+
+pub fn edge_kind(s: str) -> drip.event.EdgeKind fails { ApiError } {
+    match s {
+        "parent_of" => .ParentOf,
+        "blocks" => .Blocks,
+        _ => fail ApiError.bad("edge kind must be 'blocks' or 'parent_of'"),
+    }
+}
+
+pub fn rights_of(names: Vec<str>) -> drip.ocap.CapRights fails { ApiError } {
+    if names.is_empty() { fail ApiError.bad("name at least one right") }
+    let out = drip.ocap.CapRights.none()
+    for n in names {
+        let found = false
+        for r in drip.ocap.all_rights() {
+            if r.name() == n {
+                out = out.with(r)
+                found = true
+            }
+        }
+        if !found { fail ApiError.bad("unknown right '${n}'") }
+    }
+    out
+}
+
+/// Parses `*`, `stream:KEY` or `subtree:KEY-1`.
+pub fn scope_of(s: str) -> drip.ocap.CapScope fails { ApiError } {
+    let t = s.trim()
+    if t == "*" { return drip.ocap.CapScope.everywhere() }
+    if t.starts_with("stream:") { return drip.ocap.CapScope.stream_only(stream_key(t[7..])?) }
+    if t.starts_with("subtree:") { return drip.ocap.CapScope.subtree_of(node_key(t[8..])?) }
+    fail ApiError.bad("scope must be '*', 'stream:KEY' or 'subtree:KEY-1'")
+}
+
+/// A grant to hand to someone else, parsed but not yet proven to attenuate the caller's.
+pub struct GrantAsk {
+    pub display: drip.domain.NonEmptyTitle
+    pub scope: Option<drip.ocap.CapScope>
+    pub rights: drip.ocap.CapRights
+    pub max_bot_depth: u8
+    pub ttl: Option<u64>
+}
+
+pub fn GrantAsk.request(a: GrantAsk, eff: drip.ocap.Effective, kind: drip.ocap.MintKind, now: u64) -> drip.ocap.CapRequest fails { ApiError } {
+    let expires_at: Option<u64> = match a.ttl {
+        .Some(t) => {
+            if t == 0 || t > MAX_CAP_TTL { fail ApiError.bad("ttl must be 1..=${MAX_CAP_TTL} seconds") }
+            .Some(now + t)
+        },
+        .None => eff.expires_at,
+    }
+    drip.ocap.CapRequest { scope: a.scope.clone() ?? eff.scope.clone(), rights: a.rights, max_bot_depth: a.max_bot_depth, expires_at, kind }
+}
+
+priv fn grant_ask(req: http.Request) -> GrantAsk fails { ApiError } {
+    let b = body_of<GrantBody>(req)?
+    GrantAsk {
+        display: title_of(b.display)?,
+        scope: match b.scope {
+            .Some(s) => .Some(scope_of(s)?),
+            .None => .None,
+        },
+        rights: rights_of(b.rights)?,
+        max_bot_depth: b.max_bot_depth,
+        ttl: b.ttl,
+    }
+}
+
+/// The decoded query pairs of `req`.
+pub fn query_of(req: http.Request) -> Vec<(str, str)> fails { ApiError } {
+    let raw = std.text.from_utf8_slice(req.query()) catch { _ => fail ApiError.bad("query is not UTF-8") }
+    http.Form.parse(raw)
+}
+
+/// Every value of `key` in `pairs`, in order.
+pub fn values_of(pairs: [(str, str)], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs {
+        let (k, v) = p
+        if k == key { out.push(v.clone()) }
+    }
+    out
+}
+
+/// The non-empty trimmed value of `key`, if any.
+pub fn value_of(pairs: [(str, str)], key: str) -> Option<str> {
+    let .Some(v) = http.Form.get_cloned(pairs, key) else { return .None }
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// The cursor of an event read: `Last-Event-ID` when the client is resuming, else `?after=`.
+priv fn cursor_of(req: http.Request) -> Option<u64> fails { ApiError } {
+    if req.header("last-event-id") is .Some(id) && !id.is_empty() { return .Some(number("Last-Event-ID", id)?) }
+    match value_of(query_of(req)?, "after") {
+        .Some(v) => .Some(number("after", v)?),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------------------------
+
+/// Headers every answer carries: nothing here may be cached, framed or sniffed.
+pub fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff").with_header("X-Frame-Options", "DENY").with_header("Referrer-Policy", "same-origin")
+}
+
+priv fn json<T: std.Json>(status: u16, doc: T) -> http.Response {
+    http.Response.text(status, std.json.encode<T>(doc)).with_content_type("application/json")
+}
+
+pub fn error_json(e: ApiError) -> http.Response {
+    let r = json<ErrorDoc>(e.status, ErrorDoc { error: ErrorBody { code: e.code.clone(), message: e.message.clone() } })
+    if e.status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
+}
+
+priv fn opt_node(k: Option<drip.domain.NodeKey>) -> Option<str> {
+    match k {
+        .Some(x) => .Some(x.as_str()),
+        .None => .None,
+    }
+}
+
+priv fn opt_cap(c: Option<drip.domain.CapId>) -> Option<str> {
+    match c {
+        .Some(x) => .Some(x.as_str()),
+        .None => .None,
+    }
+}
+
+priv fn keys_of(ks: Vec<drip.domain.NodeKey>) -> Vec<str> { [k.as_str() for k in ks] }
+
+priv fn claim_doc(c: drip.state.Claim) -> ClaimDoc {
+    ClaimDoc { node: c.node.as_str(), holder: c.holder.as_str(), cap: c.cap.as_str(), lease: c.lease, fence: c.fence, expires_at: c.expires_at }
+}
+
+priv fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc {
+    let dag = w.st.dag()
+    let labels: Map<str, str> = Map.new()
+    for l in n.labels { labels.insert(l.key.clone(), l.value.clone()) }
+    let claim: Option<ClaimDoc> = match w.st.live_claim(n.key, w.now) {
+        .Some(c) => .Some(claim_doc(c)),
+        .None => .None,
+    }
+    NodeDoc {
+        key: n.key.as_str(),
+        title: n.title.clone(),
+        status: n.status(),
+        labels,
+        parent: opt_node(dag.parent_of(n.key)),
+        children: keys_of(dag.children(n.key)),
+        blocked_by: keys_of(dag.blockers(n.key)),
+        blocks: keys_of(dag.blocking(n.key)),
+        ready: w.st.is_ready(n.key, w.now),
+        claim,
+        updated_seq: n.updated_seq,
+        created_by: n.created_by.as_str(),
+        created_at: n.created_at,
+        updated_at: n.updated_at,
+    }
+}
+
+priv fn stream_doc(s: drip.state.StreamInfo) -> StreamDoc { StreamDoc { key: s.key.as_str(), title: s.title.clone(), created_at: s.created_at } }
+
+pub fn event_doc(e: drip.event.LogEvent) -> EventDoc {
+    EventDoc {
+        seq: e.seq,
+        at: e.at,
+        actor: e.actor.as_str(),
+        cap: opt_cap(e.cap),
+        kind: e.kind.name(),
+        node: opt_node(e.kind.node()),
+        payload_hash: e.payload_hash.to_hex(),
+        prev_hash: e.prev_hash.to_hex(),
+        hash: e.hash.to_hex(),
+        root: e.root.to_hex(),
+    }
+}
+
+priv fn agent_doc(r: drip.views.AgentRow) -> AgentDoc {
+    AgentDoc {
+        principal: r.id.as_str(),
+        display: r.display.clone(),
+        is_bot: r.is_bot,
+        owner: r.owner.as_str(),
+        creator: match r.creator {
+            .Some(c) => .Some(c.as_str()),
+            .None => .None,
+        },
+        depth: r.depth,
+        revoked: r.revoked,
+        caps: [CapDoc {
+            cap: c.cap.as_str(),
+            parent: opt_cap(c.parent),
+            scope: c.scope.clone(),
+            rights: c.rights.clone(),
+            max_bot_depth: c.max_bot_depth,
+            expires_at: c.expires_at,
+            revoked: c.revoked,
+            live: c.live,
+        } for c in r.caps],
+        claims: keys_of(r.claims),
+    }
+}
+
+priv fn World.agent_docs(w: World) -> Vec<AgentDoc> {
+    match drip.views.eval_agents(w.st, w.now) {
+        .Agents { rows } => [agent_doc(r) for r in rows],
+        _ => [],
+    }
+}
+
+/// `spec`, narrowed to the caller's scope when it does not already name a place.
+pub fn World.narrow(w: World, move spec: drip.views.ViewSpec) -> drip.views.ViewSpec {
+    if spec.stream is .None { spec.stream = w.scope.stream.clone() }
+    if spec.under_node is .None { spec.under_node = w.scope.subtree.clone() }
+    spec
+}
+
+/// The view `slug` as the caller may run it.
+pub fn World.view(w: World, blobs: drip.event.BlobStore, slug: drip.domain.ViewSlug) -> drip.views.ViewSpec fails { ApiError } {
+    let spec = drip.views.find_view(w.st, blobs, slug) catch { e => fail from_view(e) }
+    w.narrow(move spec)
+}
+
+/// The nodes `spec` selects, as documents, group by group.
+priv fn World.run(w: World, spec: drip.views.ViewSpec) -> Vec<GroupDoc> {
+    let out: Vec<GroupDoc> = []
+    if drip.views.eval_nodes(w.st, spec, w.now) is .Nodes { groups, .. } {
+        for g in groups {
+            let docs: Vec<NodeDoc> = []
+            for r in g.rows {
+                if w.sees(r.key) && w.st.node(r.key) is .Some(n) { docs.push(w.node_doc(n)) }
+            }
+            out.push(GroupDoc { key: g.key.clone(), nodes: docs })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running commands
+// ---------------------------------------------------------------------------------------------
+
+/// The kind of the first event `cmd` appends, and the node it is about.
+priv fn footprint(cmd: drip.engine.Command) -> (str, Option<drip.domain.NodeKey>) {
+    match cmd {
+        .CreateStream { .. } => ("StreamCreated", .None),
+        .CreatePerson { .. } => ("PrincipalCreated", .None),
+        .MintCapability { .. } => ("CapabilityMinted", .None),
+        .RevokeCapability { .. } => ("CapabilityRevoked", .None),
+        .RevokePrincipal { .. } => ("PrincipalRevoked", .None),
+        .SpawnBot { .. } => ("PrincipalCreated", .None),
+        .CreateNode { .. } => ("NodeCreated", .None),
+        .UpdateNode { node, .. } => ("NodeUpdated", .Some(node.clone())),
+        .AddEdge { to, .. } => ("EdgeAdded", .Some(to.clone())),
+        .RemoveEdge { to, .. } => ("EdgeRemoved", .Some(to.clone())),
+        .AppendBlock { node, .. } => ("BlockAppended", .Some(node.clone())),
+        .AcquireClaim { node, .. } => ("ClaimAcquired", .Some(node.clone())),
+        .RenewClaim { node, .. } => ("ClaimRenewed", .Some(node.clone())),
+        .ReleaseClaim { node, .. } => ("ClaimReleased", .Some(node.clone())),
+        .CompleteNode { node, .. } => ("NodeUpdated", .Some(node.clone())),
+        .RedactPayload { .. } => ("PayloadRedacted", .None),
+        .SaveView { .. } => ("ViewSaved", .None),
+        .DeleteView { .. } => ("ViewDeleted", .None),
+    }
+}
+
+/// The longest `Idempotency-Key` accepted: the kernel's limit less room for the suffix that
+/// keeps the two steps of an invite apart.
+priv const MAX_KEY: u64 = drip.engine.MAX_IDEM_KEY_BYTES - 8
+
+pub fn idempotency_key(req: http.Request) -> Option<str> fails { ApiError } {
+    let .Some(k) = req.header("idempotency-key") else { return .None }
+    if k.is_empty() || k.len() > MAX_KEY { fail ApiError.bad("Idempotency-Key must be 1..=${MAX_KEY} bytes") }
+    .Some(k)
+}
+
+/// Runs `cmd` for `c` and describes what it did.
+pub fn ServerState.apply(mut s: ServerState, c: Caller, key: Option<str>, cmd: drip.engine.Command) -> AppliedDoc
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let done = s.engine.run_idempotent(c.token, key, cmd) catch { e => fail ApiError.from_engine(e) }
+    let (_, about) = footprint(cmd)
+    let doc = AppliedDoc {
+        seq: done.seq, replayed: done.outcome is .None, node: opt_node(about), updated_seq: .None, principal: .None,
+        cap: .None, token: .None, invite: .None, invite_url: .None, claim: .None,
+    }
+    match done.outcome {
+        .None => s.recall(cmd, mut doc)?,
+        .Some(out) => match out {
+            .Done => {},
+            .Principal(p) => doc.principal = .Some(p.as_str()),
+            .Minted(m) => {
+                doc.cap = .Some(m.cap.as_str())
+                doc.token = .Some(m.token.reveal())
+            },
+            .Spawned(b) => {
+                doc.principal = .Some(b.bot.as_str())
+                doc.cap = .Some(b.cap.as_str())
+                doc.token = .Some(b.token.reveal())
+            },
+            .Node(n) => doc.node = .Some(n.as_str()),
+            .Claimed(l) => doc.claim = .Some(claim_doc(l)),
+        },
+    }
+    if doc.node is .Some(k) && (try drip.domain.NodeKey.parse(k)).ok() is .Some(nk) && s.engine.node(nk) is .Some(n) {
+        doc.updated_seq = .Some(n.updated_seq)
+    }
+    doc
+}
+
+/// Fills `doc` for a retry from the event its first run appended. A key that was first used for
+/// a different write is refused rather than answered with that write's result.
+priv fn ServerState.recall(s: ServerState, cmd: drip.engine.Command, mut doc: AppliedDoc) needs { drip.engine.EventStore } fails { ApiError } {
+    let first = s.engine.event_at(doc.seq) catch { e => fail ApiError.from_engine(e) }
+    let .Some(e) = first else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
+    let (kind, about) = footprint(cmd)
+    if e.kind.name() != kind || (about is .Some(_) && e.kind.node() != about) {
+        fail ApiError.of(409, "idempotency_key_reused", "this Idempotency-Key was first used for a different request")
+    }
+    match e.kind {
+        .NodeCreated { node, .. } => doc.node = .Some(node.as_str()),
+        .PrincipalCreated { principal, .. } => {
+            doc.principal = .Some(principal.as_str())
+            if s.engine.state().caps_held_by(principal).get_cloned(0) is .Some(held) { doc.cap = .Some(held.id.as_str()) }
+        },
+        .CapabilityMinted { cap, holder, .. } => {
+            doc.cap = .Some(cap.as_str())
+            doc.principal = .Some(holder.as_str())
+        },
+        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+            doc.claim = .Some(ClaimDoc { node: node.as_str(), holder: holder.as_str(), cap: cap.as_str(), lease, fence: e.seq, expires_at })
+        },
+        .ClaimRenewed { node, .. } => {
+            if s.engine.state().claim(node) is .Some(l) { doc.claim = .Some(claim_doc(l)) }
+        },
+        _ => {},
+    }
+}
+
+/// Invites a person: creates the principal, mints their capability, and files the token under a
+/// single-use code. The grant is checked first, so a refused one leaves no principal behind.
+pub fn ServerState.invite(mut s: ServerState, c: Caller, key: Option<str>, ask: GrantAsk) -> AppliedDoc
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    c.need(.Grant)?
+    let now = drip.engine.Clock.now()
+    let request = ask.request(c.eff, .Delegate, now)?
+    drip.ocap.check_attenuation(s.engine.state(), c.eff, request, now) catch { e => fail from_auth(e) }
+    let mint_key: Option<str> = match key {
+        .Some(k) => .Some("${k}#mint"),
+        .None => .None,
+    }
+    let made = s.apply(c, key, .CreatePerson { display: ask.display.clone() })?
+    let holder = principal_id(made.principal ?? "")?
+    let doc = s.apply(c, mint_key, .MintCapability { holder, request })?
+    if doc.token.clone() is .Some(raw) {
+        let token = drip.domain.RawToken.parse(raw) catch { e => fail from_domain(e) }
+        doc.invite = .Some(s.add_invite(token)?)
+    }
+    AppliedDoc { seq: made.seq, principal: made.principal.clone(), token: .None, ..doc }
+}
+
+/// `scheme://host` as the client addressed this server.
+pub fn origin_of(req: http.Request) -> str {
+    let host = req.header("host") ?? "localhost"
+    if is_https(req) { "https://${host}" } else { "http://${host}" }
+}
+
+/// Whether a TLS-terminating proxy says the client's side was encrypted.
+pub fn is_https(req: http.Request) -> bool { req.header("x-forwarded-proto") is .Some(p) && p == "https" }
+
+// ---------------------------------------------------------------------------------------------
+// Endpoints
+// ---------------------------------------------------------------------------------------------
+
+/// Every API operation. The route table in `app.blood` binds each to a method and a path.
+@derive(Copy, Eq)
+pub enum ApiOp {
+    Health
+    Whoami
+    Streams
+    CreateStream
+    StreamNodes
+    CreateNode
+    StreamDag
+    Node
+    UpdateNode
+    Edges
+    AddEdge
+    RemoveEdge
+    Blocks
+    AppendBlock
+    Claim
+    Renew
+    Release
+    Complete
+    Agents
+    SpawnBot
+    Invite
+    RedeemInvite
+    RevokeCap
+    RevokePrincipal
+    Redact
+    Views
+    SaveView
+    RunView
+    DeleteView
+    Events
+    EventStream
+    VerifyLog
+}
+
+/// Answers one API request.
+pub fn ServerState.api(mut s: ServerState, op: ApiOp, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    match move (try s.api_call(op, req)) {
+        .Ok(r) => r,
+        .Err(e) => error_json(e),
+    }
+}
+
+priv fn ServerState.api_call(mut s: ServerState, op: ApiOp, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    // The two public operations.
+    if op == ApiOp.Health { return json<HealthDoc>(200, HealthDoc { status: "ok", version: server_version(), seq: s.engine.seq() }) }
+    if op == ApiOp.RedeemInvite {
+        let .Some(t) = s.redeem_invite(body_of<RedeemBody>(req)?.code) else { fail ApiError.not_found("invite") }
+        return json<RedeemedDoc>(200, RedeemedDoc { token: t.reveal() })
+    }
+    let c = s.authenticate(req)?
+    if req.method() is .Get | .Head { return s.api_read(op, req, c)? }
+    c.check_csrf(req.header(CSRF_HEADER))?
+    if op == ApiOp.Invite {
+        let doc = s.invite(c, idempotency_key(req)?, grant_ask(req)?)?
+        if doc.invite is .Some(code) { doc.invite_url = .Some("${origin_of(req)}${invite_path(code)}") }
+        return json<AppliedDoc>(if doc.replayed { 200 } else { 201 }, doc)
+    }
+    let cmd = s.command(op, req, c)?
+    let doc = s.apply(c, idempotency_key(req)?, cmd)?
+    json<AppliedDoc>(if doc.replayed { 200 } else { success_status(op) }, doc)
+}
+
+priv fn success_status(op: ApiOp) -> u16 {
+    if op is .CreateStream | .CreateNode | .AddEdge | .AppendBlock | .SpawnBot | .SaveView { 201 } else { 200 }
+}
+
+/// `/invite/{code}`.
+pub fn invite_path(code: str) -> str { "${drip.web.INVITE_PATH}/${code}" }
+
+/// Parses a write request into the kernel command it asks for.
+priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Caller) -> drip.engine.Command
+    needs { drip.engine.Clock } fails { ApiError } {
+    match op {
+        .CreateStream => {
+            let b = body_of<StreamBody>(req)?
+            .CreateStream { key: stream_key(b.key)?, title: title_of(b.title)? }
+        },
+        .CreateNode => {
+            let b = body_of<NodeBody>(req)?
+            let parent: Option<drip.domain.NodeKey> = match b.parent {
+                .Some(p) => .Some(node_key(p)?),
+                .None => .None,
+            }
+            .CreateNode { stream: stream_key(segment(req, 0))?, parent, title: title_of(b.title)?, labels: labels_of(b.labels)? }
+        },
+        .UpdateNode => {
+            let b = body_of<UpdateBody>(req)?
+            let title: Option<drip.domain.NonEmptyTitle> = match b.title {
+                .Some(t) => .Some(title_of(t)?),
+                .None => .None,
+            }
+            let set = labels_of(b.labels)?
+            let clear = b.clear.clone() ?? []
+            if title is .None && set.is_empty() && clear.is_empty() { fail ApiError.bad("nothing to update: give title, labels or clear") }
+            .UpdateNode { node: s.target(req, c)?, title, set, clear, expected_seq: b.expected_node_seq, fence: b.fence }
+        },
+        .AddEdge => {
+            let (from, to, kind) = s.edge(req, c)?
+            .AddEdge { from, to, kind }
+        },
+        .RemoveEdge => {
+            let (from, to, kind) = s.edge(req, c)?
+            .RemoveEdge { from, to, kind }
+        },
+        .AppendBlock => {
+            let b = body_of<BlockBody>(req)?
+            .AppendBlock { node: s.target(req, c)?, schema: schema_tag(b.schema)?, body: b.body.clone(), expected_seq: b.expected_node_seq }
+        },
+        .Claim => .AcquireClaim { node: s.target(req, c)?, ttl: lease_ttl(req)? },
+        .Renew => .RenewClaim { node: s.target(req, c)?, ttl: lease_ttl(req)?, fence: .Some(lease_fence(req)?) },
+        .Release => .ReleaseClaim { node: s.target(req, c)?, fence: .Some(lease_fence(req)?) },
+        .Complete => .CompleteNode { node: s.target(req, c)?, fence: .Some(lease_fence(req)?) },
+        .SpawnBot => {
+            let ask = grant_ask(req)?
+            .SpawnBot { display: ask.display.clone(), request: ask.request(c.eff, .BotSpawn, drip.engine.Clock.now())? }
+        },
+        .RevokeCap => .RevokeCapability { cap: cap_id(segment(req, 0))? },
+        .RevokePrincipal => .RevokePrincipal { principal: principal_id(segment(req, 0))? },
+        .Redact => {
+            let payload = merkle.Digest.from_hex(segment(req, 0)) catch { _ => fail ApiError.bad("payload hash must be 64 hex characters") }
+            .RedactPayload { payload, reason: body_of<RedactBody>(req)?.reason.clone() }
+        },
+        .SaveView => {
+            let doc = body_of<drip.views.ViewDoc>(req)?
+            .SaveView { spec: drip.views.ViewSpec.from_doc(doc) catch { e => fail from_view(e) } }
+        },
+        .DeleteView => .DeleteView { slug: view_slug(segment(req, 0))? },
+        _ => fail ApiError.of(405, "method_not_allowed", "this endpoint is read-only"),
+    }
+}
+
+/// Refuses a node the caller cannot reach before its state shapes any other answer. The kernel
+/// checks the right itself.
+pub fn ServerState.reach(s: ServerState, c: Caller, k: drip.domain.NodeKey) fails { ApiError } {
+    if drip.ocap.covers(s.engine.state(), c.eff.scope, .Node(k.clone())) { return }
+    if c.eff.scope.stream is .None && c.eff.scope.subtree is .None { fail ApiError.not_found("node ${k.as_str()}") }
+    fail ApiError.of(403, "out_of_scope", "node ${k.as_str()} is outside ${c.eff.scope.label()}")
+}
+
+/// The node in the path, once it is known to be in reach.
+priv fn ServerState.target(s: ServerState, req: http.Request, c: Caller) -> drip.domain.NodeKey fails { ApiError } {
+    let k = node_key(segment(req, 0))?
+    s.reach(c, k)?
+    k
+}
+
+priv fn ServerState.edge(s: ServerState, req: http.Request, c: Caller) -> (drip.domain.NodeKey, drip.domain.NodeKey, drip.event.EdgeKind) fails { ApiError } {
+    let b = body_of<EdgeBody>(req)?
+    let here = s.target(req, c)?
+    let kind = edge_kind(b.kind)?
+    match (b.from, b.to) {
+        (.Some(f), .None) => {
+            let from = node_key(f)?
+            s.reach(c, from)?
+            (from, here, kind)
+        },
+        (.None, .Some(t)) => {
+            let to = node_key(t)?
+            s.reach(c, to)?
+            (here, to, kind)
+        },
+        _ => fail ApiError.bad("give exactly one of 'from' and 'to'"),
+    }
+}
+
+priv fn lease_ttl(req: http.Request) -> u64 fails { ApiError } { body_of<LeaseBody>(req)?.ttl ?? 3600 }
+
+priv fn lease_fence(req: http.Request) -> u64 fails { ApiError } {
+    let .Some(f) = body_of<LeaseBody>(req)?.fence else {
+        fail ApiError.of(400, "fence_required", "send the claim's 'fence', so a lease you have lost cannot be acted on")
+    }
+    f
+}
+
+priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Caller) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    match op {
+        .Whoami => json<WhoamiDoc>(200, s.whoami_doc(c)),
+        .Streams => {
+            let w = s.world(c, false)?
+            json<Vec<StreamDoc>>(200, [stream_doc(x) for x in w.st.streams() if w.sees_stream(x.key)])
+        },
+        .StreamNodes => {
+            let w = s.world(c, false)?
+            let info = w.stream(stream_key(segment(req, 0))?)?
+            let q = query_of(req)?
+            let .Some(spec) = drip.views.builtin("list") else { fail ApiError.not_found("view list") }
+            spec.stream = .Some(info.key.clone())
+            for f in values_of(q, "f") { spec.filter.push(drip.views.LabelFilter.parse(f) catch { e => fail from_view(e) }) }
+            if value_of(q, "under") is .Some(u) { spec.under_node = .Some(w.node(node_key(u)?)?.key.clone()) }
+            spec.ready_only = value_of(q, "ready") is .Some(_)
+            let out: Vec<NodeDoc> = []
+            for g in w.run(w.narrow(move spec)) {
+                for n in g.nodes { out.push(n.clone()) }
+            }
+            json<Vec<NodeDoc>>(200, out)
+        },
+        .StreamDag => {
+            let w = s.world(c, false)?
+            let info = w.stream(stream_key(segment(req, 0))?)?
+            json<DagDoc>(200, w.dag_doc(info.key)?)
+        },
+        .Node => {
+            let w = s.world(c, false)?
+            json<NodeDoc>(200, w.node_doc(w.node(node_key(segment(req, 0))?)?))
+        },
+        .Edges => {
+            let w = s.world(c, false)?
+            let n = w.node(node_key(segment(req, 0))?)?
+            let out: Vec<EdgeDoc> = []
+            for e in w.st.dag().edges() {
+                let (from, to, kind) = e
+                if from == n.key || to == n.key { out.push(EdgeDoc { from: from.as_str(), to: to.as_str(), kind: kind.name() }) }
+            }
+            json<Vec<EdgeDoc>>(200, out)
+        },
+        .Blocks => {
+            let w = s.world(c, false)?
+            let n = w.node(node_key(segment(req, 0))?)?
+            json<Vec<BlockDoc>>(200, [BlockDoc {
+                seq: b.seq,
+                schema: b.schema.as_str(),
+                author: b.author.as_str(),
+                at: b.at,
+                payload: b.payload.to_hex(),
+                redacted: w.st.is_redacted(b.payload),
+                body: s.engine.payload_text(b.payload),
+            } for b in w.st.blocks_of(n.key)])
+        },
+        .Agents => json<Vec<AgentDoc>>(200, s.world(c, false)?.agent_docs()),
+        .Views => {
+            let w = s.world(c, false)?
+            let out: Vec<drip.views.ViewDoc> = []
+            for slug in drip.views.builtin_slugs() { out.push(w.view(s.engine.blobs(), view_slug(slug)?)?.to_doc()) }
+            for v in w.st.views() {
+                // A redacted or otherwise unreadable spec cannot run, so it is not listed.
+                if (try w.view(s.engine.blobs(), v.slug)).ok() is .Some(spec) { out.push(spec.to_doc()) }
+            }
+            json<Vec<drip.views.ViewDoc>>(200, out)
+        },
+        .RunView => {
+            let w = s.world(c, true)?
+            let spec = w.view(s.engine.blobs(), view_slug(segment(req, 0))?)?
+            let doc = ViewRunDoc { spec: spec.to_doc(), groups: [], agents: [], events: [] }
+            match spec.layout {
+                .Agents => doc.agents = w.agent_docs(),
+                .Log => doc.events = [event_doc(e) for e in w.events],
+                _ => doc.groups = w.run(spec),
+            }
+            json<ViewRunDoc>(200, doc)
+        },
+        .Events => {
+            let after = cursor_of(req)?
+            let events = s.events_since(c, after, EVENT_PAGE)?
+            let next: Option<u64> = if events.is_empty() { after } else { .Some(events[events.len() - 1].seq) }
+            json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in events], next_after: next })
+        },
+        .EventStream => s.event_stream(req, c)?,
+        .VerifyLog => {
+            c.need(.Read)?
+            let rep = s.engine.verify_log() catch { e => fail ApiError.from_engine(e) }
+            json<VerifyDoc>(200, VerifyDoc { ok: true, len: rep.len, head: rep.head.to_hex(), root: rep.root.to_hex() })
+        },
+        _ => fail ApiError.of(405, "method_not_allowed", "this endpoint is write-only"),
+    }
+}
+
+priv fn ServerState.whoami_doc(s: ServerState, c: Caller) -> WhoamiDoc {
+    let e = c.eff
+    let doc = WhoamiDoc {
+        principal: e.holder.as_str(),
+        display: e.holder.as_str(),
+        is_bot: false,
+        owner: e.holder.as_str(),
+        depth: 0,
+        cap: e.cap.as_str(),
+        scope: e.scope.label(),
+        rights: [r.name() for r in drip.ocap.all_rights() if e.rights.has(r)],
+        max_bot_depth: e.max_bot_depth,
+        expires_at: e.expires_at,
+    }
+    if s.engine.state().principal(e.holder) is .Some(p) {
+        doc.display = p.display.clone()
+        doc.is_bot = p.is_bot()
+        doc.owner = p.owner().as_str()
+        doc.depth = p.depth()
+    }
+    doc
+}
+
+/// The visible work graph of one stream.
+priv fn World.dag_doc(w: World, stream: drip.domain.StreamKey) -> DagDoc fails { ApiError } {
+    let dag = w.st.dag()
+    let doc = DagDoc { nodes: [], edges: [], layers: [], ready: [] }
+    let members: Set<drip.domain.NodeKey> = []
+    for n in w.st.stream_nodes(stream) {
+        if !w.sees(n.key) { continue }
+        members.insert(n.key.clone())
+        let d = w.node_doc(n)
+        if d.ready { doc.ready.push(d.key.clone()) }
+        doc.nodes.push(d)
+    }
+    for e in dag.edges() {
+        let (from, to, kind) = e
+        if members.contains(from) || members.contains(to) { doc.edges.push(EdgeDoc { from: from.as_str(), to: to.as_str(), kind: kind.name() }) }
+    }
+    let layers = dag.layers() catch { _ => fail ApiError.of(500, "log_corrupt", "the work graph is not acyclic") }
+    for l in layers {
+        let row: Vec<str> = [k.as_str() for k in l if members.contains(k)]
+        if !row.is_empty() { doc.layers.push(row) }
+    }
+    doc
+}
+
+/// Server-Sent Events: every visible event after the cursor as a `drip-event` frame whose `id`
+/// is its `seq`, then the end of the response. The leading `retry` tells the client to come
+/// back shortly, and `Last-Event-ID` makes each return resume exactly where the last one ended,
+/// so the stream is gapless without holding a connection open between events.
+pub fn ServerState.event_stream(s: ServerState, req: http.Request, c: Caller) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let events = s.events_since(c, cursor_of(req)?, EVENT_PAGE)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("retry: ${SSE_RETRY_MS}\n\n")
+    for e in events { http.sse_event(mut out, "drip-event", "${e.seq}", std.json.encode<EventDoc>(event_doc(e))) }
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("text/event-stream").with_header("X-Accel-Buffering", "no")
+}

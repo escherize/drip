@@ -1,0 +1,755 @@
+/// Integration tests: every request below goes through the real router, handlers and kernel, with
+/// `http.Call.Loopback` in place of a socket.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------------------------
+
+/// A founded in-memory server and its root token.
+priv fn founded() -> (ServerHandle, str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let s = ServerState.new(drip.engine.Engine.new())
+    let b = s.engine.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Ada (@ada)")?)?
+    (ServerHandle.new(move s), b.token.reveal())
+}
+
+priv struct Reply {
+    status: u16
+    text: str
+    location: str
+    set_cookie: str
+    kind: str
+}
+
+priv fn Reply.of(r: http.ClientResponse) -> Reply fails { http.ClientError } {
+    Reply {
+        status: r.status,
+        text: r.text()?,
+        location: r.header("location") ?? "",
+        set_cookie: r.header("set-cookie") ?? "",
+        kind: r.header("content-type") ?? "",
+    }
+}
+
+/// The `error.code` of a refusal, or the body when it is not one.
+priv fn Reply.code(r: Reply) -> str {
+    match try std.json.decode<ErrorDoc>(r.text) {
+        .Ok(d) => d.error.code.clone(),
+        .Err(_) => "not an error document: ${r.text}",
+    }
+}
+
+priv fn Reply.applied(r: Reply) -> AppliedDoc fails { std.json.Bad } { std.json.decode<AppliedDoc>(r.text)? }
+
+/// One API call as bearer `token` (anonymous when empty).
+priv fn api(method: http.Method, path: str, token: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api_with(method, path, token, body, "", "")?
+}
+
+/// `api` with one more header.
+priv fn api_with(method: http.Method, path: str, token: str, body: str, name: str, value: str) -> Reply
+    needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, "http://local/api/v1${path}")
+    if !token.is_empty() { req = req.with_bearer(token)? }
+    if !name.is_empty() { req = req.with_header(name, value)? }
+    if !body.is_empty() { req = req.with_json_body(body) }
+    Reply.of(http.Call.execute(req)?)?
+}
+
+/// A browser GET with `cookie`.
+priv fn page(path: str, cookie: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get("http://local${path}")
+    if !cookie.is_empty() { req = req.with_header("Cookie", cookie)? }
+    Reply.of(http.Call.execute(req)?)?
+}
+
+/// A browser form POST with `cookie`.
+priv fn form(path: str, cookie: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("http://local${path}").with_text_body(body).with_header("Content-Type", "application/x-www-form-urlencoded")?
+    if !cookie.is_empty() { req = req.with_header("Cookie", cookie)? }
+    Reply.of(http.Call.execute(req)?)?
+}
+
+/// `name=value` of a `Set-Cookie` header.
+priv fn cookie_of(r: Reply) -> str { std.text.splitn(r.set_cookie, ";", 2).get_cloned(0) ?? "" }
+
+/// The text between the first `before` and the next `after` in `s`, or `""`.
+priv fn between(s: str, before: str, after: str) -> str {
+    let tail = std.text.splitn(s, before, 2)
+    if tail.len() < 2 { return "" }
+    std.text.splitn(tail[1], after, 2).get_cloned(0) ?? ""
+}
+
+/// The anti-forgery token a page put in its forms.
+priv fn csrf_in(r: Reply) -> str {
+    let field = between(r.text, "name=\"_csrf\"", ">")
+    between(field, "value=\"", "\"")
+}
+
+/// Signs in with `token` and returns the cookie.
+priv fn signed_in(token: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    cookie_of(form("/session", "", "token=${token}")?)
+}
+
+/// Creates stream `ENG` with: 1; 2 and 3 under it; 4 under 2.
+priv fn plant_tree(root: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    assert api(.Post, "/streams", root, "{\"key\":\"ENG\",\"title\":\"Engineering\"}")?.status == 201
+    assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Root epic\"}")?.status == 201
+    assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Open branch\",\"parent\":\"ENG-1\"}")?.status == 201
+    assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Secret branch\",\"parent\":\"ENG-1\",\"labels\":{\"codename\":\"nightjar\"}}")?.status == 201
+    assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Open leaf\",\"parent\":\"ENG-2\"}")?.status == 201
+}
+
+/// Spawns a bot as `token` and returns its receipt.
+priv fn bot(token: str, name: str, scope: str, rights: str, depth: u64) -> AppliedDoc
+    needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/bots", token, "{\"display\":\"${name}\",\"scope\":\"${scope}\",\"rights\":[${rights}],\"max_bot_depth\":${depth}}")?
+    assert r.status == 201
+    r.applied()?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public surface
+// ---------------------------------------------------------------------------------------------
+
+test "landing page, sign-in page and health answer without credentials" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let landing = page("/", "")?
+            assert landing.status == 200 && landing.kind.starts_with("text/html")
+            assert landing.text.contains("<!DOCTYPE html>") && landing.text.contains("href=\"/w/demo\"")
+            assert page("/signin", "")?.text.contains("action=\"/session\"")
+            let health = std.json.decode<HealthDoc>(api(.Get, "/health", "", "")?.text)?
+            assert health.status == "ok" && health.version == server_version() && health.seq == 2
+        }
+    }
+}
+
+test "every route refuses a caller without credentials" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let checked: u64 = 0
+            for r in routes_table() {
+                let path = r.path.clone()
+                for fill in [("{stream}", "ENG"), ("{key}", "ENG-1"), ("{slug}", "board"), ("{id}", "x"), ("{hash}", "x"), ("{code}", "x")] {
+                    let (hole, value) = fill
+                    path = std.text.replace(path, hole, value)
+                }
+                let req = http.ClientRequest.new(r.method, "http://local${path}")
+                let status = http.Call.execute(req)?.status
+                match r.action {
+                    .Page(_) => {
+                        assert status == 303
+                        checked += 1
+                    },
+                    .Form(_) | .LogStream => {
+                        assert status == 401
+                        checked += 1
+                    },
+                    .Api(op) => {
+                        if op == ApiOp.Health || op == ApiOp.RedeemInvite { continue }
+                        assert status == 401
+                        checked += 1
+                    },
+                    _ => {},
+                }
+            }
+            assert checked == routes_table().len() - 11
+        }
+    }
+}
+
+test "unknown paths, wrong methods and bad tokens get typed JSON errors" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let missing = api(.Get, "/nope", root, "")?
+            assert missing.status == 404 && missing.code() == "not_found"
+            let method = api(.Delete, "/whoami", root, "")?
+            assert method.status == 405 && method.code() == "method_not_allowed"
+            let bad = api(.Get, "/whoami", "drip_000000000000000000000000", "")?
+            assert bad.status == 401 && bad.code() == "bad_token"
+            let body = api(.Post, "/streams", root, "{nope")?
+            assert body.status == 400 && body.code() == "invalid_json"
+            let key = api(.Post, "/streams", root, "{\"key\":\"lower\",\"title\":\"x\"}")?
+            assert key.status == 400 && key.code() == "invalid_request"
+            assert page("/nope", "")?.status == 404
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Founding, persistence and demo mode
+// ---------------------------------------------------------------------------------------------
+
+priv fn test_config(demo: bool) -> ServerConfig {
+    ServerConfig { db_path: "unused.db", host: "127.0.0.1", port: 0, demo, founder_handle: "@ada", founder_name: "Ada Lovelace" }
+}
+
+test "an empty workspace is founded once and reopened from SQLite" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let first = open_workspace(test_config(false), .None)?
+        let .Some(root) = first.root_token else { fail ApiError.not_found("no root token") }
+        assert first.state.engine.seq() == 2 && first.state.demo is .None
+        assert drip.store.latest_checkpoint()? is .Some(p) && p.seq == 2 && p.root == first.state.engine.root()
+        let again = open_workspace(test_config(false), .None)?
+        assert again.root_token is .None && again.state.engine.head() == first.state.engine.head()
+        let h = ServerHandle.new(move again.state)
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", root.reveal(), "")?.text)?
+            assert me.display == "Ada Lovelace (@ada)" && me.scope == "*" && !me.is_bot
+            assert me.rights.len() == drip.ocap.all_rights().len()
+        }
+    }
+}
+
+test "a log that contradicts its checkpoint is refused" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let zero = drip.event.payload_digest("elsewhere")
+        drip.store.Checkpoints.save(drip.store.Checkpoint { version: drip.store.PROJECTION_VERSION, seq: 9, head: zero, root: zero })?
+        assert (try open_workspace(test_config(false), .None)) is .Err(e) && "${e}".contains("does not match its checkpoint")
+    }
+}
+
+test "demo mode seeds a DAG with bots and opens it read-only" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let first = open_workspace(test_config(true), .None)?
+        let .Some(public) = first.state.demo.clone() else { fail ApiError.not_found("no demo token") }
+        let .Some(root) = first.root_token else { fail ApiError.not_found("no root token") }
+        // A saved token is only honoured if it is the read-only one.
+        assert open_workspace(test_config(true), .Some(root.reveal()))?.state.demo is .None
+        let again = open_workspace(test_config(true), .Some("${public.reveal()}\n"))?
+        let h = ServerHandle.new(move again.state)
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let enter = page("/demo", "")?
+            assert enter.status == 303 && enter.location == "/s/DEMO/board"
+            let cookie = cookie_of(enter)
+            let board = page("/s/DEMO/board", cookie)?
+            assert board.status == 200 && board.text.contains("Nightly invoice roll-up")
+            assert page("/s/DEMO/dag", cookie)?.text.contains("<svg")
+            assert page("/agents", cookie)?.text.contains("invoice-coder")
+            assert page("/v/ready-now", cookie)?.status == 200
+            let denied = form("/s/DEMO/nodes", cookie, "_csrf=${csrf_in(board)}&title=Graffiti")?
+            assert denied.status == 403
+            // Visitors share a session; one leaving does not end the others'.
+            assert cookie_of(page("/w/demo", "")?) == cookie
+            assert form("/session/end", cookie, "_csrf=${csrf_in(board)}")?.status == 303
+            assert page("/s/DEMO/board", cookie)?.status == 200
+            // Someone signed in as themselves stays themselves.
+            assert page("/demo", signed_in(root.reveal())?)?.set_cookie.is_empty()
+        }
+    }
+}
+
+test "demo routes are absent when the server runs no demo" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } { assert page("/demo", "")?.status == 404 }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// People, bots and scope
+// ---------------------------------------------------------------------------------------------
+
+test "an invite code is single use and never reveals the token" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let made = api(.Post, "/invites", root, "{\"display\":\"Grace\",\"rights\":[\"read\",\"write\"],\"ttl\":3600}")?
+            assert made.status == 201
+            let doc = made.applied()?
+            assert doc.token is .None
+            let code = doc.invite ?? ""
+            assert code.starts_with("inv_") && doc.invite_url == .Some("http://local/invite/${code}")
+            let seen = page("/invite/${code}", "")?
+            assert seen.status == 200 && seen.text.contains("Grace") && seen.text.contains("value=\"${code}\"")
+            assert !seen.text.contains("drip_")
+            let joined = form("/invite", "", "token=${code}")?
+            assert joined.status == 303 && joined.location == "/s" && joined.set_cookie.contains("HttpOnly")
+            assert page("/s", cookie_of(joined))?.status == 200
+            assert form("/invite", "", "token=${code}")?.status == 404
+            assert page("/invite/${code}", "")?.status == 404
+            assert api(.Post, "/invites/redeem", "", "{\"code\":\"${code}\"}")?.status == 404
+            // The same flow over the API.
+            let other = api(.Post, "/invites", root, "{\"display\":\"Alan\",\"rights\":[\"read\"]}")?.applied()?
+            let got = std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", "{\"code\":\"${other.invite ?? ""}\"}")?.text)?
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", got.token, "")?.text)?
+            assert me.display == "Alan" && me.rights == ["read"]
+        }
+    }
+}
+
+test "a refused invite leaves nobody behind" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let lead = bot(root, "lead", "*", "\"read\",\"grant\"", 0)?.token ?? ""
+            let r = api(.Post, "/invites", lead, "{\"display\":\"Mallory\",\"rights\":[\"redact\"]}")?
+            assert r.status == 403 && r.code() == "escalation"
+            assert !api(.Get, "/agents", root, "")?.text.contains("Mallory")
+        }
+    }
+}
+
+test "a read-only viewer reads everything and writes nothing" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let viewer = bot(root, "viewer", "*", "\"read\"", 0)?.token ?? ""
+            assert api(.Get, "/streams/ENG/nodes", viewer, "")?.text.contains("Secret branch")
+            let before = std.json.decode<HealthDoc>(api(.Get, "/health", "", "")?.text)?.seq
+            let writes: Vec<(str, str)> = [
+                ("/streams", "{\"key\":\"OPS\",\"title\":\"Ops\"}"),
+                ("/streams/ENG/nodes", "{\"title\":\"x\"}"),
+                ("/nodes/ENG-1", "{\"title\":\"x\"}"),
+                ("/nodes/ENG-1/blocks", "{\"schema\":\"note@1\",\"body\":\"x\"}"),
+                ("/nodes/ENG-4/edges", "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}"),
+                ("/nodes/ENG-1/claim", "{}"),
+                ("/bots", "{\"display\":\"b\",\"rights\":[\"read\"]}"),
+                ("/invites", "{\"display\":\"b\",\"rights\":[\"read\"]}"),
+                ("/views", "{\"slug\":\"x\",\"title\":\"x\",\"layout\":\"list\",\"stream\":null,\"group_by\":null,\"columns\":[],\"filter\":[],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"),
+            ]
+            for w in writes {
+                let (path, body) = w
+                assert api(.Post, path, viewer, body)?.status == 403
+            }
+            assert std.json.decode<HealthDoc>(api(.Get, "/health", "", "")?.text)?.seq == before
+        }
+    }
+}
+
+test "a write-only bot cannot read" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let writer = bot(root, "writer", "*", "\"write\"", 0)?.token ?? ""
+            let cookie = signed_in(writer)?
+            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-1", "/nodes/ENG-1/blocks", "/nodes/ENG-1/edges", "/agents", "/views", "/views/board", "/events", "/events/stream", "/verify-log"] {
+                let r = api(.Get, path, writer, "")?
+                assert r.status == 403 && r.code() == "missing_right"
+            }
+            for path in ["/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/dag", "/n/ENG-1", "/agents", "/views", "/v/board", "/log"] {
+                assert page(path, cookie)?.status == 403
+            }
+        }
+    }
+}
+
+test "a subtree-scoped child bot works inside its subtree and is refused outside" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let parent = bot(root, "planner", "stream:ENG", "\"read\",\"write\",\"claim\",\"spawn_issue\",\"spawn_bot\"", 2)?.token ?? ""
+            let child = bot(parent, "coder", "subtree:ENG-2", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", child, "")?.text)?
+            assert me.depth == 2 && me.is_bot && me.scope == "subtree:ENG-2"
+            // Inside.
+            assert api(.Post, "/nodes/ENG-4/claim", child, "{\"ttl\":60}")?.status == 200
+            assert api(.Post, "/nodes/ENG-2/blocks", child, "{\"schema\":\"note@1\",\"body\":\"hi\"}")?.status == 201
+            assert api(.Get, "/nodes/ENG-4", child, "")?.status == 200
+            // Outside, whether or not the node exists.
+            for key in ["ENG-1", "ENG-3", "ENG-99", "OPS-1"] {
+                let read = api(.Get, "/nodes/${key}", child, "")?
+                assert read.status == 403 && read.code() == "out_of_scope"
+                assert api(.Post, "/nodes/${key}/claim", child, "{}")?.status == 403
+                assert api(.Patch, "/nodes/${key}", child, "{\"title\":\"x\"}")?.status == 403
+                assert api(.Post, "/nodes/${key}/blocks", child, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 403
+            }
+            assert api(.Post, "/nodes/ENG-4/edges", child, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 403
+            // It cannot hand on more than it holds.
+            let up = api(.Post, "/bots", parent, "{\"display\":\"x\",\"scope\":\"*\",\"rights\":[\"read\"]}")?
+            assert up.status == 403 && up.code() == "out_of_scope"
+            assert api(.Post, "/bots", child, "{\"display\":\"x\",\"rights\":[\"read\"]}")?.status == 403
+        }
+    }
+}
+
+test "nothing a scoped caller can read mentions what is outside its scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"HR\",\"title\":\"Layoff plan\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"passphrase swordfish\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let rival = bot(root, "rival-bot", "stream:HR", "\"read\"", 0)?
+            let spec = "{\"slug\":\"hr-plan\",\"title\":\"Severance list\",\"layout\":\"list\",\"stream\":\"HR\",\"group_by\":null,\"columns\":[],\"filter\":[],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"
+            assert api(.Post, "/views", root, spec)?.status == 201
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let secrets = ["Secret branch", "nightjar", "Layoff", "swordfish", "rival-bot", rival.cap ?? "missing", "Severance", "hr-plan", "Root epic"]
+            let cookie = signed_in(child)?
+            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-2", "/nodes/ENG-4", "/nodes/ENG-4/edges", "/nodes/ENG-4/blocks", "/agents", "/views", "/views/board", "/views/agents", "/views/log", "/events", "/events/stream"] {
+                let r = api(.Get, path, child, "")?
+                assert r.status == 200
+                for x in secrets { assert !r.text.contains(x) }
+            }
+            for path in ["/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/dag", "/s/ENG/dag/ENG-4", "/n/ENG-4", "/agents", "/views", "/v/board", "/v/log", "/log"] {
+                let r = page(path, cookie)?
+                assert r.status == 200
+                for x in secrets { assert !r.text.contains(x) }
+            }
+            for path in ["/s/HR/board", "/s/HR/dag", "/s/ENG/dag/ENG-3", "/n/ENG-1", "/n/ENG-3"] { assert page(path, cookie)?.status == 403 }
+            assert api(.Get, "/views/hr-plan", child, "")?.status == 404
+            // Its event feeds hold only entries about its subtree, though the log has others.
+            assert std.json.decode<EventsDoc>(api(.Get, "/events", root, "")?.text)?.events.any({ e => e.node == .Some("ENG-3") })
+            let feed = std.json.decode<EventsDoc>(api(.Get, "/events", child, "")?.text)?.events
+            let streamed = [std.json.decode<EventDoc>(l[6..])? for l in std.text.split(tail("/log/stream", cookie, "")?.text, "\n") if l.starts_with("data: ")]
+            assert feed.len() > 4 && streamed.len() == feed.len()
+            for e in feed {
+                if e.node is .Some(k) { assert k == "ENG-2" || k == "ENG-4" }
+                if e.kind == "StreamCreated" { assert e.seq == 2 }
+            }
+            // What it may see is still there, and agrees with the full view.
+            assert page("/n/ENG-4", cookie)?.text.contains("Open leaf")
+            let mine = std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", child, "")?.text)?
+            let full = std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", root, "")?.text)?
+            assert mine.updated_seq == full.updated_seq && mine.blocked_by == ["ENG-3"] && !mine.ready && !full.ready
+        }
+    }
+}
+
+test "revoking a parent bot kills its child bot at once" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let parent = bot(root, "planner", "stream:ENG", "\"read\",\"write\",\"spawn_bot\"", 2)?
+            let child = bot(parent.token ?? "", "coder", "subtree:ENG-2", "\"read\",\"write\"", 0)?.token ?? ""
+            let cookie = signed_in(child)?
+            assert api(.Get, "/nodes/ENG-4", child, "")?.status == 200 && page("/n/ENG-4", cookie)?.status == 200
+            assert api(.Post, "/principals/${parent.principal ?? ""}/revoke", root, "")?.status == 200
+            assert api(.Get, "/whoami", parent.token ?? "", "")?.status == 401
+            assert api(.Get, "/nodes/ENG-4", child, "")?.status == 401
+            assert api(.Post, "/nodes/ENG-4/blocks", child, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 401
+            // The browser session opened before the revocation is dead too.
+            assert page("/n/ENG-4", cookie)?.location == "/signin"
+        }
+    }
+}
+
+test "revoking a capability kills the capabilities minted from it" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let parent = bot(root, "planner", "*", "\"read\",\"spawn_bot\"", 2)?
+            let child = bot(parent.token ?? "", "coder", "*", "\"read\"", 0)?.token ?? ""
+            assert api(.Post, "/caps/${parent.cap ?? ""}/revoke", child, "")?.status == 403
+            assert api(.Get, "/whoami", child, "")?.status == 200
+            assert api(.Post, "/caps/${parent.cap ?? ""}/revoke", root, "")?.status == 200
+            assert api(.Get, "/whoami", child, "")?.status == 401
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes: DAG, leases, compare-and-set, retries
+// ---------------------------------------------------------------------------------------------
+
+test "edges that would close a cycle are refused" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let r = api(.Post, "/nodes/ENG-3/edges", root, "{\"from\":\"ENG-4\",\"kind\":\"blocks\"}")?
+            assert r.status == 409 && r.code() == "dag_cycle"
+            let own = api(.Post, "/nodes/ENG-3/edges", root, "{\"to\":\"ENG-3\",\"kind\":\"blocks\"}")?
+            assert own.status == 409 && own.code() == "dag_cycle"
+            let again = api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?
+            assert again.status == 409 && again.code() == "duplicate_edge"
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"kind\":\"blocks\"}")?.status == 400
+            let dag = std.json.decode<DagDoc>(api(.Get, "/streams/ENG/dag", root, "")?.text)?
+            assert dag.nodes.len() == 4 && dag.edges.len() == 4 && !dag.ready.contains("ENG-4")
+            // Removing the edge clears the way for the reverse one.
+            assert api(.Delete, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 200
+            assert api(.Post, "/nodes/ENG-3/edges", root, "{\"from\":\"ENG-4\",\"kind\":\"blocks\"}")?.status == 201
+        }
+    }
+}
+
+test "a lease that expired and was taken over is fenced off" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let a = bot(root, "worker-a", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let b = bot(root, "worker-b", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let .Some(first) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            assert api(.Post, "/nodes/ENG-4/claim", b, "{\"ttl\":60}")?.status == 409
+            drip.engine.ClockControl.advance(61)
+            let .Some(second) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            assert second.fence > first.fence
+            // The same worker, waking up with its first lease, must not act on the second.
+            for step in ["renew", "release", "complete"] {
+                let r = api(.Post, "/nodes/ENG-4/${step}", a, "{\"fence\":${first.fence}}")?
+                assert r.status == 409 && r.code() == "stale_fence"
+            }
+            let patch = api(.Patch, "/nodes/ENG-4", a, "{\"title\":\"late\",\"fence\":${first.fence}}")?
+            assert patch.status == 409 && patch.code() == "stale_fence"
+            assert api(.Post, "/nodes/ENG-4/complete", a, "{}")?.code() == "fence_required"
+            let thief = api(.Post, "/nodes/ENG-4/complete", b, "{\"fence\":${second.fence}}")?
+            assert thief.status == 409 && thief.code() == "not_holder"
+            assert api(.Post, "/nodes/ENG-4/complete", a, "{\"fence\":${second.fence}}")?.status == 200
+            assert std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", a, "")?.text)?.status == "done"
+        }
+    }
+}
+
+test "expected_node_seq refuses a write based on an old read" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let seq = std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", root, "")?.text)?.updated_seq
+            let body = "{\"labels\":{\"status\":\"in_progress\"},\"expected_node_seq\":${seq}}"
+            let won = api(.Patch, "/nodes/ENG-4", root, body)?
+            assert won.status == 200 && won.applied()?.updated_seq is .Some(n) && n > seq
+            let lost = api(.Patch, "/nodes/ENG-4", root, body)?
+            assert lost.status == 409 && lost.code() == "conflict"
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"x\",\"expected_node_seq\":${seq}}")?.status == 409
+        }
+    }
+}
+
+test "a retry with the same Idempotency-Key changes nothing and repeats the answer" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let body = "{\"title\":\"Only once\"}"
+            let first = api_with(.Post, "/streams/ENG/nodes", root, body, "Idempotency-Key", "k1")?
+            let second = api_with(.Post, "/streams/ENG/nodes", root, body, "Idempotency-Key", "k1")?
+            assert first.status == 201 && second.status == 200
+            let (a, b) = (first.applied()?, second.applied()?)
+            assert a.node == .Some("ENG-5") && b.node == a.node && b.seq == a.seq && !a.replayed && b.replayed
+            assert api(.Get, "/nodes/ENG-6", root, "")?.status == 404
+            let other = api_with(.Post, "/nodes/ENG-5/claim", root, "{}", "Idempotency-Key", "k1")?
+            assert other.status == 409 && other.code() == "idempotency_key_reused"
+            // Secrets are shown once, so a replayed invite or spawn names the result without them.
+            let ask = "{\"display\":\"Grace\",\"rights\":[\"read\"]}"
+            let sent = api_with(.Post, "/invites", root, ask, "Idempotency-Key", "k2")?.applied()?
+            let resent = api_with(.Post, "/invites", root, ask, "Idempotency-Key", "k2")?.applied()?
+            assert sent.invite is .Some(_) && resent.invite is .None && resent.principal == sent.principal && resent.cap == sent.cap
+            let spawned = api_with(.Post, "/bots", root, ask, "Idempotency-Key", "k3")?.applied()?
+            let respawned = api_with(.Post, "/bots", root, ask, "Idempotency-Key", "k3")?.applied()?
+            assert spawned.token is .Some(_) && respawned.token is .None && respawned.cap == spawned.cap
+        }
+    }
+}
+
+test "a redacted payload is gone while the log still verifies" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"leaked key 12345\"}")?.status == 201
+            let hash = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks", root, "")?.text)?[0].payload.clone()
+            assert api(.Post, "/blobs/${hash}/redact", root, "{\"reason\":\"credential\"}")?.status == 200
+            let after = api(.Get, "/nodes/ENG-4/blocks", root, "")?
+            assert !after.text.contains("leaked key") && std.json.decode<Vec<BlockDoc>>(after.text)?[0].redacted
+            let r = api(.Get, "/verify-log", root, "")?
+            let doc = std.json.decode<VerifyDoc>(r.text)?
+            assert r.status == 200 && doc.ok && doc.len == std.json.decode<HealthDoc>(api(.Get, "/health", "", "")?.text)?.seq
+            assert doc.head.len() == 64 && doc.root.len() == 64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The browser: sessions, forms, views
+// ---------------------------------------------------------------------------------------------
+
+test "browser writes need the session's anti-forgery token" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert form("/session", "", "token=drip_000000000000000000000000")?.status == 401
+            let signed = form("/session", "", "token=${root}")?
+            assert signed.status == 303 && signed.location == "/s"
+            assert signed.set_cookie.contains("HttpOnly") && signed.set_cookie.contains("SameSite=Lax") && !signed.set_cookie.contains(root)
+            let cookie = cookie_of(signed)
+            let csrf = csrf_in(page("/s/ENG/board", cookie)?)
+            assert csrf.starts_with("c_")
+            assert form("/s/ENG/nodes", cookie, "title=Forged")?.status == 403
+            assert form("/s/ENG/nodes", cookie, "title=Forged&_csrf=c_wrong")?.status == 403
+            // A second session's token does not work for the first.
+            let elsewhere = csrf_in(page("/s/ENG/board", signed_in(root)?)?)
+            assert form("/s/ENG/nodes", cookie, "title=Forged&_csrf=${elsewhere}")?.status == 403
+            assert !api(.Get, "/streams/ENG/nodes", root, "")?.text.contains("Forged")
+            let made = form("/s/ENG/nodes", cookie, "title=From+the+browser&status=todo&priority=2&labels=area%3Dweb&_csrf=${csrf}")?
+            assert made.status == 303 && made.location == "/n/ENG-5"
+            assert page("/n/ENG-5", cookie)?.text.contains("From the browser")
+            // The API holds cookie callers to the same rule.
+            let bare = http.ClientRequest.post("http://local/api/v1/nodes/ENG-5/claim").with_header("Cookie", cookie)?
+            assert http.Call.execute(bare)?.status == 403
+            let echoed = http.ClientRequest.post("http://local/api/v1/nodes/ENG-5/claim").with_header("Cookie", cookie)?.with_header("X-CSRF-Token", csrf)?
+            assert http.Call.execute(echoed)?.status == 200
+            // Signing out ends the session itself, not only the cookie.
+            assert form("/session/end", cookie, "")?.status == 403
+            assert form("/session/end", cookie, "_csrf=${csrf}")?.status == 303
+            assert page("/s", cookie)?.location == "/signin"
+        }
+    }
+}
+
+test "a session expires" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            drip.engine.ClockControl.advance(SESSION_TTL - 1)
+            assert page("/s", cookie)?.status == 200
+            drip.engine.ClockControl.advance(1)
+            assert page("/s", cookie)?.location == "/signin"
+        }
+    }
+}
+
+test "every page and node form works for a signed-in founder" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            let csrf = "_csrf=${csrf_in(page("/s", cookie)?)}"
+            assert form("/s", cookie, "key=ENG&title=Engineering&${csrf}")?.location == "/s/ENG/board"
+            assert form("/s/ENG/nodes", cookie, "title=One&${csrf}")?.location == "/n/ENG-1"
+            assert form("/n/ENG-1/children", cookie, "title=Two&${csrf}")?.location == "/n/ENG-2"
+            assert form("/s/ENG/nodes", cookie, "title=Three&parent=ENG-1&${csrf}")?.location == "/n/ENG-3"
+            assert form("/s/ENG/edges", cookie, "from=ENG-2&to=ENG-3&kind=blocks&${csrf}")?.location == "/s/ENG/dag"
+            for step in ["status?status=in_progress", "blocks?schema=note@1&body=hello", "claim?ttl=60", "renew?ttl=90", "release?", "claim?ttl=60", "complete?"] {
+                let parts = std.text.splitn(step, "?", 2)
+                let r = form("/n/ENG-2/${parts[0]}", cookie, "${parts[1]}&${csrf}")?
+                assert r.status == 303 && r.location == "/n/ENG-2"
+            }
+            let node = page("/n/ENG-2", cookie)?.text
+            assert node.contains("hello") && node.contains("done")
+            for path in ["/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/list?f=status%3Ddone&ready=1", "/s/ENG/dag", "/s/ENG/dag/ENG-2", "/n/ENG-1", "/agents", "/views", "/v/board", "/v/list", "/v/dag", "/v/agents", "/v/log", "/log"] {
+                let r = page(path, cookie)?
+                assert r.status == 200 && r.kind.starts_with("text/html")
+            }
+            let spawned = form("/n/ENG-1/bots", cookie, "display=helper&rights=read&rights=write&max_bot_depth=0&ttl_hours=1&${csrf}")?
+            let token = "drip_${between(spawned.text, "drip_", "<")}"
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", token, "")?.text)?
+            assert spawned.status == 200 && me.scope == "subtree:ENG-1" && me.rights == ["read", "write"] && me.expires_at is .Some(_)
+            let agents = page("/agents", cookie)?
+            assert agents.text.contains("helper") && !agents.text.contains(token)
+            let invited = form("/agents/invite", cookie, "display=Grace&scope=stream%3AENG&rights=read&max_bot_depth=0&ttl_hours=1&${csrf}")?
+            assert invited.status == 200 && invited.text.contains("http://local/invite/inv_")
+            assert form("/agents/bots", cookie, "display=other&scope=stream%3AENG&rights=read&max_bot_depth=0&ttl_hours=1&${csrf}")?.status == 200
+            assert form("/agents/revoke-cap", cookie, "cap=${me.cap}&${csrf}")?.location == "/agents"
+            assert form("/agents/revoke-principal", cookie, "principal=${me.principal}&${csrf}")?.location == "/agents"
+            assert api(.Get, "/whoami", token, "")?.status == 401
+        }
+    }
+}
+
+test "a custom view is saved, listed, rendered and deleted" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/views", cookie)?)
+            let saved = form("/views", cookie, "slug=codenames&title=Code+names&layout=list&stream=ENG&group_by=&columns=key%2Ctitle&filter=codename%3Dnightjar%0D%0A&sort=&_csrf=${csrf}")?
+            assert saved.status == 303 && saved.location == "/v/codenames"
+            let shown = page("/v/codenames", cookie)?
+            assert shown.status == 200 && shown.text.contains("Code names") && shown.text.contains("Secret branch") && !shown.text.contains("Open leaf")
+            assert page("/views", cookie)?.text.contains("/v/codenames")
+            let run = std.json.decode<ViewRunDoc>(api(.Get, "/views/codenames", root, "")?.text)?
+            assert run.groups.len() == 1 && run.groups[0].nodes.len() == 1 && run.groups[0].nodes[0].key == "ENG-3"
+            assert form("/views", cookie, "slug=bad&title=Bad&layout=spiral&_csrf=${csrf}")?.status == 400
+            assert api(.Delete, "/views/codenames", root, "")?.status == 200
+            assert page("/v/codenames", cookie)?.status == 404
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------------------------
+
+/// The `id:` of every frame in a stream body.
+priv fn frame_ids(body: str) -> Vec<str> { [l[4..].clone() for l in std.text.split(body, "\n") if l.starts_with("id: ")] }
+
+priv fn tail(path: str, cookie: str, last: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get("http://local${path}").with_header("Cookie", cookie)?
+    if !last.is_empty() { req = req.with_header("Last-Event-ID", last)? }
+    Reply.of(http.Call.execute(req)?)?
+}
+
+test "the event stream frames events and resumes after Last-Event-ID" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let all = tail("/log/stream", cookie, "")?
+            assert all.status == 200 && all.kind == "text/event-stream" && all.text.starts_with("retry: 1000\n\n")
+            let ids = frame_ids(all.text)
+            let last = std.json.decode<HealthDoc>(api(.Get, "/health", "", "")?.text)?.seq - 1
+            assert ids.len() == last + 1 && ids[0] == "0"
+            let rest = tail("/log/stream", cookie, "${last - 2}")?
+            assert frame_ids(rest.text) == ["${last - 1}", "${last}"]
+            // The header wins over the query: a reconnecting browser repeats its original URL.
+            assert frame_ids(tail("/log/stream?after=0", cookie, "${last - 1}")?.text) == ["${last}"]
+            assert frame_ids(tail("/log/stream?after=${last - 1}", cookie, "")?.text) == ["${last}"]
+            assert frame_ids(tail("/log/stream", cookie, "${last}")?.text).is_empty()
+            assert tail("/log/stream", cookie, "soon")?.status == 400
+            assert rest.text.contains("event: drip-event\n")
+            let data = std.json.decode<EventDoc>(between(rest.text, "data: ", "\n"))?
+            assert data.seq == last - 1 && data.kind.len() > 0 && data.hash.len() == 64
+            // A new event shows up on the next resume, and the JSON feed agrees.
+            assert api(.Post, "/nodes/ENG-1/blocks", root, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 201
+            assert frame_ids(api_with(.Get, "/events/stream", root, "", "Last-Event-ID", "${last}")?.text) == ["${last + 1}"]
+            let feed = std.json.decode<EventsDoc>(api(.Get, "/events?after=${last}", root, "")?.text)?
+            assert feed.events.len() == 1 && feed.events[0].kind == "BlockAppended" && feed.next_after == .Some(last + 1)
+        }
+    }
+}
+
+test "live identifiers are unguessable and distinct" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, Clock.Live, IdGen.Live } {
+        let (a, b) = (drip.engine.IdGen.token()?, drip.engine.IdGen.token()?)
+        assert a.reveal().len() == 69 && a.reveal() != b.reveal()
+        assert drip.engine.IdGen.cap_id()? != drip.engine.IdGen.cap_id()?
+        assert drip.engine.IdGen.principal_id()? != drip.engine.IdGen.principal_id()?
+        assert drip.engine.Clock.now() > 1_700_000_000
+    }
+}
+
+test "only IPv4 hosts are accepted" {
+    assert bind_addr("127.0.0.1")? == http.LOOPBACK && bind_addr("localhost")? == http.LOOPBACK && bind_addr("0.0.0.0")? == http.ANY_ADDR
+    assert (try bind_addr("::1")) is .Err(_) && (try bind_addr("example.com")) is .Err(_)
+}

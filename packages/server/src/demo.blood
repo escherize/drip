@@ -1,0 +1,123 @@
+/// drip.server — The demo workspace: a stream mid-flight, a person's two-level bot team working
+/// it, saved views, and the read-only token behind `/demo`.
+namespace drip.server
+
+/// The demo stream's key.
+pub const DEMO_STREAM: str = "DEMO"
+
+/// How long the demo bots' claims last: the kernel's longest lease.
+priv const DEMO_LEASE: u64 = drip.engine.MAX_CLAIM_TTL
+
+/// A seeded issue: its parent and blockers are 1-based positions earlier in the list.
+priv struct Seed {
+    title: str
+    status: str
+    priority: str
+    area: str
+    parent: u64
+    blockers: Vec<u64>
+}
+
+priv fn demo_issues() -> Vec<Seed> {
+    [
+        Seed { title: "Launch the self-serve beta", status: "in_progress", priority: "1", area: "product", parent: 0, blockers: [] },
+        Seed { title: "Billing: usage-based plans", status: "in_progress", priority: "1", area: "billing", parent: 1, blockers: [] },
+        Seed { title: "Onboarding: first value in five minutes", status: "in_progress", priority: "2", area: "web", parent: 1, blockers: [] },
+        Seed { title: "Reliability: survive a zone outage", status: "todo", priority: "2", area: "infra", parent: 1, blockers: [] },
+        Seed { title: "Model plans and meters", status: "done", priority: "1", area: "billing", parent: 2, blockers: [] },
+        Seed { title: "Record usage events idempotently", status: "done", priority: "1", area: "billing", parent: 2, blockers: [5] },
+        Seed { title: "Nightly invoice roll-up", status: "in_progress", priority: "2", area: "billing", parent: 2, blockers: [6] },
+        Seed { title: "Invoice PDF and email", status: "todo", priority: "3", area: "billing", parent: 2, blockers: [7] },
+        Seed { title: "Card retries and dunning", status: "todo", priority: "3", area: "billing", parent: 2, blockers: [6] },
+        Seed { title: "Sign-up without a sales call", status: "done", priority: "2", area: "web", parent: 3, blockers: [] },
+        Seed { title: "Sample project on first login", status: "in_progress", priority: "2", area: "web", parent: 3, blockers: [10] },
+        Seed { title: "Guided import from CSV", status: "todo", priority: "3", area: "web", parent: 3, blockers: [10] },
+        Seed { title: "Replicate the event log to a second zone", status: "todo", priority: "1", area: "infra", parent: 4, blockers: [] },
+        Seed { title: "Failover runbook and game day", status: "todo", priority: "2", area: "infra", parent: 4, blockers: [13] },
+        Seed { title: "Load test at 10x beta traffic", status: "todo", priority: "2", area: "infra", parent: 4, blockers: [7, 13] },
+        Seed { title: "Announce the beta", status: "todo", priority: "2", area: "product", parent: 1, blockers: [8, 11, 14, 15] },
+    ]
+}
+
+/// Runs one seeding command as `token`.
+priv fn ServerState.plant(mut s: ServerState, token: drip.domain.RawToken, cmd: drip.engine.Command) -> drip.engine.Outcome
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    s.engine.run(token, cmd) catch { e => fail ApiError.from_engine(e) }
+}
+
+priv fn ServerState.plant_bot(
+    mut s: ServerState,
+    token: drip.domain.RawToken,
+    name: str,
+    scope: drip.ocap.CapScope,
+    rights: drip.ocap.CapRights,
+    depth: u8,
+) -> drip.domain.RawToken needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let request = drip.ocap.CapRequest { scope: scope.clone(), rights, max_bot_depth: depth, expires_at: .None, kind: .BotSpawn }
+    if s.plant(token, .SpawnBot { display: title_of(name)?, request })? is .Spawned(b) { return b.token.clone() }
+    fail ApiError.of(500, "demo", "could not spawn ${name}")
+}
+
+/// Fills a fresh workspace with the demo, acting as the founder, and returns the read-only
+/// token scoped to the demo stream.
+pub fn ServerState.seed_demo(mut s: ServerState, founder: drip.domain.RawToken) -> drip.domain.RawToken
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let stream = stream_key(DEMO_STREAM)?
+    let everything = drip.ocap.CapScope.stream_only(stream)
+    let _ = s.plant(founder, .CreateStream { key: stream.clone(), title: title_of("Beta launch")? })?
+    let keys: Vec<drip.domain.NodeKey> = []
+    for x in demo_issues() {
+        let parent: Option<drip.domain.NodeKey> = if x.parent == 0 { .None } else { keys.get_cloned(x.parent - 1) }
+        let labels: Vec<drip.event.Label> = [label("status", x.status)?, label("priority", x.priority)?, label("area", x.area)?]
+        let made = s.plant(founder, .CreateNode { stream: stream.clone(), parent, title: title_of(x.title)?, labels })?
+        let .Node(k) = made else { fail ApiError.of(500, "demo", "could not create '${x.title}'") }
+        for i in x.blockers {
+            let .Some(from) = keys.get_cloned(i - 1) else { continue }
+            let _ = s.plant(founder, .AddEdge { from, to: k.clone(), kind: .Blocks })?
+        }
+        keys.push(k)
+    }
+    // A planner that owns the billing epic, with a child bot confined to one issue below it.
+    let working = drip.ocap.CapRights.none().with(.Read).with(.Write).with(.Claim)
+    let planner = s.plant_bot(founder, "billing-planner", .subtree_of(node_key("DEMO-2")?), working.with(.SpawnIssue).with(.SpawnBot), 1)?
+    let coder = s.plant_bot(planner, "invoice-coder", .subtree_of(node_key("DEMO-7")?), working, 0)?
+    let guide = s.plant_bot(founder, "onboarding-bot", .subtree_of(node_key("DEMO-3")?), working, 0)?
+    s.plant_note(planner, "DEMO-2", "plan@1", "1. Meter writes land first, behind an idempotency key.\n2. Roll-up reads only sealed days.\n3. PDFs render from the roll-up, never from raw events.")?
+    let _ = s.plant(coder, .AcquireClaim { node: node_key("DEMO-7")?, ttl: DEMO_LEASE })?
+    s.plant_note(coder, "DEMO-7", "log@1", "Claimed. Roll-up is a fold over sealed days, so a re-run is a no-op.")?
+    s.plant_note(coder, "DEMO-7", "result@1", "{\"rows\": 48211, \"seconds\": 3.4, \"mismatches\": 0}")?
+    let _ = s.plant(guide, .AcquireClaim { node: node_key("DEMO-11")?, ttl: DEMO_LEASE })?
+    s.plant_note(guide, "DEMO-11", "note@1", "Seeding the sample project from a fixture took 40 ms; no queue needed.")?
+    s.plant_view(founder, "beta-blockers", "What blocks the beta", "board", ["status!=done"], false)?
+    s.plant_view(founder, "ready-now", "Ready to pick up", "list", [], true)?
+    // The viewer everyone behind `/demo` is.
+    let made = s.plant(founder, .CreatePerson { display: title_of("Demo viewer")? })?
+    let .Principal(holder) = made else { fail ApiError.of(500, "demo", "could not create the viewer") }
+    let request = drip.ocap.CapRequest {
+        scope: everything,
+        rights: drip.ocap.CapRights.none().with(.Read),
+        max_bot_depth: 0,
+        expires_at: .None,
+        kind: .Delegate,
+    }
+    if s.plant(founder, .MintCapability { holder, request })? is .Minted(m) { return m.token.clone() }
+    fail ApiError.of(500, "demo", "could not mint the viewer's capability")
+}
+
+priv fn ServerState.plant_note(mut s: ServerState, token: drip.domain.RawToken, node: str, schema: str, body: str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let _ = s.plant(token, .AppendBlock { node: node_key(node)?, schema: schema_tag(schema)?, body: body.clone(), expected_seq: .None })?
+}
+
+priv fn ServerState.plant_view(mut s: ServerState, token: drip.domain.RawToken, slug: str, title: str, layout: str, move filter: Vec<str>, ready_only: bool)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let .Some(base) = drip.views.builtin(layout) else { fail ApiError.not_found("view ${layout}") }
+    let doc = base.to_doc()
+    doc.slug = slug.clone()
+    doc.title = title.clone()
+    doc.stream = .Some(DEMO_STREAM)
+    doc.filter = filter
+    doc.ready_only = ready_only
+    let spec = drip.views.ViewSpec.from_doc(doc) catch { e => fail ApiError.from_engine(.View(e.clone())) }
+    let _ = s.plant(token, .SaveView { spec })?
+}

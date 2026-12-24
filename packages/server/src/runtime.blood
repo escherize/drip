@@ -1,0 +1,169 @@
+/// drip.server — Live kernel layers and the shared server state.
+///
+/// The kernel reaches time and randomness only through `drip.engine.Clock` and
+/// `drip.engine.IdGen`; this file provides the live ones. `ServerHandle` owns the one `Engine` of
+/// the process behind a mutex, together with the browser sessions and the pending invites. Those
+/// two maps are the only places a raw token is ever held, and neither is persisted.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Live layers
+// ---------------------------------------------------------------------------------------------
+
+/// Wall time in Unix epoch seconds (`0` if the host clock is before 1970).
+pub layer Clock.Live: drip.engine.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64() }
+}
+
+/// `n` bytes of operating-system randomness as lowercase hex.
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { drip.domain.DomainError } {
+    let raw = std.sys.Random.bytes(n) catch {
+        e => fail drip.domain.DomainError { what: "random source", why: "${e}" },
+    }
+    let out: str = ""
+    std.enc.push_hex(mut out, raw, raw.len())
+    out
+}
+
+/// Unguessable identifiers and tokens: 80 random bits per id, 256 per bearer token.
+pub layer IdGen.Live: drip.engine.IdGen needs { std.sys.Random } {
+    fn principal_id() -> drip.domain.PrincipalId fails { drip.domain.DomainError } {
+        drip.domain.PrincipalId.parse("p_${random_hex(10)?}")?
+    }
+    fn cap_id() -> drip.domain.CapId fails { drip.domain.DomainError } {
+        drip.domain.CapId.parse("cap_${random_hex(10)?}")?
+    }
+    fn token() -> drip.domain.RawToken fails { drip.domain.DomainError } {
+        drip.domain.RawToken.parse("drip_${random_hex(32)?}")?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server state
+// ---------------------------------------------------------------------------------------------
+
+/// How long a browser session lasts, in seconds (14 days).
+pub const SESSION_TTL: u64 = 1_209_600
+
+/// One signed-in browser: the bearer token its cookie stands for, and its anti-forgery token.
+pub struct Session {
+    pub token: drip.domain.RawToken
+    pub csrf: str
+    pub opened_at: u64
+}
+
+/// Everything a request can touch.
+pub struct ServerState {
+    pub engine: drip.engine.Engine
+    /// Session cookie value to session.
+    pub sessions: Map<str, Session>
+    /// Pending single-use invite code to the invitee's token.
+    pub invites: Map<str, drip.domain.RawToken>
+    /// The read-only token behind `/demo`, in demo mode.
+    pub demo: Option<drip.domain.RawToken>
+    /// The one session every demo visitor shares, so visits cannot pile up sessions.
+    pub demo_cookie: str
+}
+
+pub fn ServerState.new(move engine: drip.engine.Engine) -> ServerState {
+    ServerState { engine, sessions: Map.new(), invites: Map.new(), demo: .None, demo_cookie: "" }
+}
+
+/// An unguessable browser secret (session id, CSRF token or invite code) with `prefix`.
+priv fn fresh_secret(prefix: str) -> str needs { drip.engine.IdGen } fails { ApiError } {
+    let t = drip.engine.IdGen.token() catch { e => fail ApiError.from_engine(.Domain(e.clone())) }
+    let raw = t.reveal()
+    "${prefix}${raw[5..]}"
+}
+
+/// Opens a session for `token` (which the caller has already verified is live) and returns its
+/// cookie value. Expired sessions are dropped on the way.
+pub fn ServerState.open_session(mut s: ServerState, token: drip.domain.RawToken) -> str
+    needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let now = drip.engine.Clock.now()
+    let dead: Vec<str> = []
+    s.sessions.for_each { k, v =>
+        if session_expired(v, now) { dead.push(k.clone()) }
+    }
+    for k in dead { let _ = s.sessions.remove(k) }
+    let id = fresh_secret("s_")?
+    let csrf = fresh_secret("c_")?
+    s.sessions.insert(id.clone(), Session { token: token.clone(), csrf, opened_at: now })
+    id
+}
+
+priv fn session_expired(v: Session, now: u64) -> bool { now >= v.opened_at + SESSION_TTL }
+
+/// The live session behind a cookie value.
+pub fn ServerState.session(s: ServerState, id: str) -> Option<Session> needs { drip.engine.Clock } {
+    let .Some(v) = s.sessions.get_cloned(id) else { return .None }
+    if session_expired(v, drip.engine.Clock.now()) { .None } else { .Some(v) }
+}
+
+/// The shared demo session for `token`, opened again when the last one has expired.
+pub fn ServerState.demo_session(mut s: ServerState, token: drip.domain.RawToken) -> str
+    needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    if s.session(s.demo_cookie) is .None { s.demo_cookie = s.open_session(token)? }
+    s.demo_cookie.clone()
+}
+
+pub fn ServerState.is_demo_session(s: ServerState, id: str) -> bool { !id.is_empty() && s.demo_cookie == id }
+
+/// Files `token` under a fresh single-use invite code. Invites whose capability has died since
+/// are dropped on the way.
+pub fn ServerState.add_invite(mut s: ServerState, token: drip.domain.RawToken) -> str
+    needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let dead: Vec<str> = []
+    for k in s.invites.keys() {
+        if s.invites.get_cloned(k) is .Some(t) && (try s.engine.whoami(t)).is_err() { dead.push(k.clone()) }
+    }
+    for k in dead { let _ = s.invites.remove(k) }
+    let code = fresh_secret("inv_")?
+    s.invites.insert(code.clone(), token.clone())
+    code
+}
+
+/// Spends invite `code`: the first caller gets the token, every later one `.None`.
+pub fn ServerState.redeem_invite(mut s: ServerState, code: str) -> Option<drip.domain.RawToken> { s.invites.remove(code) }
+
+/// The process-wide handle on the server state. Every request runs under its lock, so the kernel
+/// sees one totally ordered sequence of commands.
+pub linear struct ServerHandle {
+    priv state: Shared<Mutex<ServerState>>
+}
+
+pub fn ServerHandle.new(move state: ServerState) -> ServerHandle {
+    ServerHandle { state: Shared.new_mutex<ServerState>(state) }
+}
+
+/// Another handle on the same state.
+pub fn ServerHandle.share(h: ServerHandle) -> ServerHandle { ServerHandle { state: h.state.share() } }
+
+/// Drops this handle; the last one frees the state.
+pub fn ServerHandle.release(move h: ServerHandle) {
+    let ServerHandle { state } = h
+    Shared.release_mutex(move state)
+}
+
+/// Answers one matched request with exclusive access to the state.
+pub fn ServerHandle.answer(h: view ServerHandle, action: Action, req: http.Request) -> http.Response from {}
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => s.answer(action, req) })
+}
+
+/// Saves a checkpoint if the log has grown past `kept` events, and returns the count the newest
+/// checkpoint covers. A failed save is reported and tried again on the next call: checkpoints
+/// only add tamper evidence, and every event is already durable.
+pub fn ServerHandle.checkpoint(h: view ServerHandle, kept: u64) -> u64 needs { drip.store.Checkpoints, std.sys.Stdio } {
+    Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState =>
+        let seq = s.engine.seq()
+        if seq == kept { return kept }
+        match try drip.store.save_checkpoint(s.engine) {
+            .Ok(_) => seq,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("drip: checkpoint failed: ${e}")
+                kept
+            },
+        }
+    })
+}
