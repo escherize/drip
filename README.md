@@ -27,7 +27,7 @@ flowchart LR
 
 `parent_of` records decomposition. `blocks` records a prerequisite, directed from the producer to the dependent. The Ready Frontier identifies work eligible for a claim. The exclusive lease settles who gets the node when two workers see it ready.
 
-[Architecture specification](DESIGN.md)
+[Architecture specification](DESIGN.md) · [Why not Vercel Board?](docs/WHY_NOT_VERCEL_BOARD.md) · [Agent setup](docs/SETUP.md)
 
 ## Quickstart
 
