@@ -1,0 +1,353 @@
+/// Signing in with Tailscale and GitHub, through the real router and kernel. GitHub is an
+/// `http.Client.Stub`; the harness is in `server_tests.blood`.
+namespace drip.server
+
+/// A founded server whose founder is `Ada (@ada)`, with every provider on.
+priv fn bridged(edit: (mut AuthBridge) -> ()) -> (ServerHandle, str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let s = ServerState.new(drip.engine.Engine.new())
+    let b = s.engine.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Ada (@ada)")?)?
+    s.auth = AuthBridge {
+        grantor: .Some(b.token.clone()),
+        tailscale: true,
+        github: .Some(GithubApp { client_id: "app-1", client_secret: "s&cret", redirect_uri: .None }),
+    }
+    edit(mut s.auth)
+    (ServerHandle.new(move s), b.token.reveal())
+}
+
+/// A GET with a `Tailscale-User-Login` header.
+priv fn tailscale_from(url: str, login: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get(url)
+    if !login.is_empty() { req = req.with_header("Tailscale-User-Login", login)? }
+    Reply.of(http.Call.execute(req)?)?
+}
+
+priv fn tailscale(login: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { tailscale_from("http://local/auth/tailscale", login)? }
+
+/// Whether `r` turned the visitor away without opening a session.
+priv fn refused(r: Reply, status: u16) -> bool { r.status == status && !r.set_cookie.contains(SESSION_COOKIE) }
+
+priv fn admitted(r: Reply) -> bool { r.status == 303 && r.location == "/s" && r.set_cookie.starts_with("${SESSION_COOKIE}=s_") && r.set_cookie.contains("HttpOnly") }
+
+/// Who a session cookie stands for.
+priv fn session_of(cookie: str) -> WhoamiDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.json.decode<WhoamiDoc>(page("/api/v1/whoami", cookie)?.text)?
+}
+
+priv fn person(root: str, display: str, rights: str, more: str) -> AppliedDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/invites", root, "{\"display\":\"${display}\",\"rights\":[${rights}]${more}}")?
+    assert r.status == 201
+    r.applied()?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tailscale
+// ---------------------------------------------------------------------------------------------
+
+test "without configuration the identity header is ignored and nothing is offered" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert refused(tailscale("ada@example.com")?, 403)
+            assert page("/auth/github", "")?.status == 404
+            assert page("/auth/github/callback?code=c&state=", "")?.status == 404
+            assert page("/api/v1/auth/providers", "")?.text == "{\"tailscale\":false,\"github\":false,\"token\":true}"
+            assert page("/signin", "")?.text == drip.web.render_signin_page(.None).as_str()
+        }
+    }
+}
+
+test "a Tailscale login opens a real, revocable session for its live person" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let before = log_len(root)?
+            let r = tailscale("Ada@example.com")?
+            assert admitted(r)
+            // One event: the capability the kernel minted.
+            assert log_len(root)? == before + 1
+            let cookie = cookie_of(r)
+            let me = session_of(cookie)?
+            let rooted = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", root, "")?.text)?
+            assert me.display == "Ada (@ada)" && me.principal == rooted.principal && me.cap != rooted.cap
+            assert me.expires_at == .Some(drip.engine.Clock.now() + BRIDGE_TTL)
+            assert page("/s", cookie)?.status == 200
+            assert api(.Post, "/caps/${me.cap}/revoke", root, "")?.status == 200
+            assert page("/s", cookie)?.status == 303
+            // The next one ends by itself.
+            let next = cookie_of(tailscale("ada@example.com")?)
+            assert page("/s", next)?.status == 200
+            drip.engine.ClockControl.advance(BRIDGE_TTL)
+            assert page("/s", next)?.status == 303
+        }
+    }
+}
+
+test "Tailscale sign-in refuses strangers, bots, the revoked and the ambiguous" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let _ = bot(root, "Helper (@helper)", "*", "\"read\"", 0)?
+            let grace = person(root, "Grace (@grace)", "\"read\"", "")?
+            for name in ["Joan (@joan)", "Another Joan (@Joan)"] { let _ = person(root, name, "\"read\"", "")? }
+            let _ = person(root, "Mallory (@ada) Smith", "\"read\"", "")?
+            let cookie = cookie_of(tailscale("grace@example.com")?)
+            assert session_of(cookie)?.display == "Grace (@grace)"
+            assert api(.Post, "/principals/${grace.principal ?? ""}/revoke", root, "")?.status == 200
+            assert page("/s", cookie)?.status == 303
+            let before = log_len(root)?
+            let stranger = tailscale("nobody@example.com")?
+            for login in ["nobody@example.com", "helper@example.com", "grace@example.com", "joan@example.com", "@example.com"] {
+                let r = tailscale(login)?
+                assert refused(r, 403)
+                // All read the same, so the answer tells nothing about who exists.
+                assert r.text == stranger.text
+            }
+            assert refused(tailscale("")?, 401)
+            assert log_len(root)? == before
+            // Invited back as a new person, Grace is no longer refused for who used to be Grace.
+            let _ = person(root, "Grace (@grace)", "\"read\"", "")?
+            assert admitted(tailscale("grace@example.com")?)
+            // A handle counts only where names end.
+            assert session_of(cookie_of(tailscale("ada@example.com")?))?.display == "Ada (@ada)"
+        }
+    }
+}
+
+test "a session carries no more than its person was granted, and ends with that grant" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let grace = person(root, "Grace (@grace)", "\"read\",\"claim\"", ",\"scope\":\"subtree:ENG-2\"")?
+            let cookie = cookie_of(tailscale("grace@example.com")?)
+            let me = session_of(cookie)?
+            assert me.scope == "subtree:ENG-2" && me.rights == ["read", "claim"]
+            assert page("/n/ENG-4", cookie)?.status == 200 && page("/n/ENG-3", cookie)?.status == 403
+            // Signing in again cannot outlive the grant either, even off the back of the session.
+            assert api(.Post, "/caps/${grace.cap ?? ""}/revoke", root, "")?.status == 200
+            assert page("/s", cookie)?.status == 303
+            assert refused(tailscale("grace@example.com")?, 403)
+            // Nor can it stretch a grant that ends sooner.
+            let _ = person(root, "Alan (@alan)", "\"read\"", ",\"ttl\":100000")?
+            drip.engine.ClockControl.advance(90_000)
+            let alan = session_of(cookie_of(tailscale("alan@example.com")?))?
+            assert alan.expires_at == .Some(drip.engine.Clock.now() + 10_000)
+        }
+    }
+}
+
+test "revoking the delegation capability ends every session it minted" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let grace = person(root, "Grace (@grace)", "\"read\",\"write\"", "")?
+            let host = person(root, "Host (@host)", "\"read\",\"grant\"", "")?
+            let key = std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", "{\"code\":\"${host.invite ?? ""}\"}")?.text)?.token
+            let token = drip.domain.RawToken.parse(key)?
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.auth = AuthBridge { grantor: .Some(token.clone()), tailscale: true } })
+            let cookie = cookie_of(tailscale("grace@example.com")?)
+            // Bounded by the delegation as well as by Grace's own grant.
+            assert session_of(cookie)?.rights == ["read"]
+            assert api(.Post, "/caps/${host.cap ?? ""}/revoke", root, "")?.status == 200
+            assert page("/s", cookie)?.status == 303
+            assert refused(tailscale("grace@example.com")?, 403)
+            assert api(.Get, "/nodes/ENG-1", root, "")?.status == 404 && grace.cap is .Some(_)
+        }
+    }
+}
+
+test "a mapped handle is reached only through its mapping" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = bridged({ mut a => a.tailscale_rules = [LoginRule { login: "bryan@example.com", handle: "ada" }] })?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let _ = person(root, "Grace (@grace)", "\"read\"", "")?
+            assert session_of(cookie_of(tailscale("Bryan@Example.com")?))?.display == "Ada (@ada)"
+            assert refused(tailscale("ada@elsewhere.example")?, 403)
+            assert admitted(tailscale("grace@example.com")?)
+        }
+    }
+}
+
+test "the identity header counts only under a tailnet name, and not from another site" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for host in ["rebound.example", "ts.net.evil.example", "evilts.net"] { assert refused(tailscale_from("http://${host}/auth/tailscale", "ada@example.com")?, 403) }
+            for host in ["box.tail1234.ts.net", "box", "localhost:4747", "127.0.0.1:4747"] { assert admitted(tailscale_from("http://${host}/auth/tailscale", "ada@example.com")?) }
+            let before = log_len(root)?
+            let embedded = http.ClientRequest.get("http://local/auth/tailscale").with_header("Tailscale-User-Login", "ada@example.com")?.with_header("Sec-Fetch-Site", "cross-site")?
+            let r = Reply.of(http.Call.execute(embedded)?)?
+            assert r.status == 303 && r.location == "/signin" && r.set_cookie.is_empty() && log_len(root)? == before
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GitHub
+// ---------------------------------------------------------------------------------------------
+
+/// GitHub, where any code belongs to `login`.
+priv fn github_as(login: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Url("https://github.com/login/oauth/access_token"), 200, "{\"access_token\":\"gho_x\",\"scope\":\"\",\"token_type\":\"bearer\"}")).with_route(http.StubRoute.text(.Get, .Url("https://api.github.com/user"), 200, "{\"id\":7,\"login\":\"${login}\",\"plan\":{\"name\":\"free\"}}"))
+}
+
+/// Begins a sign-in; returns the state cookie and the state sent to GitHub.
+priv fn github_begin() -> (str, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let r = page("/auth/github", "")?
+    assert r.status == 302 && r.location.starts_with("https://github.com/login/oauth/authorize?client_id=app-1&")
+    assert r.set_cookie.contains("HttpOnly") && r.set_cookie.contains("Path=/auth/github") && r.set_cookie.contains("SameSite=Lax") && r.set_cookie.contains("Max-Age=600")
+    let state = between(r.location, "&state=", "&")
+    assert state.len() > 20 && cookie_of(r) == "${STATE_COOKIE}=${state}"
+    (cookie_of(r), state)
+}
+
+test "a GitHub sign-in opens a real, revocable session" {
+    provide { drip.engine.TestKernel, http.Client.Stub(github_as("Ada")) } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), DripApp.Github(h), http.Call.Loopback } {
+            let (cookie, state) = github_begin()?
+            let before = log_len(root)?
+            let r = page("/auth/github/callback?code=c0de&state=${state}", cookie)?
+            assert admitted(r) && log_len(root)? == before + 1
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].body is .Text(asked) && asked == "client_id=app-1&client_secret=s%26cret&code=c0de"
+            assert sent[1].headers.get("authorization") == .Some("Bearer gho_x")
+            let me = session_of(cookie_of(r))?
+            assert me.display == "Ada (@ada)" && me.expires_at == .Some(drip.engine.Clock.now() + BRIDGE_TTL)
+            assert api(.Post, "/caps/${me.cap}/revoke", root, "")?.status == 200
+            assert page("/s", cookie_of(r))?.status == 303
+            // Two sign-ins never share a state, and the wrapped app still serves the rest.
+            let (_, again) = github_begin()?
+            assert again != state && page("/signin", "")?.status == 200 && page("/nope", "")?.status == 404
+        }
+    }
+}
+
+test "a GitHub callback without this browser's state is refused before GitHub is asked" {
+    // The stub knows no route, so a request to it would show as 502.
+    provide { drip.engine.TestKernel, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), DripApp.Github(h), http.Call.Loopback } {
+            let (cookie, state) = github_begin()?
+            let before = log_len(root)?
+            let tries: Vec<(str, str)> = [
+                ("code=c&state=${state}", ""),
+                ("code=c&state=${state}x", cookie.clone()),
+                ("code=c&state=", cookie.clone()),
+                ("code=c", cookie.clone()),
+                ("code=c", ""),
+                ("code=c&state=", "${STATE_COOKIE}="),
+                ("error=access_denied&state=${state}", cookie.clone()),
+            ]
+            for t in tries {
+                let (query, jar) = t
+                assert refused(page("/auth/github/callback?${query}", jar)?, 403)
+            }
+            assert refused(page("/auth/github/callback?code=c&state=${state}", cookie)?, 502)
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "a GitHub user who is revoked, unknown or unlisted is refused" {
+    provide { drip.engine.TestKernel, http.Client.Stub(github_as("grace")) } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), DripApp.Github(h), http.Call.Loopback } {
+            let (cookie, state) = github_begin()?
+            let back = "/auth/github/callback?code=c&state=${state}"
+            assert refused(page(back, cookie)?, 403)
+            let grace = person(root, "Grace (@grace)", "\"read\"", "")?
+            assert admitted(page(back, cookie)?)
+            // Once there is a list, being called the same is not enough.
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.auth.github_rules = [LoginRule { login: "ghopper", handle: "grace" }] })
+            assert refused(page(back, cookie)?, 403)
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.auth.github_rules = [LoginRule { login: "Grace", handle: "grace" }] })
+            assert admitted(page(back, cookie)?)
+            assert api(.Post, "/principals/${grace.principal ?? ""}/revoke", root, "")?.status == 200
+            assert refused(page(back, cookie)?, 403)
+        }
+    }
+}
+
+test "a GitHub answer that names nobody signs nobody in" {
+    for body in ["{\"error\":\"bad_verification_code\"}", "{\"access_token\":\"\"}", "{\"access_token\":7}", "not json"] {
+        provide { drip.engine.TestKernel, http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Post, .Url("https://github.com/login/oauth/access_token"), 200, body))) } {
+            let (h, _root) = bridged({ _ => () })?
+            defer h.release()
+            provide { DripApp(h), DripApp.Github(h), http.Call.Loopback } {
+                let (cookie, state) = github_begin()?
+                assert refused(page("/auth/github/callback?code=c&state=${state}", cookie)?, 502)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------------------------
+
+test "providers and the sign-in page show what is configured" {
+    for want in [(true, true), (true, false), (false, true)] {
+        provide { drip.engine.TestKernel } {
+            let (tailscale_too, github_too) = want
+            let (h, root) = bridged({ mut a =>
+                a.tailscale = tailscale_too
+                if !github_too { a.github = .None }
+            })?
+            defer h.release()
+            provide { DripApp(h), http.Call.Loopback } {
+                assert page("/api/v1/auth/providers", "")?.text == "{\"tailscale\":${tailscale_too},\"github\":${github_too},\"token\":true}"
+                let shown = page("/signin", "")?
+                assert shown.text.contains("href=\"/auth/tailscale\"") == tailscale_too && shown.text.contains("href=\"/auth/github\"") == github_too
+                // The buttons come before the token form, which still works, also after an error.
+                assert between(shown.text, "/auth/", "</main>").contains("action=\"/session\"")
+                assert form("/session", "", "token=nope")?.text.contains("href=\"/auth/")
+                assert page("/s", signed_in(root)?)?.status == 200
+            }
+        }
+    }
+}
+
+priv const KEY: str = "drip_0123456789abcdef0123456789abcdef"
+
+/// Reads the settings in `vars`, written `NAME=value;NAME=value`, on top of `DRIP_`.
+priv fn setup(host: str, vars: str) -> BridgeSetup fails { ServeError } {
+    let pairs: Vec<(str, str)> = []
+    for v in std.text.split(vars, ";") {
+        let kv = std.text.splitn(v, "=", 2)
+        pairs.push(("DRIP_${kv[0]}", kv[1].clone()))
+    }
+    let env = std.sys.EnvMap.from(pairs) catch { _ => fail ServeError.Config { why: "bad test environment" } }
+    provide { std.sys.Env.Fixed(move env) } { read_auth_bridge(host)? }
+}
+
+test "the environment turns providers on, and only when that is safe" {
+    let key = "AUTH_ROOT_TOKEN=${KEY}"
+    let trust = "${key};TRUST_TAILSCALE=1"
+    for vars in [key.clone(), "${key};TRUST_TAILSCALE=0"] { assert !setup("127.0.0.1", vars)?.bridge.tailscale_on() }
+    for host in ["127.0.0.1", "localhost", "::1"] { assert setup(host, trust)?.bridge.tailscale_on() }
+    for host in ["0.0.0.0", "192.168.1.4"] {
+        let open = setup(host, trust)?
+        assert !open.bridge.tailscale_on() && open.notes.len() == 1
+        assert setup(host, "${trust};TRUST_TAILSCALE_NON_LOOPBACK=1")?.bridge.tailscale_on()
+    }
+    let keyless = setup("127.0.0.1", "TRUST_TAILSCALE=1")?
+    assert !keyless.bridge.tailscale_on() && keyless.notes.len() == 1
+    let full = setup("0.0.0.0", "${key};GITHUB_CLIENT_ID=a;GITHUB_CLIENT_SECRET=b;GITHUB_MAP=octo=@ada, cat = grace")?.bridge
+    assert full.github_on() && full.github_handle("OCTO") == .Some("ada") && full.github_handle("cat") == .Some("grace") && full.github_handle("ada") is .None
+    for bad in ["GITHUB_CLIENT_ID=a", "AUTH_ROOT_TOKEN=nope", "TAILSCALE_MAP=ada", "TAILSCALE_MAP==ada", "TAILSCALE_MAP=ada=", "GITHUB_MAP=a=b,A=c"] {
+        assert (try setup("127.0.0.1", bad)).is_err()
+    }
+}

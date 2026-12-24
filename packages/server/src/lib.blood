@@ -98,13 +98,17 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { ServeError } {
 
 /// Runs the server until SIGINT or SIGTERM, then drains open connections and returns. Founding
 /// a new workspace prints its root token, once, to stdout.
+///
+/// `read_auth_bridge` says which environment variables turn on identity sign-in.
 pub fn serve(cfg: ServerConfig)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
     let addr = bind_addr(cfg.host)?
     let _ = founder_title(cfg)?
+    let auth = read_auth_bridge(cfg.host)?
+    for n in auth.notes { std.sys.Stdio.eprintln("drip: ${n}") }
     // Each server answers from its own copy of the state, so two on one log would contradict each
     // other. The operating system drops the lock with the process, however it ends.
-    let locked: Result<Result<(), ServeError>, std.sys.IoError> = try std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) { try serve_locked(cfg, addr) }
+    let locked: Result<Result<(), ServeError>, std.sys.IoError> = try std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) { try serve_locked(cfg, addr, auth.bridge) }
     match move locked {
         .Ok(ran) => match move ran {
             .Ok(_) => {},
@@ -120,11 +124,11 @@ pub fn serve(cfg: ServerConfig)
 /// Held by the one server of a database for as long as it runs.
 priv fn lock_path(cfg: ServerConfig) -> str { "${cfg.db_path}.lock" }
 
-priv fn serve_locked(cfg: ServerConfig, addr: u32)
+priv fn serve_locked(cfg: ServerConfig, addr: u32, auth: AuthBridge)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
     create_private(cfg.db_path)?
     let ran: Result<(), ServeError> = try {
-        provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } { try serve_workspace(cfg, addr) }
+        provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } { try serve_workspace(cfg, addr, auth) }
     } catch {
         e => fail ServeError.Workspace { why: "${cfg.db_path}: ${e}" },
     }
@@ -156,9 +160,9 @@ priv fn create_owned(path: str) needs { std.sys.Fs } fails { ServeError } {
     }
 }
 
-priv fn serve_workspace(cfg: ServerConfig, addr: u32)
+priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
     needs {
-        std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+        std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
         drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, drip.engine.IdGen,
     } fails { ServeError } {
     let saved_token: Option<str> = .None
@@ -175,6 +179,8 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32)
     defer signals.close() ?? ()
 
     let Opened { state, root_token } = open_workspace(cfg, saved_token)?
+    state.auth = auth.clone()
+    if state.bridge_fault() is .Some(why) { std.sys.Stdio.eprintln("drip: identity sign-in will refuse everyone: DRIP_AUTH_ROOT_TOKEN: ${why}") }
     let url = "http://${if addr == http.ANY_ADDR { "localhost" } else { cfg.host.clone() }}:${port}"
     if root_token is .Some(t) {
         if state.demo is .Some(d) {
@@ -197,7 +203,11 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32)
     let handle = ServerHandle.new(move state)
     defer handle.release()
     let options = http.ServeOptions { addr, tick_ms: .Some(1000) }
-    provide { DripApp(handle) } {
+    // GitHub is the only host this server ever calls: over HTTPS, at public addresses.
+    provide {
+        std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        DripApp(handle), DripApp.Github(handle),
+    } {
         http.serve_on_signals(listener, signals, options, { _ =>
             kept = handle.checkpoint(kept)
             handle.tend()
