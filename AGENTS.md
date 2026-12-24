@@ -22,6 +22,7 @@ Core rules for every contributor and spawned agent:
    - No `/* */` block comments (`//` and `///` only). No `let mut` (locals are mutable until borrowed).
    - Inner loop: `blood test`. Finish gate: `blood check && blood test && blood lint && blood build`.
 6. **Prove It Works:** Never declare done from "it compiles." Run unit tests, `pkg/verify` model checks, loopback HTTP/SSE tests, and real CLI + server verification against the compiled `drip` binary.
+7. **Simple Unchained Commands for External Tools:** Never chain `git push`, `hc`, `gh`, or `git worktree` commands with `&&`, `;`, or subshells (`$(...)`). Run each external command as its own simple, literal, prefix-matchable invocation so approval rules generalize cleanly.
 
 ## Workspace Layout
 
