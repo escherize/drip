@@ -591,9 +591,9 @@ test "redacting a leaked secret keeps the chain, the Merkle root and replay inta
         let fx = setup()?
         let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
         let _ = fx.eng.run(fx.root, .AppendBlock { node: n.clone(), schema: schema("comment@1")?, body: "password=hunter2" })?
-        let leaked = drip.event.payload_digest("password=hunter2")
         let before = fx.eng.events()?
         let block_seq = before.len() - 1
+        let leaked = before[block_seq].payload_hash
         let root_before = before[block_seq].root
         let _ = fx.eng.run(fx.root, .RedactPayload { payload: leaked, reason: "secret leaked" })?
         assert fx.eng.payload_text(leaked) is .Some(t) && t == drip.event.TOMBSTONE
@@ -603,7 +603,7 @@ test "redacting a leaked secret keeps the chain, the Merkle root and replay inta
         assert after[block_seq].root == root_before
         assert after[after.len() - 1].kind is .PayloadRedacted { .. }
         let blobs = drip.engine.EventStore.blobs()?
-        assert blobs.status(leaked) == drip.event.BlobStatus.Redacted
+        assert blobs.status(block_seq, leaked) == drip.event.BlobStatus.Redacted
         let report = fx.eng.verify_log()?
         assert report.len == after.len()
         let again = try fx.eng.run(fx.root, .RedactPayload { payload: leaked, reason: "twice" })
@@ -883,18 +883,42 @@ priv fn revocation_is_transitive(st: drip.state.WorldState, now: u64) -> bool {
     true
 }
 
+/// Whether any link above `cap` is revoked or held by a dead principal.
+priv fn chain_dead(st: drip.state.WorldState, cap: drip.domain.CapId) -> bool {
+    let cur: Option<drip.domain.CapId> = .Some(cap.clone())
+    for _ in 0..drip.ocap.MAX_CHAIN {
+        let .Some(id) = cur else { return false }
+        let .Some(link) = st.capability(id) else { return true }
+        if link.revoked || principal_dead(st, link.holder) { return true }
+        cur = link.parent_cap.clone()
+    }
+    true
+}
+
 /// Replays claim events by hand: no acquire may land on a lease that is still live, and only
-/// the live holder may renew or release.
+/// the live holder may renew or release. A lease dies early when anything in the chain of the
+/// capability behind it is revoked.
 priv fn no_double_claims(events: Vec<drip.event.LogEvent>) -> bool {
     let live: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)> = Map.new()
+    let behind: Map<drip.domain.NodeKey, drip.domain.CapId> = Map.new()
+    let past = drip.state.WorldState.new()
+    let hasher = drip.event.new_hasher()
+    let blobs = drip.event.BlobStore.new()
     for e in events {
+        if (try drip.state.apply_event(mut past, mut hasher, e, blobs)).is_err() { return false }
+        if e.kind is .PrincipalRevoked { .. } | .CapabilityRevoked { .. } {
+            for n in behind.keys() {
+                if behind.get_cloned(n) is .Some(c) && chain_dead(past, c) { let _ = live.shift_remove(n) }
+            }
+        }
         match e.kind {
-            .ClaimAcquired { node, holder, expires_at, .. } => {
+            .ClaimAcquired { node, holder, cap, expires_at, .. } => {
                 if live.get_cloned(node) is .Some(cur) {
                     let (_h, exp) = cur
                     if e.at < exp { return false }
                 }
                 live.insert(node.clone(), (holder.clone(), expires_at))
+                behind.insert(node.clone(), cap.clone())
             },
             .ClaimRenewed { node, holder, expires_at, .. } => {
                 let .Some(cur) = live.get_cloned(node) else { return false }
@@ -942,7 +966,7 @@ priv fn pick_request(st: drip.state.WorldState, stream: drip.domain.StreamKey, k
 priv fn random_command(st: drip.state.WorldState, stream: drip.domain.StreamKey, mut t: std.Tape) -> Option<drip.engine.Command> {
     let titles: Vec<str> = ["Plan", "Build", "Test", "Ship", "Fix"]
     let title = drip.domain.NonEmptyTitle.parse(titles[t.pick(titles.len())]) ?? return .None
-    match t.pick(12) {
+    match t.pick(14) {
         0 | 1 => .Some(.CreateNode { stream: stream.clone(), parent: if t.bool() { pick_node(st, mut t) } else { .None }, title, labels: [] }),
         2 => {
             let .Some(a) = pick_node(st, mut t) else { return .None }
@@ -980,6 +1004,13 @@ priv fn random_command(st: drip.state.WorldState, stream: drip.domain.StreamKey,
             let ps = st.principals()
             .Some(.RevokePrincipal { principal: ps[t.pick(ps.len())].id.clone() })
         },
+        11 => .Some(.InvitePerson { display: title, request: pick_request(st, stream, .Delegate, mut t) }),
+        12 => {
+            let .Some(n) = pick_node(st, mut t) else { return .None }
+            let schema = drip.domain.SchemaTag.parse("comment@1") ?? return .None
+            let fence: Option<u64> = if t.bool() && st.claim(n) is .Some(c) { .Some(c.fence) } else { .None }
+            .Some(.AppendBlock { node: n, schema, body: titles[t.pick(titles.len())].clone(), fence })
+        },
         _ => {
             let ps = st.principals()
             .Some(.MintCapability { holder: ps[t.pick(ps.len())].id.clone(), request: pick_request(st, stream, .Delegate, mut t) })
@@ -1001,6 +1032,7 @@ priv fn random_history(mut t: std.Tape) -> bool needs { drip.engine.EventStore, 
             match try fx.eng.run(who, cmd) {
                 .Ok(.Minted(m)) => tokens.push(m.token),
                 .Ok(.Spawned(s)) => tokens.push(s.token),
+                .Ok(.Invited(i)) => tokens.push(i.token),
                 _ => {},
             }
             let now = drip.engine.Clock.now()
@@ -1048,7 +1080,7 @@ test "a widening link smuggled into the log is caught by the oracle and by live 
                 expires_at: .None,
                 token_hash: forged_token.hash(),
             },
-            payload_hash: drip.event.payload_digest(""),
+            payload_hash: drip.event.empty_payload(),
         }
         let sealer = hasher.clone()
         let ev = drip.event.seal(st.seq(), move draft, st.head(), mut sealer)

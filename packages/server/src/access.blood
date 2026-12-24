@@ -35,6 +35,10 @@ pub fn ApiError.bad(message: str) -> ApiError { ApiError.of(400, "invalid_reques
 
 pub fn ApiError.forbidden(message: str) -> ApiError { ApiError.of(403, "forbidden", message) }
 
+/// The one refusal for anything outside the caller's scope. It names nothing, so it cannot tell
+/// what exists there.
+pub fn ApiError.outside() -> ApiError { ApiError.of(403, "out_of_scope", drip.ocap.OUTSIDE_SCOPE) }
+
 pub fn ApiError.not_found(what: str) -> ApiError { ApiError.of(404, "not_found", "${what} not found") }
 
 priv fn from_auth(e: drip.ocap.AuthError) -> ApiError {
@@ -100,6 +104,7 @@ pub fn ApiError.from_engine(e: drip.engine.EngineError) -> ApiError {
         .Stale { .. } => ApiError.of(409, "stale_state", "the workspace moved on; retry"),
         .Forbidden { why } => ApiError.forbidden(why),
         .Conflict { why } => ApiError.of(409, "conflict", why),
+        .KeyReused => ApiError.of(409, "idempotency_key_reused", "this Idempotency-Key was first used for a different request"),
         .NotFound { what } => ApiError.not_found(what),
         .Invalid { why } => ApiError.bad(why),
     }
@@ -196,13 +201,13 @@ pub fn World.sees_stream(w: World, k: drip.domain.StreamKey) -> bool {
 pub fn World.node(w: World, k: drip.domain.NodeKey) -> drip.state.Node fails { ApiError } {
     if w.sees(k) && w.st.node(k) is .Some(n) { return n }
     if w.unscoped() { fail ApiError.not_found("node ${k.as_str()}") }
-    fail ApiError.of(403, "out_of_scope", "node ${k.as_str()} is outside ${w.scope.label()}")
+    fail ApiError.outside()
 }
 
 pub fn World.stream(w: World, k: drip.domain.StreamKey) -> drip.state.StreamInfo fails { ApiError } {
     if w.sees_stream(k) && w.st.stream(k) is .Some(s) { return s }
     if w.unscoped() { fail ApiError.not_found("stream ${k.as_str()}") }
-    fail ApiError.of(403, "out_of_scope", "stream ${k.as_str()} is outside ${w.scope.label()}")
+    fail ApiError.outside()
 }
 
 /// What `c` may see now; needs the `read` right. `with_events` loads the log for an unscoped
@@ -236,6 +241,10 @@ priv struct Reach {
     open_stubs: Set<drip.domain.NodeKey>
     caps: Set<drip.domain.CapId>
     people: Set<drip.domain.PrincipalId>
+    /// Everything else a claim on a visible node hangs from: the chain of its capability and
+    /// their holders. Kept as blank stubs, so that a revocation up there ends the claim here too.
+    claim_caps: Set<drip.domain.CapId>
+    claim_people: Set<drip.domain.PrincipalId>
 }
 
 /// Adds `id`, its owner and its chain of creators.
@@ -251,7 +260,7 @@ priv fn add_person(mut out: Set<drip.domain.PrincipalId>, st: drip.state.WorldSt
 }
 
 priv fn Reach.of(st: drip.state.WorldState, events: [drip.event.LogEvent], eff: drip.ocap.Effective) -> Reach {
-    let r = Reach { scope: eff.scope.clone(), nodes: [], streams: [], open_stubs: [], caps: [], people: [] }
+    let r = Reach { scope: eff.scope.clone(), nodes: [], streams: [], open_stubs: [], caps: [], people: [], claim_caps: [], claim_people: [] }
     if eff.scope.stream is .Some(k) { r.streams.insert(k.clone()) }
     for n in st.nodes() {
         if drip.ocap.covers(st, eff.scope, .Node(n.key.clone())) { r.nodes.insert(n.key.clone()) }
@@ -280,6 +289,17 @@ priv fn Reach.of(st: drip.state.WorldState, events: [drip.event.LogEvent], eff: 
     add_person(mut r.people, st, eff.holder)
     for e in events {
         if r.sees_event(st, e) && e.kind.node() is .Some(_) { add_person(mut r.people, st, e.actor) }
+    }
+    for e in events {
+        let .ClaimAcquired { node, cap, .. } = e.kind else { continue }
+        if !r.nodes.contains(node) { continue }
+        let cur: Option<drip.domain.CapId> = .Some(cap.clone())
+        while cur is .Some(id) {
+            if r.caps.contains(id) || !r.claim_caps.insert(id.clone()) { break }
+            let .Some(x) = st.capability(id) else { break }
+            add_person(mut r.claim_people, st, x.holder)
+            cur = x.parent_cap.clone()
+        }
     }
     r
 }
@@ -323,9 +343,9 @@ priv fn project(
     me: drip.domain.PrincipalId,
 ) -> (drip.state.WorldState, Vec<drip.event.LogEvent>) fails { ApiError } {
     let texts = blobs.clone()
-    let stub_title = texts.put(OUT_OF_SCOPE)
-    let nothing = texts.put("")
-    let nowhere = drip.event.payload_digest("drip.server: an event outside the caller's scope")
+    let stub_title = texts.put(0, OUT_OF_SCOPE)
+    let nothing = texts.put(0, "")
+    let nowhere = drip.event.digest_of(std.bytes.of_str("drip.server: an event outside the caller's scope"))
     let seen: Vec<drip.event.LogEvent> = []
     let views: Set<drip.domain.ViewSlug> = []
     let out = drip.state.WorldState.new()
@@ -362,6 +382,22 @@ priv fn project(
                     draft.payload_hash = stub_title
                 }
             },
+            .PrincipalCreated { principal, .. } => {
+                if !visible && r.claim_people.contains(principal) {
+                    draft.kind = e.kind.clone()
+                    draft.payload_hash = stub_title
+                }
+            },
+            .CapabilityMinted { cap, holder, parent, token_hash, .. } => {
+                if !visible && r.claim_caps.contains(cap) {
+                    draft.kind = .CapabilityMinted {
+                        cap: cap.clone(), holder: holder.clone(), parent: parent.clone(), scope: r.scope.clone(),
+                        rights: drip.ocap.CapRights.none(), max_bot_depth: 0, expires_at: .None, token_hash: token_hash.clone(),
+                    }
+                }
+            },
+            .PrincipalRevoked { principal } => if r.claim_people.contains(principal) { draft.kind = e.kind.clone() },
+            .CapabilityRevoked { cap } => if r.claim_caps.contains(cap) { draft.kind = e.kind.clone() },
             // Containment is kept between stubs, so ancestor scopes still verify.
             .EdgeAdded { from, to, kind } => keep = r.keeps_edge(from, to, kind),
             .EdgeRemoved { from, to, kind } => keep = r.keeps_edge(from, to, kind),

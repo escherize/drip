@@ -38,7 +38,7 @@ test "actor scoped retries keep the original sequence across reopen" {
             let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
             let first = eng.run_idempotent(b.token, .Some("retry"), cmd)?
             assert first.outcome.is_some()
-            drip.engine.EventStore.record_idem(b.founder, "retry", 999)?
+            drip.engine.EventStore.record_idem(b.founder, "retry", drip.engine.IdemRecord { seq: 999, request: drip.event.genesis_prev() })?
             (b, first.seq)
         }
         provide { sql.sqlite.Open(path, .{}), SqliteStore } {
@@ -46,6 +46,8 @@ test "actor scoped retries keep the original sequence across reopen" {
             let before = eng.seq()
             let retry = eng.run_idempotent(boot.token, .Some("retry"), cmd)?
             assert retry.seq == seq && retry.outcome.is_none()
+            let changed = drip.engine.Command.CreateStream { key: drip.domain.StreamKey.parse("DRIP")?, title: drip.domain.NonEmptyTitle.parse("Other")? }
+            assert (try eng.run_idempotent(boot.token, .Some("retry"), changed)) is .Err(.KeyReused)
             assert eng.seq() == before
             let other = drip.domain.PrincipalId.parse("p_other")?
             assert drip.engine.EventStore.lookup_idem(other, "retry")?.is_none()
@@ -60,24 +62,26 @@ test "redaction empties the SQLite blob and preserves the log" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
         let secret = "private payload"
-        let d = drip.event.payload_digest(secret)
-        let address = d.to_hex()
-        let root = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+        let (d, root) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
             let eng = drip.engine.Engine.open()?
             let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
             let _ = eng.run(b.token, .CreateStream {
                 key: drip.domain.StreamKey.parse("DRIP")?,
                 title: drip.domain.NonEmptyTitle.parse(secret)?,
             })?
+            let .Some(made) = eng.event_at(eng.seq() - 1)? else { fail drip.engine.StoreError { why: "missing event" } }
+            let d = made.payload_hash
             assert eng.payload_text(d) == .Some(secret.clone())
             let _ = eng.run(b.token, .RedactPayload { payload: d, reason: "sensitive" })?
-            eng.root()
+            (d, eng.root())
         }
         provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let address = d.to_hex()
             let row = sql"SELECT address, content, redacted_at FROM blobs WHERE address = $address".query_one<BlobRow>()?
             assert row.content.is_empty() && row.redacted_at.is_some()
-            assert drip.engine.EventStore.put_blob(secret)? == d
             let eng = drip.engine.Engine.open()?
+            // The stream was the event right before its redaction. Its text cannot be put back.
+            assert drip.engine.EventStore.put_blob(eng.seq() - 2, secret)? == d
             assert eng.payload_text(d) == .Some(drip.event.TOMBSTONE)
             assert drip.event.verify_chain(eng.events()?)?.root == root
             assert eng.verify_log()?.root == root
@@ -143,7 +147,7 @@ priv fn workflow() -> drip.engine.Engine
         set: [drip.event.Label.of("status", "started")], clear: ["note"], fence,
     })?
     let _ = eng.run(child.token, .AppendBlock {
-        node: b.clone(), schema: drip.domain.SchemaTag.parse("comment@1")?, body: "block body",
+        node: b.clone(), schema: drip.domain.SchemaTag.parse("comment@1")?, body: "block body", fence,
     })?
     let _ = eng.run(child.token, .ReleaseClaim { node: b, fence })?
     let _ = eng.run(root, .RevokeCapability { cap: child.cap })?
@@ -187,19 +191,19 @@ test "WAL replay matches every sealed event and the complete live projection" {
 
 test "missing redaction target rolls back the append and leaves the writer usable" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
-        let payload = drip.event.payload_digest("target")
+        let payload = drip.event.payload_digest(7, "target")
         let draft = drip.event.Draft {
             at: 18446744073709551615,
             actor: drip.domain.PrincipalId.parse("p_actor")?,
             cap: .None,
             kind: .PayloadRedacted { payload },
-            payload_hash: drip.engine.EventStore.put_blob("reason")?,
+            payload_hash: drip.engine.EventStore.put_blob(0, "reason")?,
         }
         let hasher = drip.event.new_hasher()
         let e = drip.event.seal(0, move draft, drip.event.genesis_prev(), mut hasher)
         assert (try drip.engine.EventStore.append(e)).is_err()
         assert drip.engine.EventStore.events()?.is_empty()
-        assert drip.engine.EventStore.put_blob("target")? == payload
+        assert drip.engine.EventStore.put_blob(7, "target")? == payload
         drip.engine.EventStore.append(e)?
         assert drip.engine.EventStore.events()? == [e.clone()]
         let blobs = drip.engine.EventStore.blobs()?
@@ -217,5 +221,188 @@ test "full replay rejects altered hashes and malformed headers despite a checkpo
         assert (try verify_full_replay()).is_err()
         let _ = sql"UPDATE events SET header = '1:雪;'".exec()?
         assert (try drip.engine.EventStore.events()).is_err()
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// P0-4: redacted text leaves the disk
+// ---------------------------------------------------------------------------------------------
+
+priv const MARKER: str = "sk-live-7Q2ZMARKERv9"
+
+priv fn occurrences(hay: [u8], needle: [u8]) -> u64 {
+    let n: u64 = 0
+    if hay.len() < needle.len() { return 0 }
+    for i in 0..hay.len() - needle.len() + 1 {
+        if hay[i] == needle[0] && hay[i..i + needle.len()] == needle { n += 1 }
+    }
+    n
+}
+
+/// How often the marker occurs in the raw bytes of the database file and of its WAL.
+priv fn on_disk(path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wal = "${path}-wal"
+    let needle = std.bytes.of_str(MARKER)
+    let in_wal: u64 = if std.sys.Fs.exists(wal)? { occurrences(std.sys.Fs.read(wal)?, needle) } else { 0 }
+    (occurrences(std.sys.Fs.read(path)?, needle), in_wal)
+}
+
+/// A secret large enough to spill over many pages, so that blanking it frees whole pages.
+priv fn big_secret() -> str {
+    let out: str = ""
+    for _ in 0..3000 { out.push(MARKER) }
+    out
+}
+
+/// A workspace with DRIP-1, and the token of its founder.
+priv fn one_node(mut eng: drip.engine.Engine) -> (drip.domain.RawToken, drip.domain.NodeKey)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
+    let stream = drip.domain.StreamKey.parse("DRIP")?
+    let title = drip.domain.NonEmptyTitle.parse("Task")?
+    let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: title.clone() })?
+    let _ = eng.run(b.token, .CreateNode { stream: stream.clone(), parent: .None, title, labels: [] })?
+    (b.token, drip.domain.NodeKey.of(stream, 1))
+}
+
+/// Comments `body` on `node` and returns where the text went.
+priv fn post(mut eng: drip.engine.Engine, token: drip.domain.RawToken, node: drip.domain.NodeKey, body: str) -> merkle.Digest
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let _ = eng.run(token, .AppendBlock { node: node.clone(), schema: drip.domain.SchemaTag.parse("comment@1")?, body: body.clone() })?
+    let .Some(e) = eng.event_at(eng.seq() - 1)? else { fail drip.engine.EngineError.NotFound { what: "event" } }
+    e.payload_hash
+}
+
+test "after a redaction no byte of the secret is left in the database file or its WAL" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let secrets = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let (token, node) = one_node(mut eng)?
+            // One secret that has been checkpointed into the main file, and two only in the WAL.
+            let old = post(mut eng, token, node, big_secret())?
+            let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+            let small = post(mut eng, token, node, "token: ${MARKER}")?
+            let large = post(mut eng, token, node, big_secret())?
+            let (in_db, in_wal) = on_disk(path)?
+            assert in_db >= 2900 && in_wal >= 2900
+            for payload in [old, small, large] { let _ = eng.run(token, .RedactPayload { payload, reason: "leaked" })? }
+            // While the database is still open, exactly as a running server has it.
+            assert on_disk(path)? == (0, 0)
+            let _ = eng.run(token, .UpdateNode { node, title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })?
+            assert eng.verify_log()?.len == eng.seq()
+            [old, small, large]
+        }
+        assert on_disk(path)? == (0, 0)
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            for d in secrets { assert eng.payload_text(d) == .Some(drip.event.TOMBSTONE) }
+            assert verify_full_replay()?.len == eng.seq()
+        }
+    }
+}
+
+test "a purge cut short after the redaction committed is finished on the next open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let (token, node) = one_node(mut eng)?
+            let payload = post(mut eng, token, node, big_secret())?
+            // The process dies between the commit of the event and `redact_blob`.
+            let sealer = drip.event.new_hasher()
+            for e in eng.events()? { sealer.push_leaf(e.hash.bytes) }
+            let .Some(last) = eng.event_at(eng.seq() - 1)? else { fail drip.engine.StoreError { why: "missing event" } }
+            let draft = drip.event.Draft { at: last.at, actor: last.actor.clone(), cap: last.cap.clone(), kind: .PayloadRedacted { payload }, payload_hash: drip.event.empty_payload() }
+            let _ = drip.engine.EventStore.put_blob(eng.seq(), "")?
+            drip.engine.EventStore.append(drip.event.seal(eng.seq(), move draft, eng.head(), mut sealer))?
+            let (in_db, in_wal) = on_disk(path)?
+            assert in_db + in_wal > 0
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert on_disk(path)? == (0, 0)
+            assert sql"SELECT COUNT(*) FROM pending_purges".scalar<i64>()? == 0
+            let _ = verify_full_replay()?
+        }
+    }
+}
+
+test "a database from before the audit is upgraded in place and fails closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let secret = big_secret()
+        provide { sql.sqlite.Open(path, .{}) } {
+            // The tables 8838b26 created, with a key it recorded and a blob it "redacted".
+            let _ = sql"CREATE TABLE idempotency_keys(actor TEXT NOT NULL, request_key TEXT NOT NULL, seq TEXT NOT NULL, PRIMARY KEY(actor, request_key))".exec()?
+            let _ = sql"CREATE TABLE blobs(address TEXT PRIMARY KEY NOT NULL, content BLOB NOT NULL, redacted_at TEXT)".exec()?
+            let _ = sql"INSERT INTO idempotency_keys VALUES('p_old', 'retry', '3')".exec()?
+            let address = drip.event.digest_of(std.bytes.of_str(secret)).to_hex()
+            let _ = sql"INSERT INTO blobs(address, content) VALUES($address, $secret)".exec()?
+            let empty: Vec<u8> = []
+            let _ = sql"UPDATE blobs SET content = $empty, redacted_at = '5'".exec()?
+            let (in_db, in_wal) = on_disk(path)?
+            assert in_db + in_wal > 0
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert on_disk(path)? == (0, 0)
+            let who = drip.domain.PrincipalId.parse("p_old")?
+            // The old key is known, but stands for no request.
+            assert drip.engine.EventStore.lookup_idem(who, "retry")? == .Some(drip.engine.IdemRecord { seq: 3, request: drip.event.genesis_prev() })
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert sql"SELECT COUNT(*) FROM idempotency_keys".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "equal text in two events is two blobs, and redacting one keeps the other on disk" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let (token, node) = one_node(mut eng)?
+        let first = post(mut eng, token, node, "LGTM")?
+        let second = post(mut eng, token, node, "LGTM")?
+        let _ = eng.run(token, .RedactPayload { payload: first, reason: "x" })?
+        let third = post(mut eng, token, node, "LGTM")?
+        let reopened = drip.engine.Engine.open()?
+        assert reopened.payload_text(first) == .Some(drip.event.TOMBSTONE)
+        assert reopened.payload_text(second) == .Some("LGTM") && reopened.payload_text(third) == .Some("LGTM")
+        assert verify_full_replay()?.len == eng.seq()
+    }
+}
+
+test "a redaction that a reader keeps from purging the WAL is an error, and is finished later" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let (token, payload) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let (token, node) = one_node(mut eng)?
+            (token, post(mut eng, token, node, big_secret())?)
+        }
+        provide { sql.sqlite.Open(path, .{ busy_ms: 50 }) } {
+            // Another connection, reading from before the redaction.
+            let snapshot = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(snapshot), .Query, "SELECT COUNT(*) FROM blobs", [], 0)?
+            provide { sql.sqlite.Open(path, .{ busy_ms: 50 }), SqliteStore } {
+                let eng = drip.engine.Engine.open()?
+                assert (try eng.run(token, .RedactPayload { payload, reason: "leaked" })) is .Err(.Store(_))
+                // It is not served any more, and the purge is still owed.
+                assert eng.payload_text(payload) == .Some(drip.event.TOMBSTONE)
+                assert sql"SELECT COUNT(*) FROM pending_purges".scalar<i64>()? == 1
+            }
+            sql.Db.rollback(snapshot)?
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert on_disk(path)? == (0, 0)
+            assert sql"SELECT COUNT(*) FROM pending_purges".scalar<i64>()? == 0
+        }
     }
 }

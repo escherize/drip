@@ -48,6 +48,8 @@ pub enum EngineError {
     Chain(drip.event.ChainError)
     View(drip.views.ViewError)
     Store(StoreError)
+    /// An idempotency key that already answered a different request.
+    KeyReused
     /// A proof was minted against a different state than the engine's.
     Stale { proof_seq: u64, state_seq: u64 }
     /// A proof was minted for a different right or target than the operation needs.
@@ -81,14 +83,25 @@ priv fn store_err(e: StoreError) -> EngineError { EngineError.Store(e.clone()) }
 pub service EventStore {
     fn append(e: drip.event.LogEvent) fails { StoreError };
     fn events() -> Vec<drip.event.LogEvent> fails { StoreError };
-    fn put_blob(text: str) -> merkle.Digest fails { StoreError };
+    /// Stores `text` as the payload of event `seq`, at `drip.event.payload_digest(seq, text)`.
+    fn put_blob(seq: u64, text: str) -> merkle.Digest fails { StoreError };
     fn blobs() -> drip.event.BlobStore fails { StoreError };
+    /// Destroys the bytes at `d`: once this returns, no copy of them is left in the store.
     fn redact_blob(d: merkle.Digest, at: u64) fails { StoreError };
-    /// The `seq` recorded for `actor`'s idempotency `key`, if any (DDIA ch. 11).
-    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<u64> fails { StoreError };
-    /// Records that `actor`'s request `key` produced event `seq`. The first record wins: a later
-    /// call with the same `(actor, key)` keeps the original `seq`.
-    fn record_idem(actor: drip.domain.PrincipalId, key: str, seq: u64) fails { StoreError };
+    /// What `actor`'s idempotency `key` was first used for, if anything (DDIA ch. 11).
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<IdemRecord> fails { StoreError };
+    /// Files `record` under `actor`'s `key`. The first record wins: a later call with the same
+    /// `(actor, key)` keeps the original.
+    fn record_idem(actor: drip.domain.PrincipalId, key: str, record: IdemRecord) fails { StoreError };
+}
+
+/// What an idempotency key stands for.
+@derive(Copy, Eq, Show)
+pub struct IdemRecord {
+    /// The first event the request appended.
+    pub seq: u64
+    /// The fingerprint of the request, so the key can never answer for another one.
+    pub request: merkle.Digest
 }
 
 /// Wall time in Unix epoch seconds.
@@ -114,7 +127,7 @@ pub struct MemLog {
     pub events: Vec<drip.event.LogEvent>
     pub blobs: drip.event.BlobStore
     /// Idempotency records, keyed by `idem_slot(actor, key)`.
-    pub idem: Map<str, u64> = Map.new()
+    pub idem: Map<str, IdemRecord> = Map.new()
 }
 
 /// One map key per `(actor, key)` pair; the length prefix keeps the two parts from running
@@ -133,8 +146,8 @@ pub layer EventStore.Memory: EventStore {
     fn events() -> Vec<drip.event.LogEvent> fails { StoreError } {
         Shared.with_mutex<MemLog, Vec<drip.event.LogEvent>>(state, { mut m: MemLog => m.events.clone() })
     }
-    fn put_blob(text: str) -> merkle.Digest fails { StoreError } {
-        Shared.with_mutex<MemLog, merkle.Digest>(state, { mut m: MemLog => m.blobs.put(text) })
+    fn put_blob(seq: u64, text: str) -> merkle.Digest fails { StoreError } {
+        Shared.with_mutex<MemLog, merkle.Digest>(state, { mut m: MemLog => m.blobs.put(seq, text) })
     }
     fn blobs() -> drip.event.BlobStore fails { StoreError } {
         Shared.with_mutex<MemLog, drip.event.BlobStore>(state, { mut m: MemLog => m.blobs.clone() })
@@ -143,14 +156,14 @@ pub layer EventStore.Memory: EventStore {
         let ok = Shared.with_mutex<MemLog, bool>(state, { mut m: MemLog => (try m.blobs.redact(d, at)).is_ok() })
         if !ok { fail StoreError { why: "no blob ${d.to_hex()}" } }
     }
-    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<u64> fails { StoreError } {
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<IdemRecord> fails { StoreError } {
         let slot = idem_slot(actor, key)
-        Shared.with_mutex<MemLog, Option<u64>>(state, { mut m: MemLog => m.idem.get_cloned(slot) })
+        Shared.with_mutex<MemLog, Option<IdemRecord>>(state, { mut m: MemLog => m.idem.get_cloned(slot) })
     }
-    fn record_idem(actor: drip.domain.PrincipalId, key: str, seq: u64) fails { StoreError } {
+    fn record_idem(actor: drip.domain.PrincipalId, key: str, record: IdemRecord) fails { StoreError } {
         let slot = idem_slot(actor, key)
         Shared.with_mutex<MemLog, ()>(state, { mut m: MemLog =>
-            if !m.idem.contains(slot) { m.idem.insert(slot.clone(), seq) }
+            if !m.idem.contains(slot) { m.idem.insert(slot.clone(), record) }
         })
     }
 }
@@ -232,6 +245,14 @@ pub struct Minted {
     pub token: drip.domain.RawToken
 }
 
+/// A freshly invited person and their first capability.
+@derive(Eq)
+pub struct Invited {
+    pub person: drip.domain.PrincipalId
+    pub cap: drip.domain.CapId
+    pub token: drip.domain.RawToken
+}
+
 /// A freshly spawned bot.
 @derive(Eq)
 pub struct Spawned {
@@ -300,14 +321,15 @@ priv fn Engine.commit_at(
     text: str,
 ) -> drip.event.LogEvent needs { EventStore } fails { EngineError } {
     let blobs = eng.blobs.clone()
-    let digest = blobs.put(text)
+    let seq = eng.state.seq()
+    let digest = blobs.put(seq, text)
     let draft = drip.event.Draft { at, actor: actor.clone(), cap: cap.clone(), kind: kind.clone(), payload_hash: digest }
     let sealer = eng.hasher.clone()
-    let ev = drip.event.seal(eng.state.seq(), move draft, eng.state.head(), mut sealer)
+    let ev = drip.event.seal(seq, move draft, eng.state.head(), mut sealer)
     let next = eng.state.clone()
     let hasher = eng.hasher.clone()
     drip.state.apply_event(mut next, mut hasher, ev, blobs) catch { x => fail apply_err(x) }
-    let stored = EventStore.put_blob(text) catch { x => fail store_err(x) }
+    let stored = EventStore.put_blob(seq, text) catch { x => fail store_err(x) }
     if stored != digest { fail EngineError.Store(StoreError { why: "blob store returned a different address" }) }
     EventStore.append(ev) catch { x => fail store_err(x) }
     eng.state = next
@@ -439,9 +461,17 @@ pub fn Engine.create_stream(
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .StreamCreated { stream: key.clone() }, title.as_str())?
 }
 
+/// Refuses a bot. People vouch for people: a bot delegates only by `spawn_bot`, which records it
+/// as the creator and strictly spends its bot depth. Were it able to add a person, or to mint a
+/// capability held by one, its helpers would pass as human and escape both.
+priv fn Engine.need_person(eng: Engine, g: drip.proofs.AuthGrant) fails { EngineError } {
+    if eng.state.principal(g.actor) is .Some(p) && !p.is_bot() { return }
+    fail auth_err(.Escalation { why: "only a person can invite or delegate; a bot can only spawn child bots" })
+}
+
 /// Creates a person (an invited teammate) with no capabilities yet. Needs `Grant` on any
-/// target: a bare principal holds no authority, and every capability it later receives must
-/// attenuate the granter's own.
+/// target, held by a person: a bare principal holds no authority, and every capability it later
+/// receives must attenuate the granter's own.
 pub fn Engine.create_person(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -450,20 +480,27 @@ pub fn Engine.create_person(
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Grant, g.target)?
+    eng.need_person(g)?
+    eng.add_person(g, display)?
+}
+
+priv fn Engine.add_person(
+    mut eng: Engine,
+    g: drip.proofs.AuthGrant,
+    display: drip.domain.NonEmptyTitle,
+) -> drip.domain.PrincipalId needs { EventStore, Clock, IdGen } fails { EngineError } {
     let id = IdGen.principal_id() catch { e => fail domain_err(e) }
     if eng.state.principal(id) is .Some(_) { fail EngineError.Conflict { why: "principal id collision" } }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalCreated { principal: id.clone(), kind: .Person }, display.as_str())?
     id
 }
 
-/// Delegates an attenuated child of the authorizing capability to `holder`. Consumes an
-/// `AuthProof` for `Grant` and an `AttenuationProof` derived from that same capability.
-pub fn Engine.mint_capability(
-    mut eng: Engine,
+/// Consumes the proofs of a delegation by a person.
+priv fn Engine.delegation(
+    eng: Engine,
     move auth: drip.proofs.AuthProof,
     move att: drip.proofs.AttenuationProof,
-    holder: drip.domain.PrincipalId,
-) -> Minted needs { EventStore, Clock, IdGen } fails { EngineError } {
+) -> (drip.proofs.AuthGrant, drip.ocap.CapRequest) fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     let a = drip.proofs.consume_attenuation(move att)
     eng.fresh(g.seq, g.head)?
@@ -471,9 +508,38 @@ pub fn Engine.mint_capability(
     if g.right != drip.ocap.Right.Grant { fail EngineError.Forbidden { why: "minting needs grant" } }
     if a.parent != g.cap { fail EngineError.Forbidden { why: "attenuation was proven against another capability" } }
     if a.request.kind != drip.ocap.MintKind.Delegate { fail EngineError.Forbidden { why: "bot spawns go through spawn_bot" } }
+    eng.need_person(g)?
+    (g, a.request)
+}
+
+/// Invites a person: creates them together with their first capability, an attenuated child of
+/// the authorizing one. Everything is proven before anything is written, so a refused invite
+/// leaves nobody behind. Needs `Grant`, held by a person.
+pub fn Engine.invite_person(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move att: drip.proofs.AttenuationProof,
+    display: drip.domain.NonEmptyTitle,
+) -> Invited needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let (g, request) = eng.delegation(move auth, move att)?
+    let person = eng.add_person(g, display)?
+    let m = eng.mint_child(g, request, person)?
+    Invited { person, cap: m.cap, token: m.token }
+}
+
+/// Delegates an attenuated child of the authorizing capability to `holder`. Consumes an
+/// `AuthProof` for `Grant`, held by a person, and an `AttenuationProof` derived from that same
+/// capability.
+pub fn Engine.mint_capability(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move att: drip.proofs.AttenuationProof,
+    holder: drip.domain.PrincipalId,
+) -> Minted needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let (g, request) = eng.delegation(move auth, move att)?
     let .Some(p) = eng.state.principal(holder) else { fail EngineError.NotFound { what: "principal ${holder.as_str()}" } }
     if p.revoked { fail EngineError.Forbidden { why: "holder is revoked" } }
-    eng.mint_child(g, a.request, holder)?
+    eng.mint_child(g, request, holder)?
 }
 
 priv fn Engine.mint_child(
@@ -498,8 +564,14 @@ priv fn Engine.mint_child(
     Minted { cap, token }
 }
 
-/// Revokes `cap`, which must be the authorizing capability or one of its descendants. Every
-/// capability below it dies with it (chains are verified live).
+/// Revocation takes `Grant`, or `SpawnBot` to undo what that right created.
+priv fn need_revoker(g: drip.proofs.AuthGrant) fails { EngineError } {
+    if g.right != drip.ocap.Right.SpawnBot { need(g, .Grant, g.target)? }
+}
+
+/// Revokes `cap`, which must be the authorizing capability or one of its descendants (strictly
+/// a descendant when authorized by `SpawnBot` alone). Every capability below it dies with it
+/// (chains are verified live).
 pub fn Engine.revoke_capability(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -507,18 +579,19 @@ pub fn Engine.revoke_capability(
 ) needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
-    need(g, .Grant, g.target)?
+    need_revoker(g)?
     let .Some(c) = eng.state.capability(cap) else { fail EngineError.NotFound { what: "capability ${cap.as_str()}" } }
     if c.revoked { fail EngineError.Conflict { why: "already revoked" } }
-    if !eng.state.cap_descends_from(cap, g.cap) {
+    let own_link = cap == g.cap && g.right == drip.ocap.Right.SpawnBot
+    if own_link || !eng.state.cap_descends_from(cap, g.cap) {
         fail EngineError.Forbidden { why: "${cap.as_str()} was not granted through ${g.cap.as_str()}" }
     }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .CapabilityRevoked { cap: cap.clone() }, "")?
 }
 
 /// Revokes a principal: a bot the actor created or owns, or anyone whose every capability was
-/// granted through the authorizing capability. Revoking a principal kills every bot it created
-/// and every capability chain that passes through it.
+/// granted through the authorizing capability. `SpawnBot` alone reaches only bots. Revoking a
+/// principal kills every bot it created and every capability chain that passes through it.
 pub fn Engine.revoke_principal(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -526,7 +599,7 @@ pub fn Engine.revoke_principal(
 ) needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
-    need(g, .Grant, g.target)?
+    need_revoker(g)?
     let .Some(p) = eng.state.principal(principal) else { fail EngineError.NotFound { what: "principal ${principal.as_str()}" } }
     if p.revoked { fail EngineError.Conflict { why: "already revoked" } }
     let made_by_actor = match p.kind {
@@ -538,7 +611,8 @@ pub fn Engine.revoke_principal(
     for c in held {
         if !eng.state.cap_descends_from(c.id, g.cap) || c.id == g.cap { all_granted = false }
     }
-    if !made_by_actor && !all_granted {
+    let in_reach = p.is_bot() || g.right == drip.ocap.Right.Grant
+    if !in_reach || (!made_by_actor && !all_granted) {
         fail EngineError.Forbidden { why: "${principal.as_str()} was not created or granted by the actor" }
     }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalRevoked { principal: principal.clone() }, "")?
@@ -615,7 +689,8 @@ pub fn Engine.update_node(
 }
 
 /// `update_node` as a causal compare-and-set (DDIA ch. 7): with `expected_node_seq`, the write
-/// lands only if the node's `updated_seq` still equals it, else `EngineError.Conflict`.
+/// lands only if the node's `updated_seq` still equals it, else `EngineError.Conflict`. A node
+/// under a live lease refuses it: use `update_node_fenced`.
 pub fn Engine.update_node_cas(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -628,6 +703,7 @@ pub fn Engine.update_node_cas(
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
+    eng.check_unclaimed(node)?
     eng.write_node(g, node, title, set, clear, expected_node_seq)?
 }
 
@@ -643,14 +719,16 @@ pub fn Engine.update_node_fenced(
     clear: Vec<str>,
     expected_node_seq: Option<u64>,
 ) needs { EventStore, Clock } fails { EngineError } {
-    let g = drip.proofs.consume_auth(move auth)
-    let h = drip.proofs.consume_claim(move held)
-    eng.fresh(g.seq, g.head)?
-    eng.fresh(h.seq, h.head)?
-    need(g, .Write, .Node(h.node.clone()))?
-    if h.holder != g.actor { fail EngineError.Forbidden { why: "claim proof belongs to another principal" } }
-    eng.check_fence(h)?
+    let (g, h) = eng.fenced_grant(move auth, move held, .Write)?
     eng.write_node(g, h.node, title, set, clear, expected_node_seq)?
+}
+
+/// Refuses a write that carries no fence while the node is leased. Otherwise a worker that lost
+/// its lease could still write, simply by leaving its stale fence out.
+priv fn Engine.check_unclaimed(eng: Engine, node: drip.domain.NodeKey) needs { Clock } fails { EngineError } {
+    if eng.state.live_claim(node, eng.stamp()) is .Some(_) {
+        fail EngineError.Conflict { why: "${node.as_str()} is claimed; only its holder can write, presenting the live fence" }
+    }
 }
 
 /// Refuses `expected` unless it is the node's current `updated_seq`.
@@ -706,7 +784,7 @@ pub fn Engine.add_edge(
     let .Some(from) = e.from else { fail EngineError.Invalid { why: "edge has no source" } }
     need(g, .Write, .Node(e.to.clone()))?
     if !drip.ocap.covers(eng.state, g.effective.scope, .Node(from.clone())) {
-        fail EngineError.Forbidden { why: "capability does not reach ${from.as_str()}" }
+        fail EngineError.Forbidden { why: drip.ocap.OUTSIDE_SCOPE }
     }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .EdgeAdded { from: from.clone(), to: e.to.clone(), kind: e.kind }, "")?
 }
@@ -724,7 +802,7 @@ pub fn Engine.remove_edge(
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(to.clone()))?
     if !drip.ocap.covers(eng.state, g.effective.scope, .Node(from.clone())) {
-        fail EngineError.Forbidden { why: "capability does not reach ${from.as_str()}" }
+        fail EngineError.Forbidden { why: drip.ocap.OUTSIDE_SCOPE }
     }
     if !eng.state.dag().has_edge(from, to, kind) { fail EngineError.NotFound { what: "edge" } }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .EdgeRemoved { from: from.clone(), to: to.clone(), kind }, "")?
@@ -742,7 +820,8 @@ pub fn Engine.append_block(
 }
 
 /// `append_block` as a causal compare-and-set: with `expected_node_seq`, the block lands only
-/// if the node's `updated_seq` still equals it, else `EngineError.Conflict`.
+/// if the node's `updated_seq` still equals it, else `EngineError.Conflict`. A node under a live
+/// lease refuses it: use `append_block_fenced`.
 pub fn Engine.append_block_cas(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -754,6 +833,31 @@ pub fn Engine.append_block_cas(
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
+    eng.check_unclaimed(node)?
+    eng.write_block(g, node, schema, body, expected_node_seq)?
+}
+
+/// `append_block_cas` by the live lease holder, consuming a `HeldClaimProof` for the node.
+pub fn Engine.append_block_fenced(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+    schema: drip.domain.SchemaTag,
+    body: str,
+    expected_node_seq: Option<u64>,
+) needs { EventStore, Clock } fails { EngineError } {
+    let (g, h) = eng.fenced_grant(move auth, move held, .Write)?
+    eng.write_block(g, h.node, schema, body, expected_node_seq)?
+}
+
+priv fn Engine.write_block(
+    mut eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    schema: drip.domain.SchemaTag,
+    body: str,
+    expected_node_seq: Option<u64>,
+) needs { EventStore, Clock } fails { EngineError } {
     eng.check_version(node, expected_node_seq)?
     if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
@@ -764,7 +868,8 @@ pub fn Engine.append_block_cas(
 // ---------------------------------------------------------------------------------------------
 
 /// Atomically takes the exclusive lease on an open node for `ttl` seconds (compare-and-set: it
-/// fails if anyone holds a live lease). Needs `Claim` on the node.
+/// fails if anyone holds a live lease; one whose holder was revoked is dead). Needs `Claim` on
+/// the node.
 pub fn Engine.acquire_claim(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -788,16 +893,18 @@ pub fn Engine.acquire_claim(
     c
 }
 
-priv fn Engine.held_grant(
+/// Consumes proofs that the actor has `right` on a node and holds the live lease on it.
+priv fn Engine.fenced_grant(
     eng: Engine,
     move auth: drip.proofs.AuthProof,
     move held: drip.proofs.HeldClaimProof,
+    right: drip.ocap.Right,
 ) -> (drip.proofs.AuthGrant, drip.proofs.ClaimGrant) fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     let h = drip.proofs.consume_claim(move held)
     eng.fresh(g.seq, g.head)?
     eng.fresh(h.seq, h.head)?
-    need(g, .Claim, .Node(h.node.clone()))?
+    need(g, right, .Node(h.node.clone()))?
     if h.holder != g.actor { fail EngineError.Forbidden { why: "claim proof belongs to another principal" } }
     eng.check_fence(h)?
     (g, h)
@@ -810,7 +917,7 @@ pub fn Engine.renew_claim(
     move held: drip.proofs.HeldClaimProof,
     ttl: u64,
 ) -> drip.state.Claim needs { EventStore, Clock } fails { EngineError } {
-    let (g, h) = eng.held_grant(move auth, move held)?
+    let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
     let at = eng.stamp()
     let kind = drip.event.EventKind.ClaimRenewed { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease, expires_at: at + ttl }
@@ -825,7 +932,7 @@ pub fn Engine.release_claim(
     move auth: drip.proofs.AuthProof,
     move held: drip.proofs.HeldClaimProof,
 ) needs { EventStore, Clock } fails { EngineError } {
-    let (g, h) = eng.held_grant(move auth, move held)?
+    let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     let kind = drip.event.EventKind.ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), kind, "")?
 }
@@ -837,7 +944,7 @@ pub fn Engine.complete_node(
     move auth: drip.proofs.AuthProof,
     move held: drip.proofs.HeldClaimProof,
 ) needs { EventStore, Clock } fails { EngineError } {
-    let (g, h) = eng.held_grant(move auth, move held)?
+    let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     let at = eng.stamp()
     let done = drip.event.EventKind.NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }
     let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), done, "")?
@@ -869,16 +976,18 @@ pub fn Engine.redact_payload(
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Redact, eng.redaction_target(payload))?
-    if payload == drip.event.payload_digest("") { fail EngineError.Invalid { why: "the empty payload holds nothing to redact" } }
+    if payload == drip.event.empty_payload() { fail EngineError.Invalid { why: "the empty payload holds nothing to redact" } }
     if !eng.blobs.contains(payload) { fail EngineError.NotFound { what: "payload ${payload.to_hex()}" } }
     if eng.blobs.is_redacted(payload) { fail EngineError.Conflict { why: "already redacted" } }
     let at = eng.stamp()
     let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), .PayloadRedacted { payload }, reason)?
-    EventStore.redact_blob(payload, at) catch { e => fail store_err(e) }
+    // The event is committed, so stop serving the text before anything else can fail.
     eng.blobs.redact(payload, at) catch { NotFound => fail EngineError.NotFound { what: "payload" } }
+    EventStore.redact_blob(payload, at) catch { e => fail store_err(e) }
 }
 
-/// Saves (or replaces) a user-written view. Needs `ManageViews` on `spec.target()`.
+/// Saves (or replaces) a user-written view. Needs `ManageViews` on `spec.target()` and, when the
+/// slug is taken, on what the view it replaces targets.
 pub fn Engine.save_view(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -888,6 +997,9 @@ pub fn Engine.save_view(
     eng.fresh(g.seq, g.head)?
     need(g, .ManageViews, spec.target())?
     if drip.views.builtin(spec.slug.as_str()) is .Some(_) { fail EngineError.Conflict { why: "'${spec.slug.as_str()}' is a baked-in view" } }
+    if eng.state.view(spec.slug) is .Some(_) && !drip.ocap.covers(eng.state, g.effective.scope, eng.view_target(spec.slug)) {
+        fail auth_err(.OutOfScope { why: drip.ocap.OUTSIDE_SCOPE })
+    }
     let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .ViewSaved { slug: spec.slug.clone() }, spec.to_json())?
 }
 
@@ -923,13 +1035,15 @@ pub fn Engine.delete_view(
 pub enum Command {
     CreateStream { key: drip.domain.StreamKey, title: drip.domain.NonEmptyTitle }
     CreatePerson { display: drip.domain.NonEmptyTitle }
+    /// Creates a person and their first capability, as one command.
+    InvitePerson { display: drip.domain.NonEmptyTitle, request: drip.ocap.CapRequest }
     MintCapability { holder: drip.domain.PrincipalId, request: drip.ocap.CapRequest }
     RevokeCapability { cap: drip.domain.CapId }
     RevokePrincipal { principal: drip.domain.PrincipalId }
     SpawnBot { display: drip.domain.NonEmptyTitle, request: drip.ocap.CapRequest }
     CreateNode { stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, title: drip.domain.NonEmptyTitle, labels: Vec<drip.event.Label> }
     /// `expected_seq`: causal compare-and-set against the node's `updated_seq`. `fence`: a fenced
-    /// write by the live lease holder.
+    /// write by the live lease holder, required while the node is claimed.
     UpdateNode {
         node: drip.domain.NodeKey,
         title: Option<drip.domain.NonEmptyTitle>,
@@ -940,7 +1054,7 @@ pub enum Command {
     }
     AddEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
     RemoveEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
-    AppendBlock { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag, body: str, expected_seq: Option<u64> = .None }
+    AppendBlock { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag, body: str, expected_seq: Option<u64> = .None, fence: Option<u64> = .None }
     AcquireClaim { node: drip.domain.NodeKey, ttl: u64 }
     /// `fence`, when given, must be the live lease's fencing token (`Claim.fence`).
     RenewClaim { node: drip.domain.NodeKey, ttl: u64, fence: Option<u64> = .None }
@@ -951,6 +1065,102 @@ pub enum Command {
     DeleteView { slug: drip.domain.ViewSlug }
 }
 
+/// Domain separator mixed into every command fingerprint.
+pub const COMMAND_DOMAIN: str = "drip.command.v1"
+
+/// A digest of the command and every argument, over the same length-prefixed fields as event
+/// headers, so no two different commands share an encoding.
+pub fn Command.fingerprint(c: Command) -> merkle.Digest {
+    let b = std.bytes.Bytes.with_capacity(256)
+    drip.event.field(mut b, COMMAND_DOMAIN)
+    c.encode_into(mut b)
+    drip.event.digest_of(b)
+}
+
+priv fn field_request(mut b: std.bytes.Bytes, r: drip.ocap.CapRequest) {
+    drip.event.field(mut b, r.scope.label())
+    drip.event.field_u64(mut b, r.rights.bits().to_u64())
+    drip.event.field_u64(mut b, r.max_bot_depth.to_u64())
+    drip.event.field_opt_u64(mut b, r.expires_at)
+    drip.event.field(mut b, if r.kind == drip.ocap.MintKind.BotSpawn { "spawn" } else { "delegate" })
+}
+
+/// One tagged encoding of `name` over plain text fields.
+priv fn fields(mut b: std.bytes.Bytes, name: str, values: [str]) {
+    drip.event.field(mut b, name)
+    for v in values { drip.event.field(mut b, v) }
+}
+
+priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
+    match c {
+        .CreateStream { key, title } => fields(mut b, "CreateStream", [key.as_str(), title.as_str()]),
+        .CreatePerson { display } => fields(mut b, "CreatePerson", [display.as_str()]),
+        .InvitePerson { display, request } => {
+            fields(mut b, "InvitePerson", [display.as_str()])
+            field_request(mut b, request)
+        },
+        .MintCapability { holder, request } => {
+            fields(mut b, "MintCapability", [holder.as_str()])
+            field_request(mut b, request)
+        },
+        .RevokeCapability { cap } => fields(mut b, "RevokeCapability", [cap.as_str()]),
+        .RevokePrincipal { principal } => fields(mut b, "RevokePrincipal", [principal.as_str()]),
+        .SpawnBot { display, request } => {
+            fields(mut b, "SpawnBot", [display.as_str()])
+            field_request(mut b, request)
+        },
+        .CreateNode { stream, parent, title, labels } => {
+            fields(mut b, "CreateNode", [stream.as_str(), title.as_str()])
+            let under: Option<str> = match parent {
+                .Some(p) => .Some(p.as_str()),
+                .None => .None,
+            }
+            drip.event.field_opt(mut b, under)
+            drip.event.field_labels(mut b, labels)
+        },
+        .UpdateNode { node, title, set, clear, expected_seq, fence } => {
+            fields(mut b, "UpdateNode", [node.as_str()])
+            let text: Option<str> = match title {
+                .Some(t) => .Some(t.as_str()),
+                .None => .None,
+            }
+            drip.event.field_opt(mut b, text)
+            drip.event.field_labels(mut b, set)
+            drip.event.field_u64(mut b, clear.len())
+            for k in clear { drip.event.field(mut b, k) }
+            drip.event.field_opt_u64(mut b, expected_seq)
+            drip.event.field_opt_u64(mut b, fence)
+        },
+        .AddEdge { from, to, kind } => fields(mut b, "AddEdge", [from.as_str(), to.as_str(), kind.name()]),
+        .RemoveEdge { from, to, kind } => fields(mut b, "RemoveEdge", [from.as_str(), to.as_str(), kind.name()]),
+        .AppendBlock { node, schema, body, expected_seq, fence } => {
+            fields(mut b, "AppendBlock", [node.as_str(), schema.as_str(), body.clone()])
+            drip.event.field_opt_u64(mut b, expected_seq)
+            drip.event.field_opt_u64(mut b, fence)
+        },
+        .AcquireClaim { node, ttl } => {
+            fields(mut b, "AcquireClaim", [node.as_str()])
+            drip.event.field_u64(mut b, ttl)
+        },
+        .RenewClaim { node, ttl, fence } => {
+            fields(mut b, "RenewClaim", [node.as_str()])
+            drip.event.field_u64(mut b, ttl)
+            drip.event.field_opt_u64(mut b, fence)
+        },
+        .ReleaseClaim { node, fence } => {
+            fields(mut b, "ReleaseClaim", [node.as_str()])
+            drip.event.field_opt_u64(mut b, fence)
+        },
+        .CompleteNode { node, fence } => {
+            fields(mut b, "CompleteNode", [node.as_str()])
+            drip.event.field_opt_u64(mut b, fence)
+        },
+        .RedactPayload { payload, reason } => fields(mut b, "RedactPayload", [payload.to_hex(), reason.clone()]),
+        .SaveView { spec } => fields(mut b, "SaveView", [spec.to_json()]),
+        .DeleteView { slug } => fields(mut b, "DeleteView", [slug.as_str()]),
+    }
+}
+
 /// What a command produced.
 @derive(Eq)
 pub enum Outcome {
@@ -958,6 +1168,7 @@ pub enum Outcome {
     Principal(drip.domain.PrincipalId)
     Minted(Minted)
     Spawned(Spawned)
+    Invited(Invited)
     Node(drip.domain.NodeKey)
     Claimed(drip.state.Claim)
 }
@@ -1027,17 +1238,21 @@ pub fn Engine.run(
             let auth = eng.authorize_any(token, .Grant)?
             .Principal(eng.create_person(move auth, display)?)
         },
+        .InvitePerson { display, request } => {
+            let (auth, att) = eng.mint_proofs(token, .Grant, request)?
+            .Invited(eng.invite_person(move auth, move att, display)?)
+        },
         .MintCapability { holder, request } => {
             let (auth, att) = eng.mint_proofs(token, .Grant, request)?
             .Minted(eng.mint_capability(move auth, move att, holder)?)
         },
         .RevokeCapability { cap } => {
-            let auth = eng.authorize_any(token, .Grant)?
+            let auth = eng.authorize_revocation(token)?
             eng.revoke_capability(move auth, cap)?
             .Done
         },
         .RevokePrincipal { principal } => {
-            let auth = eng.authorize_any(token, .Grant)?
+            let auth = eng.authorize_revocation(token)?
             eng.revoke_principal(move auth, principal)?
             .Done
         },
@@ -1071,6 +1286,7 @@ pub fn Engine.run(
             .Done
         },
         .AddEdge { from, to, kind } => {
+            eng.need_reach(token, from)?
             let auth = eng.authorize(token, .Write, .Node(to.clone()))?
             let edge = match move (try eng.prove_acyclic(from, to, kind)) {
                 .Ok(p) => p,
@@ -1087,9 +1303,14 @@ pub fn Engine.run(
             eng.remove_edge(move auth, from, to, kind)?
             .Done
         },
-        .AppendBlock { node, schema, body, expected_seq } => {
-            let auth = eng.authorize(token, .Write, .Node(node.clone()))?
-            eng.append_block_cas(move auth, node, schema, body, expected_seq)?
+        .AppendBlock { node, schema, body, expected_seq, fence } => {
+            if fence is .Some(_) {
+                let (auth, held) = eng.claim_proofs(token, .Write, node, fence)?
+                eng.append_block_fenced(move auth, move held, schema, body, expected_seq)?
+            } else {
+                let auth = eng.authorize(token, .Write, .Node(node.clone()))?
+                eng.append_block_cas(move auth, node, schema, body, expected_seq)?
+            }
             .Done
         },
         .AcquireClaim { node, ttl } => {
@@ -1139,14 +1360,28 @@ pub struct Applied {
 }
 
 /// `run` with an idempotency key (DDIA ch. 11): the first successful run of `(actor, key)`
-/// records the `seq` of its first event in the `EventStore`; a retry with the same key returns
-/// that `seq` and appends nothing. The actor is the principal behind `token`, so a dead token is
-/// refused before any lookup. A failed run records nothing, so it can be retried. Without a key
-/// this is plain `run`.
+/// records the `seq` of its first event in the `EventStore`; a retry of the same command returns
+/// that `seq` and appends nothing, while any other command under that key is refused with
+/// `EngineError.KeyReused`. The actor is the principal behind `token`, so a dead token is refused
+/// before any lookup. A failed run records nothing, so it can be retried. Without a key this is
+/// plain `run`.
 pub fn Engine.run_idempotent(
     mut eng: Engine,
     token: drip.domain.RawToken,
     idem_key: Option<str>,
+    cmd: Command,
+) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
+    eng.run_request(token, idem_key, cmd.fingerprint(), cmd)?
+}
+
+/// `run_idempotent` for a caller that identifies its requests itself. `request` must cover
+/// everything the client asked for; use it when `cmd` also holds values that differ between
+/// honest retries, such as an expiry computed from the clock.
+pub fn Engine.run_request(
+    mut eng: Engine,
+    token: drip.domain.RawToken,
+    idem_key: Option<str>,
+    request: merkle.Digest,
     cmd: Command,
 ) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
     let .Some(key) = idem_key else {
@@ -1158,16 +1393,19 @@ pub fn Engine.run_idempotent(
     }
     let actor = eng.whoami(token)?.holder
     let prior = EventStore.lookup_idem(actor, key) catch { e => fail store_err(e) }
-    if prior is .Some(seq) { return Applied { seq, outcome: .None } }
+    if prior is .Some(was) {
+        if was.request != request { fail EngineError.KeyReused }
+        return Applied { seq: was.seq, outcome: .None }
+    }
     let first = eng.seq()
     let out = eng.run(token, cmd)?
-    EventStore.record_idem(actor, key, first) catch { e => fail store_err(e) }
+    EventStore.record_idem(actor, key, IdemRecord { seq: first, request }) catch { e => fail store_err(e) }
     Applied { seq: first, outcome: .Some(out) }
 }
 
 /// Authorizes `token` for `right` on the narrowest target its own capability covers (its
-/// subtree, else its stream, else the workspace). Used for revocations, which are bounded by
-/// the capability chain rather than by a node.
+/// subtree, else its stream, else the workspace). Used where the capability chain, rather than a
+/// node, is the bound.
 pub fn Engine.authorize_any(
     eng: Engine,
     token: drip.domain.RawToken,
@@ -1182,6 +1420,21 @@ pub fn Engine.authorize_any(
         },
     }
     eng.authorize(token, right, target)?
+}
+
+/// Authorizes a revocation: with `Grant`, else with `SpawnBot` for a bot tidying up after itself.
+priv fn Engine.authorize_revocation(eng: Engine, token: drip.domain.RawToken) -> drip.proofs.AuthProof needs { Clock } fails { EngineError } {
+    let rights = eng.whoami(token)?.rights
+    let right: drip.ocap.Right = if rights.spawn_bot && !rights.grant { .SpawnBot } else { .Grant }
+    eng.authorize_any(token, right)?
+}
+
+/// Refuses a scoped caller who names a node out of reach, before the node's existence or edges
+/// can shape any other answer.
+priv fn Engine.need_reach(eng: Engine, token: drip.domain.RawToken, node: drip.domain.NodeKey) needs { Clock } fails { EngineError } {
+    let scope = eng.whoami(token)?.scope
+    if scope == drip.ocap.CapScope.everywhere() || drip.ocap.covers(eng.state, scope, .Node(node.clone())) { return }
+    fail EngineError.Forbidden { why: drip.ocap.OUTSIDE_SCOPE }
 }
 
 // ---------------------------------------------------------------------------------------------
