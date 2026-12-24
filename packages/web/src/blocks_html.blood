@@ -1,0 +1,533 @@
+namespace drip.web
+
+// The text of schema blocks: descriptions, comments, proofs, findings, decisions and handoffs.
+//
+// A block body is untrusted. It reaches the page only through `HtmlBuf.text` and `HtmlBuf.attr`,
+// which escape it: the parsers below choose which elements go around the text and never build
+// markup from it. What they do not recognise stays as the text it was. A link needs a destination
+// that `safe_link` accepts; any other is shown as written.
+
+/// How deep quotes and lists may nest. Below that, lines stay plain paragraphs.
+priv const MAX_TEXT_DEPTH: u64 = 8
+
+/// How deep emphasis and link labels may nest.
+priv const MAX_INLINE_DEPTH: u64 = 4
+
+/// How far a code span, an emphasis or a link may reach, in bytes. It keeps a body full of
+/// unclosed marks linear to scan.
+priv const MAX_SPAN: u64 = 2000
+
+/// How deep a JSON body may nest and still be drawn as a tree.
+priv const MAX_JSON_DEPTH: u64 = 64
+
+/// The text of one block: a JSON object or array as a collapsible tree with its raw text, and
+/// anything else as Markdown. Issue keys of the streams named in `streams` become links.
+pub fn block_text_html(mut b: HtmlBuf, text: str, streams: Vec<str>) {
+    b.open("div")
+    if json_body(text) is .Some(v) {
+        b.attr("class", "json")
+        json_node(mut b, .None, v)
+        b.open("details")
+        b.attr("class", "json-raw")
+        b.elem("summary", "", "Raw")
+        md_code(mut b, "", text.trim())
+        b.close("details")
+    } else {
+        b.attr("class", "md")
+        md_blocks(mut b, text_lines(text), streams, 0)
+    }
+    b.close("div")
+}
+
+// ---------------------------------------------------------------- JSON
+
+/// `text` as JSON, when all of it is one object or array.
+priv fn json_body(text: str) -> Option<std.json.Value> {
+    let t: str = text.trim()
+    if !t.starts_with("{") && !t.starts_with("[") { return .None }
+    let bytes: Vec<u8> = std.bytes.of_str(t)
+    (try std.json.decode_value_bytes(bytes, MAX_JSON_DEPTH)).ok()
+}
+
+priv fn json_key(mut b: HtmlBuf, key: Option<str>) {
+    if key is .Some(k) {
+        b.elem("span", "json-key", k)
+        b.elem("span", "json-mark", ": ")
+    }
+}
+
+/// Opens a collapsible container; `json_close` ends it.
+priv fn json_open(mut b: HtmlBuf, key: Option<str>, mark: str, count: u64, unit: str) {
+    b.open("details")
+    b.attr("class", "json-node")
+    b.flag("open")
+    b.open("summary")
+    json_key(mut b, key)
+    b.elem("span", "json-mark", mark)
+    b.elem("span", "json-count", if count == 1 { "1 ${unit}" } else { "${count} ${unit}s" })
+    b.close("summary")
+    b.open("div")
+    b.attr("class", "json-kids")
+}
+
+priv fn json_close(mut b: HtmlBuf) {
+    b.close("div")
+    b.close("details")
+}
+
+priv fn json_leaf(mut b: HtmlBuf, key: Option<str>, cls: str, text: str) {
+    b.open("div")
+    b.attr("class", "json-row")
+    json_key(mut b, key)
+    b.elem("span", cls, text)
+    b.close("div")
+}
+
+priv fn json_node(mut b: HtmlBuf, key: Option<str>, v: std.json.Value) {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 0 { return json_leaf(mut b, key, "json-mark", "{}") }
+            json_open(mut b, key, "{}", keys.len(), "key")
+            for i in 0..keys.len() { json_node(mut b, .Some(keys[i].clone()), values[i]) }
+            json_close(mut b)
+        },
+        .List { items } => {
+            if items.len() == 0 { return json_leaf(mut b, key, "json-mark", "[]") }
+            json_open(mut b, key, "[]", items.len(), "item")
+            for i in 0..items.len() { json_node(mut b, .None, items[i]) }
+            json_close(mut b)
+        },
+        .Str { value } => json_leaf(mut b, key, "json-str", "\"${value}\""),
+        .Bool { value } => json_leaf(mut b, key, "json-bool", if value { "true" } else { "false" }),
+        .Null => json_leaf(mut b, key, "json-null", "null"),
+        .Number { .. } => json_leaf(mut b, key, "json-num", "${v}"),
+    }
+}
+
+// ---------------------------------------------------------------- Markdown: lines
+
+/// A list item's marker: where it starts, where the item's text starts, and its number.
+@derive(Copy)
+priv struct ListMark {
+    ordered: bool
+    number: u64
+    indent: u64
+    body: u64
+}
+
+priv fn text_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        out.push(if l.ends_with("\r") { l[..l.len() - 1].clone() } else { l.clone() })
+    }
+    out
+}
+
+priv fn is_blank(line: str) -> bool { indent_of(line) == line.len() }
+
+/// How many spaces and tabs `line` starts with.
+priv fn indent_of(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// `line` without its first `n` bytes of indentation, or without all of it when it has less.
+priv fn dedent(line: str, n: u64) -> str { line[std.num.min(n, indent_of(line))..].clone() }
+
+/// How many times `c` repeats from `at`.
+priv fn run_of(s: str, at: u64, c: u8) -> u64 {
+    let i: u64 = at
+    while i < s.len() && s.byte(i) == c { i += 1 }
+    i - at
+}
+
+/// The length of the fence that opens a code block on `line`, or 0.
+priv fn fence_open(line: str) -> u64 {
+    let at: u64 = indent_of(line)
+    let n: u64 = run_of(line, at, '`')
+    if n < 3 || line[at + n..].contains("`") { 0 } else { n }
+}
+
+/// Whether `line` closes a code block opened by a fence of `n`.
+priv fn fence_closes(line: str, n: u64) -> bool {
+    let at: u64 = indent_of(line)
+    let k: u64 = run_of(line, at, '`')
+    k >= n && is_blank(line[at + k..])
+}
+
+/// The heading level of `line`, or 0.
+priv fn heading_level(line: str) -> u64 {
+    let n: u64 = run_of(line, 0, '#')
+    if n >= 1 && n <= 6 && n < line.len() && line.byte(n) == ' ' { n } else { 0 }
+}
+
+priv fn is_quote(line: str) -> bool {
+    let at: u64 = indent_of(line)
+    at < line.len() && line.byte(at) == '>'
+}
+
+priv fn list_mark(line: str) -> Option<ListMark> {
+    let indent: u64 = indent_of(line)
+    if indent >= line.len() { return .None }
+    let at: u64 = indent
+    let number: u64 = 0
+    let c: u8 = line.byte(at)
+    let ordered: bool = is_digit(c)
+    if ordered {
+        while at < line.len() && at - indent < 9 && is_digit(line.byte(at)) {
+            number = number * 10 + (line.byte(at) - '0').to_u64()
+            at += 1
+        }
+        if at >= line.len() || (line.byte(at) != '.' && line.byte(at) != ')') { return .None }
+    } else if c != '-' && c != '*' && c != '+' {
+        return .None
+    }
+    at += 1
+    let gap: u64 = if at < line.len() { indent_of(line[at..]) } else { 0 }
+    if gap == 0 { return .None }
+    .Some(ListMark { ordered, number, indent, body: at + gap })
+}
+
+/// Whether `line` ends the paragraph above it. A number does so only as `1.`, so a sentence that
+/// happens to wrap before a number stays one paragraph.
+priv fn interrupts(line: str) -> bool {
+    if is_blank(line) || fence_open(line) > 0 || heading_level(line) > 0 || is_quote(line) { return true }
+    list_mark(line) is .Some(m) && (!m.ordered || m.number == 1)
+}
+
+priv fn md_code(mut b: HtmlBuf, lang: str, code: str) {
+    b.open("div")
+    b.attr("class", "md-code")
+    if !lang.is_empty() { b.elem("span", "md-lang", lang) }
+    b.open("pre")
+    b.elem("code", "", code)
+    b.close("pre")
+    b.close("div")
+}
+
+priv fn paragraph(mut b: HtmlBuf, text: str, streams: Vec<str>) {
+    b.open("p")
+    md_inline(mut b, text, streams, 0, false)
+    b.close("p")
+}
+
+priv fn md_blocks(mut b: HtmlBuf, lines: Vec<str>, streams: Vec<str>, depth: u64) {
+    if depth >= MAX_TEXT_DEPTH { return paragraph(mut b, std.text.join(lines, "\n"), streams) }
+    let i: u64 = 0
+    while i < lines.len() {
+        if is_blank(lines[i]) {
+            i += 1
+            continue
+        }
+        let fence: u64 = fence_open(lines[i])
+        if fence > 0 {
+            i = md_fence(mut b, lines, i, fence)
+            continue
+        }
+        let level: u64 = heading_level(lines[i])
+        if level > 0 {
+            // The page has its own h1 and h2.
+            let tag: str = if level == 1 { "h3" } else if level == 2 { "h4" } else { "h5" }
+            b.open(tag)
+            md_inline(mut b, lines[i][level..].trim(), streams, 0, false)
+            b.close(tag)
+            i += 1
+            continue
+        }
+        if is_quote(lines[i]) {
+            let inner: Vec<str> = []
+            while i < lines.len() && is_quote(lines[i]) {
+                let rest: str = lines[i][indent_of(lines[i]) + 1..].clone()
+                inner.push(dedent(rest, 1))
+                i += 1
+            }
+            b.open("blockquote")
+            md_blocks(mut b, inner, streams, depth + 1)
+            b.close("blockquote")
+            continue
+        }
+        if list_mark(lines[i]) is .Some(m) {
+            i = md_list(mut b, lines, i, m, streams, depth)
+            continue
+        }
+        let para: Vec<str> = [lines[i].clone()]
+        i += 1
+        while i < lines.len() && !interrupts(lines[i]) {
+            para.push(lines[i].clone())
+            i += 1
+        }
+        paragraph(mut b, std.text.join(para, "\n"), streams)
+    }
+}
+
+/// The code block opened at `lines[at]`; returns the line after it. One that never closes runs to
+/// the end.
+priv fn md_fence(mut b: HtmlBuf, lines: Vec<str>, at: u64, fence: u64) -> u64 {
+    let indent: u64 = indent_of(lines[at])
+    let lang: str = lines[at][indent + fence..].trim()
+    let code: Vec<str> = []
+    let i: u64 = at + 1
+    while i < lines.len() && !fence_closes(lines[i], fence) {
+        code.push(dedent(lines[i], indent))
+        i += 1
+    }
+    md_code(mut b, lang, std.text.join(code, "\n"))
+    std.num.min(i + 1, lines.len())
+}
+
+/// The first line from `at` on that is not blank.
+priv fn skip_blank(lines: Vec<str>, at: u64) -> u64 {
+    let i: u64 = at
+    while i < lines.len() && is_blank(lines[i]) { i += 1 }
+    i
+}
+
+/// The list whose first item is at `lines[at]`; returns the line after it. Lines indented past an
+/// item's marker belong to that item, which can hold any block.
+priv fn md_list(mut b: HtmlBuf, lines: Vec<str>, at: u64, first: ListMark, streams: Vec<str>, depth: u64) -> u64 {
+    let tag: str = if first.ordered { "ol" } else { "ul" }
+    b.open(tag)
+    if first.ordered && first.number != 1 { b.attr("start", "${first.number}") }
+    let i: u64 = at
+    while i < lines.len() {
+        let .Some(m) = list_mark(lines[i]) else { break }
+        if m.ordered != first.ordered || m.indent != first.indent { break }
+        let item: Vec<str> = [lines[i][m.body..].clone()]
+        i += 1
+        while i < lines.len() {
+            let to: u64 = skip_blank(lines, i)
+            if to >= lines.len() || indent_of(lines[to]) <= m.indent { break }
+            for _ in i..to { item.push("") }
+            item.push(dedent(lines[to], m.body))
+            i = to + 1
+        }
+        b.open("li")
+        md_blocks(mut b, item, streams, depth + 1)
+        b.close("li")
+        // Items may stand apart; anything else after a blank line is left to the caller.
+        let next: u64 = skip_blank(lines, i)
+        if next < lines.len() && list_mark(lines[next]) is .Some(_) { i = next }
+    }
+    b.close(tag)
+    i
+}
+
+// ---------------------------------------------------------------- Markdown: inline
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn is_letter(c: u8) -> bool { is_upper(c) || (c >= 'a' && c <= 'z') }
+
+priv fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+/// The byte at `i`, or a space past the end.
+priv fn byte_or_space(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { ' ' } }
+
+/// The byte before `i`, or a space at the start.
+priv fn byte_before(s: str, i: u64) -> u8 { if i == 0 { ' ' } else { s.byte(i - 1) } }
+
+priv fn span_end(s: str, at: u64) -> u64 { std.num.min(s.len(), at + MAX_SPAN) }
+
+/// The inline content of a paragraph, heading or label. `linked` says it is already inside a link,
+/// which cannot hold another.
+priv fn md_inline(mut b: HtmlBuf, s: str, streams: Vec<str>, depth: u64, linked: bool) {
+    if depth >= MAX_INLINE_DEPTH { return b.text(s) }
+    // `s[plain..i]` is text not written yet.
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '`' {
+            let n: u64 = run_of(s, i, '`')
+            if code_close(s, i + n, n) is .Some(z) {
+                b.text(s[plain..i])
+                let pad: u64 = if code_padded(s, i + n, z) { 1 } else { 0 }
+                b.elem("code", "", s[i + n + pad..z - pad])
+                i = z + n
+                plain = i
+            } else {
+                i += n
+            }
+            continue
+        }
+        if c == '*' {
+            let run: u64 = run_of(s, i, '*')
+            let n: u64 = if run >= 2 { 2 } else { 1 }
+            if emphasis_close(s, i, n) is .Some(z) {
+                let tag: str = if n == 2 { "strong" } else { "em" }
+                b.text(s[plain..i])
+                b.open(tag)
+                md_inline(mut b, s[i + n..z], streams, depth + 1, linked)
+                b.close(tag)
+                i = z + n
+                plain = i
+            } else {
+                i += run
+            }
+            continue
+        }
+        if !linked && (c == '[' || (c == '!' && byte_or_space(s, i + 1) == '[')) {
+            // An image is only linked to: loading it would tell its host who reads the issue.
+            let open: u64 = if c == '!' { i + 1 } else { i }
+            if link_at(s, open) is .Some(l) {
+                b.text(s[plain..i])
+                b.open("a")
+                b.attr("href", l.href)
+                if !l.href.starts_with("/") { b.attr("rel", "noopener noreferrer") }
+                md_inline(mut b, s[open + 1..l.label_end], streams, depth + 1, true)
+                b.close("a")
+                i = l.end
+                plain = i
+            } else {
+                i = open + 1
+            }
+            continue
+        }
+        if c == '@' {
+            let z: u64 = mention_end(s, i)
+            if z > 0 {
+                b.text(s[plain..i])
+                b.elem("span", "mention", s[i..z])
+                i = z
+                plain = i
+                continue
+            }
+        }
+        if !linked && is_upper(c) {
+            if issue_key_at(s, i, streams) is .Some(k) {
+                b.text(s[plain..i])
+                b.open("a")
+                b.attr("href", node_path(k))
+                b.text(k.as_str())
+                b.close("a")
+                i += k.as_str().len()
+                plain = i
+                continue
+            }
+        }
+        i += 1
+    }
+    b.text(s[plain..])
+}
+
+/// Where the run of exactly `n` backticks that closes a code span starts.
+priv fn code_close(s: str, at: u64, n: u64) -> Option<u64> {
+    let end: u64 = span_end(s, at)
+    let i: u64 = at
+    while i < end {
+        if s.byte(i) != '`' {
+            i += 1
+            continue
+        }
+        let k: u64 = run_of(s, i, '`')
+        if k == n { return .Some(i) }
+        i += k
+    }
+    .None
+}
+
+/// Whether the code span `s[at..end]` carries the one space of padding on each side that lets it
+/// start or end with a backtick.
+priv fn code_padded(s: str, at: u64, end: u64) -> bool { end - at > 2 && s.byte(at) == ' ' && s.byte(end - 1) == ' ' }
+
+/// Where the emphasis that `n` stars open at `at` closes. Stars inside words, paths and globs, or
+/// beside a space, open and close nothing.
+priv fn emphasis_close(s: str, at: u64, n: u64) -> Option<u64> {
+    let before: u8 = byte_before(s, at)
+    if is_word(before) || before == '/' || is_space(byte_or_space(s, at + n)) { return .None }
+    let end: u64 = span_end(s, at)
+    let i: u64 = at + n
+    // The stars that open an emphasis nested right inside this one.
+    i += run_of(s, i, '*')
+    while i < end {
+        if s.byte(i) != '*' {
+            i += 1
+            continue
+        }
+        let k: u64 = run_of(s, i, '*')
+        let prev: u8 = byte_before(s, i)
+        let fits: bool = if n == 2 { k >= 2 } else { k % 2 == 1 && !is_word(byte_or_space(s, i + k)) }
+        if fits && !is_space(prev) && prev != '/' { return .Some(i + k - n) }
+        i += k
+    }
+    .None
+}
+
+/// A link: its checked destination, where its label ends and where it ends itself.
+priv struct TextLink {
+    href: str
+    label_end: u64
+    end: u64
+}
+
+/// The `[label](destination)` whose bracket opens at `at`, if its destination is safe.
+priv fn link_at(s: str, at: u64) -> Option<TextLink> {
+    let label_end: u64 = matching(s, at, '[', ']') ?? 0
+    if label_end <= at + 1 || byte_or_space(s, label_end + 1) != '(' { return .None }
+    let z: u64 = matching(s, label_end + 1, '(', ')') ?? 0
+    if z == 0 { return .None }
+    let href = safe_link(s[label_end + 2..z]) ?? ""
+    if href.is_empty() { return .None }
+    .Some(TextLink { href, label_end, end: z + 1 })
+}
+
+/// The `shut` that balances the `open` at `at`.
+priv fn matching(s: str, at: u64, open: u8, shut: u8) -> Option<u64> {
+    let depth: u64 = 0
+    for i in at..span_end(s, at) {
+        let c: u8 = s.byte(i)
+        if c == open { depth += 1 }
+        if c == shut {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// `raw` when a link may go there: `http://`, `https://`, or a path on this server. Whitespace and
+/// control characters, which browsers drop from a URL, and `//host` are refused.
+pub fn safe_link(raw: str) -> Option<str> {
+    for i in 0..raw.len() {
+        if raw.byte(i) <= ' ' || raw.byte(i) == 127 { return .None }
+    }
+    let low: str = lower_ascii(raw)
+    let local: bool = low.starts_with("/") && !low.starts_with("//")
+    if !local && !low.starts_with("http://") && !low.starts_with("https://") { return .None }
+    match try SafeUrl.parse(raw) {
+        .Ok(u) => .Some(u.as_str()),
+        .Err(_) => .None,
+    }
+}
+
+/// Where the `@handle` at `at` ends, or 0. An address (`a@b.c`) and a schema (`proof@1`) are not
+/// handles.
+priv fn mention_end(s: str, at: u64) -> u64 {
+    let before: u8 = byte_before(s, at)
+    if is_word(before) || before == '/' || before == '.' || before == '-' || before == '@' { return 0 }
+    if !is_letter(byte_or_space(s, at + 1)) { return 0 }
+    let i: u64 = at + 1
+    while i < s.len() && (is_word(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '.') { i += 1 }
+    while s.byte(i - 1) == '-' || s.byte(i - 1) == '.' { i -= 1 }
+    i
+}
+
+/// The issue key at `at`, when it stands alone and names one of `streams`: `UTF-8` is no issue, and
+/// neither is part of a branch name or a path.
+priv fn issue_key_at(s: str, at: u64, streams: Vec<str>) -> Option<drip.domain.NodeKey> {
+    let before: u8 = byte_before(s, at)
+    if is_word(before) || before == '-' || before == '/' { return .None }
+    let dash: u64 = at
+    while dash < s.len() && dash - at <= 10 && (is_upper(s.byte(dash)) || is_digit(s.byte(dash))) { dash += 1 }
+    if byte_or_space(s, dash) != '-' || byte_or_space(s, dash + 1) == '0' || !streams.contains(s[at..dash]) { return .None }
+    let z: u64 = dash + 1
+    while z < s.len() && z - dash <= 20 && is_digit(s.byte(z)) { z += 1 }
+    let after: u8 = byte_or_space(s, z)
+    if is_word(after) || (after == '-' && is_word(byte_or_space(s, z + 1))) { return .None }
+    (try drip.domain.NodeKey.parse(s[at..z])).ok()
+}
