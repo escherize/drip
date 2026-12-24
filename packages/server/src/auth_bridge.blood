@@ -1,0 +1,441 @@
+/// drip.server — Signing people in by who they are: Tailscale Serve and GitHub OAuth.
+///
+/// Neither provider carries any authority. Each only names a live person, and the server then
+/// mints that person a session capability through the kernel, as an attenuated child of a
+/// delegation capability the founder handed it (`DRIP_AUTH_ROOT_TOKEN`). The session is in the
+/// event log like any other grant, reaches no further than what its holder was already granted,
+/// lasts at most `BRIDGE_TTL`, and dies with the delegation capability, its holder, or the grant
+/// it was derived from.
+namespace drip.server
+
+/// How long a session capability minted here lives, in seconds (24 hours).
+pub const BRIDGE_TTL: u64 = 86_400
+
+pub const AUTH_PROVIDERS_PATH: str = "/api/v1/auth/providers"
+pub const TAILSCALE_PATH: str = "/auth/tailscale"
+pub const GITHUB_PATH: str = "/auth/github"
+pub const GITHUB_CALLBACK_PATH: str = "/auth/github/callback"
+
+/// The header `tailscale serve` sets to the visitor's login, and strips from what they sent.
+pub const TAILSCALE_LOGIN_HEADER: str = "tailscale-user-login"
+
+/// Ties a GitHub sign-in to the browser that began it.
+pub const STATE_COOKIE: str = "drip_oauth_state"
+
+/// How long a GitHub sign-in may take, in seconds.
+priv const STATE_TTL: u64 = 600
+
+/// The most one GitHub answer may hold.
+priv const MAX_GITHUB_BYTES: u64 = 262_144
+
+// ---------------------------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------------------------
+
+/// A provider login and the workspace handle it stands for.
+pub struct LoginRule {
+    pub login: str
+    pub handle: str
+}
+
+/// A registered GitHub OAuth app.
+pub struct GithubApp {
+    pub client_id: str
+    pub client_secret: str
+    /// Sent only when set; GitHub otherwise uses the callback registered with the app.
+    pub redirect_uri: Option<str>
+}
+
+/// Which identity providers may sign people in. The default is none.
+pub struct AuthBridge {
+    /// The delegation capability sessions are minted from. Without one, no provider is on.
+    pub grantor: Option<drip.domain.RawToken> = .None
+    pub tailscale: bool = false
+    pub tailscale_rules: Vec<LoginRule> = []
+    pub github: Option<GithubApp> = .None
+    pub github_rules: Vec<LoginRule> = []
+}
+
+pub fn AuthBridge.tailscale_on(a: AuthBridge) -> bool { a.tailscale && a.grantor is .Some(_) }
+
+pub fn AuthBridge.github_on(a: AuthBridge) -> bool { a.github is .Some(_) && a.grantor is .Some(_) }
+
+/// What the environment asks for, and what the operator should be told about it.
+pub struct BridgeSetup {
+    pub bridge: AuthBridge
+    pub notes: Vec<str>
+}
+
+/// `login=handle, login=handle`.
+priv fn login_rules(name: str, text: str) -> Vec<LoginRule> fails { ServeError } {
+    let out: Vec<LoginRule> = []
+    for part in std.text.split(text, ",") {
+        let rule = part.trim()
+        if rule.is_empty() { continue }
+        let kv = std.text.splitn(rule, "=", 2)
+        if kv.len() != 2 || kv[0].trim().is_empty() || bare_handle(kv[1]).is_empty() {
+            fail ServeError.Config { why: "${name}: '${rule}' is not login=handle" }
+        }
+        let login = kv[0].trim()
+        for seen in out { if seen.login.eq_ignore_ascii_case(login) { fail ServeError.Config { why: "${name}: '${login}' appears twice" } } }
+        out.push(LoginRule { login, handle: bare_handle(kv[1]) })
+    }
+    out
+}
+
+/// A handle without the `@` people like to write.
+priv fn bare_handle(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("@") { t[1..].clone() } else { t }
+}
+
+/// Whether only this machine can connect to a server listening on `host`.
+priv fn is_loopback_bind(host: str) -> bool { host == "localhost" || host == "::1" || host.starts_with("127.") }
+
+/// Reads the `DRIP_TRUST_TAILSCALE`, `DRIP_GITHUB_*` and `DRIP_AUTH_ROOT_TOKEN` settings of a
+/// server that will listen on `host`.
+pub fn read_auth_bridge(host: str) -> BridgeSetup needs { std.sys.Env } fails { ServeError } {
+    let b = AuthBridge {}
+    let notes: Vec<str> = []
+    if std.sys.Env.var_non_empty("DRIP_TRUST_TAILSCALE") is .Some(v) && v == "1" {
+        // Anyone who can reach the port directly can write the header themselves.
+        let vouched = std.sys.Env.var_non_empty("DRIP_TRUST_TAILSCALE_NON_LOOPBACK") is .Some(w) && w == "1"
+        b.tailscale = is_loopback_bind(host) || vouched
+        if !b.tailscale {
+            notes.push("Tailscale sign-in is off: it needs a loopback --host, not ${host} (DRIP_TRUST_TAILSCALE_NON_LOOPBACK=1 overrides this when only tailscale serve can reach the port)")
+        }
+    }
+    if std.sys.Env.var_non_empty("DRIP_TAILSCALE_MAP") is .Some(m) { b.tailscale_rules = login_rules("DRIP_TAILSCALE_MAP", m)? }
+    let id = std.sys.Env.var_non_empty("DRIP_GITHUB_CLIENT_ID")
+    let secret = std.sys.Env.var_non_empty("DRIP_GITHUB_CLIENT_SECRET")
+    if id is .Some(client_id) && secret is .Some(client_secret) {
+        let redirect_uri = std.sys.Env.var_non_empty("DRIP_GITHUB_REDIRECT_URI")
+        if redirect_uri is .Some(u) && !u.starts_with("https://") && !u.starts_with("http://") {
+            fail ServeError.Config { why: "DRIP_GITHUB_REDIRECT_URI must be an http(s) URL" }
+        }
+        b.github = .Some(GithubApp { client_id: client_id.clone(), client_secret: client_secret.clone(), redirect_uri })
+    } else if id is .Some(_) || secret is .Some(_) {
+        fail ServeError.Config { why: "DRIP_GITHUB_CLIENT_ID and DRIP_GITHUB_CLIENT_SECRET must be set together" }
+    }
+    if std.sys.Env.var_non_empty("DRIP_GITHUB_MAP") is .Some(m) { b.github_rules = login_rules("DRIP_GITHUB_MAP", m)? }
+    if std.sys.Env.var_non_empty("DRIP_AUTH_ROOT_TOKEN") is .Some(raw) {
+        b.grantor = .Some(drip.domain.RawToken.parse(raw.trim()) catch { _ => fail ServeError.Config { why: "DRIP_AUTH_ROOT_TOKEN is not a capability token" } })
+    } else if b.tailscale || b.github is .Some(_) {
+        notes.push("identity sign-in is off: set DRIP_AUTH_ROOT_TOKEN to a person's capability token with the grant right")
+    }
+    BridgeSetup { bridge: b, notes }
+}
+
+/// Why the configured delegation capability cannot mint sessions, if it cannot.
+pub fn ServerState.bridge_fault(s: ServerState) -> Option<str> needs { drip.engine.Clock } {
+    let .Some(token) = s.auth.grantor.clone() else { return .None }
+    match try s.grant(token) {
+        .Err(e) => .Some(e.message.clone()),
+        .Ok(eff) => {
+            if !eff.rights.has(.Grant) { return .Some("it lacks the grant right") }
+            if s.engine.state().principal(eff.holder) is .Some(p) && p.is_bot() { return .Some("it is held by a bot") }
+            .None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// From a login to a person
+// ---------------------------------------------------------------------------------------------
+
+priv fn mapped(rules: Vec<LoginRule>, login: str) -> Option<str> {
+    for r in rules { if r.login.eq_ignore_ascii_case(login) { return .Some(r.handle.clone()) } }
+    .None
+}
+
+/// The handle a Tailscale login stands for: its rule's, else the part before the `@`. A handle
+/// that a rule names is reached only by its rules, so `ada@elsewhere` cannot pass for the mapped
+/// `ada`.
+pub fn AuthBridge.tailscale_handle(a: AuthBridge, login: str) -> Option<str> {
+    if mapped(a.tailscale_rules, login) is .Some(h) { return .Some(h) }
+    let local = std.text.splitn(login, "@", 2).get_cloned(0) ?? ""
+    if local.is_empty() { return .None }
+    for r in a.tailscale_rules { if r.handle.eq_ignore_ascii_case(local) { return .None } }
+    .Some(local)
+}
+
+/// The handle a GitHub login stands for. Anyone in the world can hold a GitHub login, so once
+/// there are rules they are the whole list of who may enter.
+pub fn AuthBridge.github_handle(a: AuthBridge, login: str) -> Option<str> {
+    if a.github_rules.is_empty() { .Some(login.clone()) } else { mapped(a.github_rules, login) }
+}
+
+/// The handle in a display name: `Ada Lovelace (@ada)` or `@ada`.
+priv fn handle_of(display: str) -> Option<str> {
+    if display.starts_with("@") { return .Some(display[1..].clone()) }
+    if !display.ends_with(")") { return .None }
+    let at = std.text.rfind(display, "(@") catch { NotFound {} => return .None }
+    .Some(display[at + 2..display.len() - 1].clone())
+}
+
+/// The one live person called `handle`. Bots never match, and neither does a handle two live
+/// people share: a display name is whatever the inviter typed.
+priv fn person_called(st: drip.state.WorldState, handle: str) -> Option<drip.domain.PrincipalId> {
+    let found: Option<drip.domain.PrincipalId> = .None
+    for p in st.principals() {
+        if p.is_bot() || p.revoked { continue }
+        if !(handle_of(p.display) is .Some(h) && h.eq_ignore_ascii_case(handle)) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(p.id.clone())
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------------------------
+// From a person to a session
+// ---------------------------------------------------------------------------------------------
+
+/// What a session may carry, and the grant it is derived from.
+priv struct Basis {
+    cap: drip.domain.CapId
+    request: drip.ocap.CapRequest
+}
+
+/// How far a scope reaches: the workspace, a stream, a subtree.
+priv fn width(s: drip.ocap.CapScope) -> u64 { if s.subtree is .Some(_) { 0 } else if s.stream is .Some(_) { 1 } else { 2 } }
+
+priv fn count_rights(r: drip.ocap.CapRights) -> u64 {
+    let n: u64 = 0
+    for x in drip.ocap.all_rights() { if r.has(x) { n += 1 } }
+    n
+}
+
+/// Whether `c` looks like a session minted here from `bridge`. Those never back another session,
+/// or signing in again would outlive the grant that the first one came from.
+priv fn is_bridged(c: drip.ocap.Capability, bridge: drip.domain.CapId) -> bool {
+    c.parent_cap == .Some(bridge.clone()) && c.expires_at is .Some(end) && end <= c.minted_at + BRIDGE_TTL
+}
+
+/// The widest grant `who` holds live, met with `bridge` and cut to `BRIDGE_TTL`: wider scope
+/// first, then more rights, then the older grant.
+priv fn basis_for(st: drip.state.WorldState, who: drip.domain.PrincipalId, bridge: drip.ocap.Effective, now: u64) -> Option<Basis> {
+    let best: Option<Basis> = .None
+    let rank: u64 = 0
+    for c in st.caps_held_by(who) {
+        if is_bridged(c, bridge.cap) { continue }
+        let .Some(own) = (try drip.ocap.resolve(st, c.id, now)).ok() else { continue }
+        let scope = if drip.ocap.scope_within(st, own.scope, bridge.scope) {
+            own.scope.clone()
+        } else if drip.ocap.scope_within(st, bridge.scope, own.scope) {
+            bridge.scope.clone()
+        } else {
+            continue
+        }
+        let rights = own.rights.intersect(bridge.rights)
+        if rights == drip.ocap.CapRights.none() { continue }
+        let score = width(scope) * 16 + count_rights(rights)
+        if best is .Some(_) && score <= rank { continue }
+        let end = now + BRIDGE_TTL
+        for limit in [own.expires_at, bridge.expires_at] { if limit is .Some(t) { end = std.num.min(end, t) } }
+        rank = score
+        best = .Some(Basis {
+            cap: c.id.clone(),
+            request: drip.ocap.CapRequest {
+                scope,
+                rights,
+                max_bot_depth: std.num.min(own.max_bot_depth, bridge.max_bot_depth),
+                expires_at: .Some(end),
+                kind: .Delegate,
+            },
+        })
+    }
+    best
+}
+
+/// The one refusal for an identity that opens nothing, whatever the reason: a stranger learns
+/// neither who is in the workspace nor who was removed from it.
+priv fn not_admitted() -> ApiError { ApiError.of(403, "no_such_person", "This account does not belong to an active person in this workspace. Ask for an invite.") }
+
+/// Signs in the person called `handle` with a freshly minted session capability.
+priv fn ServerState.sign_in_person(mut s: ServerState, handle: Option<str>, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let .Some(name) = handle else { fail not_admitted() }
+    let .Some(who) = person_called(s.engine.state(), name) else { fail not_admitted() }
+    let .Some(grantor) = s.auth.grantor.clone() else { fail ApiError.not_found("page") }
+    if s.bridge_fault() is .Some(_) { fail ApiError.of(403, "sign_in_unavailable", "This server can no longer sign people in this way. Use a capability token.") }
+    let bridge = s.grant(grantor)?
+    let .Some(basis) = basis_for(s.engine.state(), who, bridge, drip.engine.Clock.now()) else { fail not_admitted() }
+    let made = s.engine.run(grantor, .MintCapability { holder: who, request: basis.request.clone() }) catch { e => fail ApiError.from_engine(e) }
+    let .Minted(m) = made else { fail ApiError.of(500, "sign_in", "could not mint a session capability") }
+    let id = s.open_session_from(m.token, .Some(basis.cap.clone()))?
+    with_session(redirect(drip.web.WORKSPACE_PATH), req, .Some(id))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, std.Json)
+pub struct ProvidersDoc {
+    pub tailscale: bool
+    pub github: bool
+    pub token: bool
+}
+
+pub fn AuthBridge.providers(a: AuthBridge) -> ProvidersDoc { ProvidersDoc { tailscale: a.tailscale_on(), github: a.github_on(), token: true } }
+
+/// The sign-in page, with a button per provider above the token form.
+pub fn AuthBridge.signin_page(a: AuthBridge, error: Option<str>) -> drip.web.SafeHtml {
+    let page = drip.web.render_signin_page(error)
+    if !a.tailscale_on() && !a.github_on() { return page }
+    let b = drip.web.HtmlBuf.new()
+    b.open("div")
+    b.attr("class", "form")
+    if a.tailscale_on() { provider_button(mut b, TAILSCALE_PATH, "Sign in with Tailscale") }
+    if a.github_on() { provider_button(mut b, GITHUB_PATH, "Sign in with GitHub") }
+    b.close("div")
+    let heading = "<h1>Sign in</h1>"
+    let parts = std.text.splitn(page.as_str(), heading, 2)
+    if parts.len() != 2 { return page }
+    drip.web.trusted_static("${parts[0]}${heading}${b.finish().as_str()}${parts[1]}")
+}
+
+priv fn provider_button(mut b: drip.web.HtmlBuf, href: str, text: str) {
+    b.open("a")
+    b.attr("class", "btn btn--block")
+    b.attr("href", href)
+    b.text(text)
+    b.close("a")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tailscale
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `host` is a name `tailscale serve` answers to: a MagicDNS name, short or full, or this
+/// machine itself. A web page that rebinds its own domain to 127.0.0.1 could send the identity
+/// header, but only under that domain.
+priv fn is_tailnet_host(host: str) -> bool {
+    let name = std.text.ascii_lower_str(std.text.splitn(host, ":", 2).get_cloned(0) ?? "")
+    if name.is_empty() { return false }
+    name.ends_with(".ts.net") || name == "127.0.0.1" || !name.contains(".")
+}
+
+/// Signs in whoever `tailscale serve` says is asking.
+pub fn ServerState.tailscale_signin(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    if !s.auth.tailscale_on() { fail ApiError.of(403, "tailscale_disabled", "Tailscale sign-in is not enabled on this server.") }
+    if !is_tailnet_host(req.header("host") ?? "") { fail ApiError.of(403, "untrusted_host", "Open this server through its Tailscale name to sign in with Tailscale.") }
+    // Another site embedding this address must not fill the log with sessions.
+    if req.header("sec-fetch-site") is .Some(from) && from == "cross-site" { return redirect(drip.web.SIGNIN_PATH) }
+    let login = (req.header(TAILSCALE_LOGIN_HEADER) ?? "").trim()
+    if login.is_empty() { fail ApiError.of(401, "no_identity", "Tailscale did not say who you are. Open this server through tailscale serve, from a device signed in as a person.") }
+    s.sign_in_person(s.auth.tailscale_handle(login), req)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// GitHub
+// ---------------------------------------------------------------------------------------------
+
+/// `r` with the state cookie set to `state` (or cleared, without one).
+priv fn with_state(move r: http.Response, req: http.Request, state: Option<str>) -> http.Response {
+    let age: u64 = if state is .Some(_) { STATE_TTL } else { 0 }
+    // `Lax`, the default: the callback arrives as a navigation from github.com.
+    let opts = http.CookieOptions { secure: is_https(req), path: GITHUB_PATH, max_age: .Some(age) }
+    let .Some(cookie) = http.Cookie.format(STATE_COOKIE, state ?? "", opts) else { return r }
+    r.with_added_header("Set-Cookie", cookie)
+}
+
+/// The GitHub app, when signing in with it is on.
+priv fn ServerState.github_app(s: ServerState) -> GithubApp fails { ApiError } {
+    if s.auth.github_on() && s.auth.github is .Some(app) { return app.clone() }
+    fail ApiError.of(404, "not_found", "GitHub sign-in is not enabled on this server.")
+}
+
+/// Sends the browser to GitHub with a fresh state it must bring back.
+pub fn ServerState.github_start(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.IdGen } fails { ApiError } {
+    let app = s.github_app()?
+    let state = fresh_secret("o_")?
+    let to = "https://github.com/login/oauth/authorize?client_id=${drip.web.url_encode(app.client_id)}&state=${state}&allow_signup=false"
+    if app.redirect_uri is .Some(u) { to.push("&redirect_uri=${drip.web.url_encode(u)}") }
+    with_state(http.Response.status(302).with_header("Location", to), req, .Some(state))
+}
+
+/// The authorization code of a callback whose state matches the browser's cookie.
+priv fn callback_code(req: http.Request) -> str fails { ApiError } {
+    let query = query_of(req)?
+    let kept = match req.header("cookie") {
+        .Some(jar) => http.Cookie.get(jar, STATE_COOKIE) ?? "",
+        .None => "",
+    }
+    let given = value_of(query, "state") ?? ""
+    // Two absent states are equal too.
+    if kept.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(kept)) {
+        fail ApiError.of(403, "bad_state", "This sign-in was not started in this browser, or it took too long. Try again.")
+    }
+    let .Some(code) = value_of(query, "code") else { fail ApiError.of(403, "github_refused", "GitHub did not approve this sign-in.") }
+    code
+}
+
+priv fn github_failed() -> ApiError { ApiError.of(502, "github_error", "GitHub did not confirm who you are. Try again.") }
+
+/// Sends `req` to GitHub and returns string `field` of its JSON answer.
+priv fn github_field(req: http.ClientRequest, field: str) -> str needs { http.Client } fails { ApiError } {
+    // The server answers nobody else while it waits, so it does not wait long.
+    let limits = http.ClientTimeout { connect_ms: 3000, headers_ms: 4000, total_ms: 5000, idle_ms: 3000 }
+    let ask = req.clone().with_timeout(limits).with_max_response_bytes(MAX_GITHUB_BYTES)
+    let r = http.Client.execute(ask) catch { _ => fail github_failed() }
+    if !r.is_ok() { fail github_failed() }
+    let value = try { std.json.Cursor.new(r.bytes()).field(field)?.as_str()? } catch { _ => fail github_failed() }
+    if value.is_empty() { fail github_failed() }
+    value
+}
+
+/// Trades `code` for the login of the GitHub user who approved it. The access token is used for
+/// that one question and forgotten.
+pub fn github_login(app: GithubApp, code: str) -> str needs { http.Client } fails { ApiError } {
+    let form = "client_id=${drip.web.url_encode(app.client_id)}&client_secret=${drip.web.url_encode(app.client_secret)}&code=${drip.web.url_encode(code)}"
+    if app.redirect_uri is .Some(u) { form.push("&redirect_uri=${drip.web.url_encode(u)}") }
+    let exchange = try {
+        http.ClientRequest.post("https://github.com/login/oauth/access_token").with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")?.with_header("Accept", "application/json")?.with_header("User-Agent", "drip")?
+    } catch { _ => fail github_failed() }
+    let token = github_field(exchange, "access_token")?
+    let whoami = try {
+        http.ClientRequest.get("https://api.github.com/user").with_bearer(token)?.with_header("Accept", "application/vnd.github+json")?.with_header("User-Agent", "drip")?
+    } catch { _ => fail github_failed() }
+    github_field(whoami, "login")?
+}
+
+/// Finishes a GitHub sign-in. The state is not locked while GitHub is asked.
+priv fn finish_github(h: view ServerHandle, req: http.Request) -> http.Response
+    needs { http.Client, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let app = h.github_app()?
+    let login = github_login(app, callback_code(req)?)?
+    h.github_signin(login, req)
+}
+
+/// Signs in the person a verified GitHub login stands for.
+pub fn ServerState.github_signin(mut s: ServerState, login: str, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    s.sign_in_person(s.auth.github_handle(login), req)?
+}
+
+priv fn ServerHandle.github_app(h: view ServerHandle) -> GithubApp from {} fails { ApiError } {
+    match move (Shared.with_mutex<ServerState, Result<GithubApp, ApiError>>(h.state, { mut s: ServerState => try s.github_app() })) {
+        .Ok(app) => app,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ServerHandle.github_signin(h: view ServerHandle, login: str, req: http.Request) -> http.Response from {}
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => page_or_error(try s.github_signin(login, req)) })
+}
+
+/// `DripApp`, plus the one route that calls out: GitHub's callback. Everything else passes
+/// through, so a server without this layer needs no HTTP client.
+pub layer DripApp.Github(h: view ServerHandle): http.App
+    needs { http.App, http.Client, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let table = routes_table()
+        let ours = http.unmatched_response(req) is .None && table.get_view(req.route_id.to_u64()) is .Some(r) && r.action is .GithubCallback
+        if !ours { return http.App.handle(mut req) }
+        guarded(with_state(page_or_error(try finish_github(h, req)), req, .None))
+    }
+    ..
+}
