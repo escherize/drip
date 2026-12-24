@@ -41,22 +41,24 @@ blood build drip.cli.main -o drip
 From a second terminal with the printed `DRIP_URL` and `DRIP_TOKEN` exported, open a stream, create an issue, and inspect the graph:
 
 ```sh
-./drip stream create DRIP "Core"
-./drip issue create DRIP "Verify the importer against a representative fixture"
+./drip stream DRIP "Core"
+./drip new "Verify the importer against a representative fixture" --stream DRIP
 ./drip dag DRIP
 ```
 
-Use the issue ID returned by `drip issue create` in the delegation command. This example assumes DRIP-1:
+`ls`, `new`, and `dag` need no stream when the workspace has only one, or when your profile has a default: `drip login --stream DRIP` saves one at sign-in, and `drip stream --default DRIP` changes it. Run `drip -h` for every command on one screen.
+
+Use the issue ID returned by `drip new` in the delegation command. This example assumes DRIP-1:
 
 ```sh
-./drip bot spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
+./drip spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
 ```
 
 Deliver the emitted credential privately to the worker process. The worker checks `drip whoami`, claims the ready node, runs the acceptance checks, and attaches findings and proof. The reviewer checks the evidence and closes the node. The coordinator retires the capability.
 
 ## Views
 
-Use the built-in board or list for triage, the DAG to trace blocked work, the agents view to inspect delegation, and the log to follow events. A saved ViewSpec can show one subtree, group by your status labels, or filter by a schema such as `proof@1`. Run it with `drip view run <slug>` or open it in the web UI.
+Use the built-in board or list for triage, the DAG to trace blocked work, the agents view to inspect delegation, and the log to follow events. A saved ViewSpec can show one subtree, group by your status labels, or filter by a schema such as `proof@1`. Run it with `drip view <slug>` or open it in the web UI.
 
 ## Skills
 

@@ -10,7 +10,7 @@ Use [drip](../drip/SKILL.md) for the CLI contract and [drip-worker](../drip-work
 ## Build the issue DAG
 
 - Put the outcome and acceptance checks on the root. Give each child a deliverable, a write boundary, a verification command or procedure, and an expected result.
-- Use `parent_of` from goal to unit. Use `blocks` from prerequisite to dependent only where the dependent needs that result. Decomposition alone establishes no execution order.
+- Use `parent_of` from goal to unit (`drip new TITLE --parent GOAL`). Use `blocks` from prerequisite to dependent (`drip link PREREQUISITE DEPENDENT`) only where the dependent needs that result. Decomposition alone establishes no execution order.
 - Check for a return path from destination to source before adding an edge. On cycle rejection, reread the graph and correct the dependency or split the unit. Preserve any already-created node and inspect its edges before retrying.
 - Record cross-unit choices as `decision@1` and make the relevant context available on each delegated node. Give concurrent units separate write boundaries and worktrees where needed.
 
@@ -23,7 +23,7 @@ Use `drip dag` to check eligible open nodes with satisfied prerequisites and no 
 From the authorized coordinator identity, mint a leaf capability for DRIP-42:
 
 ```sh
-drip bot spawn worker-42 --under DRIP-42 --rights read,write,claim,spawn_issue --depth 0 --ttl 2h --env
+drip spawn worker-42 --under DRIP-42 --rights read,write,claim,spawn_issue --depth 0 --ttl 2h --env
 ```
 
 Omit `spawn_issue` when the assignment needs no child issues. This issues a drip identity and credential. Launch the worker with the host's agent runner and inject the credential privately. Keep `--env` output out of captured logs and shell traces. Record the principal and capability IDs, issue, and expiry in the dispatch record. Reconcile an ambiguous spawn before retrying.
@@ -34,5 +34,5 @@ Give the worker its issue, approved paths, base revision, prerequisite evidence,
 
 1. Take released `status=in-review` nodes into review. Compare the deliverable to the issue criteria at the submitted revision. Examine the proof's actual exits and output. Rerun decisive checks where possible.
 2. Record acceptance or specific rework as `decision@1`. For rework, return the unit to the team's eligible status with the missing behavior or evidence. Close accepted work via an authorized reviewer, acquiring a review claim where completion requires a held lease.
-3. Retire finished workers. Confirm their final blocks and release, revoke the worker capability, and remove the credential from the runner. Check descendant access when revoking a delegating worker. If a worker vanishes, revoke promptly and reconcile any outstanding lease before redispatching.
+3. Retire finished workers. Confirm their final blocks and release, revoke the worker capability with `drip revoke cap_...`, and remove the credential from the runner. Check descendant access when revoking a delegating worker. If a worker vanishes, revoke promptly and reconcile any outstanding lease before redispatching.
 4. Refresh downstream readiness after accepted completion. Close the goal only after checking the integrated outcome.

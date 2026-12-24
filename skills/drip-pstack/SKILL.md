@@ -35,7 +35,7 @@ Handoff: post blocks, label in-review when ready, release the claim
 For a writing lane, provision its own scoped identity before launching the host worker:
 
 ```sh
-drip bot spawn worker-42 --under DRIP-42 --rights read,write,claim --depth 0 --ttl 2h --env
+drip spawn worker-42 --under DRIP-42 --rights read,write,claim --depth 0 --ttl 2h --env
 ```
 
 Provide the credential privately and keep it out of the kickoff text. The [worker loop](../drip-worker/SKILL.md) governs the lease and handoff.

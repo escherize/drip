@@ -42,6 +42,8 @@ priv struct StoredProfile {
     token: str
     principal: Option<str>
     display: Option<str>
+    /// The stream used when none is named. Configs written before it existed lack it.
+    stream: Option<str>
 }
 
 @derive(std.Json)
@@ -115,13 +117,26 @@ priv fn asked_profile(inv: Invocation) -> Option<ProfileName> needs { std.sys.En
 
 priv fn saved_profile(c: StoredConfig, name: str) -> StoredProfile fails { CliError } {
     let .Some(p) = c.profiles.get_view(name) else { fail CliError.of(.NotFound, "not_found", "profile ${name} not found") }
-    StoredProfile { url: p.url.clone(), token: p.token.clone(), principal: p.principal.clone(), display: p.display.clone() }
+    StoredProfile { url: p.url.clone(), token: p.token.clone(), principal: p.principal.clone(), display: p.display.clone(), stream: p.stream.clone() }
 }
 
 /// The name of the default profile.
 priv fn default_name(c: StoredConfig) -> str fails { CliError } {
-    let .Some(name) = c.default else { fail CliError.of(.NotFound, "not_found", "there is no default profile; run 'drip login' or 'drip profile use NAME'") }
+    let .Some(name) = c.default else { fail CliError.of(.NotFound, "not_found", "there is no default profile; run 'drip login' or 'drip profile NAME'") }
     name.clone()
+}
+
+/// `s`, with the default stream of profile `p` if `s` is that profile: its server and its token.
+/// Anyone else, or the same person elsewhere, may not have that stream.
+priv fn Server.with_stream_of(s: Server, p: StoredProfile) -> Server fails { CliError } {
+    let own = s.url == p.url && s.token is .Some(t) && t.reveal() == p.token
+    let stream: Option<drip.domain.StreamKey> = .None
+    if own && p.stream is .Some(raw) {
+        stream = .Some(drip.domain.StreamKey.parse(raw) catch {
+            e => fail CliError.of(.Failed, "bad_config", "the profile's default stream '${raw}' ${e.why}; save another with 'drip stream --default KEY'"),
+        })
+    }
+    Server { url: s.url.clone(), token: s.token.clone(), stream }
 }
 
 /// The server and token `inv` runs with.
@@ -134,7 +149,7 @@ priv fn connection(inv: Invocation) -> Server needs { std.sys.Env, std.sys.Fs } 
     let token = inv.value("--token")
     if asked_profile(inv)? is .Some(name) {
         let p = saved_profile(load_config()?, name.as_str())?
-        return Server.at(url ?? p.url, .Some(token ?? p.token))?
+        return Server.at(url ?? p.url, .Some(token ?? p.token))?.with_stream_of(p)?
     }
     let env_url = std.sys.Env.var_non_empty("DRIP_URL")
     let env_token = std.sys.Env.var("DRIP_TOKEN")
@@ -148,7 +163,7 @@ priv fn connection(inv: Invocation) -> Server needs { std.sys.Env, std.sys.Fs } 
             // saved token is sent.
             let elsewhere = url is .None && env_url is .Some(u) && Server.at(u, .None)?.url != p.url
             if token is .None && !elsewhere { token = .Some(p.token.clone()) }
-            return Server.at(url ?? (env_url ?? p.url), token)?
+            return Server.at(url ?? (env_url ?? p.url), token)?.with_stream_of(p)?
         }
     }
     if token is .None { token = env_token }
@@ -166,6 +181,7 @@ priv struct ProfileDoc {
     url: str
     principal: Option<str>
     display: Option<str>
+    stream: Option<str>
     is_default: bool
 }
 
@@ -175,6 +191,7 @@ priv struct ProfileShowDoc {
     url: str
     principal: Option<str>
     display: Option<str>
+    stream: Option<str>
     is_default: bool
     config: str
 }
@@ -187,7 +204,7 @@ priv struct ProfileRemovedDoc {
 
 priv fn profile_doc(c: StoredConfig, name: str) -> ProfileDoc fails { CliError } {
     let p = saved_profile(c, name)?
-    ProfileDoc { name: name.clone(), url: p.url, principal: p.principal, display: p.display, is_default: c.default == .Some(name.clone()) }
+    ProfileDoc { name: name.clone(), url: p.url, principal: p.principal, display: p.display, stream: p.stream, is_default: c.default == .Some(name.clone()) }
 }
 
 /// Who a profile signs in as.
@@ -223,6 +240,10 @@ priv fn login(inv: Invocation, as_json: bool) -> Reply
     let anonymous = Server.at(url, .None)?
     let invite = inv.value("--invite")
     if invite is .Some(_) && inv.has("--token") { fail CliError.usage("--token and --invite both supply the token; give one") }
+    let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
+        .Some(raw) => .Some(stream_key(raw)?),
+        .None => .None,
+    }
     // Whatever can fail locally fails before a single-use invite is spent.
     let path = need_config_path()?
     let c = load_config()?
@@ -238,30 +259,87 @@ priv fn login(inv: Invocation, as_json: bool) -> Reply
         },
     }
     if token.is_empty() { fail CliError.usage("no token given: pass --token or --invite, or write the token to stdin") }
-    let doc = checked_and_saved(url, token, name, inv.has("--default"), path, mut c) catch {
+    let doc = checked_and_saved(url, token, name, stream, inv.has("--default"), path, mut c) catch {
         e => fail if invite is .Some(_) { CliError.of(e.exit, e.code, "the invite was used, but its sign-in was not saved: ${e.message}; ask for a new invite") } else { e.clone() },
     }
     either<ProfileDoc>(as_json, doc, "signed in to ${doc.url} as ${who(doc)}; saved profile ${name}${if doc.is_default { " (default)" } else { "" }}\n")
 }
 
-priv fn checked_and_saved(url: str, token: str, name: str, make_default: bool, path: str, mut c: StoredConfig) -> ProfileDoc
+priv fn checked_and_saved(url: str, token: str, name: str, stream: Option<drip.domain.StreamKey>, make_default: bool, path: str, mut c: StoredConfig) -> ProfileDoc
     needs { http.Call, std.sys.Fs } fails { CliError } {
     let s = Server.at(url, .Some(token.clone()))?
     let .Some(live) = s.token else { fail CliError.usage("no token given") }
     let me = whoami_doc(s)?
-    c.profiles.insert(name.clone(), StoredProfile { url: s.url.clone(), token: live.reveal(), principal: .Some(me.principal.clone()), display: .Some(me.display.clone()) })
+    let kept: Option<str> = match stream {
+        .Some(k) => .Some(k.as_str()),
+        // Signing in again on the same server, say with a fresh token, keeps the stream.
+        .None => if c.profiles.get_view(name) is .Some(old) && old.url == s.url { old.stream.clone() } else { .None },
+    }
+    c.profiles.insert(name.clone(), StoredProfile {
+        url: s.url.clone(), token: live.reveal(), principal: .Some(me.principal.clone()), display: .Some(me.display.clone()), stream: kept,
+    })
     if make_default || c.default is .None { c.default = .Some(name.clone()) }
     save_config(path, c)?
     profile_doc(c, name)?
 }
 
-/// Forgets the profile `name`, or the default one.
-priv fn profile_remove(name: Option<ProfileName>, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+/// What `drip profile` was asked to do.
+priv enum ProfileAct {
+    List
+    Use(ProfileName)
+    /// The named profile, or the default one.
+    Show(Option<ProfileName>)
+    Remove(ProfileName)
+}
+
+priv fn profile_act(inv: Invocation) -> ProfileAct needs { std.sys.Env } fails { CliError } {
+    if inv.value("--rm") is .Some(raw) {
+        only(inv, "profile --rm", 0, ["--rm"])?
+        return .Remove(ProfileName.parse(raw)?)
+    }
+    let named: Option<ProfileName> = match inv.operands.get_cloned(0) {
+        .Some(raw) => .Some(ProfileName.parse(raw)?),
+        .None => .None,
+    }
+    if inv.has("--show") { return .Show(if named is .None { asked_profile(inv)? } else { named }) }
+    match named {
+        .Some(n) => .Use(n.clone()),
+        .None => .List,
+    }
+}
+
+priv fn profile(inv: Invocation, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    match profile_act(inv)? {
+        .List => profile_list(as_json)?,
+        .Use(name) => profile_use(name, as_json)?,
+        .Show(name) => profile_show(name, as_json)?,
+        .Remove(name) => profile_remove(name, as_json)?,
+    }
+}
+
+/// Saves `stream` as the one the active profile uses when none is named. With `DRIP_TOKEN` set the
+/// default profile is not active, and a bot must not change it.
+priv fn profile_stream(inv: Invocation, stream: drip.domain.StreamKey, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let asked = asked_profile(inv)?
+    if asked is .None && std.sys.Env.var("DRIP_TOKEN") is .Some(_) {
+        fail CliError.usage("DRIP_TOKEN is set, so no profile is in use; name one with --profile")
+    }
     let c = load_config()?
-    let gone = match name {
+    let name = match asked {
         .Some(n) => n.as_str(),
         .None => default_name(c)?,
     }
+    let p = saved_profile(c, name)?
+    p.stream = .Some(stream.as_str())
+    c.profiles.insert(name.clone(), p)
+    let doc = profile_doc(c, name)?
+    save_config(need_config_path()?, c)?
+    either<ProfileDoc>(as_json, doc, "default stream of profile ${name} is now ${stream.as_str()}\n")
+}
+
+priv fn profile_remove(name: ProfileName, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let c = load_config()?
+    let gone = name.as_str()
     if c.profiles.shift_remove(gone) is .None { fail CliError.of(.NotFound, "not_found", "profile ${gone} not found") }
     if c.default == .Some(gone.clone()) { c.default = .None }
     save_config(need_config_path()?, c)?
@@ -280,8 +358,8 @@ priv fn profile_list(as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } f
     either<Vec<ProfileDoc>>(as_json, docs, text)
 }
 
-priv fn profile_use(raw: str, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
-    let name = ProfileName.parse(raw)?.as_str()
+priv fn profile_use(chosen: ProfileName, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let name = chosen.as_str()
     let c = load_config()?
     c.default = .Some(name.clone())
     let doc = profile_doc(c, name)?
@@ -301,6 +379,7 @@ priv fn profile_show(name: Option<ProfileName>, as_json: bool) -> Reply needs { 
     text.push("url        ${terminal_text(d.url)}\n")
     text.push("principal  ${terminal_text(d.principal ?? "-")}\n")
     text.push("display    ${terminal_text(d.display ?? "-")}\n")
+    text.push("stream     ${terminal_text(d.stream ?? "-")}\n")
     text.push("config     ${terminal_text(path)}\n")
-    either<ProfileShowDoc>(as_json, ProfileShowDoc { name: d.name, url: d.url, principal: d.principal, display: d.display, is_default: d.is_default, config: path }, text)
+    either<ProfileShowDoc>(as_json, ProfileShowDoc { name: d.name, url: d.url, principal: d.principal, display: d.display, stream: d.stream, is_default: d.is_default, config: path }, text)
 }

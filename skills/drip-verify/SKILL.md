@@ -35,4 +35,4 @@ Exercise the JSON output and exit codes from the [CLI contract](../drip/SKILL.md
 
 ## Replay the event log
 
-Run `drip verify-log` against the scenario store. Record the verified event count and Merkle root. Restart on the same store, rerun verification, and compare the event head and projected state at the same log position. In the disposable fixture, redact a test payload through the supported operation. Verify that the blob now resolves to a tombstone, the redaction event is present, and the resulting chain and root verify.
+Run `drip log --verify` against the server, or `drip log --verify --db PATH` against the scenario store. Record the verified event count and Merkle root. Restart on the same store, rerun verification, and compare the event head and projected state at the same log position. In the disposable fixture, redact a test payload with `drip log --redact HASH`. Verify that the blob now resolves to a tombstone, the redaction event is present, and the resulting chain and root verify.

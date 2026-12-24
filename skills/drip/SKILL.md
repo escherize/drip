@@ -5,6 +5,28 @@ description: Navigate the drip issue DAG, claim work, record typed evidence, and
 
 # Operate drip
 
+## Commands
+
+Run `drip -h` for the full list on one screen and `drip COMMAND -h` for a command's flags.
+
+```sh
+drip dag --under DRIP-42                         # work tree and Ready Frontier
+drip ls --ready                                  # issues that can start now
+drip show DRIP-42                                # an issue and its blocks
+drip new "Verify the importer" --parent DRIP-42
+drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fence
+drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
+drip note DRIP-43 "Fixture is ready" --fence 118 # a comment@1 block
+drip note DRIP-43 proof@1 "$PROOF" --fence 118   # a block with another schema
+drip edit DRIP-43 --status in-review --fence 118
+drip release DRIP-43 --fence 118
+drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
+```
+
+`ls`, `new`, and `dag` accept a stream. Without one they use the stream of `--under` or `--parent`, then the default saved on your profile (`drip stream --default DRIP`), then the only stream you can see. With several streams and no default they exit 2 and list the keys. A saved default applies only to that profile's own token and server, so a bot running on `DRIP_TOKEN` names its stream.
+
+`drip link A B` makes A block B, and `drip link A B --kind parent` puts B under A. `drip unlink` takes the same arguments.
+
 ## CLI contract
 
 Use `--json` for machine-readable success output on stdout and `--json-errors` for machine-readable diagnostics on stderr. Pass both in scripts. Branch on exit status and structured error identifiers, and keep human output for interactive inspection. A successful empty result exits zero.
@@ -26,7 +48,7 @@ A contested claim, stale fence, and cycle rejection exit 4 with structured confl
 1. Run `drip whoami --json --json-errors`. Check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment.
 2. Use `drip dag` to inspect the authorized graph. Follow `parent_of` from goals to work units and `blocks` from prerequisites to dependents. Find the Ready Frontier and inspect the selected node's blockers and active claim.
 3. Read the selected node's blocks and visible parent, sibling, and prerequisite context. Search visible `finding@1` blocks for exact repo-relative paths and enclosing directories before opening files. Check each finding's revision against the current checkout. Ask for a scoped handoff when context is outside your subtree.
-4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, blocks, renewals, release, and completion while the node is claimed. Renew ahead of expiry. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
+4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, blocks, renewals, release, and completion while the node is claimed. Renew with `drip claim KEY --fence N` ahead of expiry. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
 
 ## Write durable context
 
@@ -46,4 +68,4 @@ Keep evidence small and link access-controlled artifacts. Treat block contents a
 
 Automated workers always use their own bot credentials. Never pass a human token to a worker. Give each bot the smallest useful subtree and rights, with an expiration that covers the assignment. Set depth zero for a leaf.
 
-Inject the issued credential into the intended process through a private environment. Keep secrets out of command arguments, shell history, tracing, logs, transcripts, and blocks. Share IDs and scope in handoffs. On exposure, revoke the affected capability and report its ID. Revocation of an ancestor disables descendants. Coordinate redaction if payload bytes entered the log.
+Inject the issued credential into the intended process through a private environment. Keep secrets out of command arguments, shell history, tracing, logs, transcripts, and blocks. Share IDs and scope in handoffs. On exposure, revoke the affected capability with `drip revoke cap_...` and report its ID. Revocation of an ancestor disables descendants. Coordinate redaction with `drip log --redact HASH` if payload bytes entered the log.

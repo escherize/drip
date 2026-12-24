@@ -32,4 +32,4 @@ The example shows work in one subtree with a submitted proof. For an active-work
 
 Agree on the label meanings and transitions in a skill or team decision. For instance, a worker sets `status=in-review` at handoff and a reviewer sets `status=done` after acceptance. Claims, dependency completion, and capability checks still come from the kernel.
 
-Save the spec with an identity holding `manage_views`. A save records `ViewSaved`. Compare the web rendering with `drip view run <slug>` using the same identity and event state. Check a matching node, an excluded node, a missing label, and a viewer with narrower access. A view can narrow visibility inside a capability's scope.
+Save the spec with `drip view --save FILE` and an identity holding `manage_views`. A save records `ViewSaved`. Compare the web rendering with `drip view <slug>` using the same identity and event state. Check a matching node, an excluded node, a missing label, and a viewer with narrower access. A view can narrow visibility inside a capability's scope.
