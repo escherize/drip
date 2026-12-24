@@ -2,8 +2,8 @@
 ///
 /// The kernel reaches time and randomness only through `drip.engine.Clock` and
 /// `drip.engine.IdGen`; this file provides the live ones. `ServerHandle` owns the one `Engine` of
-/// the process behind a mutex, together with the browser sessions and the pending invites. Those
-/// two maps are the only places a raw token is ever held, and neither is persisted.
+/// the process behind a mutex, together with the browser sessions. Those are the only place a raw
+/// token is ever held, and they are not persisted. Pending invites are, sealed under their codes.
 namespace drip.server
 
 // ---------------------------------------------------------------------------------------------
@@ -57,16 +57,18 @@ pub struct ServerState {
     pub engine: drip.engine.Engine
     /// Session cookie value to session.
     pub sessions: Map<str, Session>
-    /// Pending single-use invite code to the invitee's token.
-    pub invites: Map<str, drip.domain.RawToken>
     /// The read-only token behind `/demo`, in demo mode.
     pub demo: Option<drip.domain.RawToken>
     /// The one session every demo visitor shares, so visits cannot pile up sessions.
     pub demo_cookie: str
+    /// The last answer of `verify-log`, and the head of the log it is about.
+    pub verified: Option<(merkle.Digest, VerifyDoc)>
+    /// When to take up unfinished upkeep again.
+    pub tend_at: u64
 }
 
 pub fn ServerState.new(move engine: drip.engine.Engine) -> ServerState {
-    ServerState { engine, sessions: Map.new(), invites: Map.new(), demo: .None, demo_cookie: "" }
+    ServerState { engine, sessions: Map.new(), demo: .None, demo_cookie: "", verified: .None, tend_at: 0 }
 }
 
 /// An unguessable browser secret (session id, CSRF token or invite code) with `prefix`.
@@ -109,22 +111,43 @@ pub fn ServerState.demo_session(mut s: ServerState, token: drip.domain.RawToken)
 
 pub fn ServerState.is_demo_session(s: ServerState, id: str) -> bool { !id.is_empty() && s.demo_cookie == id }
 
-/// Files `token` under a fresh single-use invite code. Invites whose capability has died since
-/// are dropped on the way.
-pub fn ServerState.add_invite(mut s: ServerState, token: drip.domain.RawToken) -> str
-    needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
-    let dead: Vec<str> = []
-    for k in s.invites.keys() {
-        if s.invites.get_cloned(k) is .Some(t) && (try s.engine.whoami(t)).is_err() { dead.push(k.clone()) }
-    }
-    for k in dead { let _ = s.invites.remove(k) }
-    let code = fresh_secret("inv_")?
-    s.invites.insert(code.clone(), token.clone())
-    code
+/// Spends invite `code`: the first caller gets the token, every later one `.None`.
+pub fn ServerState.redeem_invite(s: ServerState, code: str) -> Option<drip.domain.RawToken> needs { drip.engine.EventStore } fails { ApiError } {
+    s.engine.redeem_invite(code) catch { e => fail ApiError.from_engine(e) }
 }
 
-/// Spends invite `code`: the first caller gets the token, every later one `.None`.
-pub fn ServerState.redeem_invite(mut s: ServerState, code: str) -> Option<drip.domain.RawToken> { s.invites.remove(code) }
+/// The verification of the log as it stands, done once per head.
+pub fn ServerState.verify(mut s: ServerState) -> VerifyDoc needs { drip.engine.EventStore } fails { ApiError } {
+    let head = s.engine.head()
+    if s.verified is .Some(was) {
+        let (at, doc) = was
+        if at == head && doc.len == s.engine.seq() { return doc.clone() }
+    }
+    let rep = s.engine.verify_log() catch { e => fail ApiError.from_engine(e) }
+    let doc = VerifyDoc { ok: true, len: rep.len, head: rep.head.to_hex(), root: rep.root.to_hex() }
+    s.verified = .Some((head, doc.clone()))
+    doc
+}
+
+/// How long upkeep that failed is left alone, in seconds. Purging rewrites the database file.
+pub const TEND_RETRY: u64 = 30
+
+/// Upkeep between requests: destroys what an interrupted redaction left on disk, forgets invites
+/// whose capability has died and, after a failed write, finds out whether the store takes writes
+/// again.
+pub fn ServerState.tend(mut s: ServerState) needs { drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock } fails { ApiError } {
+    let now = drip.engine.Clock.now()
+    if now < s.tend_at { return }
+    s.tend_at = now + TEND_RETRY
+    if s.engine.trouble() is .Some(_) {
+        s.engine.reload() catch { e => fail ApiError.from_engine(e) }
+        drip.store.save_checkpoint(s.engine) catch { e => fail ApiError.from_engine(.Store(e.clone())) }
+        s.engine.healed()
+    }
+    s.engine.finish_purges() catch { e => fail ApiError.from_engine(e) }
+    s.engine.prune_invites() catch { e => fail ApiError.from_engine(e) }
+    s.tend_at = now
+}
 
 /// The process-wide handle on the server state. Every request runs under its lock, so the kernel
 /// sees one totally ordered sequence of commands.
@@ -165,5 +188,12 @@ pub fn ServerHandle.checkpoint(h: view ServerHandle, kept: u64) -> u64 needs { d
                 kept
             },
         }
+    })
+}
+
+/// Runs `ServerState.tend`, reporting a failure; it is tried again later.
+pub fn ServerHandle.tend(h: view ServerHandle) needs { drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, std.sys.Stdio } {
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        if (try s.tend()) is .Err(e) { std.sys.Stdio.eprintln("drip: upkeep failed: ${e.message}") }
     })
 }

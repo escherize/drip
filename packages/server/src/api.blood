@@ -162,7 +162,8 @@ pub struct EventDoc {
 @derive(std.Json)
 pub struct EventsDoc {
     pub events: Vec<EventDoc>
-    /// Pass as `?after=` to read on; `null` until there is an event.
+    /// Pass as `?after=` to read on; `null` until there is an event. It counts every event looked
+    /// at, so it can lie past the last one shown to a scoped caller.
     pub next_after: Option<u64>
 }
 
@@ -617,13 +618,46 @@ pub fn retry_of(req: http.Request) -> Option<Retry> fails { ApiError } {
 /// Runs `cmd` for `c` and describes what it did.
 pub fn ServerState.apply(mut s: ServerState, c: Caller, retry: Option<Retry>, cmd: drip.engine.Command) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    s.apply_as(c, retry, cmd, .None)?
+}
+
+/// What the caller named in `cmd`, for a refusal to repeat. Built from the command alone.
+priv fn named(cmd: drip.engine.Command) -> str {
+    if subject(cmd) is .Some(k) { return k.as_str() }
+    match cmd {
+        .CreateStream { key, .. } => key.as_str(),
+        .CreateNode { stream, parent, .. } => match parent {
+            .Some(p) => p.as_str(),
+            .None => stream.as_str(),
+        },
+        .InvitePerson { request, .. } | .MintCapability { request, .. } | .SpawnBot { request, .. } => request.scope.label(),
+        .RedactPayload { payload, .. } => "payload ${payload.to_hex()}",
+        .SaveView { spec } => "view ${spec.slug.as_str()}",
+        .DeleteView { slug } => "view ${slug.as_str()}",
+        _ => "workspace",
+    }
+}
+
+/// `apply`, filing the token of an invitation under `code` when there is one.
+priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>, cmd: drip.engine.Command, code: Option<str>) -> AppliedDoc
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let key: Option<str> = .None
     let request = cmd.fingerprint()
     if retry is .Some(r) {
         key = .Some(r.key.clone())
         request = r.request
     }
-    let done = s.engine.run_request(c.token, key, request, cmd) catch { e => fail ApiError.from_engine(e) }
+    let ran = match code {
+        .Some(x) => try s.engine.run_invite(c.token, key, request, cmd, x),
+        .None => try s.engine.run_request(c.token, key, request, cmd),
+    }
+    let done = match move ran {
+        .Ok(d) => d,
+        .Err(e) => {
+            if e is .Auth(.OutOfScope { .. }) { fail ApiError.outside(c.eff.scope, named(cmd)) }
+            fail ApiError.from_engine(e)
+        },
+    }
     let doc = AppliedDoc {
         seq: done.seq, replayed: done.outcome is .None, node: opt_node(subject(cmd)), updated_seq: .None, principal: .None,
         cap: .None, token: .None, invite: .None, invite_url: .None, claim: .None,
@@ -683,7 +717,7 @@ priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.eng
         let e = events[i]
         if e.kind.node() is .Some(n) && n != about { continue }
         match e.kind {
-            .NodeCreated { .. } | .NodeUpdated { .. } | .BlockAppended { .. } => doc.updated_seq = .Some(e.seq),
+            .NodeCreated { .. } | .NodeUpdated { .. } | .BlockAppended { .. } | .EdgeAdded { .. } | .EdgeRemoved { .. } => doc.updated_seq = .Some(e.seq),
             .ClaimAcquired { node, holder, cap, lease, expires_at } => {
                 claim = .Some(ClaimDoc { node: node.as_str(), holder: holder.as_str(), cap: cap.as_str(), lease, fence: e.seq, expires_at })
             },
@@ -696,16 +730,16 @@ priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.eng
     if first.kind is .ClaimAcquired { .. } | .ClaimRenewed { .. } { doc.claim = claim }
 }
 
-/// Invites a person: one command creates them and their capability, whose token is filed under a
+/// Invites a person: one command creates them and their capability, and files its token under a
 /// single-use code.
 pub fn ServerState.invite(mut s: ServerState, c: Caller, retry: Option<Retry>, ask: GrantAsk) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let request = ask.request(c.eff, .Delegate, drip.engine.Clock.now())?
-    let doc = s.apply(c, retry, .InvitePerson { display: ask.display.clone(), request })?
-    if doc.token.clone() is .Some(raw) {
-        let token = drip.domain.RawToken.parse(raw) catch { e => fail from_domain(e) }
+    let code = fresh_secret("inv_")?
+    let doc = s.apply_as(c, retry, .InvitePerson { display: ask.display.clone(), request }, .Some(code.clone()))?
+    if doc.token is .Some(_) {
         doc.token = .None
-        doc.invite = .Some(s.add_invite(token)?)
+        doc.invite = .Some(code)
     }
     doc
 }
@@ -772,12 +806,19 @@ pub fn ServerState.api(mut s: ServerState, op: ApiOp, req: http.Request) -> http
 priv fn ServerState.api_call(mut s: ServerState, op: ApiOp, req: http.Request) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     // The two public operations.
+    if op == ApiOp.Health && s.engine.trouble() is .Some(_) { fail ApiError.of(503, "storage_error", "the event store is not taking writes") }
     if op == ApiOp.Health { return json<HealthDoc>(200, HealthDoc { status: "ok", version: server_version() }) }
     if op == ApiOp.RedeemInvite {
-        let .Some(t) = s.redeem_invite(body_of<RedeemBody>(req)?.code) else { fail ApiError.not_found("invite") }
+        let .Some(t) = s.redeem_invite(body_of<RedeemBody>(req)?.code)? else { fail ApiError.not_found("invite") }
         return json<RedeemedDoc>(200, RedeemedDoc { token: t.reveal() })
     }
     let c = s.authenticate(req)?
+    if op == ApiOp.VerifyLog {
+        c.need(.Read)?
+        // It replays the whole log and answers for all of it.
+        if !drip.ocap.covers(s.engine.state(), c.eff.scope, .Workspace) { fail ApiError.outside(c.eff.scope, "workspace") }
+        return json<VerifyDoc>(200, s.verify()?)
+    }
     if req.method() is .Get | .Head { return s.api_read(op, req, c)? }
     c.check_csrf(req.header(CSRF_HEADER))?
     if op == ApiOp.Invite {
@@ -864,7 +905,7 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
 pub fn ServerState.reach(s: ServerState, c: Caller, k: drip.domain.NodeKey) fails { ApiError } {
     if drip.ocap.covers(s.engine.state(), c.eff.scope, .Node(k.clone())) { return }
     if c.eff.scope.stream is .None && c.eff.scope.subtree is .None { fail ApiError.not_found("node ${k.as_str()}") }
-    fail ApiError.outside()
+    fail ApiError.outside(c.eff.scope, k.as_str())
 }
 
 /// The node in the path, once it is known to be in reach.
@@ -969,28 +1010,22 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
             json<Vec<drip.views.ViewDoc>>(200, out)
         },
         .RunView => {
-            let w = s.world(c, true)?
+            let w = s.world(c, false)?
             let spec = w.view(s.engine.blobs(), view_slug(segment(req, 0))?)?
             let doc = ViewRunDoc { spec: spec.to_doc(), groups: [], agents: [], events: [] }
             match spec.layout {
                 .Agents => doc.agents = w.agent_docs(),
-                .Log => doc.events = [event_doc(e) for e in w.events],
+                .Log => doc.events = [event_doc(e) for e in s.world(c, true)?.events],
                 _ => doc.groups = w.run(spec),
             }
             json<ViewRunDoc>(200, doc)
         },
         .Events => {
             let after = cursor_of(req)?
-            let events = s.events_since(c, after, EVENT_PAGE)?
-            let next: Option<u64> = if events.is_empty() { after } else { .Some(events[events.len() - 1].seq) }
-            json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in events], next_after: next })
+            let page = s.events_since(c, after, EVENT_PAGE)?
+            json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in page.events], next_after: page.examined })
         },
         .EventStream => s.event_stream(req, c)?,
-        .VerifyLog => {
-            c.need(.Read)?
-            let rep = s.engine.verify_log() catch { e => fail ApiError.from_engine(e) }
-            json<VerifyDoc>(200, VerifyDoc { ok: true, len: rep.len, head: rep.head.to_hex(), root: rep.root.to_hex() })
-        },
         _ => fail ApiError.of(405, "method_not_allowed", "this endpoint is write-only"),
     }
 }
@@ -1045,12 +1080,20 @@ priv fn World.dag_doc(w: World, stream: drip.domain.StreamKey) -> DagDoc fails {
 /// Server-Sent Events: every visible event after the cursor as a `drip-event` frame whose `id`
 /// is its `seq`, then the end of the response. The leading `retry` tells the client to come
 /// back shortly, and `Last-Event-ID` makes each return resume exactly where the last one ended,
-/// so the stream is gapless without holding a connection open between events.
+/// so the stream is gapless without holding a connection open between events. When events the
+/// caller may not see follow the last frame, a closing `id` without data moves the cursor past
+/// them; clients take note of it and dispatch nothing.
 pub fn ServerState.event_stream(s: ServerState, req: http.Request, c: Caller) -> http.Response
-    needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
-    let events = s.events_since(c, cursor_of(req)?, EVENT_PAGE)?
+    needs { drip.engine.EventStore } fails { ApiError } {
+    let after = cursor_of(req)?
+    let page = s.events_since(c, after, EVENT_PAGE)?
     let out = std.bytes.Bytes.new()
     out.push_str("retry: ${SSE_RETRY_MS}\n\n")
-    for e in events { http.sse_event(mut out, "drip-event", "${e.seq}", std.json.encode<EventDoc>(event_doc(e))) }
+    let sent = after
+    for e in page.events {
+        http.sse_event(mut out, "drip-event", "${e.seq}", std.json.encode<EventDoc>(event_doc(e)))
+        sent = .Some(e.seq)
+    }
+    if page.examined != sent && page.examined is .Some(n) { out.push_str("id: ${n}\n\n") }
     http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("text/event-stream").with_header("X-Accel-Buffering", "no")
 }

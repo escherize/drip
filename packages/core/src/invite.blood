@@ -1,0 +1,78 @@
+/// drip.engine — Invites that wait for their person.
+///
+/// An invite link carries a single-use code. The store keeps the invitee's token sealed under a
+/// key derived from that code and files it under another hash of it, so neither the database nor a
+/// backup of it lets anyone in: only the link does, once.
+namespace drip.engine
+
+/// A capability waiting to be collected with its code.
+@derive(Eq)
+pub struct PendingInvite {
+    /// `PendingInvite.id_of(code)`.
+    pub id: str
+    pub cap: drip.domain.CapId
+    /// The invitee's token, sealed under the code, in hex.
+    pub sealed: str
+}
+
+priv const INVITE_ID_CONTEXT: str = "drip 2026-12 invite id v1"
+
+priv const INVITE_KEY_CONTEXT: str = "drip 2026-12 invite key v1"
+
+priv fn derived(context: str, code: str) -> [u8; 32] {
+    let h = std.hash.Blake3.derive_key(context)
+    h.update(std.bytes.of_str(code))
+    h.finish()
+}
+
+/// What the invite with `code` is filed under.
+pub fn PendingInvite.id_of(code: str) -> str { drip.domain.hex_of(derived(INVITE_ID_CONTEXT, code)) }
+
+/// Seals `token`, the bearer of `cap`, under `code`, which must be unguessable and used once: that
+/// makes its key unique, so the nonce need not be.
+pub fn PendingInvite.seal(code: str, cap: drip.domain.CapId, token: drip.domain.RawToken) -> PendingInvite fails { EngineError } {
+    let id = PendingInvite.id_of(code)
+    let nonce: [u8; 12] = [0; 12]
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(derived(INVITE_KEY_CONTEXT, code), nonce, std.bytes.of_str(id), std.bytes.of_str(token.reveal()), mut out) catch {
+        _ => fail EngineError.Invalid { why: "could not seal the invite" },
+    }
+    let sealed: str = ""
+    std.enc.push_hex(mut sealed, out, out.len())
+    PendingInvite { id, cap: cap.clone(), sealed }
+}
+
+/// The token inside, for whoever knows the code.
+pub fn PendingInvite.open(p: PendingInvite, code: str) -> Option<drip.domain.RawToken> {
+    let .Some(raw) = (try std.enc.hex_decode_vec(p.sealed)).ok() else { return .None }
+    let nonce: [u8; 12] = [0; 12]
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.chacha20_poly1305_open(derived(INVITE_KEY_CONTEXT, code), nonce, std.bytes.of_str(p.id), raw, mut out)).is_err() { return .None }
+    let .Some(text) = (try out.to_str()).ok() else { return .None }
+    (try drip.domain.RawToken.parse(text)).ok()
+}
+
+/// The token waiting under `code`, without spending the invite.
+pub fn Engine.peek_invite(_eng: Engine, code: str) -> Option<drip.domain.RawToken> needs { EventStore } fails { EngineError } {
+    let found = EventStore.invite(PendingInvite.id_of(code)) catch { e => fail store_err(e) }
+    match found {
+        .Some(p) => p.open(code),
+        .None => .None,
+    }
+}
+
+/// Spends the invite with `code`: the first caller gets the token, every later one `.None`.
+pub fn Engine.redeem_invite(eng: Engine, code: str) -> Option<drip.domain.RawToken> needs { EventStore } fails { EngineError } {
+    let .Some(token) = eng.peek_invite(code)? else { return .None }
+    let mine = EventStore.drop_invite(PendingInvite.id_of(code)) catch { e => fail store_err(e) }
+    if mine { .Some(token) } else { .None }
+}
+
+/// Forgets the invites whose capability has died since.
+pub fn Engine.prune_invites(eng: Engine) needs { EventStore, Clock } fails { EngineError } {
+    let now = Clock.now()
+    for p in EventStore.invites() catch { e => fail store_err(e) } {
+        if (try drip.ocap.resolve(eng.state, p.cap, now)).is_ok() { continue }
+        let _ = EventStore.drop_invite(p.id) catch { e => fail store_err(e) }
+    }
+}

@@ -1,0 +1,127 @@
+/// Regression tests for the v0.1.0 hardening of the SQLite store: one transaction per command,
+/// resumable purges and invites that outlive the process.
+namespace drip.store
+
+/// How many rows each table that a command writes holds.
+priv fn rows() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    [
+        sql"SELECT COUNT(*) FROM events".scalar<i64>()?,
+        sql"SELECT COUNT(*) FROM blobs".scalar<i64>()?,
+        sql"SELECT COUNT(*) FROM idempotency_keys".scalar<i64>()?,
+        sql"SELECT COUNT(*) FROM pending_invites".scalar<i64>()?,
+    ]
+}
+
+priv fn invitation() -> drip.engine.Command fails { drip.domain.DomainError } {
+    .InvitePerson {
+        display: drip.domain.NonEmptyTitle.parse("Grace")?,
+        request: drip.ocap.CapRequest { scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights { read: true }, max_bot_depth: 0, expires_at: .None, kind: .Delegate },
+    }
+}
+
+test "a command that fails part way through its commit leaves nothing behind" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let (token, node) = one_node(mut eng)?
+        let _ = eng.run(token, .AcquireClaim { node: node.clone(), ttl: 60 })?
+        let spawn = drip.engine.Command.SpawnBot {
+            display: drip.domain.NonEmptyTitle.parse("Bot")?,
+            request: drip.ocap.CapRequest { scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights { read: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn },
+        }
+        let done = drip.engine.Command.CompleteNode { node: node.clone() }
+        let note = drip.engine.Command.AppendBlock { node: node.clone(), schema: drip.domain.SchemaTag.parse("note@1")?, body: "orphan?", fence: .Some(eng.seq() - 1) }
+        // Each fails at the last row it writes: its second event, or its idempotency key.
+        let cases: Vec<(str, drip.engine.Command)> = [("", note), ("CapabilityMinted", spawn), ("CapabilityMinted", invitation()?), ("ClaimReleased", done)]
+        for x in cases {
+            let (at, cmd) = x
+            let pattern = "%${at}%"
+            let _ = sql"CREATE TABLE IF NOT EXISTS broken(pattern TEXT)".exec()?
+            let _ = sql"DELETE FROM broken".exec()?
+            let _ = sql"INSERT INTO broken VALUES($pattern)".exec()?
+            if at.is_empty() {
+                let _ = sql"CREATE TRIGGER boom BEFORE INSERT ON idempotency_keys BEGIN SELECT RAISE(ABORT, 'boom'); END".exec()?
+            } else {
+                let _ = sql"CREATE TRIGGER boom BEFORE INSERT ON events WHEN NEW.header LIKE (SELECT pattern FROM broken) BEGIN SELECT RAISE(ABORT, 'boom'); END".exec()?
+            }
+            let (before, seq, head) = (rows()?, eng.seq(), eng.head())
+            assert (try eng.run_invite(token, .Some("k"), cmd.fingerprint(), cmd, "inv_code")) is .Err(.Store(_))
+            assert rows()? == before
+            assert eng.seq() == seq && eng.head() == head
+            assert eng.trouble() is .Some(_)
+            let _ = sql"DROP TRIGGER boom".exec()?
+            // The same request goes through once the store works again, and is then remembered.
+            let first = eng.run_invite(token, .Some("k${seq}"), cmd.fingerprint(), cmd, "inv_code${seq}")?
+            assert first.outcome is .Some(_) && first.seq == seq && eng.trouble() is .None
+            assert eng.run_invite(token, .Some("k${seq}"), cmd.fingerprint(), cmd, "inv_other")?.outcome is .None
+            assert rows()?[2] == before[2] + 1
+            assert eng.verify_log()?.len == eng.seq()
+        }
+    }
+}
+
+test "an invite outlives the process, and is spent once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let token = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let (root, _) = one_node(mut eng)?
+            let cmd = invitation()?
+            let .Some(.Invited(who)) = eng.run_invite(root, .None, cmd.fingerprint(), cmd, "inv_code")?.outcome else { fail drip.engine.StoreError { why: "no invite" } }
+            who.token
+        }
+        let raw = std.sys.Fs.read(path)?
+        for secret in ["inv_code", token.reveal()] { assert occurrences(raw, std.bytes.of_str(secret)) == 0 }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            assert eng.redeem_invite("inv_guess")? is .None
+            assert eng.redeem_invite("inv_code")? == .Some(token.clone())
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } { assert drip.engine.Engine.open()?.redeem_invite("inv_code")? is .None }
+    }
+}
+
+test "repeating a redaction whose purge was blocked finishes it" {
+    for keyed in [true, false] {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let dir = std.r#test.TempDir.with_prefix("drip-store")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+            let key: Option<str> = if keyed { .Some("k") } else { .None }
+            provide { sql.sqlite.Open(path, .{ busy_ms: 50 }), SqliteStore } {
+                let eng = drip.engine.Engine.open()?
+                let (token, node) = one_node(mut eng)?
+                let payload = post(mut eng, token, node, big_secret())?
+                let cmd = drip.engine.Command.RedactPayload { payload, reason: "leaked" }
+                let at = eng.seq()
+                provide { sql.sqlite.Open(path, .{ busy_ms: 50 }) } {
+                    let snapshot = sql.Db.begin(.Deferred)?
+                    let _ = sql.Db.run(.In(snapshot), .Query, "SELECT COUNT(*) FROM blobs", [], 0)?
+                    for _ in 0..2 { assert (try eng.run_idempotent(token, key, cmd)) is .Err(.Store(_)) }
+                    sql.Db.rollback(snapshot)?
+                }
+                assert drip.engine.EventStore.pending_purges()? == [payload] && eng.seq() == at + 1
+                let done = eng.run_idempotent(token, key, cmd)?
+                assert done.seq == at && done.outcome is .None && eng.seq() == at + 1
+                assert drip.engine.EventStore.pending_purges()?.is_empty() && on_disk(path)? == (0, 0)
+                // Only now is it an ordinary duplicate.
+                assert (try eng.run(token, cmd)) is .Err(.Conflict { .. })
+                let _ = eng.verify_log()?
+            }
+        }
+    }
+}
+
+test "the log is read from any point on" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let _ = one_node(mut eng)?
+        let all = eng.events()?
+        assert all.len() == 4
+        assert eng.events_from(1, 2)? == [all[1].clone(), all[2].clone()]
+        assert eng.events_from(3, u64.MAX)? == [all[3].clone()] && eng.events_from(4, 9)?.is_empty()
+        assert eng.events_after(1)?.len() == 2 && eng.events_after(u64.MAX)?.is_empty()
+        assert eng.event_at(2)? == .Some(all[2].clone()) && eng.event_at(4)? is .None
+    }
+}

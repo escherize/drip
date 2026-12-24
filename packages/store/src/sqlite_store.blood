@@ -51,9 +51,26 @@ priv fn storage_error(err: sql.Error) -> drip.engine.StoreError {
 }
 
 @derive(sql.Row)
+priv struct AddressRow {
+    address: str
+}
+
+@derive(sql.Row)
 priv struct IdemRow {
     seq: str
     command_hash: str
+}
+
+@derive(sql.Row)
+priv struct InviteRow {
+    id: str
+    cap: str
+    sealed: str
+}
+
+priv fn invite_of(r: InviteRow) -> drip.engine.PendingInvite fails { drip.engine.StoreError } {
+    let cap = drip.domain.CapId.parse(r.cap) catch { _ => fail malformed() }
+    drip.engine.PendingInvite { id: r.id.clone(), cap, sealed: r.sealed.clone() }
 }
 
 /// The stored definition of `table`, or "" when there is none.
@@ -62,13 +79,15 @@ priv fn definition(mut tx: sql.Tx, table: str) -> str needs { sql.Db } fails { s
 }
 
 /// Creates the schema, brings a database written by an older version up to it, and finishes any
-/// purge that a crash or a busy reader cut short.
+/// purge that a crash or a busy reader cut short. One that is still blocked stays pending, for
+/// `finish_purges` to take up: it must not keep the workspace from opening.
 priv fn initialize() -> Shared<Mutex<()>> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS events(seq TEXT PRIMARY KEY NOT NULL, header TEXT NOT NULL, event_hash TEXT NOT NULL, merkle_root TEXT NOT NULL)")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS blobs(address TEXT PRIMARY KEY NOT NULL, content BLOB NOT NULL, redacted_at TEXT)")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS idempotency_keys(actor TEXT NOT NULL, request_key TEXT NOT NULL, seq TEXT NOT NULL, command_hash TEXT NOT NULL DEFAULT '', PRIMARY KEY(actor, request_key))")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS checkpoints(version INTEGER NOT NULL, seq TEXT NOT NULL, head TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(version, seq))")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS pending_invites(id TEXT PRIMARY KEY NOT NULL, cap TEXT NOT NULL, sealed TEXT NOT NULL)")?
         // Keys recorded before requests were fingerprinted match no request, so reusing one is
         // refused rather than answered with an event it may not stand for.
         if !definition(mut tx, "idempotency_keys")?.contains("command_hash") {
@@ -80,7 +99,7 @@ priv fn initialize() -> Shared<Mutex<()>> needs { sql.Db, sql.sqlite.Sqlite } fa
             let _ = tx.exec(sql"INSERT INTO pending_purges(address) SELECT address FROM blobs WHERE redacted_at IS NOT NULL")?
         }
     })?
-    if sql"SELECT COUNT(*) FROM pending_purges".scalar<i64>()? > 0 { purge()? }
+    if sql"SELECT COUNT(*) FROM pending_purges".scalar<i64>()? > 0 && (try purge()) is .Err(e) && !(e is .Busy) { fail e }
     Shared.new_mutex<()>(())
 }
 
@@ -91,15 +110,41 @@ priv fn scrub(d: merkle.Digest, at: u64) -> sql.Query {
     sql"UPDATE blobs SET content = $empty, redacted_at = $stamp WHERE address = $address"
 }
 
-/// Blanks the blob at `d` and notes that its old bytes still need purging, in one transaction
-/// together with `first`, if any.
-priv fn scrub_tx(first: Option<sql.Query>, d: merkle.Digest, at: u64) needs { sql.Db } fails { sql.Error } {
+/// Blanks the blob at `d` and notes that its old bytes still need purging, as part of `tx`.
+priv fn blank(mut tx: sql.Tx, d: merkle.Digest, at: u64) needs { sql.Db } fails { sql.Error } {
     let address = d.to_hex()
-    sql.tx_write(|mut tx: sql.Tx| -> () {
-        if first is .Some(q) { let _ = tx.exec(q)? }
-        if tx.exec(scrub(d, at))? == 0 { fail sql.Error.NotFound }
-        let _ = tx.exec(sql"INSERT OR IGNORE INTO pending_purges(address) VALUES($address)")?
-    })?
+    if tx.exec(scrub(d, at))? == 0 { fail sql.Error.NotFound }
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO pending_purges(address) VALUES($address)")?
+}
+
+priv fn insert_event(e: drip.event.LogEvent) -> sql.Query fails { drip.engine.StoreError } {
+    let seq = ordinal(e.seq)
+    let header = encode_header(e)?
+    let hash = e.hash.to_hex()
+    let root = e.root.to_hex()
+    sql"INSERT INTO events(seq, header, event_hash, merkle_root) VALUES($seq, $header, $hash, $root)"
+}
+
+priv fn insert_blob(seq: u64, text: str) -> sql.Query {
+    let address = drip.event.payload_digest(seq, text).to_hex()
+    let content = std.bytes.of_str(text)
+    sql"INSERT OR IGNORE INTO blobs(address, content) VALUES($address, $content)"
+}
+
+/// Runs `queries` in order, and then blanks what the redactions among `events` name, all in one
+/// transaction: a redaction's text is gone from the live rows as soon as its event is there.
+priv fn write_all(writer: Shared<Mutex<()>>, queries: Vec<sql.Query>, events: Vec<drip.event.LogEvent>) needs { sql.Db } fails { drip.engine.StoreError } {
+    let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () =>
+        try {
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                for q in queries { let _ = tx.exec(q)? }
+                for e in events {
+                    if e.kind is .PayloadRedacted { payload } { blank(mut tx, payload, e.at)? }
+                }
+            })?
+        }
+    })
+    if done is .Err(err) { fail storage_error(err) }
 }
 
 /// Leaves no copy of scrubbed text in the database file or its WAL.
@@ -127,21 +172,31 @@ priv fn write(writer: Shared<Mutex<()>>, query: sql.Query) -> i64 needs { sql.Db
 pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let writer: Shared<Mutex<()>> = initialize()?
 
-    fn append(e: drip.event.LogEvent) fails { drip.engine.StoreError } {
-        let seq = ordinal(e.seq)
-        let header = encode_header(e)?
-        let hash = e.hash.to_hex()
-        let root = e.root.to_hex()
-        let insert = sql"INSERT INTO events(seq, header, event_hash, merkle_root) VALUES($seq, $header, $hash, $root)"
-        // Commit the scrub with its event, even if the process exits before
-        // Engine.redact_payload calls redact_blob again.
-        if e.kind is .PayloadRedacted { payload } {
-            let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () => try scrub_tx(.Some(insert), payload, e.at) })
-            if done is .Err(err) { fail storage_error(err) }
-            return
+    fn commit(batch: drip.engine.Batch) fails { drip.engine.StoreError } {
+        let queries: Vec<sql.Query> = []
+        let events: Vec<drip.event.LogEvent> = []
+        for x in batch.entries {
+            queries.push(insert_blob(x.event.seq, x.text))
+            queries.push(insert_event(x.event)?)
+            events.push(x.event.clone())
         }
-        let _ = write(writer, insert)?
+        if batch.idem is .Some(i) {
+            let id = i.actor.as_str()
+            let key = i.key.clone()
+            let pos = ordinal(i.record.seq)
+            let request = i.record.request.to_hex()
+            queries.push(sql"INSERT INTO idempotency_keys(actor, request_key, seq, command_hash) VALUES($id, $key, $pos, $request)")
+        }
+        if batch.invite is .Some(v) {
+            let id = v.id.clone()
+            let cap = v.cap.as_str()
+            let sealed = v.sealed.clone()
+            queries.push(sql"INSERT INTO pending_invites(id, cap, sealed) VALUES($id, $cap, $sealed)")
+        }
+        write_all(writer, queries, events)?
     }
+
+    fn append(e: drip.event.LogEvent) fails { drip.engine.StoreError } { write_all(writer, [insert_event(e)?], [e.clone()])? }
 
     fn events() -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
         let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events ORDER BY seq".query_as<EventRow>() catch { err => fail storage_error(err) }
@@ -150,12 +205,18 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
         out
     }
 
+    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
+        let from = ordinal(first)
+        let most = std.num.min(limit, i64.MAX.to_u64()).to_i64()
+        let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events WHERE seq >= $from ORDER BY seq LIMIT $most".query_as<EventRow>() catch { err => fail storage_error(err) }
+        let out: Vec<drip.event.LogEvent> = []
+        for row in rows { out.push(decode_event(row)?) }
+        out
+    }
+
     fn put_blob(seq: u64, text: str) -> merkle.Digest fails { drip.engine.StoreError } {
-        let d = drip.event.payload_digest(seq, text)
-        let address = d.to_hex()
-        let content = std.bytes.of_str(text)
-        let _ = write(writer, sql"INSERT OR IGNORE INTO blobs(address, content) VALUES($address, $content)")?
-        d
+        let _ = write(writer, insert_blob(seq, text))?
+        drip.event.payload_digest(seq, text)
     }
 
     fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } {
@@ -176,7 +237,7 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
     fn redact_blob(d: merkle.Digest, at: u64) fails { drip.engine.StoreError } {
         let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () =>
             try {
-                scrub_tx(.None, d, at)?
+                sql.tx_write(|mut tx: sql.Tx| -> () { blank(mut tx, d, at)? })?
                 purge()?
             }
         })
@@ -186,6 +247,35 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
             .Err(err) => fail storage_error(err),
         }
     }
+
+    fn pending_purges() -> Vec<merkle.Digest> fails { drip.engine.StoreError } {
+        let rows = sql"SELECT address FROM pending_purges".query_as<AddressRow>() catch { err => fail storage_error(err) }
+        let out: Vec<merkle.Digest> = []
+        for r in rows { out.push(digest(r.address)?) }
+        out
+    }
+
+    fn finish_purges() fails { drip.engine.StoreError } {
+        let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () => try purge() })
+        if done is .Err(err) { fail storage_error(err) }
+    }
+
+    fn invites() -> Vec<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
+        let rows = sql"SELECT id, cap, sealed FROM pending_invites".query_as<InviteRow>() catch { err => fail storage_error(err) }
+        let out: Vec<drip.engine.PendingInvite> = []
+        for r in rows { out.push(invite_of(r)?) }
+        out
+    }
+
+    fn invite(id: str) -> Option<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
+        let row = sql"SELECT id, cap, sealed FROM pending_invites WHERE id = $id".query_opt<InviteRow>() catch { err => fail storage_error(err) }
+        match row {
+            .Some(r) => .Some(invite_of(r)?),
+            .None => .None,
+        }
+    }
+
+    fn drop_invite(id: str) -> bool fails { drip.engine.StoreError } { write(writer, sql"DELETE FROM pending_invites WHERE id = $id")? > 0 }
 
     fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<drip.engine.IdemRecord> fails { drip.engine.StoreError } {
         let id = actor.as_str()
