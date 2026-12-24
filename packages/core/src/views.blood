@@ -1,0 +1,662 @@
+/// drip.views — Policy lives here, not in the kernel.
+///
+/// The kernel stores no Kanban enum: nodes carry open labels, and a view is a declarative
+/// `ViewSpec` (layout, grouping, columns, filters, a subtree slice, a schema filter and a sort)
+/// evaluated against the folded `WorldState`. Five Linear-like views are baked in (`board`,
+/// `list`, `dag`, `agents`, `log`); any team or agent can save its own (`ViewSaved`).
+namespace drip.views
+
+/// The status columns of the baked-in board, in order. Other statuses follow, sorted.
+pub fn board_columns() -> Vec<str> { ["backlog", "todo", "in-progress", "in-review", "done", "cancelled"] }
+
+/// How a view lays its rows out.
+@derive(Copy, Eq, Hash, Show)
+pub enum Layout {
+    Board
+    List
+    Dag
+    Agents
+    Log
+}
+
+pub fn Layout.name(l: Layout) -> str {
+    match l {
+        .Board => "board",
+        .List => "list",
+        .Dag => "dag",
+        .Agents => "agents",
+        .Log => "log",
+    }
+}
+
+pub fn Layout.parse(s: str) -> Layout fails { ViewError } {
+    match s.trim() {
+        "board" => .Board,
+        "list" => .List,
+        "dag" => .Dag,
+        "agents" => .Agents,
+        "log" => .Log,
+        _ => fail ViewError.Bad { why: "unknown layout '${s}'" },
+    }
+}
+
+/// Why a view spec was refused.
+@derive(Eq, Show)
+pub enum ViewError {
+    Bad { why: str }
+    Domain(drip.domain.DomainError)
+    Json { why: str }
+    Unknown { slug: str }
+}
+
+/// One label predicate.
+@derive(Eq, Hash, Show)
+pub enum LabelFilter {
+    /// `key=value`
+    Is { key: str, value: str }
+    /// `key!=value` (also true when the label is absent)
+    IsNot { key: str, value: str }
+    /// `key?`
+    Has { key: str }
+    /// `!key`
+    Missing { key: str }
+}
+
+/// Parses `key=value`, `key!=value`, `key?` or `!key`. The virtual key `status` defaults to
+/// `backlog` when a node has no status label.
+pub fn LabelFilter.parse(s: str) -> LabelFilter fails { ViewError } {
+    let t = s.trim()
+    if t.is_empty() { fail ViewError.Bad { why: "empty filter" } }
+    if t.starts_with("!") && !t.contains("=") { return .Missing { key: t[1..].clone() } }
+    if t.ends_with("?") { return .Has { key: t[0..t.len() - 1].clone() } }
+    if (try t.find("!=")).ok() is .Some(i) {
+        return .IsNot { key: t[0..i].trim(), value: t[i + 2..].trim() }
+    }
+    if (try t.find("=")).ok() is .Some(i) {
+        return .Is { key: t[0..i].trim(), value: t[i + 1..].trim() }
+    }
+    fail ViewError.Bad { why: "filter '${t}' is not key=value, key!=value, key? or !key" }
+}
+
+pub fn LabelFilter.text(f: LabelFilter) -> str {
+    match f {
+        .Is { key, value } => "${key}=${value}",
+        .IsNot { key, value } => "${key}!=${value}",
+        .Has { key } => "${key}?",
+        .Missing { key } => "!${key}",
+    }
+}
+
+/// What a sort compares.
+@derive(Eq, Hash, Show)
+pub enum SortKey {
+    Number
+    Title
+    Created
+    Updated
+    Label(str)
+}
+
+/// One sort key with direction.
+@derive(Eq, Hash, Show)
+pub struct SortSpec {
+    pub key: SortKey
+    pub desc: bool
+}
+
+/// Parses `number`, `title`, `created`, `updated` or `label:<key>`, with a leading `-` for
+/// descending.
+pub fn SortSpec.parse(s: str) -> SortSpec fails { ViewError } {
+    let t = s.trim()
+    let desc = t.starts_with("-")
+    let body: str = if desc { t[1..].clone() } else { t.clone() }
+    let key = match body {
+        "number" => SortKey.Number,
+        "title" => SortKey.Title,
+        "created" => SortKey.Created,
+        "updated" => SortKey.Updated,
+        b if b.starts_with("label:") && b.len() > 6 => SortKey.Label(b[6..].clone()),
+        _ => fail ViewError.Bad { why: "unknown sort '${t}'" },
+    }
+    SortSpec { key, desc }
+}
+
+pub fn SortSpec.text(s: SortSpec) -> str {
+    let body = match s.key {
+        .Number => "number",
+        .Title => "title",
+        .Created => "created",
+        .Updated => "updated",
+        .Label(k) => "label:${k}",
+    }
+    if s.desc { "-${body}" } else { body }
+}
+
+/// A declarative, user-writable view.
+@derive(Eq, Show)
+pub struct ViewSpec {
+    pub slug: drip.domain.ViewSlug
+    pub title: drip.domain.NonEmptyTitle
+    pub layout: Layout
+    pub stream: Option<drip.domain.StreamKey> = .None
+    /// The label key rows are grouped by (`board` defaults to `status`).
+    pub group_by: Option<str> = .None
+    /// Label keys shown as columns.
+    pub columns: Vec<str> = []
+    /// All must hold.
+    pub filter: Vec<LabelFilter> = []
+    /// Only this node and its descendants.
+    pub under_node: Option<drip.domain.NodeKey> = .None
+    /// Only nodes carrying at least one block of this schema.
+    pub has_schema: Option<drip.domain.SchemaTag> = .None
+    pub sort: Vec<SortSpec> = []
+    /// Only Ready Frontier nodes.
+    pub ready_only: bool = false
+}
+
+/// The JSON wire form of a `ViewSpec`: plain strings, parsed once into the typed spec.
+@derive(std.Json)
+pub struct ViewDoc {
+    pub slug: str
+    pub title: str
+    pub layout: str
+    pub stream: Option<str>
+    pub group_by: Option<str>
+    pub columns: Vec<str>
+    pub filter: Vec<str>
+    pub under_node: Option<str>
+    pub has_schema: Option<str>
+    pub sort: Vec<str>
+    pub ready_only: bool
+}
+
+priv fn domain_err(e: drip.domain.DomainError) -> ViewError { ViewError.Domain(e.clone()) }
+
+/// Parses a JSON view document into a typed spec (Parse, Don't Validate).
+pub fn ViewSpec.parse_json(text: str) -> ViewSpec fails { ViewError } {
+    let doc = std.json.decode<ViewDoc>(text) catch { e => fail ViewError.Json { why: "${e}" } }
+    ViewSpec.from_doc(doc)?
+}
+
+pub fn ViewSpec.from_doc(doc: ViewDoc) -> ViewSpec fails { ViewError } {
+    let slug = drip.domain.ViewSlug.parse(doc.slug) catch { e => fail domain_err(e) }
+    let title = drip.domain.NonEmptyTitle.parse(doc.title) catch { e => fail domain_err(e) }
+    let layout = Layout.parse(doc.layout)?
+    let stream: Option<drip.domain.StreamKey> = match doc.stream {
+        .Some(s) => .Some(drip.domain.StreamKey.parse(s) catch { e => fail domain_err(e) }),
+        .None => .None,
+    }
+    let under: Option<drip.domain.NodeKey> = match doc.under_node {
+        .Some(s) => .Some(drip.domain.NodeKey.parse(s) catch { e => fail domain_err(e) }),
+        .None => .None,
+    }
+    let schema: Option<drip.domain.SchemaTag> = match doc.has_schema {
+        .Some(s) => .Some(drip.domain.SchemaTag.parse(s) catch { e => fail domain_err(e) }),
+        .None => .None,
+    }
+    let filters: Vec<LabelFilter> = []
+    for f in doc.filter { filters.push(LabelFilter.parse(f)?) }
+    let sorts: Vec<SortSpec> = []
+    for s in doc.sort { sorts.push(SortSpec.parse(s)?) }
+    for c in doc.columns {
+        if c.trim().is_empty() { fail ViewError.Bad { why: "empty column" } }
+    }
+    ViewSpec {
+        slug,
+        title,
+        layout,
+        stream,
+        group_by: doc.group_by.clone(),
+        columns: doc.columns.clone(),
+        filter: filters,
+        under_node: under,
+        has_schema: schema,
+        sort: sorts,
+        ready_only: doc.ready_only,
+    }
+}
+
+priv fn opt_text(o: Option<str>) -> Option<str> { o.clone() }
+
+pub fn ViewSpec.to_doc(v: ViewSpec) -> ViewDoc {
+    let filters: Vec<str> = []
+    for f in v.filter { filters.push(f.text()) }
+    let sorts: Vec<str> = []
+    for s in v.sort { sorts.push(s.text()) }
+    ViewDoc {
+        slug: v.slug.as_str(),
+        title: v.title.as_str(),
+        layout: v.layout.name(),
+        stream: match v.stream {
+            .Some(s) => .Some(s.as_str()),
+            .None => .None,
+        },
+        group_by: opt_text(v.group_by),
+        columns: v.columns.clone(),
+        filter: filters,
+        under_node: match v.under_node {
+            .Some(n) => .Some(n.as_str()),
+            .None => .None,
+        },
+        has_schema: match v.has_schema {
+            .Some(t) => .Some(t.as_str()),
+            .None => .None,
+        },
+        sort: sorts,
+        ready_only: v.ready_only,
+    }
+}
+
+/// The canonical JSON stored as a `ViewSaved` payload.
+pub fn ViewSpec.to_json(v: ViewSpec) -> str { std.json.encode<ViewDoc>(v.to_doc()) }
+
+/// What saving or deleting this view must be authorized against.
+pub fn ViewSpec.target(v: ViewSpec) -> drip.ocap.Target {
+    if v.under_node is .Some(n) { return .Node(n.clone()) }
+    if v.stream is .Some(s) { return .Stream(s.clone()) }
+    .Workspace
+}
+
+priv fn spec_of(slug: str, title: str, layout: Layout) -> Option<ViewSpec> {
+    let .Some(s) = (try drip.domain.ViewSlug.parse(slug)).ok() else { return .None }
+    let .Some(t) = (try drip.domain.NonEmptyTitle.parse(title)).ok() else { return .None }
+    .Some(ViewSpec { slug: s, title: t, layout })
+}
+
+/// The baked-in views, by slug.
+pub fn builtin(slug: str) -> Option<ViewSpec> {
+    match slug {
+        "board" => {
+            let .Some(v) = spec_of("board", "Board", .Board) else { return .None }
+            v.group_by = .Some("status")
+            v.columns = ["priority"]
+            v.sort = [SortSpec { key: .Label("priority"), desc: false }, SortSpec { key: .Number, desc: false }]
+            .Some(v)
+        },
+        "list" => {
+            let .Some(v) = spec_of("list", "All issues", .List) else { return .None }
+            v.columns = ["status", "priority"]
+            v.sort = [SortSpec { key: .Number, desc: false }]
+            .Some(v)
+        },
+        "dag" => spec_of("dag", "Work graph", .Dag),
+        "agents" => spec_of("agents", "People and bots", .Agents),
+        "log" => spec_of("log", "Event log", .Log),
+        _ => .None,
+    }
+}
+
+/// Every baked-in slug.
+pub fn builtin_slugs() -> Vec<str> { ["board", "list", "dag", "agents", "log"] }
+
+// ---------------------------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------------------------
+
+/// One node as a view shows it.
+@derive(Eq, Show)
+pub struct Row {
+    pub key: drip.domain.NodeKey
+    pub title: str
+    pub status: str
+    pub labels: Vec<drip.event.Label>
+    /// The value of each spec column (empty when absent).
+    pub cells: Vec<str>
+    pub parent: Option<drip.domain.NodeKey>
+    pub blocked_by: Vec<drip.domain.NodeKey>
+    pub ready: bool
+    pub claimed_by: Option<drip.domain.PrincipalId>
+    /// Sugiyama layer in the work DAG.
+    pub layer: u64
+    pub depth: u64
+    pub created_at: u64
+    pub updated_at: u64
+}
+
+@derive(Eq, Show)
+pub struct Group {
+    pub key: str
+    pub rows: Vec<Row>
+}
+
+/// One capability in the delegation console.
+@derive(Eq, Show)
+pub struct CapRow {
+    pub cap: drip.domain.CapId
+    pub parent: Option<drip.domain.CapId>
+    pub scope: str
+    pub rights: str
+    pub max_bot_depth: u8
+    pub expires_at: Option<u64>
+    pub revoked: bool
+    /// Whether its whole chain verifies right now.
+    pub live: bool
+}
+
+/// One principal in the delegation tree (persons at indent 0, bots under their creators).
+@derive(Eq, Show)
+pub struct AgentRow {
+    pub id: drip.domain.PrincipalId
+    pub display: str
+    pub is_bot: bool
+    pub owner: drip.domain.PrincipalId
+    pub creator: Option<drip.domain.PrincipalId>
+    pub depth: u8
+    pub indent: u64
+    pub revoked: bool
+    pub caps: Vec<CapRow>
+    pub claims: Vec<drip.domain.NodeKey>
+}
+
+/// One log entry.
+@derive(Eq, Show)
+pub struct LogRow {
+    pub seq: u64
+    pub at: u64
+    pub actor: drip.domain.PrincipalId
+    pub kind: str
+    pub node: Option<drip.domain.NodeKey>
+    pub hash: str
+    pub root: str
+    pub payload_redacted: bool
+}
+
+/// What evaluating a view produces.
+@derive(Eq, Show)
+pub enum ViewResult {
+    Nodes { layout: Layout, columns: Vec<str>, groups: Vec<Group> }
+    Agents { rows: Vec<AgentRow> }
+    Log { rows: Vec<LogRow>, root: str, head: str }
+}
+
+/// How many rows a result holds.
+pub fn ViewResult.row_count(r: ViewResult) -> u64 {
+    match r {
+        .Nodes { groups, .. } => {
+            let n: u64 = 0
+            for g in groups { n += g.rows.len() }
+            n
+        },
+        .Agents { rows } => rows.len(),
+        .Log { rows, .. } => rows.len(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------------------------
+
+priv fn label_value(n: drip.state.Node, key: str) -> Option<str> {
+    if key == "status" { return .Some(n.status()) }
+    n.label(key)
+}
+
+/// Whether node `n` passes filter `f`.
+pub fn LabelFilter.matches(f: LabelFilter, n: drip.state.Node) -> bool {
+    match f {
+        .Is { key, value } => (label_value(n, key) ?? "") == value && label_value(n, key) is .Some(_),
+        .IsNot { key, value } => match label_value(n, key) {
+            .Some(v) => v != value,
+            .None => true,
+        },
+        .Has { key } => label_value(n, key) is .Some(_),
+        .Missing { key } => label_value(n, key) is .None,
+    }
+}
+
+priv fn has_schema_block(st: drip.state.WorldState, k: drip.domain.NodeKey, t: drip.domain.SchemaTag) -> bool {
+    for b in st.blocks_of(k) {
+        if b.schema == t { return true }
+    }
+    false
+}
+
+/// Whether node `n` is selected by `spec` at `now`.
+pub fn ViewSpec.selects(spec: ViewSpec, st: drip.state.WorldState, n: drip.state.Node, now: u64) -> bool {
+    if spec.stream is .Some(s) && n.key.stream() != s { return false }
+    if spec.under_node is .Some(root) && !st.dag().is_within(n.key, root) { return false }
+    for f in spec.filter {
+        if !f.matches(n) { return false }
+    }
+    if spec.has_schema is .Some(t) && !has_schema_block(st, n.key, t) { return false }
+    if spec.ready_only && !st.is_ready(n.key, now) { return false }
+    true
+}
+
+priv fn layer_map(st: drip.state.WorldState) -> Map<drip.domain.NodeKey, u64> {
+    let m: Map<drip.domain.NodeKey, u64> = Map.new()
+    let layers = st.dag().layers() ?? []
+    for i in 0..layers.len() {
+        for k in layers[i] { m.insert(k.clone(), i) }
+    }
+    m
+}
+
+priv fn make_row(st: drip.state.WorldState, spec: ViewSpec, n: drip.state.Node, layers: Map<drip.domain.NodeKey, u64>, now: u64) -> Row {
+    let cells: Vec<str> = []
+    for c in spec.columns { cells.push(label_value(n, c) ?? "") }
+    let dag = st.dag()
+    let claimed: Option<drip.domain.PrincipalId> = match st.live_claim(n.key, now) {
+        .Some(c) => .Some(c.holder.clone()),
+        .None => .None,
+    }
+    Row {
+        key: n.key.clone(),
+        title: n.title.clone(),
+        status: n.status(),
+        labels: n.labels.clone(),
+        cells,
+        parent: dag.parent_of(n.key),
+        blocked_by: dag.blockers(n.key),
+        ready: st.is_ready(n.key, now),
+        claimed_by: claimed,
+        layer: layers.get_cloned(n.key) ?? 0,
+        depth: dag.ancestors(n.key).len(),
+        created_at: n.created_at,
+        updated_at: n.updated_at,
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Compares by the spec's sort keys, then by stream and number (a total, deterministic order).
+priv fn compare_rows(sorts: Vec<SortSpec>, a: Row, b: Row) -> Ordering {
+    for s in sorts {
+        let o = match s.key {
+            .Number => cmp_u64(a.key.number(), b.key.number()),
+            .Title => cmp_str(a.title, b.title),
+            .Created => cmp_u64(a.created_at, b.created_at),
+            .Updated => cmp_u64(a.updated_at, b.updated_at),
+            .Label(k) => cmp_str(row_label(a, k), row_label(b, k)),
+        }
+        let o2 = if s.desc { reverse(o) } else { o }
+        if o2 != Ordering.Equal { return o2 }
+    }
+    let by_stream = cmp_str(a.key.stream().as_str(), b.key.stream().as_str())
+    if by_stream != Ordering.Equal { return by_stream }
+    cmp_u64(a.key.number(), b.key.number())
+}
+
+priv fn reverse(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn row_label(r: Row, key: str) -> str {
+    if key == "status" { return r.status.clone() }
+    for l in r.labels {
+        if l.key == key { return l.value.clone() }
+    }
+    ""
+}
+
+/// Evaluates a node-shaped view (board, list, dag or a user view with one of those layouts).
+pub fn eval_nodes(st: drip.state.WorldState, spec: ViewSpec, now: u64) -> ViewResult {
+    let layers = layer_map(st)
+    let rows: Vec<Row> = []
+    for n in st.nodes() {
+        if spec.selects(st, n, now) { rows.push(make_row(st, spec, n, layers, now)) }
+    }
+    rows.sort_by { a, b => compare_rows(spec.sort, a, b) }
+    let groups: Vec<Group> = []
+    match spec.layout {
+        .Dag => {
+            let max: u64 = 0
+            for r in rows { max = std.num.max(max, r.layer) }
+            if !rows.is_empty() {
+                for i in 0..max + 1 {
+                    let g: Vec<Row> = []
+                    for r in rows {
+                        if r.layer == i { g.push(r.clone()) }
+                    }
+                    groups.push(Group { key: "layer ${i}", rows: g })
+                }
+            }
+        },
+        _ => {
+            let by: Option<str> = match spec.group_by {
+                .Some(k) => .Some(k.clone()),
+                .None => if spec.layout == Layout.Board { .Some("status") } else { .None },
+            }
+            match by {
+                .None => groups.push(Group { key: "all", rows }),
+                .Some(key) => {
+                    let order: Vec<str> = if key == "status" { board_columns() } else { [] }
+                    let extra: Vec<str> = []
+                    for r in rows {
+                        let v = row_label(r, key)
+                        if !order.contains(v) && !extra.contains(v) { extra.push(v) }
+                    }
+                    extra.sort()
+                    for v in extra { order.push(v.clone()) }
+                    for v in order {
+                        let g: Vec<Row> = []
+                        for r in rows {
+                            if row_label(r, key) == v { g.push(r.clone()) }
+                        }
+                        groups.push(Group { key: v.clone(), rows: g })
+                    }
+                },
+            }
+        },
+    }
+    ViewResult.Nodes { layout: spec.layout, columns: spec.columns.clone(), groups }
+}
+
+priv fn cap_rows(st: drip.state.WorldState, p: drip.domain.PrincipalId, now: u64) -> Vec<CapRow> {
+    let out: Vec<CapRow> = []
+    for c in st.caps_held_by(p) {
+        let live = (try drip.ocap.resolve(st, c.id, now)).is_ok()
+        out.push(CapRow {
+            cap: c.id.clone(),
+            parent: c.parent_cap.clone(),
+            scope: c.scope.label(),
+            rights: c.rights.names(),
+            max_bot_depth: c.max_bot_depth,
+            expires_at: c.expires_at,
+            revoked: c.revoked,
+            live,
+        })
+    }
+    out
+}
+
+priv fn agent_row(st: drip.state.WorldState, p: drip.ocap.Principal, indent: u64, now: u64) -> AgentRow {
+    let creator: Option<drip.domain.PrincipalId> = match p.kind {
+        .Bot { creator, .. } => .Some(creator.clone()),
+        .Person => .None,
+    }
+    let claims: Vec<drip.domain.NodeKey> = []
+    for c in st.live_claims(now) {
+        if c.holder == p.id { claims.push(c.node.clone()) }
+    }
+    AgentRow {
+        id: p.id.clone(),
+        display: p.display.clone(),
+        is_bot: p.is_bot(),
+        owner: p.owner(),
+        creator,
+        depth: p.depth(),
+        indent,
+        revoked: p.revoked,
+        caps: cap_rows(st, p.id, now),
+        claims,
+    }
+}
+
+/// The People & Bots delegation tree: each person, then the bots it created (depth-first),
+/// each with every capability it holds and whether that capability's chain is live.
+pub fn eval_agents(st: drip.state.WorldState, now: u64) -> ViewResult {
+    let rows: Vec<AgentRow> = []
+    let all = st.principals()
+    let stack: Vec<(drip.domain.PrincipalId, u64)> = []
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if !all[i].is_bot() { stack.push((all[i].id.clone(), 0)) }
+    }
+    let guard: u64 = 0
+    while (try stack.pop()).ok() is .Some(top) {
+        guard += 1
+        if guard > all.len() + 1 { break }
+        let (id, indent) = top
+        let .Some(p) = st.principal(id) else { continue }
+        rows.push(agent_row(st, p, indent, now))
+        let kids: Vec<drip.domain.PrincipalId> = []
+        for q in all {
+            if q.kind is .Bot { creator, .. } && creator == id { kids.push(q.id.clone()) }
+        }
+        let j = kids.len()
+        while j > 0 {
+            j -= 1
+            stack.push((kids[j].clone(), indent + 1))
+        }
+    }
+    ViewResult.Agents { rows }
+}
+
+/// The event log, oldest first, with the Merkle root and head hash for the audit bar.
+pub fn eval_log(st: drip.state.WorldState, events: [drip.event.LogEvent]) -> ViewResult {
+    let rows: Vec<LogRow> = []
+    for e in events {
+        rows.push(LogRow {
+            seq: e.seq,
+            at: e.at,
+            actor: e.actor.clone(),
+            kind: e.kind.name(),
+            node: e.kind.node(),
+            hash: e.hash.to_hex(),
+            root: e.root.to_hex(),
+            payload_redacted: st.is_redacted(e.payload_hash),
+        })
+    }
+    ViewResult.Log { rows, root: st.root().to_hex(), head: st.head().to_hex() }
+}
+
+/// Evaluates any view.
+pub fn evaluate(st: drip.state.WorldState, events: [drip.event.LogEvent], spec: ViewSpec, now: u64) -> ViewResult {
+    match spec.layout {
+        .Agents => eval_agents(st, now),
+        .Log => eval_log(st, events),
+        _ => eval_nodes(st, spec, now),
+    }
+}
+
+/// A baked-in view, or a saved one parsed from its payload.
+pub fn find_view(st: drip.state.WorldState, blobs: drip.event.BlobStore, slug: drip.domain.ViewSlug) -> ViewSpec fails { ViewError } {
+    if st.view(slug) is .Some(saved) {
+        let .Some(text) = blobs.text(saved.spec_payload) else { fail ViewError.Unknown { slug: slug.as_str() } }
+        return ViewSpec.parse_json(text)?
+    }
+    let .Some(v) = builtin(slug.as_str()) else { fail ViewError.Unknown { slug: slug.as_str() } }
+    v
+}

@@ -1,0 +1,1081 @@
+/// drip.engine — The kernel engine: Effect-style services plus the only code that appends to
+/// the log.
+///
+/// The outside world reaches the kernel through three services: `EventStore` (the durable
+/// append-only log and blob store), `Clock` and `IdGen`. This package ships pure in-memory test
+/// layers for each (`EventStore.Memory`, `Clock.Manual`, `IdGen.Counter`); `drip.store` and
+/// `drip.server` provide the persistent and random ones.
+///
+/// Every mutating operation takes the linear proofs it needs by `move`, consumes them first
+/// (so no failure path can leak one), rejects any proof minted against another state, and then
+/// commits atomically: the new event is sealed, folded into a copy of the state (which re-checks
+/// it), persisted, and only then swapped in.
+namespace drip.engine
+
+/// Bot depth of the founder's root capability.
+pub const ROOT_BOT_DEPTH: u8 = 8
+
+/// Longest lease a claim may take, in seconds.
+pub const MAX_CLAIM_TTL: u64 = 86_400
+
+/// Largest block body, in bytes.
+pub const MAX_BLOCK_BYTES: u64 = 65_536
+
+/// Where `Clock.Manual` starts: 2023-11-14T22:13:20Z.
+pub const MANUAL_EPOCH: u64 = 1_700_000_000
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// A storage failure reported by an `EventStore` layer.
+@derive(Eq, Show)
+pub struct StoreError {
+    pub why: str
+}
+
+/// Everything a kernel operation can refuse.
+@derive(Eq, Show)
+pub enum EngineError {
+    Auth(drip.ocap.AuthError)
+    Dag(drip.proofs.DagError)
+    Claim(drip.proofs.ClaimError)
+    Domain(drip.domain.DomainError)
+    Apply(drip.state.ApplyError)
+    Chain(drip.event.ChainError)
+    View(drip.views.ViewError)
+    Store(StoreError)
+    /// A proof was minted against a different state than the engine's.
+    Stale { proof_seq: u64, state_seq: u64 }
+    /// A proof was minted for a different right or target than the operation needs.
+    Forbidden { why: str }
+    Conflict { why: str }
+    NotFound { what: str }
+    Invalid { why: str }
+}
+
+priv fn auth_err(e: drip.ocap.AuthError) -> EngineError { EngineError.Auth(e.clone()) }
+
+priv fn dag_err(e: drip.proofs.DagError) -> EngineError { EngineError.Dag(e.clone()) }
+
+priv fn claim_err(e: drip.proofs.ClaimError) -> EngineError { EngineError.Claim(e.clone()) }
+
+priv fn domain_err(e: drip.domain.DomainError) -> EngineError { EngineError.Domain(e.clone()) }
+
+priv fn apply_err(e: drip.state.ApplyError) -> EngineError { EngineError.Apply(e.clone()) }
+
+priv fn chain_err(e: drip.event.ChainError) -> EngineError { EngineError.Chain(e) }
+
+priv fn view_err(e: drip.views.ViewError) -> EngineError { EngineError.View(e.clone()) }
+
+priv fn store_err(e: StoreError) -> EngineError { EngineError.Store(e.clone()) }
+
+// ---------------------------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------------------------
+
+/// The durable, append-only event log and its content-addressed blob store.
+pub service EventStore {
+    fn append(e: drip.event.LogEvent) fails { StoreError };
+    fn events() -> Vec<drip.event.LogEvent> fails { StoreError };
+    fn put_blob(text: str) -> merkle.Digest fails { StoreError };
+    fn blobs() -> drip.event.BlobStore fails { StoreError };
+    fn redact_blob(d: merkle.Digest, at: u64) fails { StoreError };
+}
+
+/// Wall time in Unix epoch seconds.
+pub service Clock {
+    fn now() -> u64;
+}
+
+/// Drives `Clock.Manual` in tests.
+pub service ClockControl {
+    fn set(t: u64);
+    fn advance(dt: u64);
+}
+
+/// Fresh identifiers and bearer tokens.
+pub service IdGen {
+    fn principal_id() -> drip.domain.PrincipalId fails { drip.domain.DomainError };
+    fn cap_id() -> drip.domain.CapId fails { drip.domain.DomainError };
+    fn token() -> drip.domain.RawToken fails { drip.domain.DomainError };
+}
+
+/// The state behind `EventStore.Memory`.
+pub struct MemLog {
+    pub events: Vec<drip.event.LogEvent>
+    pub blobs: drip.event.BlobStore
+}
+
+/// An in-memory `EventStore`; each `provide` starts empty.
+pub layer EventStore.Memory: EventStore {
+    let state: Shared<Mutex<MemLog>> = Shared.new_mutex<MemLog>(MemLog { events: [], blobs: drip.event.BlobStore.new() })
+    fn append(e: drip.event.LogEvent) fails { StoreError } {
+        Shared.with_mutex<MemLog, ()>(state, { mut m: MemLog => m.events.push(e.clone()) })
+    }
+    fn events() -> Vec<drip.event.LogEvent> fails { StoreError } {
+        Shared.with_mutex<MemLog, Vec<drip.event.LogEvent>>(state, { mut m: MemLog => m.events.clone() })
+    }
+    fn put_blob(text: str) -> merkle.Digest fails { StoreError } {
+        Shared.with_mutex<MemLog, merkle.Digest>(state, { mut m: MemLog => m.blobs.put(text) })
+    }
+    fn blobs() -> drip.event.BlobStore fails { StoreError } {
+        Shared.with_mutex<MemLog, drip.event.BlobStore>(state, { mut m: MemLog => m.blobs.clone() })
+    }
+    fn redact_blob(d: merkle.Digest, at: u64) fails { StoreError } {
+        let ok = Shared.with_mutex<MemLog, bool>(state, { mut m: MemLog => (try m.blobs.redact(d, at)).is_ok() })
+        if !ok { fail StoreError { why: "no blob ${d.to_hex()}" } }
+    }
+}
+
+/// A test clock that starts at `MANUAL_EPOCH` and moves only through `ClockControl`.
+pub layer Clock.Manual: Clock, ClockControl {
+    let state: Shared<Mutex<u64>> = Shared.new_mutex<u64>(MANUAL_EPOCH)
+    fn now() -> u64 {
+        Shared.with_mutex<u64, u64>(state, { mut t: u64 => t })
+    }
+    fn set(t: u64) {
+        Shared.with_mutex<u64, ()>(state, { mut cur: u64 => cur = t })
+    }
+    fn advance(dt: u64) {
+        Shared.with_mutex<u64, ()>(state, { mut cur: u64 => cur = cur + dt })
+    }
+}
+
+priv fn padded(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    let out: str = ""
+    let i = s.len()
+    while i < 6 {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+/// Deterministic ids (`p_000001`, `cap_000001`) and tokens derived from a counter. For tests
+/// and simulations only: its tokens are predictable.
+pub layer IdGen.Counter: IdGen {
+    let state: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    fn principal_id() -> drip.domain.PrincipalId fails { drip.domain.DomainError } {
+        let n = Shared.with_mutex<u64, u64>(state, { mut c: u64 =>
+            c = c + 1
+            c
+        })
+        drip.domain.PrincipalId.parse("p_${padded(n)}")?
+    }
+    fn cap_id() -> drip.domain.CapId fails { drip.domain.DomainError } {
+        let n = Shared.with_mutex<u64, u64>(state, { mut c: u64 =>
+            c = c + 1
+            c
+        })
+        drip.domain.CapId.parse("cap_${padded(n)}")?
+    }
+    fn token() -> drip.domain.RawToken fails { drip.domain.DomainError } {
+        let n = Shared.with_mutex<u64, u64>(state, { mut c: u64 =>
+            c = c + 1
+            c
+        })
+        let d = std.hash.blake3(std.bytes.of_str("drip-counter-token-${n}"))
+        drip.domain.RawToken.parse("drip_${drip.domain.hex_of(d)}")?
+    }
+}
+
+/// Every in-memory test layer.
+pub bundle TestKernel = { EventStore.Memory, Clock.Manual, IdGen.Counter }
+
+// ---------------------------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------------------------
+
+/// What genesis created: the founder and the root capability (the only unattenuated grant).
+@derive(Eq)
+pub struct Bootstrap {
+    pub founder: drip.domain.PrincipalId
+    pub root_cap: drip.domain.CapId
+    pub token: drip.domain.RawToken
+}
+
+/// A freshly minted capability and its bearer token (shown to its holder exactly once).
+@derive(Eq)
+pub struct Minted {
+    pub cap: drip.domain.CapId
+    pub token: drip.domain.RawToken
+}
+
+/// A freshly spawned bot.
+@derive(Eq)
+pub struct Spawned {
+    pub bot: drip.domain.PrincipalId
+    pub cap: drip.domain.CapId
+    pub token: drip.domain.RawToken
+}
+
+// ---------------------------------------------------------------------------------------------
+// The engine
+// ---------------------------------------------------------------------------------------------
+
+/// The kernel: the folded state, the Merkle accumulator over the log, and a mirror of the blob
+/// store. Only this type appends events.
+pub struct Engine {
+    priv state: drip.state.WorldState
+    priv hasher: merkle.RootHasher
+    priv blobs: drip.event.BlobStore
+    priv last_at: u64
+}
+
+/// An engine over an empty log.
+pub fn Engine.new() -> Engine {
+    Engine { state: drip.state.WorldState.new(), hasher: drip.event.new_hasher(), blobs: drip.event.BlobStore.new(), last_at: 0 }
+}
+
+/// Loads and replays the whole log from the `EventStore` (verifying every hash link and Merkle
+/// root on the way in).
+pub fn Engine.open() -> Engine needs { EventStore } fails { EngineError } {
+    let events = EventStore.events() catch { e => fail store_err(e) }
+    let blobs = EventStore.blobs() catch { e => fail store_err(e) }
+    let st = drip.state.WorldState.new()
+    let hasher = drip.event.new_hasher()
+    let last: u64 = 0
+    for e in events {
+        drip.state.apply_event(mut st, mut hasher, e, blobs) catch { x => fail apply_err(x) }
+        last = std.num.max(last, e.at)
+    }
+    Engine { state: st, hasher, blobs, last_at: last }
+}
+
+/// The folded state.
+pub fn Engine.state(e: Engine) -> view drip.state.WorldState { e.state }
+
+/// The engine's mirror of the blob store.
+pub fn Engine.blobs(e: Engine) -> view drip.event.BlobStore { e.blobs }
+
+/// How many events the log holds.
+pub fn Engine.seq(e: Engine) -> u64 { e.state.seq() }
+
+pub fn Engine.head(e: Engine) -> merkle.Digest { e.state.head() }
+
+pub fn Engine.root(e: Engine) -> merkle.Digest { e.state.root() }
+
+/// The time the next event is stamped with: the clock, but never before the last event.
+priv fn Engine.stamp(e: Engine) -> u64 needs { Clock } { std.num.max(Clock.now(), e.last_at) }
+
+/// Seals `kind` with payload `text` at time `at`, folds it into a copy of the state (re-running
+/// every check in `apply_event`), persists it, and swaps the new state in.
+priv fn Engine.commit_at(
+    mut eng: Engine,
+    at: u64,
+    actor: drip.domain.PrincipalId,
+    cap: Option<drip.domain.CapId>,
+    kind: drip.event.EventKind,
+    text: str,
+) -> drip.event.LogEvent needs { EventStore } fails { EngineError } {
+    let blobs = eng.blobs.clone()
+    let digest = blobs.put(text)
+    let draft = drip.event.Draft { at, actor: actor.clone(), cap: cap.clone(), kind: kind.clone(), payload_hash: digest }
+    let sealer = eng.hasher.clone()
+    let ev = drip.event.seal(eng.state.seq(), move draft, eng.state.head(), mut sealer)
+    let next = eng.state.clone()
+    let hasher = eng.hasher.clone()
+    drip.state.apply_event(mut next, mut hasher, ev, blobs) catch { x => fail apply_err(x) }
+    let stored = EventStore.put_blob(text) catch { x => fail store_err(x) }
+    if stored != digest { fail EngineError.Store(StoreError { why: "blob store returned a different address" }) }
+    EventStore.append(ev) catch { x => fail store_err(x) }
+    eng.state = next
+    eng.hasher = hasher
+    eng.blobs = blobs
+    eng.last_at = at
+    ev
+}
+
+/// The proof must have been minted against exactly the engine's current state.
+priv fn Engine.fresh(eng: Engine, seq: u64, head: merkle.Digest) fails { EngineError } {
+    if seq != eng.state.seq() || head != eng.state.head() {
+        fail EngineError.Stale { proof_seq: seq, state_seq: eng.state.seq() }
+    }
+}
+
+/// The grant must be for `right` on `target`.
+priv fn need(g: drip.proofs.AuthGrant, right: drip.ocap.Right, target: drip.ocap.Target) fails { EngineError } {
+    if g.right != right {
+        fail EngineError.Forbidden { why: "proof is for ${g.right.name()}, operation needs ${right.name()}" }
+    }
+    if g.target != target {
+        fail EngineError.Forbidden { why: "proof covers ${g.target.label()}, operation touches ${target.label()}" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Proof helpers (delegating to drip.proofs against the engine's own state)
+// ---------------------------------------------------------------------------------------------
+
+/// `drip.proofs.authorize` against this engine's state at `Clock.now()`.
+pub fn Engine.authorize(
+    eng: Engine,
+    token: drip.domain.RawToken,
+    right: drip.ocap.Right,
+    target: drip.ocap.Target,
+) -> drip.proofs.AuthProof needs { Clock } fails { EngineError } {
+    drip.proofs.authorize(eng.state, token, right, target, eng.stamp()) catch { e => fail auth_err(e) }
+}
+
+pub fn Engine.prove_acyclic(
+    eng: Engine,
+    from: drip.domain.NodeKey,
+    to: drip.domain.NodeKey,
+    kind: drip.event.EdgeKind,
+) -> drip.proofs.AcyclicEdgeProof fails { EngineError } {
+    drip.proofs.prove_acyclic(eng.state, from, to, kind) catch { e => fail dag_err(e) }
+}
+
+pub fn Engine.prove_fresh_node(
+    eng: Engine,
+    stream: drip.domain.StreamKey,
+    parent: Option<drip.domain.NodeKey>,
+) -> drip.proofs.AcyclicEdgeProof fails { EngineError } {
+    drip.proofs.prove_fresh_node(eng.state, stream, parent) catch { e => fail dag_err(e) }
+}
+
+pub fn Engine.prove_claim_held(
+    eng: Engine,
+    auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+) -> drip.proofs.HeldClaimProof needs { Clock } fails { EngineError } {
+    drip.proofs.prove_claim_held(eng.state, auth, node, eng.stamp()) catch { e => fail claim_err(e) }
+}
+
+pub fn Engine.prove_attenuation(
+    eng: Engine,
+    auth: drip.proofs.AuthProof,
+    request: drip.ocap.CapRequest,
+) -> drip.proofs.AttenuationProof needs { Clock } fails { EngineError } {
+    drip.proofs.prove_attenuation(eng.state, auth, request, eng.stamp()) catch { e => fail auth_err(e) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Genesis
+// ---------------------------------------------------------------------------------------------
+
+/// Genesis: creates the founding person and the root capability (all rights, whole workspace,
+/// `ROOT_BOT_DEPTH`, no expiry). The only mutation without a proof, and only on an empty log.
+pub fn Engine.bootstrap_workspace(
+    mut eng: Engine,
+    founder_name: drip.domain.NonEmptyTitle,
+) -> Bootstrap needs { EventStore, Clock, IdGen } fails { EngineError } {
+    if eng.state.seq() != 0 { fail EngineError.Conflict { why: "workspace already bootstrapped" } }
+    let founder = IdGen.principal_id() catch { e => fail domain_err(e) }
+    let cap = IdGen.cap_id() catch { e => fail domain_err(e) }
+    let token = IdGen.token() catch { e => fail domain_err(e) }
+    let at = eng.stamp()
+    let _ = eng.commit_at(at, founder, .None, .PrincipalCreated { principal: founder.clone(), kind: .Person }, founder_name.as_str())?
+    let _ = eng.commit_at(at, founder, .None, .CapabilityMinted {
+        cap: cap.clone(),
+        holder: founder.clone(),
+        parent: .None,
+        scope: drip.ocap.CapScope.everywhere(),
+        rights: drip.ocap.CapRights.all(),
+        max_bot_depth: ROOT_BOT_DEPTH,
+        expires_at: .None,
+        token_hash: token.hash(),
+    }, "")?
+    Bootstrap { founder, root_cap: cap, token }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams, people and capabilities
+// ---------------------------------------------------------------------------------------------
+
+/// Creates a stream. Needs `Write` on the workspace.
+pub fn Engine.create_stream(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    key: drip.domain.StreamKey,
+    title: drip.domain.NonEmptyTitle,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Write, .Workspace)?
+    if eng.state.stream(key) is .Some(_) { fail EngineError.Conflict { why: "stream ${key.as_str()} exists" } }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .StreamCreated { stream: key.clone() }, title.as_str())?
+}
+
+/// Creates a person (an invited teammate) with no capabilities yet. Needs `Grant` on any
+/// target: a bare principal holds no authority, and every capability it later receives must
+/// attenuate the granter's own.
+pub fn Engine.create_person(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    display: drip.domain.NonEmptyTitle,
+) -> drip.domain.PrincipalId needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Grant, g.target)?
+    let id = IdGen.principal_id() catch { e => fail domain_err(e) }
+    if eng.state.principal(id) is .Some(_) { fail EngineError.Conflict { why: "principal id collision" } }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalCreated { principal: id.clone(), kind: .Person }, display.as_str())?
+    id
+}
+
+/// Delegates an attenuated child of the authorizing capability to `holder`. Consumes an
+/// `AuthProof` for `Grant` and an `AttenuationProof` derived from that same capability.
+pub fn Engine.mint_capability(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move att: drip.proofs.AttenuationProof,
+    holder: drip.domain.PrincipalId,
+) -> Minted needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let a = drip.proofs.consume_attenuation(move att)
+    eng.fresh(g.seq, g.head)?
+    eng.fresh(a.seq, a.head)?
+    if g.right != drip.ocap.Right.Grant { fail EngineError.Forbidden { why: "minting needs grant" } }
+    if a.parent != g.cap { fail EngineError.Forbidden { why: "attenuation was proven against another capability" } }
+    if a.request.kind != drip.ocap.MintKind.Delegate { fail EngineError.Forbidden { why: "bot spawns go through spawn_bot" } }
+    let .Some(p) = eng.state.principal(holder) else { fail EngineError.NotFound { what: "principal ${holder.as_str()}" } }
+    if p.revoked { fail EngineError.Forbidden { why: "holder is revoked" } }
+    eng.mint_child(g, a.request, holder)?
+}
+
+priv fn Engine.mint_child(
+    mut eng: Engine,
+    g: drip.proofs.AuthGrant,
+    req: drip.ocap.CapRequest,
+    holder: drip.domain.PrincipalId,
+) -> Minted needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let cap = IdGen.cap_id() catch { e => fail domain_err(e) }
+    let token = IdGen.token() catch { e => fail domain_err(e) }
+    if eng.state.capability(cap) is .Some(_) { fail EngineError.Conflict { why: "capability id collision" } }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .CapabilityMinted {
+        cap: cap.clone(),
+        holder: holder.clone(),
+        parent: .Some(g.cap.clone()),
+        scope: req.scope.clone(),
+        rights: req.rights,
+        max_bot_depth: req.max_bot_depth,
+        expires_at: req.expires_at,
+        token_hash: token.hash(),
+    }, "")?
+    Minted { cap, token }
+}
+
+/// Revokes `cap`, which must be the authorizing capability or one of its descendants. Every
+/// capability below it dies with it (chains are verified live).
+pub fn Engine.revoke_capability(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    cap: drip.domain.CapId,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Grant, g.target)?
+    let .Some(c) = eng.state.capability(cap) else { fail EngineError.NotFound { what: "capability ${cap.as_str()}" } }
+    if c.revoked { fail EngineError.Conflict { why: "already revoked" } }
+    if !eng.state.cap_descends_from(cap, g.cap) {
+        fail EngineError.Forbidden { why: "${cap.as_str()} was not granted through ${g.cap.as_str()}" }
+    }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .CapabilityRevoked { cap: cap.clone() }, "")?
+}
+
+/// Revokes a principal: a bot the actor created or owns, or anyone whose every capability was
+/// granted through the authorizing capability. Revoking a principal kills every bot it created
+/// and every capability chain that passes through it.
+pub fn Engine.revoke_principal(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    principal: drip.domain.PrincipalId,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Grant, g.target)?
+    let .Some(p) = eng.state.principal(principal) else { fail EngineError.NotFound { what: "principal ${principal.as_str()}" } }
+    if p.revoked { fail EngineError.Conflict { why: "already revoked" } }
+    let made_by_actor = match p.kind {
+        .Bot { owner, creator, .. } => creator == g.actor || owner == g.actor,
+        .Person => false,
+    }
+    let held = eng.state.caps_held_by(principal)
+    let all_granted = !held.is_empty()
+    for c in held {
+        if !eng.state.cap_descends_from(c.id, g.cap) || c.id == g.cap { all_granted = false }
+    }
+    if !made_by_actor && !all_granted {
+        fail EngineError.Forbidden { why: "${principal.as_str()} was not created or granted by the actor" }
+    }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalRevoked { principal: principal.clone() }, "")?
+}
+
+/// Spawns a child bot owned by the actor's human and created by the actor, holding a
+/// capability strictly below the authorizing one (bot depth strictly decreases). Consumes an
+/// `AuthProof` for `SpawnBot` and a `BotSpawn` `AttenuationProof` from the same capability.
+pub fn Engine.spawn_bot(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move att: drip.proofs.AttenuationProof,
+    display: drip.domain.NonEmptyTitle,
+) -> Spawned needs { EventStore, Clock, IdGen } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let a = drip.proofs.consume_attenuation(move att)
+    eng.fresh(g.seq, g.head)?
+    eng.fresh(a.seq, a.head)?
+    if g.right != drip.ocap.Right.SpawnBot { fail EngineError.Forbidden { why: "spawning needs spawn_bot" } }
+    if a.parent != g.cap { fail EngineError.Forbidden { why: "attenuation was proven against another capability" } }
+    if a.request.kind != drip.ocap.MintKind.BotSpawn { fail EngineError.Forbidden { why: "spawn needs a bot-spawn attenuation" } }
+    let .Some(actor) = eng.state.principal(g.actor) else { fail EngineError.NotFound { what: "actor" } }
+    let depth = actor.depth()
+    if depth >= 254 { fail EngineError.Invalid { why: "bot depth overflow" } }
+    let bot = IdGen.principal_id() catch { e => fail domain_err(e) }
+    if eng.state.principal(bot) is .Some(_) { fail EngineError.Conflict { why: "principal id collision" } }
+    let kind = drip.ocap.PrincipalKind.Bot { owner: actor.owner(), creator: g.actor.clone(), depth: depth + 1 }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .PrincipalCreated { principal: bot.clone(), kind }, display.as_str())?
+    let m = eng.mint_child(g, a.request, bot)?
+    Spawned { bot, cap: m.cap, token: m.token }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Nodes and edges
+// ---------------------------------------------------------------------------------------------
+
+/// Creates a node at the place a fresh-node `AcyclicEdgeProof` reserved (the next key of its
+/// stream, under an optional parent). Needs `SpawnIssue` on the parent node, or on the stream
+/// for a root-level node.
+pub fn Engine.create_node(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move place: drip.proofs.AcyclicEdgeProof,
+    title: drip.domain.NonEmptyTitle,
+    labels: Vec<drip.event.Label>,
+) -> drip.domain.NodeKey needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let p = drip.proofs.consume_acyclic(move place)
+    eng.fresh(g.seq, g.head)?
+    eng.fresh(p.seq, p.head)?
+    if !p.fresh { fail EngineError.Forbidden { why: "create_node needs a fresh-node placement proof" } }
+    let target: drip.ocap.Target = match p.from {
+        .Some(parent) => .Node(parent.clone()),
+        .None => .Stream(p.to.stream()),
+    }
+    need(g, .SpawnIssue, target)?
+    for l in labels {
+        if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
+    }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, title.as_str())?
+    p.to
+}
+
+/// Retitles and relabels a node. Needs `Write` on the node.
+pub fn Engine.update_node(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    title: Option<drip.domain.NonEmptyTitle>,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Write, .Node(node.clone()))?
+    for l in set {
+        if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
+    }
+    let text: str = match title {
+        .Some(t) => t.as_str(),
+        .None => "",
+    }
+    let kind = drip.event.EventKind.NodeUpdated { node: node.clone(), set: set.clone(), clear: clear.clone(), retitled: title is .Some(_) }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), kind, text)?
+}
+
+/// Adds an edge an `AcyclicEdgeProof` proved safe. Needs `Write` on the edge's target node, and
+/// the capability must also reach its source.
+pub fn Engine.add_edge(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move edge: drip.proofs.AcyclicEdgeProof,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let e = drip.proofs.consume_acyclic(move edge)
+    eng.fresh(g.seq, g.head)?
+    eng.fresh(e.seq, e.head)?
+    if e.fresh { fail EngineError.Forbidden { why: "a fresh-node placement is consumed by create_node" } }
+    let .Some(from) = e.from else { fail EngineError.Invalid { why: "edge has no source" } }
+    need(g, .Write, .Node(e.to.clone()))?
+    if !drip.ocap.covers(eng.state, g.effective.scope, .Node(from.clone())) {
+        fail EngineError.Forbidden { why: "capability does not reach ${from.as_str()}" }
+    }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .EdgeAdded { from: from.clone(), to: e.to.clone(), kind: e.kind }, "")?
+}
+
+/// Removes an edge (removal can never create a cycle). Needs `Write` on the target node and
+/// reach to the source.
+pub fn Engine.remove_edge(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    from: drip.domain.NodeKey,
+    to: drip.domain.NodeKey,
+    kind: drip.event.EdgeKind,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Write, .Node(to.clone()))?
+    if !drip.ocap.covers(eng.state, g.effective.scope, .Node(from.clone())) {
+        fail EngineError.Forbidden { why: "capability does not reach ${from.as_str()}" }
+    }
+    if !eng.state.dag().has_edge(from, to, kind) { fail EngineError.NotFound { what: "edge" } }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .EdgeRemoved { from: from.clone(), to: to.clone(), kind }, "")?
+}
+
+/// Appends a typed schema block (`comment@1`, `finding@1`, ...) to a node. Needs `Write`.
+pub fn Engine.append_block(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    schema: drip.domain.SchemaTag,
+    body: str,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Write, .Node(node.clone()))?
+    if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claims
+// ---------------------------------------------------------------------------------------------
+
+/// Atomically takes the exclusive lease on an open node for `ttl` seconds (compare-and-set: it
+/// fails if anyone holds a live lease). Needs `Claim` on the node.
+pub fn Engine.acquire_claim(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    ttl: u64,
+) -> drip.state.Claim needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Claim, .Node(node.clone()))?
+    if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
+    let .Some(n) = eng.state.node(node) else { fail EngineError.NotFound { what: "node ${node.as_str()}" } }
+    if n.is_closed() { fail EngineError.Conflict { why: "${node.as_str()} is closed" } }
+    let at = eng.stamp()
+    if eng.state.live_claim(node, at) is .Some(c) {
+        fail EngineError.Conflict { why: "${node.as_str()} is claimed by ${c.holder.as_str()}" }
+    }
+    let lease = eng.state.next_lease()
+    let kind = drip.event.EventKind.ClaimAcquired { node: node.clone(), holder: g.actor.clone(), cap: g.cap.clone(), lease, expires_at: at + ttl }
+    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), kind, "")?
+    let .Some(c) = eng.state.claim(node) else { fail EngineError.NotFound { what: "claim" } }
+    c
+}
+
+priv fn Engine.held_grant(
+    eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+) -> (drip.proofs.AuthGrant, drip.proofs.ClaimGrant) fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let h = drip.proofs.consume_claim(move held)
+    eng.fresh(g.seq, g.head)?
+    eng.fresh(h.seq, h.head)?
+    need(g, .Claim, .Node(h.node.clone()))?
+    if h.holder != g.actor { fail EngineError.Forbidden { why: "claim proof belongs to another principal" } }
+    (g, h)
+}
+
+/// Extends the actor's live lease. Consumes a `HeldClaimProof`.
+pub fn Engine.renew_claim(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+    ttl: u64,
+) -> drip.state.Claim needs { EventStore, Clock } fails { EngineError } {
+    let (g, h) = eng.held_grant(move auth, move held)?
+    if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
+    let at = eng.stamp()
+    let kind = drip.event.EventKind.ClaimRenewed { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease, expires_at: at + ttl }
+    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), kind, "")?
+    let .Some(c) = eng.state.claim(h.node) else { fail EngineError.NotFound { what: "claim" } }
+    c
+}
+
+/// Gives the lease back. Consumes a `HeldClaimProof`.
+pub fn Engine.release_claim(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+) needs { EventStore, Clock } fails { EngineError } {
+    let (g, h) = eng.held_grant(move auth, move held)?
+    let kind = drip.event.EventKind.ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), kind, "")?
+}
+
+/// Marks the claimed node `status=done` and releases the lease. Only the live holder can
+/// complete: it consumes a `HeldClaimProof`.
+pub fn Engine.complete_node(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+) needs { EventStore, Clock } fails { EngineError } {
+    let (g, h) = eng.held_grant(move auth, move held)?
+    let at = eng.stamp()
+    let done = drip.event.EventKind.NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }
+    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), done, "")?
+    let rel = drip.event.EventKind.ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }
+    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), rel, "")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Redaction and views
+// ---------------------------------------------------------------------------------------------
+
+/// What redacting `payload` must be authorized against: its node, else the workspace.
+pub fn Engine.redaction_target(eng: Engine, payload: merkle.Digest) -> drip.ocap.Target {
+    match eng.state.payload_node(payload) {
+        .Some(n) => .Node(n),
+        .None => .Workspace,
+    }
+}
+
+/// Scrubs a leaked payload: appends `PayloadRedacted` (with `reason` as its own payload) and
+/// replaces the blob bytes with a tombstone. Hash chain and Merkle roots stay verifiable, since
+/// only the payload *hash* is committed. Needs `Redact` on `redaction_target(payload)`.
+pub fn Engine.redact_payload(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    payload: merkle.Digest,
+    reason: str,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Redact, eng.redaction_target(payload))?
+    if payload == drip.event.payload_digest("") { fail EngineError.Invalid { why: "the empty payload holds nothing to redact" } }
+    if !eng.blobs.contains(payload) { fail EngineError.NotFound { what: "payload ${payload.to_hex()}" } }
+    if eng.blobs.is_redacted(payload) { fail EngineError.Conflict { why: "already redacted" } }
+    let at = eng.stamp()
+    let _ = eng.commit_at(at, g.actor, .Some(g.cap.clone()), .PayloadRedacted { payload }, reason)?
+    EventStore.redact_blob(payload, at) catch { e => fail store_err(e) }
+    eng.blobs.redact(payload, at) catch { NotFound => fail EngineError.NotFound { what: "payload" } }
+}
+
+/// Saves (or replaces) a user-written view. Needs `ManageViews` on `spec.target()`.
+pub fn Engine.save_view(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    spec: drip.views.ViewSpec,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .ManageViews, spec.target())?
+    if drip.views.builtin(spec.slug.as_str()) is .Some(_) { fail EngineError.Conflict { why: "'${spec.slug.as_str()}' is a baked-in view" } }
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .ViewSaved { slug: spec.slug.clone() }, spec.to_json())?
+}
+
+/// What deleting a saved view must be authorized against (the saved spec's own target, or the
+/// workspace when the spec is unreadable).
+pub fn Engine.view_target(eng: Engine, slug: drip.domain.ViewSlug) -> drip.ocap.Target {
+    match try drip.views.find_view(eng.state, eng.blobs, slug) {
+        .Ok(v) => v.target(),
+        .Err(_) => .Workspace,
+    }
+}
+
+/// Deletes a saved view. Needs `ManageViews` on `view_target(slug)`.
+pub fn Engine.delete_view(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    slug: drip.domain.ViewSlug,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    if eng.state.view(slug) is .None { fail EngineError.NotFound { what: "view ${slug.as_str()}" } }
+    need(g, .ManageViews, eng.view_target(slug))?
+    let _ = eng.commit_at(eng.stamp(), g.actor, .Some(g.cap.clone()), .ViewDeleted { slug: slug.clone() }, "")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands: one entry point for drip.server and drip.cli
+// ---------------------------------------------------------------------------------------------
+
+/// Every kernel mutation, as data. `Engine.run` authorizes it, proves what it needs, and
+/// consumes the proofs.
+@derive(Eq, Show)
+pub enum Command {
+    CreateStream { key: drip.domain.StreamKey, title: drip.domain.NonEmptyTitle }
+    CreatePerson { display: drip.domain.NonEmptyTitle }
+    MintCapability { holder: drip.domain.PrincipalId, request: drip.ocap.CapRequest }
+    RevokeCapability { cap: drip.domain.CapId }
+    RevokePrincipal { principal: drip.domain.PrincipalId }
+    SpawnBot { display: drip.domain.NonEmptyTitle, request: drip.ocap.CapRequest }
+    CreateNode { stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, title: drip.domain.NonEmptyTitle, labels: Vec<drip.event.Label> }
+    UpdateNode { node: drip.domain.NodeKey, title: Option<drip.domain.NonEmptyTitle>, set: Vec<drip.event.Label>, clear: Vec<str> }
+    AddEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
+    RemoveEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
+    AppendBlock { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag, body: str }
+    AcquireClaim { node: drip.domain.NodeKey, ttl: u64 }
+    RenewClaim { node: drip.domain.NodeKey, ttl: u64 }
+    ReleaseClaim { node: drip.domain.NodeKey }
+    CompleteNode { node: drip.domain.NodeKey }
+    RedactPayload { payload: merkle.Digest, reason: str }
+    SaveView { spec: drip.views.ViewSpec }
+    DeleteView { slug: drip.domain.ViewSlug }
+}
+
+/// What a command produced.
+@derive(Eq)
+pub enum Outcome {
+    Done
+    Principal(drip.domain.PrincipalId)
+    Minted(Minted)
+    Spawned(Spawned)
+    Node(drip.domain.NodeKey)
+    Claimed(drip.state.Claim)
+}
+
+/// Discards an unused proof (used only on a failure path; a discarded proof grants nothing).
+priv fn forfeit(move p: drip.proofs.AuthProof) {
+    let _ = drip.proofs.consume_auth(move p)
+}
+
+/// Authorizes `token` for the claim on `node` and proves it is held.
+priv fn Engine.claim_proofs(
+    eng: Engine,
+    token: drip.domain.RawToken,
+    node: drip.domain.NodeKey,
+) -> (drip.proofs.AuthProof, drip.proofs.HeldClaimProof) needs { Clock } fails { EngineError } {
+    let auth = eng.authorize(token, .Claim, .Node(node.clone()))?
+    let held = match move (try eng.prove_claim_held(auth, node)) {
+        .Ok(h) => h,
+        .Err(e) => {
+            forfeit(move auth)
+            fail e
+        },
+    }
+    (auth, held)
+}
+
+/// Authorizes `token` for `right` and proves `request` attenuates that capability.
+priv fn Engine.mint_proofs(
+    eng: Engine,
+    token: drip.domain.RawToken,
+    right: drip.ocap.Right,
+    request: drip.ocap.CapRequest,
+) -> (drip.proofs.AuthProof, drip.proofs.AttenuationProof) needs { Clock } fails { EngineError } {
+    let target: drip.ocap.Target = match request.scope.subtree {
+        .Some(n) => .Node(n.clone()),
+        .None => match request.scope.stream {
+            .Some(s) => .Stream(s.clone()),
+            .None => .Workspace,
+        },
+    }
+    let auth = eng.authorize(token, right, target)?
+    let att = match move (try eng.prove_attenuation(auth, request)) {
+        .Ok(a) => a,
+        .Err(e) => {
+            forfeit(move auth)
+            fail e
+        },
+    }
+    (auth, att)
+}
+
+/// Runs one command as the bearer of `token`: authorize, prove, mutate.
+pub fn Engine.run(
+    mut eng: Engine,
+    token: drip.domain.RawToken,
+    cmd: Command,
+) -> Outcome needs { EventStore, Clock, IdGen } fails { EngineError } {
+    match cmd {
+        .CreateStream { key, title } => {
+            let auth = eng.authorize(token, .Write, .Workspace)?
+            eng.create_stream(move auth, key, title)?
+            .Done
+        },
+        .CreatePerson { display } => {
+            let auth = eng.authorize_any(token, .Grant)?
+            .Principal(eng.create_person(move auth, display)?)
+        },
+        .MintCapability { holder, request } => {
+            let (auth, att) = eng.mint_proofs(token, .Grant, request)?
+            .Minted(eng.mint_capability(move auth, move att, holder)?)
+        },
+        .RevokeCapability { cap } => {
+            let auth = eng.authorize_any(token, .Grant)?
+            eng.revoke_capability(move auth, cap)?
+            .Done
+        },
+        .RevokePrincipal { principal } => {
+            let auth = eng.authorize_any(token, .Grant)?
+            eng.revoke_principal(move auth, principal)?
+            .Done
+        },
+        .SpawnBot { display, request } => {
+            let (auth, att) = eng.mint_proofs(token, .SpawnBot, request)?
+            .Spawned(eng.spawn_bot(move auth, move att, display)?)
+        },
+        .CreateNode { stream, parent, title, labels } => {
+            let target: drip.ocap.Target = match parent {
+                .Some(p) => .Node(p.clone()),
+                .None => .Stream(stream.clone()),
+            }
+            let auth = eng.authorize(token, .SpawnIssue, target)?
+            let place = match move (try eng.prove_fresh_node(stream, parent)) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail e
+                },
+            }
+            .Node(eng.create_node(move auth, move place, title, labels)?)
+        },
+        .UpdateNode { node, title, set, clear } => {
+            let auth = eng.authorize(token, .Write, .Node(node.clone()))?
+            eng.update_node(move auth, node, title, set, clear)?
+            .Done
+        },
+        .AddEdge { from, to, kind } => {
+            let auth = eng.authorize(token, .Write, .Node(to.clone()))?
+            let edge = match move (try eng.prove_acyclic(from, to, kind)) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail e
+                },
+            }
+            eng.add_edge(move auth, move edge)?
+            .Done
+        },
+        .RemoveEdge { from, to, kind } => {
+            let auth = eng.authorize(token, .Write, .Node(to.clone()))?
+            eng.remove_edge(move auth, from, to, kind)?
+            .Done
+        },
+        .AppendBlock { node, schema, body } => {
+            let auth = eng.authorize(token, .Write, .Node(node.clone()))?
+            eng.append_block(move auth, node, schema, body)?
+            .Done
+        },
+        .AcquireClaim { node, ttl } => {
+            let auth = eng.authorize(token, .Claim, .Node(node.clone()))?
+            .Claimed(eng.acquire_claim(move auth, node, ttl)?)
+        },
+        .RenewClaim { node, ttl } => {
+            let (auth, held) = eng.claim_proofs(token, node)?
+            .Claimed(eng.renew_claim(move auth, move held, ttl)?)
+        },
+        .ReleaseClaim { node } => {
+            let (auth, held) = eng.claim_proofs(token, node)?
+            eng.release_claim(move auth, move held)?
+            .Done
+        },
+        .CompleteNode { node } => {
+            let (auth, held) = eng.claim_proofs(token, node)?
+            eng.complete_node(move auth, move held)?
+            .Done
+        },
+        .RedactPayload { payload, reason } => {
+            let auth = eng.authorize(token, .Redact, eng.redaction_target(payload))?
+            eng.redact_payload(move auth, payload, reason)?
+            .Done
+        },
+        .SaveView { spec } => {
+            let auth = eng.authorize(token, .ManageViews, spec.target())?
+            eng.save_view(move auth, spec)?
+            .Done
+        },
+        .DeleteView { slug } => {
+            let auth = eng.authorize(token, .ManageViews, eng.view_target(slug))?
+            eng.delete_view(move auth, slug)?
+            .Done
+        },
+    }
+}
+
+/// Authorizes `token` for `right` on the narrowest target its own capability covers (its
+/// subtree, else its stream, else the workspace). Used for revocations, which are bounded by
+/// the capability chain rather than by a node.
+pub fn Engine.authorize_any(
+    eng: Engine,
+    token: drip.domain.RawToken,
+    right: drip.ocap.Right,
+) -> drip.proofs.AuthProof needs { Clock } fails { EngineError } {
+    let eff = eng.whoami(token)?
+    let target: drip.ocap.Target = match eff.scope.subtree {
+        .Some(n) => .Node(n.clone()),
+        .None => match eff.scope.stream {
+            .Some(s) => .Stream(s.clone()),
+            .None => .Workspace,
+        },
+    }
+    eng.authorize(token, right, target)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queries for drip.store, drip.web, drip.server and drip.cli
+// ---------------------------------------------------------------------------------------------
+
+/// The live effective grant behind `token`, or why it is dead.
+pub fn Engine.whoami(eng: Engine, token: drip.domain.RawToken) -> drip.ocap.Effective needs { Clock } fails { EngineError } {
+    let .Some(cap) = eng.state.cap_for_token(token.hash()) else { fail EngineError.Auth(drip.ocap.AuthError.BadToken) }
+    drip.ocap.resolve(eng.state, cap, eng.stamp()) catch { e => fail auth_err(e) }
+}
+
+pub fn Engine.node(eng: Engine, k: drip.domain.NodeKey) -> Option<drip.state.Node> { eng.state.node(k) }
+
+pub fn Engine.nodes(eng: Engine) -> Vec<drip.state.Node> { eng.state.nodes() }
+
+pub fn Engine.streams(eng: Engine) -> Vec<drip.state.StreamInfo> { eng.state.streams() }
+
+pub fn Engine.principals(eng: Engine) -> Vec<drip.ocap.Principal> { eng.state.principals() }
+
+pub fn Engine.capabilities(eng: Engine) -> Vec<drip.ocap.Capability> { eng.state.capabilities() }
+
+/// Open, unblocked, unclaimed nodes with no open children.
+pub fn Engine.ready_frontier(eng: Engine) -> Vec<drip.domain.NodeKey> needs { Clock } { eng.state.ready_frontier(eng.stamp()) }
+
+/// Sugiyama layers of the work DAG.
+pub fn Engine.layers(eng: Engine) -> Vec<Vec<drip.domain.NodeKey>> fails { EngineError } {
+    eng.state.dag().layers() catch { _ => fail EngineError.Invalid { why: "work graph is not a DAG" } }
+}
+
+/// The text of a payload (`TOMBSTONE` once redacted).
+pub fn Engine.payload_text(eng: Engine, d: merkle.Digest) -> Option<str> { eng.blobs.text(d) }
+
+/// Every event, from the store.
+pub fn Engine.events(_eng: Engine) -> Vec<drip.event.LogEvent> needs { EventStore } fails { EngineError } {
+    EventStore.events() catch { e => fail store_err(e) }
+}
+
+/// `drip verify-log`: re-verifies every header hash, `prev_hash` link and Merkle root, every
+/// payload (intact, or tombstoned by a `PayloadRedacted` event), and that replaying the whole
+/// log from scratch yields exactly the engine's current state.
+pub fn Engine.verify_log(eng: Engine) -> drip.event.ChainReport needs { EventStore } fails { EngineError } {
+    let events = EventStore.events() catch { e => fail store_err(e) }
+    let blobs = EventStore.blobs() catch { e => fail store_err(e) }
+    let report = drip.event.verify_chain(events) catch { e => fail chain_err(e) }
+    drip.event.verify_payloads(events, blobs) catch { e => fail chain_err(e) }
+    let replayed = drip.state.replay_all(events, blobs) catch { e => fail apply_err(e) }
+    if replayed != eng.state { fail EngineError.Invalid { why: "replay diverged from the live state" } }
+    if report.root != eng.state.root() || report.head != eng.state.head() {
+        fail EngineError.Invalid { why: "log root does not match the live state" }
+    }
+    report
+}
+
+/// Proves event `seq` is committed by the current Merkle root.
+pub fn Engine.inclusion_proof(_eng: Engine, seq: u64) -> merkle.Proof needs { EventStore } fails { EngineError } {
+    let events = EventStore.events() catch { e => fail store_err(e) }
+    drip.event.inclusion_proof(events, seq) catch { _ => fail EngineError.NotFound { what: "event ${seq}" } }
+}
+
+/// A view by slug (baked-in or saved).
+pub fn Engine.find_view(eng: Engine, slug: drip.domain.ViewSlug) -> drip.views.ViewSpec fails { EngineError } {
+    drip.views.find_view(eng.state, eng.blobs, slug) catch { e => fail view_err(e) }
+}
+
+/// Evaluates `spec` now.
+pub fn Engine.run_view(eng: Engine, spec: drip.views.ViewSpec) -> drip.views.ViewResult needs { EventStore, Clock } fails { EngineError } {
+    let events: Vec<drip.event.LogEvent> = if spec.layout == drip.views.Layout.Log { eng.events()? } else { [] }
+    drip.views.evaluate(eng.state, events, spec, eng.stamp())
+}

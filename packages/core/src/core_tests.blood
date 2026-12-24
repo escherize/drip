@@ -1,0 +1,1069 @@
+/// Unit and property tests for the drip kernel, driven through the real engine with the
+/// in-memory test layers.
+namespace drip.tests
+
+// ---------------------------------------------------------------------------------------------
+// Fixture helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn sk(s: str) -> drip.domain.StreamKey fails { drip.domain.DomainError } { drip.domain.StreamKey.parse(s)? }
+
+priv fn nk(s: str) -> drip.domain.NodeKey fails { drip.domain.DomainError } { drip.domain.NodeKey.parse(s)? }
+
+priv fn title(s: str) -> drip.domain.NonEmptyTitle fails { drip.domain.DomainError } { drip.domain.NonEmptyTitle.parse(s)? }
+
+/// A title, refusing with an engine error (so helpers raise one error type).
+priv fn etitle(s: str) -> drip.domain.NonEmptyTitle fails { drip.engine.EngineError } {
+    drip.domain.NonEmptyTitle.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+/// The node at `k`, or a `NotFound` failure.
+priv fn node_of(eng: drip.engine.Engine, k: drip.domain.NodeKey) -> drip.state.Node fails { drip.engine.EngineError } {
+    let .Some(n) = eng.node(k) else { fail drip.engine.EngineError.NotFound { what: k.as_str() } }
+    n
+}
+
+priv fn schema(s: str) -> drip.domain.SchemaTag fails { drip.domain.DomainError } { drip.domain.SchemaTag.parse(s)? }
+
+/// A bootstrapped workspace with stream `DRIP`.
+priv struct Fx {
+    eng: drip.engine.Engine
+    root: drip.domain.RawToken
+    founder: drip.domain.PrincipalId
+    root_cap: drip.domain.CapId
+    stream: drip.domain.StreamKey
+}
+
+priv fn setup() -> Fx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let eng = drip.engine.Engine.new()
+    let b = eng.bootstrap_workspace(title("Ada")?)?
+    let stream = sk("DRIP")?
+    let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: title("Drip")? })?
+    Fx { eng, root: b.token, founder: b.founder, root_cap: b.root_cap, stream }
+}
+
+priv fn mk_node(
+    mut eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    stream: drip.domain.StreamKey,
+    parent: Option<drip.domain.NodeKey>,
+    t: str,
+) -> drip.domain.NodeKey needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match eng.run(token, .CreateNode { stream: stream.clone(), parent: parent.clone(), title: etitle(t)?, labels: [] })? {
+        .Node(k) => k,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a node" },
+    }
+}
+
+priv fn set_status(
+    mut eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    node: drip.domain.NodeKey,
+    status: str,
+) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = eng.run(token, .UpdateNode { node: node.clone(), title: .None, set: [drip.event.Label.of("status", status)], clear: [] })?
+}
+
+priv fn request(scope: drip.ocap.CapScope, rights: drip.ocap.CapRights, depth: u8, kind: drip.ocap.MintKind) -> drip.ocap.CapRequest {
+    drip.ocap.CapRequest { scope: scope.clone(), rights, max_bot_depth: depth, expires_at: .None, kind }
+}
+
+/// Invites a person and grants them `scope`/`rights` from `token`'s capability.
+priv fn invite(
+    mut eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    name: str,
+    scope: drip.ocap.CapScope,
+    rights: drip.ocap.CapRights,
+    depth: u8,
+) -> drip.engine.Minted needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let who = match eng.run(token, .CreatePerson { display: etitle(name)? })? {
+        .Principal(p) => p,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a principal" },
+    }
+    match eng.run(token, .MintCapability { holder: who, request: request(scope, rights, depth, .Delegate) })? {
+        .Minted(m) => m,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a capability" },
+    }
+}
+
+priv fn spawn(
+    mut eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    name: str,
+    scope: drip.ocap.CapScope,
+    rights: drip.ocap.CapRights,
+    depth: u8,
+) -> drip.engine.Spawned needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match eng.run(token, .SpawnBot { display: etitle(name)?, request: request(scope, rights, depth, .BotSpawn) })? {
+        .Spawned(s) => s,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a bot" },
+    }
+}
+
+priv fn worker_rights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true }
+}
+
+/// The refusal of a placement proof, consuming the proof when it was minted.
+priv fn dag_refusal(move r: Result<drip.proofs.AcyclicEdgeProof, drip.proofs.DagError>) -> Option<drip.proofs.DagError> {
+    match move r {
+        .Ok(p) => {
+            let _ = drip.proofs.consume_acyclic(move p)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Genesis, log integrity
+// ---------------------------------------------------------------------------------------------
+
+test "bootstrap creates the founder and an unattenuated root capability" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let st = fx.eng.state()
+        let founder = st.principal(fx.founder)
+        assert founder is .Some(_)
+        let cap = st.capability(fx.root_cap)
+        assert cap is .Some(c) && c.parent_cap is .None && c.rights == drip.ocap.CapRights.all() && c.max_bot_depth == drip.engine.ROOT_BOT_DEPTH
+        let eff = fx.eng.whoami(fx.root)?
+        assert eff.holder == fx.founder && eff.chain.len() == 1
+        assert fx.eng.seq() == 3
+        let again = try fx.eng.bootstrap_workspace(title("Eve")?)
+        assert again is .Err(.Conflict { .. })
+        let report = fx.eng.verify_log()?
+        assert report.len == 3 && report.root == fx.eng.root()
+    }
+}
+
+test "a bad token authorizes nothing" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let fake = drip.domain.RawToken.parse("drip_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        let r = try fx.eng.run(fake, .CreateStream { key: sk("OPS")?, title: title("Ops")? })
+        assert r is .Err(.Auth(.BadToken))
+        assert fx.eng.state().stream(sk("OPS")?) is .None
+    }
+}
+
+test "every event is hash-chained and Merkle-committed" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "B")?
+        let events = fx.eng.events()?
+        assert events.len() == 5
+        assert events[0].prev_hash == drip.event.genesis_prev()
+        for i in 1..events.len() {
+            assert events[i].prev_hash == events[i - 1].hash
+            assert events[i].seq == i
+        }
+        assert events[4].root == fx.eng.root()
+        let report = drip.event.verify_chain(events)?
+        assert report.head == fx.eng.head()
+        let proof = fx.eng.inclusion_proof(2)?
+        proof.verify_at(merkle.TreeHead { alg: merkle.HashAlg.Blake3, tree_size: 5, root: fx.eng.root() }, 2, events[2].hash.bytes)?
+    }
+}
+
+test "tampering with any event, its order or a payload is detected" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let events = fx.eng.events()?
+        let edited = events.clone()
+        edited[1].at = edited[1].at + 1
+        assert (try drip.event.verify_chain(edited)) is .Err(.HashMismatch { seq: 1 })
+        let swapped = events.clone()
+        let tmp = swapped[1].clone()
+        swapped[1] = swapped[2].clone()
+        swapped[2] = tmp
+        assert (try drip.event.verify_chain(swapped)) is .Err(.SeqGap { .. })
+        let relinked = events.clone()
+        relinked[2].prev_hash = relinked[0].hash
+        assert (try drip.event.verify_chain(relinked)) is .Err(.PrevMismatch { seq: 2 })
+        let blobs = drip.engine.EventStore.blobs()?
+        drip.event.verify_payloads(events, blobs)?
+        let scrubbed = blobs.clone()
+        scrubbed.redact(events[3].payload_hash, 1)?
+        assert (try drip.event.verify_payloads(events, scrubbed)) is .Err(.RedactedWithoutEvent { .. })
+        let corrupt = blobs.clone()
+        corrupt.restore(events[3].payload_hash, drip.event.Blob { bytes: std.bytes.of_str("forged"), redacted_at: .None })
+        assert (try drip.event.verify_payloads(events, corrupt)) is .Err(.PayloadCorrupt { .. })
+    }
+}
+
+test "the fold refuses an event that does not extend the chain" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let events = fx.eng.events()?
+        let blobs = drip.engine.EventStore.blobs()?
+        let st = drip.state.WorldState.new()
+        let h = drip.event.new_hasher()
+        drip.state.apply_event(mut st, mut h, events[0], blobs)?
+        assert (try drip.state.apply_event(mut st, mut h, events[2], blobs)) is .Err(.Chain { .. })
+        let forged = events[1].clone()
+        forged.kind = .CapabilityRevoked { cap: fx.root_cap.clone() }
+        assert (try drip.state.apply_event(mut st, mut h, forged, blobs)) is .Err(.Chain { .. })
+        drip.state.apply_event(mut st, mut h, events[1], blobs)?
+        assert st.seq() == 2
+    }
+}
+
+test "replay is deterministic and reopening the store reproduces the live state" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "B")?
+        let _ = fx.eng.run(fx.root, .AppendBlock { node: b.clone(), schema: schema("comment@1")?, body: "hello" })?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: b.clone(), ttl: 60 })?
+        let events = fx.eng.events()?
+        let blobs = drip.engine.EventStore.blobs()?
+        let one = drip.state.replay_all(events, blobs)?
+        let two = drip.state.replay_all(events, blobs)?
+        assert one == two
+        assert one == fx.eng.state()
+        let reopened = drip.engine.Engine.open()?
+        assert reopened.state() == fx.eng.state()
+        assert reopened.root() == fx.eng.root()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DAG
+// ---------------------------------------------------------------------------------------------
+
+test "nodes get sequential keys and parent edges" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "Child")?
+        let c = mk_node(mut fx.eng, fx.root, fx.stream, .Some(b.clone()), "Grandchild")?
+        assert a.as_str() == "DRIP-1" && b.as_str() == "DRIP-2" && c.as_str() == "DRIP-3"
+        let dag = fx.eng.state().dag()
+        assert dag.parent_of(b) is .Some(p) && p == a
+        assert dag.is_descendant(c, a) && dag.is_within(a, a) && !dag.is_descendant(a, c)
+        assert dag.subtree(a).len() == 3
+        assert dag.ancestors(c).len() == 2
+        assert fx.eng.node(c) is .Some(n) && n.title == "Grandchild" && n.status() == "backlog"
+        let bad = try fx.eng.run(fx.root, .CreateNode { stream: fx.stream.clone(), parent: .Some(nk("DRIP-99")?), title: title("x")?, labels: [] })
+        assert bad is .Err(.Auth(.OutOfScope { .. }))
+        assert dag_refusal(try drip.proofs.prove_fresh_node(fx.eng.state(), fx.stream, .Some(nk("DRIP-99")?))) is .Some(.UnknownNode { .. })
+        assert dag_refusal(try drip.proofs.prove_fresh_node(fx.eng.state(), sk("NOPE")?, .None)) is .Some(.UnknownStream { .. })
+        assert dag_refusal(try drip.proofs.prove_fresh_node(fx.eng.state(), fx.stream, .None)) is .None
+    }
+}
+
+test "no edge can close a cycle, directly or through the other relation" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "B")?
+        let c = mk_node(mut fx.eng, fx.root, fx.stream, .None, "C")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: b.clone(), to: c.clone(), kind: .Blocks })?
+        let cyc = try fx.eng.run(fx.root, .AddEdge { from: c.clone(), to: a.clone(), kind: .Blocks })
+        assert cyc is .Err(.Dag(.Cycle { .. }))
+        let cyc2 = try fx.eng.run(fx.root, .AddEdge { from: c.clone(), to: a.clone(), kind: .ParentOf })
+        assert cyc2 is .Err(.Dag(.Cycle { .. }))
+        let selfloop = try fx.eng.run(fx.root, .AddEdge { from: a.clone(), to: a.clone(), kind: .Blocks })
+        assert selfloop is .Err(.Dag(.SelfLoop { .. }))
+        let dup = try fx.eng.run(fx.root, .AddEdge { from: b.clone(), to: c.clone(), kind: .Blocks })
+        assert dup is .Err(.Dag(.Duplicate { .. }))
+        let second_parent = try fx.eng.run(fx.root, .AddEdge { from: c.clone(), to: b.clone(), kind: .ParentOf })
+        assert second_parent is .Err(.Dag(.SecondParent { .. }))
+        assert fx.eng.state().dag().is_acyclic()
+        let _ = fx.eng.run(fx.root, .RemoveEdge { from: b.clone(), to: c.clone(), kind: .Blocks })?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: c.clone(), to: a.clone(), kind: .Blocks })?
+        assert fx.eng.state().dag().is_acyclic()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "layers put every edge strictly downward" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "B")?
+        let c = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "C")?
+        let d = mk_node(mut fx.eng, fx.root, fx.stream, .None, "D")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: b.clone(), to: c.clone(), kind: .Blocks })?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: c.clone(), to: d.clone(), kind: .Blocks })?
+        let layers = fx.eng.layers()?
+        assert layers.len() == 4
+        let layer_of: Map<drip.domain.NodeKey, u64> = Map.new()
+        for i in 0..layers.len() {
+            for k in layers[i] { layer_of.insert(k.clone(), i) }
+        }
+        assert layer_of.len() == 4
+        for e in fx.eng.state().dag().edges() {
+            let (from, to, _kind) = e
+            assert (layer_of.get_cloned(from) ?? 99) < (layer_of.get_cloned(to) ?? 0)
+        }
+        let topo = fx.eng.state().dag().topo_order()?
+        assert topo.len() == 4 && topo[0] == a
+    }
+}
+
+test "the ready frontier waits for blockers, children and claims" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let epic = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+        let one = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic.clone()), "One")?
+        let two = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic.clone()), "Two")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: one.clone(), to: two.clone(), kind: .Blocks })?
+        let ready = fx.eng.ready_frontier()
+        assert ready.len() == 1 && ready[0] == one
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: one.clone(), ttl: 30 })?
+        assert fx.eng.ready_frontier().is_empty()
+        let _ = fx.eng.run(fx.root, .CompleteNode { node: one.clone() })?
+        let after = fx.eng.ready_frontier()
+        assert after.len() == 1 && after[0] == two
+        set_status(mut fx.eng, fx.root, two, "done")?
+        let last = fx.eng.ready_frontier()
+        assert last.len() == 1 && last[0] == epic
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claims
+// ---------------------------------------------------------------------------------------------
+
+test "claims are exclusive leases that expire" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let bob = invite(mut fx.eng, fx.root, "Bob", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let got = fx.eng.run(ann.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        assert got is .Claimed(c) && c.expires_at == drip.engine.MANUAL_EPOCH + 60
+        let dbl = try fx.eng.run(bob.token, .AcquireClaim { node: n.clone(), ttl: 60 })
+        assert dbl is .Err(.Conflict { .. })
+        let steal = try fx.eng.run(bob.token, .ReleaseClaim { node: n.clone() })
+        assert steal is .Err(.Claim(.NotHolder { .. }))
+        let renew_other = try fx.eng.run(bob.token, .RenewClaim { node: n.clone(), ttl: 60 })
+        assert renew_other is .Err(.Claim(.NotHolder { .. }))
+        let _ = fx.eng.run(ann.token, .RenewClaim { node: n.clone(), ttl: 120 })?
+        drip.engine.ClockControl.advance(100)
+        assert (try fx.eng.run(bob.token, .AcquireClaim { node: n.clone(), ttl: 60 })) is .Err(.Conflict { .. })
+        drip.engine.ClockControl.advance(30)
+        let late = try fx.eng.run(ann.token, .ReleaseClaim { node: n.clone() })
+        assert late is .Err(.Claim(.NotClaimed { .. }))
+        let bobs = fx.eng.run(bob.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        assert bobs is .Claimed(c) && c.lease == 2
+        let _ = fx.eng.run(bob.token, .ReleaseClaim { node: n.clone() })?
+        assert fx.eng.state().claim(n) is .None
+        assert (try fx.eng.run(ann.token, .AcquireClaim { node: n.clone(), ttl: 0 })) is .Err(.Invalid { .. })
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "only the live holder can complete a node" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        assert (try fx.eng.run(ann.token, .CompleteNode { node: n.clone() })) is .Err(.Claim(.NotClaimed { .. }))
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        assert (try fx.eng.run(ann.token, .CompleteNode { node: n.clone() })) is .Err(.Claim(.NotHolder { .. }))
+        let _ = fx.eng.run(fx.root, .CompleteNode { node: n.clone() })?
+        assert fx.eng.node(n) is .Some(x) && x.status() == "done"
+        assert fx.eng.state().claim(n) is .None
+        assert (try fx.eng.run(ann.token, .AcquireClaim { node: n.clone(), ttl: 60 })) is .Err(.Conflict { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Object capabilities
+// ---------------------------------------------------------------------------------------------
+
+test "a stream-scoped person works only inside the stream" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ops = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: title("Ops")? })?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let mine = mk_node(mut fx.eng, ann.token, fx.stream, .None, "Mine")?
+        assert mine.as_str() == "DRIP-1"
+        let other = try fx.eng.run(ann.token, .CreateNode { stream: ops.clone(), parent: .None, title: title("Theirs")?, labels: [] })
+        assert other is .Err(.Auth(.OutOfScope { .. }))
+        let ws = try fx.eng.run(ann.token, .CreateStream { key: sk("ANN")?, title: title("Mine")? })
+        assert ws is .Err(.Auth(.OutOfScope { .. }))
+        let grant = try fx.eng.run(ann.token, .CreatePerson { display: title("Eve")? })
+        assert grant is .Err(.Auth(.MissingRight { .. }))
+        let redact = try fx.eng.run(ann.token, .RedactPayload { payload: node_of(fx.eng, mine)?.title_payload, reason: "x" })
+        assert redact is .Err(.Auth(.MissingRight { .. }))
+    }
+}
+
+test "a child capability can never exceed its parent" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rights = drip.ocap.CapRights { read: true, write: true, claim: true, grant: true, spawn_bot: true }
+        let lead = invite(mut fx.eng, fx.root, "Lead", drip.ocap.CapScope.stream_only(fx.stream), rights, 2)?
+        let wider = try invite(mut fx.eng, lead.token, "Eve", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true, redact: true }, 0)
+        assert wider is .Err(.Auth(.Escalation { .. }))
+        let everywhere = try invite(mut fx.eng, lead.token, "Eve", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true }, 0)
+        assert everywhere is .Err(.Auth(.OutOfScope { .. }) | .Auth(.Escalation { .. }))
+        let deeper = try invite(mut fx.eng, lead.token, "Eve", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true }, 3)
+        assert deeper is .Err(.Auth(.Escalation { .. }))
+        let ok = invite(mut fx.eng, lead.token, "Kim", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true, write: true }, 1)?
+        let eff = fx.eng.whoami(ok.token)?
+        assert eff.chain.len() == 3
+        assert eff.rights.is_subset_of(rights) && !eff.rights.grant
+    }
+}
+
+test "an expiring capability dies on time and children cannot outlive it" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let who = match fx.eng.run(fx.root, .CreatePerson { display: title("Temp")? })? {
+            .Principal(p) => p,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected a principal" },
+        }
+        let req = drip.ocap.CapRequest {
+            scope: drip.ocap.CapScope.stream_only(fx.stream),
+            rights: drip.ocap.CapRights { read: true, write: true, spawn_issue: true, grant: true },
+            max_bot_depth: 0,
+            expires_at: .Some(drip.engine.MANUAL_EPOCH + 100),
+            kind: .Delegate,
+        }
+        let temp = match fx.eng.run(fx.root, .MintCapability { holder: who.clone(), request: req })? {
+            .Minted(m) => m,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected a capability" },
+        }
+        let forever = drip.ocap.CapRequest {
+            scope: drip.ocap.CapScope.stream_only(fx.stream),
+            rights: drip.ocap.CapRights { read: true },
+            max_bot_depth: 0,
+            expires_at: .None,
+            kind: .Delegate,
+        }
+        let outlive = try fx.eng.run(temp.token, .MintCapability { holder: who.clone(), request: forever })
+        assert outlive is .Err(.Auth(.Escalation { .. }))
+        let _ = mk_node(mut fx.eng, temp.token, fx.stream, .None, "Before")?
+        drip.engine.ClockControl.advance(100)
+        let dead = try fx.eng.whoami(temp.token)
+        assert dead is .Err(.Auth(.CapExpired { .. }))
+        let after = try fx.eng.run(temp.token, .CreateNode { stream: fx.stream.clone(), parent: .None, title: title("After")?, labels: [] })
+        assert after is .Err(.Auth(.CapExpired { .. }))
+    }
+}
+
+test "a subtree capability follows the live DAG" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let epic = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+        let task = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic.clone()), "Task")?
+        let outside = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Outside")?
+        let bot_rights = drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true }
+        let w = invite(mut fx.eng, fx.root, "Worker", drip.ocap.CapScope.subtree_of(epic), bot_rights, 0)?
+        let sub = mk_node(mut fx.eng, w.token, fx.stream, .Some(task.clone()), "Sub")?
+        assert fx.eng.state().dag().is_descendant(sub, epic)
+        let root_level = try fx.eng.run(w.token, .CreateNode { stream: fx.stream.clone(), parent: .None, title: title("Root")?, labels: [] })
+        assert root_level is .Err(.Auth(.OutOfScope { .. }))
+        let away = try fx.eng.run(w.token, .AcquireClaim { node: outside.clone(), ttl: 30 })
+        assert away is .Err(.Auth(.OutOfScope { .. }))
+        let link_out = try fx.eng.run(w.token, .AddEdge { from: outside.clone(), to: task.clone(), kind: .Blocks })
+        assert link_out is .Err(.Forbidden { .. })
+        let _ = fx.eng.run(w.token, .AcquireClaim { node: task.clone(), ttl: 30 })?
+        let _ = fx.eng.run(fx.root, .RemoveEdge { from: epic.clone(), to: task.clone(), kind: .ParentOf })?
+        let moved = try fx.eng.run(w.token, .UpdateNode { node: task.clone(), title: .None, set: [], clear: [] })
+        assert moved is .Err(.Auth(.OutOfScope { .. }))
+    }
+}
+
+test "spawned bots attenuate strictly and stay attributed to their human" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rights = drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true }
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), rights, 2)?
+        let ann_id = fx.eng.whoami(ann.token)?.holder
+        let bot = spawn(mut fx.eng, ann.token, "Ann's bot", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)?
+        let p = fx.eng.state().principal(bot.bot)
+        assert p is .Some(x) && x.depth() == 1 && x.owner() == ann_id
+        let same_depth = try spawn(mut fx.eng, bot.token, "Clone", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)
+        assert same_depth is .Err(.Auth(.Escalation { .. }))
+        let grand = spawn(mut fx.eng, bot.token, "Leaf", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true, write: true, claim: true }, 0)?
+        let g = fx.eng.state().principal(grand.bot)
+        assert g is .Some(x) && x.depth() == 2 && x.owner() == ann_id && x.kind is .Bot { creator, .. } && creator == bot.bot
+        let leaf_spawn = try spawn(mut fx.eng, grand.token, "Nope", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true }, 0)
+        assert leaf_spawn is .Err(.Auth(.MissingRight { .. }) | .Auth(.Escalation { .. }))
+        let wider = try spawn(mut fx.eng, bot.token, "Wide", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true, grant: true }, 0)
+        assert wider is .Err(.Auth(.Escalation { .. }))
+        let eff = fx.eng.whoami(grand.token)?
+        assert eff.chain.len() == 4 && eff.max_bot_depth == 0 && !eff.rights.spawn_bot
+    }
+}
+
+test "revocation kills every descendant capability and bot at once" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rights = drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true, grant: true }
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), rights, 3)?
+        let bot = spawn(mut fx.eng, ann.token, "Bot", drip.ocap.CapScope.stream_only(fx.stream), rights, 2)?
+        let child = spawn(mut fx.eng, bot.token, "Child", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)?
+        let other = invite(mut fx.eng, fx.root, "Other", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)?
+        assert (try fx.eng.whoami(child.token)).is_ok()
+        let not_mine = try fx.eng.run(other.token, .RevokeCapability { cap: bot.cap.clone() })
+        assert not_mine is .Err(.Forbidden { .. })
+        let _ = fx.eng.run(bot.token, .RevokeCapability { cap: child.cap.clone() })?
+        assert (try fx.eng.whoami(child.token)) is .Err(.Auth(.CapRevoked { .. }))
+        let child2 = spawn(mut fx.eng, bot.token, "Child2", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)?
+        let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: bot.bot.clone() })?
+        assert (try fx.eng.whoami(bot.token)) is .Err(.Auth(.PrincipalRevoked { .. }))
+        assert (try fx.eng.whoami(child2.token)) is .Err(.Auth(.PrincipalRevoked { .. }))
+        assert (try fx.eng.whoami(ann.token)).is_ok()
+        let _ = fx.eng.run(fx.root, .RevokeCapability { cap: ann.cap.clone() })?
+        assert (try fx.eng.whoami(ann.token)) is .Err(.Auth(.CapRevoked { .. }))
+        assert (try fx.eng.whoami(other.token)).is_ok()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "revoking a person kills every bot they own" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rights = drip.ocap.CapRights { read: true, write: true, spawn_bot: true }
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), rights, 2)?
+        let bot = spawn(mut fx.eng, ann.token, "Bot", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)?
+        let ann_id = fx.eng.whoami(ann.token)?.holder
+        let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: ann_id })?
+        assert (try fx.eng.whoami(bot.token)) is .Err(.Auth(.PrincipalRevoked { .. }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Proof discipline
+// ---------------------------------------------------------------------------------------------
+
+test "a proof minted against an older state is refused" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let place = fx.eng.prove_fresh_node(fx.stream, .None)?
+        let auth = match move (try fx.eng.authorize(fx.root, .SpawnIssue, .Stream(fx.stream.clone()))) {
+            .Ok(a) => a,
+            .Err(e) => {
+                let _ = drip.proofs.consume_acyclic(move place)
+                fail e
+            },
+        }
+        let racer = try mk_node(mut fx.eng, fx.root, fx.stream, .None, "Racer")
+        let r = try fx.eng.create_node(move auth, move place, etitle("Late")?, [])
+        assert racer.is_ok()
+        assert r is .Err(.Stale { .. })
+        assert fx.eng.state().nodes().len() == 1
+    }
+}
+
+test "a proof for one right or target cannot be spent on another" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .None, "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .None, "B")?
+        let write_a = fx.eng.authorize(fx.root, .Write, .Node(a.clone()))?
+        let r1 = try fx.eng.acquire_claim(move write_a, a, 10)
+        assert r1 is .Err(.Forbidden { .. })
+        let write_a2 = fx.eng.authorize(fx.root, .Write, .Node(a.clone()))?
+        let r2 = try fx.eng.update_node(move write_a2, b, .None, [drip.event.Label.of("x", "y")], [])
+        assert r2 is .Err(.Forbidden { .. })
+        assert fx.eng.node(b) is .Some(n) && n.label("x") is .None
+        let edge = fx.eng.prove_acyclic(a, b, .Blocks)?
+        let auth = match move (try fx.eng.authorize(fx.root, .Write, .Node(b.clone()))) {
+            .Ok(x) => x,
+            .Err(e) => {
+                let _ = drip.proofs.consume_acyclic(move edge)
+                fail e
+            },
+        }
+        fx.eng.add_edge(move auth, move edge)?
+        assert fx.eng.state().dag().has_edge(a, b, .Blocks)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------------------------
+
+test "redacting a leaked secret keeps the chain, the Merkle root and replay intact" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let _ = fx.eng.run(fx.root, .AppendBlock { node: n.clone(), schema: schema("comment@1")?, body: "password=hunter2" })?
+        let leaked = drip.event.payload_digest("password=hunter2")
+        let before = fx.eng.events()?
+        let block_seq = before.len() - 1
+        let root_before = before[block_seq].root
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload: leaked, reason: "secret leaked" })?
+        assert fx.eng.payload_text(leaked) is .Some(t) && t == drip.event.TOMBSTONE
+        assert fx.eng.state().is_redacted(leaked)
+        let after = fx.eng.events()?
+        assert after[block_seq] == before[block_seq]
+        assert after[block_seq].root == root_before
+        assert after[after.len() - 1].kind is .PayloadRedacted { .. }
+        let blobs = drip.engine.EventStore.blobs()?
+        assert blobs.status(leaked) == drip.event.BlobStatus.Redacted
+        let report = fx.eng.verify_log()?
+        assert report.len == after.len()
+        let again = try fx.eng.run(fx.root, .RedactPayload { payload: leaked, reason: "twice" })
+        assert again is .Err(.Conflict { .. })
+    }
+}
+
+test "redacting a title tombstones it live and on replay alike" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "sk-live-123 in the title")?
+        let d = node_of(fx.eng, n)?.title_payload
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        assert (try fx.eng.run(ann.token, .RedactPayload { payload: d, reason: "x" })) is .Err(.Auth(.MissingRight { .. }))
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload: d, reason: "api key" })?
+        assert fx.eng.node(n) is .Some(x) && x.title == drip.event.TOMBSTONE
+        let reopened = drip.engine.Engine.open()?
+        assert reopened.state() == fx.eng.state()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------------------------
+
+/// A small board: DRIP-1 epic (todo) with children DRIP-2 (in-progress, priority 1) and DRIP-3
+/// (backlog, blocked by DRIP-2), plus DRIP-4 (done) carrying a `finding@1` block.
+priv fn board_fixture() -> Fx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    let epic = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+    let two = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic.clone()), "Two")?
+    let three = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic.clone()), "Three")?
+    let four = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Four")?
+    set_status(mut fx.eng, fx.root, epic, "todo")?
+    let _ = fx.eng.run(fx.root, .UpdateNode { node: two.clone(), title: .None, set: [drip.event.Label.of("status", "in-progress"), drip.event.Label.of("priority", "1")], clear: [] })?
+    let _ = fx.eng.run(fx.root, .AddEdge { from: two.clone(), to: three.clone(), kind: .Blocks })?
+    set_status(mut fx.eng, fx.root, four, "done")?
+    let _ = fx.eng.run(fx.root, .AppendBlock { node: four.clone(), schema: schema("finding@1")?, body: "{\"ok\":true}" })?
+    fx
+}
+
+priv fn group_keys(r: drip.views.ViewResult) -> Vec<str> {
+    let out: Vec<str> = []
+    if r is .Nodes { groups, .. } {
+        for g in groups { out.push(g.key.clone()) }
+    }
+    out
+}
+
+priv fn group_rows(r: drip.views.ViewResult, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if r is .Nodes { groups, .. } {
+        for g in groups {
+            if g.key == key {
+                for row in g.rows { out.push(row.key.as_str()) }
+            }
+        }
+    }
+    out
+}
+
+test "the baked-in board groups by status in Linear column order" {
+    provide { drip.engine.TestKernel } {
+        let fx = board_fixture()?
+        let spec = fx.eng.find_view(drip.domain.ViewSlug.parse("board")?)?
+        let r = fx.eng.run_view(spec)?
+        assert group_keys(r) == drip.views.board_columns()
+        assert group_rows(r, "todo") == ["DRIP-1"]
+        assert group_rows(r, "in-progress") == ["DRIP-2"]
+        assert group_rows(r, "backlog") == ["DRIP-3"]
+        assert group_rows(r, "done") == ["DRIP-4"]
+        assert r.row_count() == 4
+    }
+}
+
+test "the list view filters, slices subtrees and finds schema blocks" {
+    provide { drip.engine.TestKernel } {
+        let fx = board_fixture()?
+        let list = fx.eng.find_view(drip.domain.ViewSlug.parse("list")?)?
+        let all = fx.eng.run_view(list)?
+        assert group_rows(all, "all") == ["DRIP-1", "DRIP-2", "DRIP-3", "DRIP-4"]
+        let open = list.clone()
+        open.filter = [drip.views.LabelFilter.parse("status!=done")?]
+        assert group_rows(fx.eng.run_view(open)?, "all") == ["DRIP-1", "DRIP-2", "DRIP-3"]
+        let under = list.clone()
+        under.under_node = .Some(nk("DRIP-1")?)
+        assert group_rows(fx.eng.run_view(under)?, "all") == ["DRIP-1", "DRIP-2", "DRIP-3"]
+        let findings = list.clone()
+        findings.has_schema = .Some(schema("finding@1")?)
+        assert group_rows(fx.eng.run_view(findings)?, "all") == ["DRIP-4"]
+        let prio = list.clone()
+        prio.filter = [drip.views.LabelFilter.parse("priority?")?]
+        assert group_rows(fx.eng.run_view(prio)?, "all") == ["DRIP-2"]
+        let ready = list.clone()
+        ready.ready_only = true
+        assert group_rows(fx.eng.run_view(ready)?, "all") == ["DRIP-2"]
+        let desc = list.clone()
+        desc.sort = [drip.views.SortSpec.parse("-number")?]
+        assert group_rows(fx.eng.run_view(desc)?, "all") == ["DRIP-4", "DRIP-3", "DRIP-2", "DRIP-1"]
+    }
+}
+
+test "the dag view groups nodes into Sugiyama layers" {
+    provide { drip.engine.TestKernel } {
+        let fx = board_fixture()?
+        let r = fx.eng.run_view(fx.eng.find_view(drip.domain.ViewSlug.parse("dag")?)?)?
+        assert group_keys(r) == ["layer 0", "layer 1", "layer 2"]
+        assert group_rows(r, "layer 0") == ["DRIP-1", "DRIP-4"]
+        assert group_rows(r, "layer 1") == ["DRIP-2"]
+        assert group_rows(r, "layer 2") == ["DRIP-3"]
+    }
+}
+
+test "the agents view shows the delegation tree and live chains" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rights = drip.ocap.CapRights { read: true, write: true, spawn_bot: true }
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), rights, 2)?
+        let bot = spawn(mut fx.eng, ann.token, "Bot", drip.ocap.CapScope.stream_only(fx.stream), rights, 1)?
+        let _ = fx.eng.run(fx.root, .RevokeCapability { cap: ann.cap.clone() })?
+        let r = fx.eng.run_view(fx.eng.find_view(drip.domain.ViewSlug.parse("agents")?)?)?
+        let .Agents { rows } = r else {
+            assert false
+            return
+        }
+        assert rows.len() == 3
+        assert rows[0].display == "Ada" && rows[0].indent == 0 && rows[0].caps.len() == 1 && rows[0].caps[0].live
+        assert rows[1].display == "Ann" && rows[1].indent == 0 && !rows[1].caps[0].live && rows[1].caps[0].revoked
+        assert rows[2].id == bot.bot && rows[2].indent == 1 && rows[2].is_bot && !rows[2].caps[0].live
+        assert rows[2].caps[0].scope == "stream:DRIP"
+    }
+}
+
+test "the log view lists every event under the current Merkle root" {
+    provide { drip.engine.TestKernel } {
+        let fx = board_fixture()?
+        let r = fx.eng.run_view(fx.eng.find_view(drip.domain.ViewSlug.parse("log")?)?)?
+        let .Log { rows, root, head } = r else {
+            assert false
+            return
+        }
+        assert rows.len() == fx.eng.seq()
+        assert root == fx.eng.root().to_hex() && head == fx.eng.head().to_hex()
+        assert rows[0].kind == "PrincipalCreated" && rows[2].kind == "StreamCreated"
+        assert rows[rows.len() - 1].kind == "BlockAppended"
+        assert rows[rows.len() - 1].node is .Some(n) && n.as_str() == "DRIP-4"
+    }
+}
+
+test "user-written views round-trip through JSON and the log" {
+    provide { drip.engine.TestKernel } {
+        let fx = board_fixture()?
+        let json = "{\"slug\":\"triage\",\"title\":\"Triage\",\"layout\":\"board\",\"stream\":\"DRIP\",\"group_by\":\"priority\",\"columns\":[\"status\"],\"filter\":[\"status!=done\"],\"under_node\":null,\"has_schema\":null,\"sort\":[\"-number\"],\"ready_only\":false}"
+        let spec = drip.views.ViewSpec.parse_json(json)?
+        assert spec.layout == drip.views.Layout.Board && spec.group_by is .Some(g) && g == "priority"
+        assert drip.views.ViewSpec.parse_json(spec.to_json())? == spec
+        let _ = fx.eng.run(fx.root, .SaveView { spec: spec.clone() })?
+        let slug = drip.domain.ViewSlug.parse("triage")?
+        let found = fx.eng.find_view(slug)?
+        assert found == spec
+        let r = fx.eng.run_view(found)?
+        assert group_keys(r) == ["", "1"]
+        assert group_rows(r, "") == ["DRIP-3", "DRIP-1"]
+        let builtin = spec.clone()
+        builtin.slug = drip.domain.ViewSlug.parse("board")?
+        assert (try fx.eng.run(fx.root, .SaveView { spec: builtin })) is .Err(.Conflict { .. })
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        assert (try fx.eng.run(ann.token, .DeleteView { slug: slug.clone() })) is .Err(.Auth(.MissingRight { .. }))
+        let _ = fx.eng.run(fx.root, .DeleteView { slug: slug.clone() })?
+        assert (try fx.eng.find_view(slug)) is .Err(.View(.Unknown { .. }))
+        assert (try drip.views.ViewSpec.parse_json("{\"slug\":\"Bad Slug\"}")).is_err()
+        assert (try drip.views.LabelFilter.parse("nonsense")).is_err()
+        assert (try drip.views.SortSpec.parse("sideways")).is_err()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Property: random multi-actor histories against independent oracles
+// ---------------------------------------------------------------------------------------------
+
+/// Kahn's algorithm over `Dag.edges()`, independent of `pkg/graph`.
+priv fn kahn_acyclic(d: drip.state.Dag) -> bool {
+    let nodes = d.nodes()
+    let indeg: Map<drip.domain.NodeKey, u64> = Map.new()
+    for n in nodes { indeg.insert(n.clone(), 0) }
+    let edges = d.edges()
+    for e in edges {
+        let (_from, to, _k) = e
+        indeg.insert(to.clone(), (indeg.get_cloned(to) ?? 0) + 1)
+    }
+    let queue: Vec<drip.domain.NodeKey> = []
+    for n in nodes {
+        if (indeg.get_cloned(n) ?? 0) == 0 { queue.push(n.clone()) }
+    }
+    let seen: u64 = 0
+    while (try queue.pop()).ok() is .Some(n) {
+        seen += 1
+        for e in edges {
+            let (from, to, _k) = e
+            if from == n {
+                let left = (indeg.get_cloned(to) ?? 1) - 1
+                indeg.insert(to.clone(), left)
+                if left == 0 { queue.push(to.clone()) }
+            }
+        }
+    }
+    seen == nodes.len()
+}
+
+/// Every non-root capability attenuates its parent; exactly one root grant exists; every bot
+/// sits one hop below its creator, under a person, within the root bot depth.
+priv fn no_escalation(st: drip.state.WorldState) -> bool {
+    let roots: u64 = 0
+    for c in st.capabilities() {
+        match c.parent_cap {
+            .None => { roots += 1 },
+            .Some(pid) => {
+                let .Some(p) = st.capability(pid) else { return false }
+                if !c.rights.is_subset_of(p.rights) { return false }
+                if c.max_bot_depth > p.max_bot_depth { return false }
+                if p.expires_at is .Some(tp) {
+                    if !(c.expires_at is .Some(tc) && tc <= tp) { return false }
+                }
+                if p.scope.stream is .Some(s) {
+                    if !(c.scope.stream is .Some(cs) && cs == s) { return false }
+                }
+                if p.scope.subtree is .Some(_) && c.scope.subtree is .None { return false }
+            },
+        }
+    }
+    if roots != 1 { return false }
+    for p in st.principals() {
+        if p.kind is .Bot { owner, creator, depth } {
+            let .Some(o) = st.principal(owner) else { return false }
+            if o.is_bot() { return false }
+            let .Some(cr) = st.principal(creator) else { return false }
+            if depth != cr.depth() + 1 { return false }
+            if depth > drip.engine.ROOT_BOT_DEPTH { return false }
+        }
+    }
+    true
+}
+
+priv fn principal_dead(st: drip.state.WorldState, id: drip.domain.PrincipalId) -> bool {
+    let .Some(p) = st.principal(id) else { return true }
+    if p.revoked { return true }
+    if p.kind is .Bot { owner, creator, .. } {
+        let o_dead = match st.principal(owner) {
+            .Some(o) => o.revoked,
+            .None => true,
+        }
+        let c_dead = match st.principal(creator) {
+            .Some(c) => c.revoked,
+            .None => true,
+        }
+        return o_dead || c_dead
+    }
+    false
+}
+
+/// Any capability with a dead link (revoked, expired, or held by a dead principal) anywhere up
+/// its chain must fail to resolve.
+priv fn revocation_is_transitive(st: drip.state.WorldState, now: u64) -> bool {
+    for c in st.capabilities() {
+        let dead = false
+        let cur: Option<drip.domain.CapId> = .Some(c.id.clone())
+        for _ in 0..drip.ocap.MAX_CHAIN {
+            let .Some(id) = cur else { break }
+            let .Some(link) = st.capability(id) else { break }
+            if !link.self_live(now) || principal_dead(st, link.holder) { dead = true }
+            cur = link.parent_cap.clone()
+        }
+        if dead && (try drip.ocap.resolve(st, c.id, now)).is_ok() { return false }
+    }
+    true
+}
+
+/// Replays claim events by hand: no acquire may land on a lease that is still live, and only
+/// the live holder may renew or release.
+priv fn no_double_claims(events: Vec<drip.event.LogEvent>) -> bool {
+    let live: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)> = Map.new()
+    for e in events {
+        match e.kind {
+            .ClaimAcquired { node, holder, expires_at, .. } => {
+                if live.get_cloned(node) is .Some(cur) {
+                    let (_h, exp) = cur
+                    if e.at < exp { return false }
+                }
+                live.insert(node.clone(), (holder.clone(), expires_at))
+            },
+            .ClaimRenewed { node, holder, expires_at, .. } => {
+                let .Some(cur) = live.get_cloned(node) else { return false }
+                let (h, exp) = cur
+                if h != holder || e.at >= exp { return false }
+                live.insert(node.clone(), (holder.clone(), expires_at))
+            },
+            .ClaimReleased { node, holder, .. } => {
+                let .Some(cur) = live.get_cloned(node) else { return false }
+                let (h, exp) = cur
+                if h != holder || e.at >= exp { return false }
+                let _ = live.shift_remove(node)
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn pick_node(st: drip.state.WorldState, mut t: std.Tape) -> Option<drip.domain.NodeKey> {
+    let nodes = st.nodes()
+    if nodes.is_empty() { return .None }
+    .Some(nodes[t.pick(nodes.len())].key.clone())
+}
+
+priv fn pick_scope(st: drip.state.WorldState, stream: drip.domain.StreamKey, mut t: std.Tape) -> drip.ocap.CapScope {
+    match t.pick(3) {
+        0 => drip.ocap.CapScope.everywhere(),
+        1 => drip.ocap.CapScope.stream_only(stream),
+        _ => match pick_node(st, mut t) {
+            .Some(n) => drip.ocap.CapScope.subtree_of(n),
+            .None => drip.ocap.CapScope.stream_only(stream),
+        },
+    }
+}
+
+priv fn pick_request(st: drip.state.WorldState, stream: drip.domain.StreamKey, kind: drip.ocap.MintKind, mut t: std.Tape) -> drip.ocap.CapRequest {
+    let scope = pick_scope(st, stream, mut t)
+    let rights = drip.ocap.CapRights.from_bits(t.pick(256).to_u8())
+    let depth = t.pick(4).to_u8()
+    let expires: Option<u64> = if t.bool() { .Some(drip.engine.MANUAL_EPOCH + t.uint_span(1, 400)) } else { .None }
+    drip.ocap.CapRequest { scope, rights, max_bot_depth: depth, expires_at: expires, kind }
+}
+
+priv fn random_command(st: drip.state.WorldState, stream: drip.domain.StreamKey, mut t: std.Tape) -> Option<drip.engine.Command> {
+    let titles: Vec<str> = ["Plan", "Build", "Test", "Ship", "Fix"]
+    let title = drip.domain.NonEmptyTitle.parse(titles[t.pick(titles.len())]) ?? return .None
+    match t.pick(12) {
+        0 | 1 => .Some(.CreateNode { stream: stream.clone(), parent: if t.bool() { pick_node(st, mut t) } else { .None }, title, labels: [] }),
+        2 => {
+            let .Some(a) = pick_node(st, mut t) else { return .None }
+            let .Some(b) = pick_node(st, mut t) else { return .None }
+            .Some(.AddEdge { from: a, to: b, kind: if t.bool() { .Blocks } else { .ParentOf } })
+        },
+        3 => {
+            let edges = st.dag().edges()
+            if edges.is_empty() { return .None }
+            let (from, to, kind) = edges[t.pick(edges.len())].clone()
+            .Some(.RemoveEdge { from, to, kind })
+        },
+        4 => {
+            let .Some(n) = pick_node(st, mut t) else { return .None }
+            .Some(.AcquireClaim { node: n, ttl: t.uint_span(1, 90) })
+        },
+        5 => {
+            let .Some(n) = pick_node(st, mut t) else { return .None }
+            .Some(.ReleaseClaim { node: n })
+        },
+        6 => {
+            let .Some(n) = pick_node(st, mut t) else { return .None }
+            .Some(.CompleteNode { node: n })
+        },
+        7 => {
+            let .Some(n) = pick_node(st, mut t) else { return .None }
+            .Some(.RenewClaim { node: n, ttl: t.uint_span(1, 90) })
+        },
+        8 => .Some(.SpawnBot { display: title, request: pick_request(st, stream, .BotSpawn, mut t) }),
+        9 => {
+            let caps = st.capabilities()
+            .Some(.RevokeCapability { cap: caps[t.pick(caps.len())].id.clone() })
+        },
+        10 => {
+            let ps = st.principals()
+            .Some(.RevokePrincipal { principal: ps[t.pick(ps.len())].id.clone() })
+        },
+        _ => {
+            let ps = st.principals()
+            .Some(.MintCapability { holder: ps[t.pick(ps.len())].id.clone(), request: pick_request(st, stream, .Delegate, mut t) })
+        },
+    }
+}
+
+/// Runs a random history of up to 24 steps by random token holders and checks every oracle
+/// after every step, then verifies the whole log and its replay.
+priv fn random_history(mut t: std.Tape) -> bool needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
+    let r: Option<bool> = try {
+        let fx = setup()?
+        let tokens: Vec<drip.domain.RawToken> = [fx.root.clone()]
+        let steps = t.uint_span(4, 32)
+        for _ in 0..steps {
+            if t.pick(5) == 0 { drip.engine.ClockControl.advance(t.uint_span(1, 60)) }
+            let who = tokens[t.pick(tokens.len())].clone()
+            let .Some(cmd) = random_command(fx.eng.state(), fx.stream, mut t) else { continue }
+            match try fx.eng.run(who, cmd) {
+                .Ok(.Minted(m)) => tokens.push(m.token),
+                .Ok(.Spawned(s)) => tokens.push(s.token),
+                _ => {},
+            }
+            let now = drip.engine.Clock.now()
+            let st = fx.eng.state()
+            if !kahn_acyclic(st.dag()) || !st.dag().is_acyclic() { return false }
+            if !no_escalation(st) { return false }
+            if !revocation_is_transitive(st, now) { return false }
+        }
+        if !no_double_claims(fx.eng.events()?) { return false }
+        let _ = fx.eng.verify_log()?
+        true
+    }
+    r ?? false
+}
+
+test "random multi-actor histories never escalate, cycle, double-claim or diverge on replay" {
+    verify.property(.{ name: "kernel_histories", seed: 20261223, trials: 120 }) { mut t =>
+        provide { drip.engine.TestKernel } { random_history(mut t) }
+    }
+}
+
+test "a widening link smuggled into the log is caught by the oracle and by live chain checks" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true }, 0)?
+        let ann_id = fx.eng.whoami(ann.token)?.holder
+        assert no_escalation(fx.eng.state())
+        let events = fx.eng.events()?
+        let blobs = drip.engine.EventStore.blobs()?
+        let st = drip.state.replay_all(events, blobs)?
+        let hasher = drip.event.new_hasher()
+        for e in events { hasher.push_leaf(e.hash.bytes) }
+        let forged_token = drip.domain.RawToken.parse("drip_forgedforgedforgedforgedforged")?
+        let draft = drip.event.Draft {
+            at: drip.engine.MANUAL_EPOCH,
+            actor: ann_id.clone(),
+            cap: .Some(ann.cap.clone()),
+            kind: .CapabilityMinted {
+                cap: drip.domain.CapId.parse("cap_forged")?,
+                holder: ann_id.clone(),
+                parent: .Some(ann.cap.clone()),
+                scope: drip.ocap.CapScope.everywhere(),
+                rights: drip.ocap.CapRights.all(),
+                max_bot_depth: 8,
+                expires_at: .None,
+                token_hash: forged_token.hash(),
+            },
+            payload_hash: drip.event.payload_digest(""),
+        }
+        let sealer = hasher.clone()
+        let ev = drip.event.seal(st.seq(), move draft, st.head(), mut sealer)
+        drip.state.apply_event(mut st, mut hasher, ev, blobs)?
+        assert !no_escalation(st)
+        let forged = drip.domain.CapId.parse("cap_forged")?
+        assert (try drip.ocap.resolve(st, forged, drip.engine.MANUAL_EPOCH)) is .Err(.BrokenChain { .. })
+        let proof = try drip.proofs.authorize(st, forged_token, .Grant, .Workspace, drip.engine.MANUAL_EPOCH)
+        let refused = match move proof {
+            .Ok(p) => {
+                let _ = drip.proofs.consume_auth(move p)
+                false
+            },
+            .Err(_) => true,
+        }
+        assert refused
+    }
+}
