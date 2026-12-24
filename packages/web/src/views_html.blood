@@ -10,8 +10,10 @@ namespace drip.web
 /// The statuses a node can be moved to with one click, in board order.
 pub fn transition_statuses() -> Vec<str> { ["todo", "in-progress", "in-review", "done"] }
 
-/// The typed schema blocks the UI offers by name (any `name@version` is accepted).
-pub fn known_schemas() -> Vec<str> { ["comment@1", "finding@1", "decision@1", "proof@1", "handoff@1", "body@1"] }
+/// The kinds of note the UI offers, as `(schema, label)`; the first is the default.
+priv fn note_kinds() -> Vec<(str, str)> {
+    [("comment@1", "Comment"), ("finding@1", "Finding"), ("decision@1", "Decision"), ("proof@1", "Proof"), ("handoff@1", "Handoff")]
+}
 
 /// Claim lease lengths offered by the claim forms: `(seconds, label)`.
 priv fn lease_options() -> Vec<(str, str)> { [("900", "15 min"), ("3600", "1 hour"), ("14400", "4 hours"), ("86400", "1 day")] }
@@ -51,8 +53,10 @@ priv fn span_text(s: u64) -> str {
     "${s / 86400}d ${s % 86400 / 3600}h"
 }
 
-/// `in 5m` or `3h 2m ago`, relative to `now`.
+/// `just now` (within two seconds either way), `in 5m` or `3h 2m ago`, relative to `now`.
 pub fn fmt_rel(t: u64, now: u64) -> str {
+    let gap: u64 = if t >= now { t - now } else { now - t }
+    if gap <= 2 { return "just now" }
     if t >= now { "in ${span_text(t - now)}" } else { "${span_text(now - t)} ago" }
 }
 
@@ -120,11 +124,52 @@ priv struct AppNav {
     crumbs: Vec<str>
 }
 
+/// What the viewer's capability grants. The server has already refused an expired one, so the
+/// chain is resolved without a clock.
+priv fn grant_of(st: drip.state.WorldState, v: Viewer) -> Option<drip.ocap.Effective> { (try drip.ocap.resolve(st, v.cap, 0)).ok() }
+
+/// Whether `grant` carries `right`. Forms the kernel would refuse are not offered.
+priv fn allows(grant: Option<drip.ocap.Effective>, right: drip.ocap.Right) -> bool {
+    match grant {
+        .Some(e) => e.rights.has(right),
+        .None => false,
+    }
+}
+
+/// The streams the viewer's capability reaches: the state may also hold stubs of others.
+priv fn reachable_streams(st: drip.state.WorldState, grant: Option<drip.ocap.Effective>) -> Vec<drip.state.StreamInfo> {
+    let .Some(e) = grant else { return [] }
+    let out: Vec<drip.state.StreamInfo> = []
+    for s in st.streams() {
+        if e.scope.stream is .Some(only) && only != s.key { continue }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Where the create-issue shortcut goes from a page without a create form: a page of `stream`
+/// that has one. Empty when the viewer cannot create issues.
+priv fn create_href(grant: Option<drip.ocap.Effective>, stream: drip.domain.StreamKey) -> str {
+    let .Some(e) = grant else { return "" }
+    if !e.rights.has(.SpawnIssue) { return "" }
+    if e.scope.subtree is .Some(_) { "${dag_path(stream)}#dag-child-title" } else { "${board_path(stream)}#quick-title" }
+}
+
 /// The authenticated app document: rail, topbar, then `body` in the content column.
 priv fn app_page(st: drip.state.WorldState, v: Viewer, nav: AppNav, title: str, body: SafeHtml) -> SafeHtml {
     let b: HtmlBuf = HtmlBuf.new()
+    let grant = grant_of(st, v)
+    let streams = reachable_streams(st, grant)
+    let home: Option<drip.domain.StreamKey> = match nav.stream {
+        .Some(s) => .Some(s.clone()),
+        .None => if streams.is_empty() { .None } else { .Some(streams[0].key.clone()) },
+    }
     b.open("div")
     b.attr("class", "app")
+    if home is .Some(s) {
+        b.attr("data-stream", s.as_str())
+        b.attr("data-create", create_href(grant, s))
+    }
     app_rail(mut b, st, v, nav)
     b.open("div")
     b.attr("class", "main")
@@ -136,7 +181,103 @@ priv fn app_page(st: drip.state.WorldState, v: Viewer, nav: AppNav, title: str, 
     b.close("main")
     b.close("div")
     b.close("div")
+    b.open("datalist")
+    b.attr("id", "nav-streams")
+    for s in streams {
+        b.open("option")
+        b.attr("value", s.key.as_str())
+        b.attr("label", s.title)
+        b.close("option")
+    }
+    b.close("datalist")
+    palette_dialog(mut b)
+    shortcuts_dialog(mut b)
+    b.open("script")
+    b.raw_trusted(app_script())
+    b.close("script")
     page("${title} | drip", trusted_static(app_css()), b.finish())
+}
+
+/// The command palette, filled by `app_script` from the links on the page.
+priv fn palette_dialog(mut b: HtmlBuf) {
+    b.open("dialog")
+    b.attr("class", "palette")
+    b.attr("id", "palette")
+    b.attr("aria-label", "Command palette")
+    b.void_elem("input")
+    b.attr("class", "palette-input")
+    b.attr("id", "palette-input")
+    b.attr("type", "text")
+    b.attr("role", "combobox")
+    b.attr("aria-label", "Search issues, streams, views and pages")
+    b.attr("aria-controls", "palette-results")
+    b.attr("aria-expanded", "true")
+    b.attr("aria-autocomplete", "list")
+    b.attr("placeholder", "Jump to an issue, stream, view or page")
+    b.attr("autocomplete", "off")
+    b.attr("spellcheck", "false")
+    b.open("ul")
+    b.attr("class", "palette-results")
+    b.attr("id", "palette-results")
+    b.attr("role", "listbox")
+    b.attr("aria-label", "Results")
+    b.close("ul")
+    b.open("p")
+    b.attr("class", "palette-empty")
+    b.attr("id", "palette-empty")
+    b.attr("role", "status")
+    b.flag("hidden")
+    b.text("Nothing on this page matches. Type a full key such as DRIP-42 to open any issue.")
+    b.close("p")
+    b.close("dialog")
+}
+
+/// Every keyboard shortcut, as `(keys, what it does)`; keys pressed in turn are split by a space.
+priv fn shortcuts() -> Vec<(str, str)> {
+    [
+        ("g b", "Go to the board"), ("g l", "Go to the list"), ("g d", "Go to the graph"), ("g a", "Go to people and bots"),
+        ("g e", "Go to the event log"), ("g v", "Go to views"), ("g s", "Go to streams"), ("j", "Next issue (or arrow down)"),
+        ("k", "Previous issue (or arrow up)"), ("o", "Open the selected issue (or Enter)"), ("s", "Step through its status buttons"),
+        ("c", "Create an issue"), ("/", "Filter this page"), ("?", "Show or hide this list"), ("Esc", "Close, or leave a field"),
+    ]
+}
+
+priv fn shortcuts_dialog(mut b: HtmlBuf) {
+    b.open("dialog")
+    b.attr("class", "shortcuts")
+    b.attr("id", "shortcuts")
+    b.attr("aria-labelledby", "shortcuts-title")
+    b.open("div")
+    b.attr("class", "shortcuts-head")
+    b.open("h2")
+    b.attr("id", "shortcuts-title")
+    b.text("Keyboard shortcuts")
+    b.close("h2")
+    b.open("button")
+    b.attr("class", "btn btn--sm")
+    b.attr("type", "button")
+    b.attr("data-close", "1")
+    b.text("Close")
+    b.close("button")
+    b.close("div")
+    b.open("dl")
+    b.attr("class", "shortcuts-list")
+    b.open("dt")
+    b.open("kbd")
+    b.attr("data-mod", "1")
+    b.text("Cmd K")
+    b.close("kbd")
+    b.close("dt")
+    b.elem("dd", "", "Open the command palette")
+    for x in shortcuts() {
+        let (keys, what) = x
+        b.open("dt")
+        for k in keys.split(" ") { b.elem("kbd", "", k) }
+        b.close("dt")
+        b.elem("dd", "", what)
+    }
+    b.close("dl")
+    b.close("dialog")
 }
 
 priv fn rail_link(mut b: HtmlBuf, href: str, glyph: str, label: str, active: bool) {
@@ -207,6 +348,7 @@ priv fn app_topbar(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, nav: Ap
     }
     b.close("nav")
     b.elem("div", "topbar-spacer", "")
+    palette_button(mut b)
     b.elem("span", "hash", v.cap.as_str())
     principal_pill(mut b, st, v.principal)
     b.close("header")
@@ -282,14 +424,38 @@ priv fn node_link(mut b: HtmlBuf, st: drip.state.WorldState, k: drip.domain.Node
 
 // ---------------------------------------------------------------- forms
 
-/// A form control's element id, submitted name and visible label.
+/// A form control's element id, submitted name and visible label. A non-empty `pattern` is the
+/// expression the browser holds the value to, and `why` what it says when the value differs.
 priv struct Field {
     id: str
     name: str
     label: str
+    pattern: str = ""
+    why: str = ""
 }
 
 priv fn fld(id: str, name: str, label: str) -> Field { Field { id: id.clone(), name: name.clone(), label: label.clone() } }
+
+/// `f`, holding the browser to the same alphabet the server parses.
+priv fn shaped(f: Field, pattern: str, why: str) -> Field {
+    Field { id: f.id.clone(), name: f.name.clone(), label: f.label.clone(), pattern: pattern.clone(), why: why.clone() }
+}
+
+priv fn shape_attrs(mut b: HtmlBuf, f: Field) {
+    if f.pattern.is_empty() { return }
+    b.attr("pattern", f.pattern)
+    b.attr("title", f.why)
+}
+
+priv fn stream_key_field(f: Field) -> Field { shaped(f, "[A-Z][A-Z0-9]{1,9}", "2 to 10 characters: an uppercase letter, then A-Z or 0-9") }
+
+priv fn node_key_field(f: Field) -> Field { shaped(f, "[A-Z][A-Z0-9]{1,9}-[1-9][0-9]*", "An issue key such as DRIP-42") }
+
+/// A view slug that is not one of the built-in ones, which cannot be saved over.
+priv fn slug_field(f: Field) -> Field {
+    let taken: str = std.text.join(drip.views.builtin_slugs(), "|")
+    shaped(f, "(?!(?:${taken})$)[a-z](?:[a-z0-9\\-]{0,62}[a-z0-9])?", "Lowercase letters, digits and dashes, starting with a letter. The built-in names are taken: ${std.text.join(drip.views.builtin_slugs(), ", ")}")
+}
 
 /// `<form method="post" action=...>` with the viewer's anti-forgery token.
 priv fn form_open(mut b: HtmlBuf, action: str, v: Viewer, cls: str) {
@@ -326,11 +492,13 @@ priv fn input_field(mut b: HtmlBuf, f: Field, value: str, placeholder: str, requ
     b.attr("value", value)
     if !placeholder.is_empty() { b.attr("placeholder", placeholder) }
     b.attr("autocomplete", "off")
+    shape_attrs(mut b, f)
     if required { b.flag("required") }
     b.close("div")
 }
 
-priv fn keyed_input(mut b: HtmlBuf, f: Field, value: str, list: str) {
+/// An issue-key input that suggests the keys of the page's `stream-keys` list.
+priv fn keyed_input(mut b: HtmlBuf, f: Field, stream: drip.domain.StreamKey, required: bool) {
     b.open("div")
     b.attr("class", "field")
     field_label(mut b, f.id, f.label)
@@ -338,11 +506,13 @@ priv fn keyed_input(mut b: HtmlBuf, f: Field, value: str, list: str) {
     b.attr("class", "input")
     b.attr("id", f.id)
     b.attr("name", f.name)
-    b.attr("value", value)
-    b.attr("list", list)
-    b.attr("placeholder", "STREAM-1")
+    b.attr("value", "")
+    b.attr("list", "stream-keys")
+    b.attr("placeholder", "${stream.as_str()}-1")
     b.attr("autocomplete", "off")
     b.attr("spellcheck", "false")
+    shape_attrs(mut b, node_key_field(f))
+    if required { b.flag("required") }
     b.close("div")
 }
 
@@ -361,7 +531,7 @@ priv fn number_field(mut b: HtmlBuf, id: str, name: str, label: str, value: u64,
     b.close("div")
 }
 
-priv fn area_field(mut b: HtmlBuf, f: Field, value: str, placeholder: str) {
+priv fn area_field(mut b: HtmlBuf, f: Field, value: str, placeholder: str, required: bool) {
     b.open("div")
     b.attr("class", "field")
     field_label(mut b, f.id, f.label)
@@ -370,12 +540,14 @@ priv fn area_field(mut b: HtmlBuf, f: Field, value: str, placeholder: str) {
     b.attr("id", f.id)
     b.attr("name", f.name)
     if !placeholder.is_empty() { b.attr("placeholder", placeholder) }
+    if required { b.flag("required") }
     b.text(value)
     b.close("textarea")
     b.close("div")
 }
 
-/// A `<select>` over `(value, label)` options.
+/// A `<select>` over `(value, label)` options. When the first one is empty it is a prompt, and
+/// the form cannot be sent before another is chosen.
 priv fn select_field(mut b: HtmlBuf, id: str, name: str, label: str, options: Vec<(str, str)>, selected: str) {
     b.open("div")
     b.attr("class", "field")
@@ -384,6 +556,7 @@ priv fn select_field(mut b: HtmlBuf, id: str, name: str, label: str, options: Ve
     b.attr("class", "select")
     b.attr("id", id)
     b.attr("name", name)
+    if options.get_view(0) is .Some(first) && first.0.is_empty() { b.flag("required") }
     for o in options {
         let (value, text) = o
         b.open("option")
@@ -410,8 +583,10 @@ priv fn submit_button(mut b: HtmlBuf, label: str, cls: str) {
     b.close("button")
 }
 
-/// One checkbox per capability right (`name="rights"`), pre-checked from `on`.
-priv fn rights_checks(mut b: HtmlBuf, id: str, on: drip.ocap.CapRights) {
+/// One checkbox per capability right (`name="rights"`), with a worker's rights pre-checked. The
+/// rights missing from `held`, the viewer's own, cannot be granted and are disabled.
+priv fn rights_checks(mut b: HtmlBuf, id: str, held: drip.ocap.CapRights) {
+    let on = worker_defaults().intersect(held)
     b.open("fieldset")
     b.attr("class", "field")
     b.attr("id", id)
@@ -425,11 +600,21 @@ priv fn rights_checks(mut b: HtmlBuf, id: str, on: drip.ocap.CapRights) {
         b.attr("name", "rights")
         b.attr("value", r.name())
         if on.has(r) { b.flag("checked") }
+        if !held.has(r) { b.flag("disabled") }
         b.text(r.name())
         b.close("label")
     }
     b.close("div")
     b.close("fieldset")
+}
+
+/// The depth and expiry of a new bot. Its depth must stay below the spawner's own.
+priv fn bot_limits(mut b: HtmlBuf, id: str, e: drip.ocap.Effective) {
+    b.open("div")
+    b.attr("class", "form-inline")
+    number_field(mut b, "${id}-depth", "max_bot_depth", "Child-bot depth", 0, 0, std.num.min(8, e.max_bot_depth.to_u64().saturating_sub(1)))
+    number_field(mut b, "${id}-ttl", "ttl_hours", "Expires in (hours)", 24, 1, 720)
+    b.close("div")
 }
 
 priv fn worker_defaults() -> drip.ocap.CapRights {
@@ -462,13 +647,18 @@ priv fn suggested_keys(st: drip.state.WorldState, v: Viewer, stream: drip.domain
 /// The fence of the live claim on a node, as a form must send it back.
 priv fn fence_field(mut b: HtmlBuf, c: drip.state.Claim) { hidden_field(mut b, "fence", "${c.fence}") }
 
+/// "Held by X until ..." for a claim that keeps the viewer from writing.
+priv fn held_by(st: drip.state.WorldState, c: drip.state.Claim, now: u64) -> str {
+    "Held by ${clip_text(principal_name(st, c.holder), 40)}. The lease ends ${fmt_rel(c.expires_at, now)}."
+}
+
 /// One-click status transitions for `k`: a button per status other than `current`. While `k` is
 /// claimed only its holder gets them, with the live fence.
 priv fn status_buttons(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey, current: str, statuses: Vec<str>, now: u64) {
     let claim = st.live_claim(k, now)
     let blocked = claim is .Some(c) && c.holder != v.principal
     if blocked {
-        b.elem("p", "hint", "Claimed: only the holder can change the status.")
+        b.elem("p", "hint", "Only the holder can change the status while it is claimed.")
         return
     }
     form_open(mut b, node_action(k, "status"), v, "status-form")
@@ -503,25 +693,28 @@ priv fn create_node_form(mut b: HtmlBuf, v: Viewer, stream: drip.domain.StreamKe
     b.close("div")
     input_field(mut b, fld("${id}-labels", "labels", "Labels"), "", "area=web, kind=bug", false)
     if parent is .None {
-        keyed_input(mut b, fld("${id}-parent", "parent", "Parent (optional)"), "", "stream-keys")
+        keyed_input(mut b, fld("${id}-parent", "parent", "Parent (optional)"), stream, false)
     }
     submit_button(mut b, "Create issue", "btn--primary")
     b.close("form")
 }
 
-/// The add-edge form: `from` blocks `to`, or `from` is the parent of `to`.
-priv fn add_edge_form(mut b: HtmlBuf, v: Viewer, stream: drip.domain.StreamKey, to: Option<drip.domain.NodeKey>, id: str) {
+/// The add-edge form: `from` blocks `to`, or `from` is the parent of `to`. An issue has one
+/// parent, so a fixed `to` that has one is only offered `blocks`.
+priv fn add_edge_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, stream: drip.domain.StreamKey, to: Option<drip.domain.NodeKey>, id: str) {
+    let kinds: Vec<(str, str)> = [("blocks", "blocks (must finish first)")]
+    if !(to is .Some(k) && st.dag().parent_of(k) is .Some(_)) { kinds.push(("parent_of", "parent_of (contains)")) }
     form_open(mut b, add_edge_action(stream), v, "form panel panel-pad")
     b.elem("div", "panel-head", "Add edge")
-    keyed_input(mut b, fld("${id}-from", "from", "From"), "", "stream-keys")
-    select_field(mut b, "${id}-kind", "kind", "Relation", [("blocks", "blocks (must finish first)"), ("parent_of", "parent_of (contains)")], "blocks")
+    keyed_input(mut b, fld("${id}-from", "from", "From"), stream, true)
+    select_field(mut b, "${id}-kind", "kind", "Relation", kinds, "blocks")
     match to {
         .Some(k) => {
             hidden_field(mut b, "to", k.as_str())
-            b.elem("p", "hint", "Target: ${k.as_str()}. Edges that would close a cycle are refused.")
+            b.elem("p", "hint", "Points at ${k.as_str()}. Edges that would close a cycle are refused.")
         },
         .None => {
-            keyed_input(mut b, fld("${id}-to", "to", "To"), "", "stream-keys")
+            keyed_input(mut b, fld("${id}-to", "to", "To"), stream, true)
             b.elem("p", "hint", "Edges that would close a cycle are refused.")
         },
     }
@@ -568,10 +761,13 @@ pub fn render_not_found(st: drip.state.WorldState, v: Viewer, what: str) -> Safe
 /// Every stream with its open, ready and done counts, plus the create-stream form.
 pub fn render_workspace_index(st: drip.state.WorldState, v: Viewer, now: u64) -> SafeHtml {
     let b: HtmlBuf = HtmlBuf.new()
-    let streams = st.streams()
-    page_head(mut b, "Workspace", "Streams", "Each stream is one work graph. Pick one, or start a new one.")
+    let grant = grant_of(st, v)
+    // A new stream belongs to the whole workspace, so a scoped capability cannot add one.
+    let may_create: bool = grant is .Some(e) && e.rights.has(.Write) && drip.ocap.covers(st, e.scope, .Workspace)
+    let streams = reachable_streams(st, grant)
+    page_head(mut b, "Workspace", "Streams", if may_create { "Each stream is one work graph. Pick one, or start a new one." } else { "Each stream is one work graph." })
     if streams.is_empty() {
-        b.elem("div", "empty panel", "No streams yet. Create the first one below.")
+        b.elem("div", "empty panel", if may_create { "No streams yet. Create the first one below." } else { "Your capability reaches no stream." })
     } else {
         b.open("div")
         b.attr("class", "streams")
@@ -598,16 +794,18 @@ pub fn render_workspace_index(st: drip.state.WorldState, v: Viewer, now: u64) ->
         }
         b.close("div")
     }
-    b.elem("h2", "section-title", "New stream")
-    form_open(mut b, WORKSPACE_PATH, v, "form panel panel-pad")
-    b.open("div")
-    b.attr("class", "form-inline")
-    input_field(mut b, fld("stream-key", "key", "Key"), "", "DRIP", true)
-    input_field(mut b, fld("stream-title", "title", "Title"), "", "What this stream is for", true)
-    b.close("div")
-    b.elem("p", "hint", "Keys are 2 to 10 characters: an uppercase letter, then A-Z or 0-9.")
-    submit_button(mut b, "Create stream", "btn--primary")
-    b.close("form")
+    if may_create {
+        b.elem("h2", "section-title", "New stream")
+        form_open(mut b, WORKSPACE_PATH, v, "form panel panel-pad")
+        b.open("div")
+        b.attr("class", "form-inline")
+        input_field(mut b, stream_key_field(fld("stream-key", "key", "Key")), "", "DRIP", true)
+        input_field(mut b, fld("stream-title", "title", "Title"), "", "What this stream is for", true)
+        b.close("div")
+        b.elem("p", "hint", "Keys are 2 to 10 characters: an uppercase letter, then A-Z or 0-9. Issues are numbered from it, as in DRIP-1.")
+        submit_button(mut b, "Create stream", "btn--primary")
+        b.close("form")
+    }
     app_page(st, v, AppNav { stream: .None, active: "streams", crumbs: ["Streams"] }, "Streams", b.finish())
 }
 
@@ -646,7 +844,8 @@ priv fn board_card(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, r: drip
     b.close("article")
 }
 
-priv fn board_columns_html(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, groups: Vec<drip.views.Group>, by_status: bool, now: u64) {
+/// The columns of a board. Cards carry status buttons when `movable`.
+priv fn board_columns_html(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, groups: Vec<drip.views.Group>, by_status: bool, movable: bool, now: u64) {
     b.open("div")
     b.attr("class", "board")
     for g in groups {
@@ -662,9 +861,29 @@ priv fn board_columns_html(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer,
         b.open("div")
         b.attr("class", "col-body")
         if g.rows.is_empty() { b.elem("div", "empty", "Empty") }
-        for r in g.rows { board_card(mut b, st, v, r, by_status, now) }
+        for r in g.rows { board_card(mut b, st, v, r, by_status && movable, now) }
         b.close("div")
         b.close("section")
+    }
+    b.close("div")
+}
+
+/// Opens the two-column layout of a stream page when the viewer can create issues, else a plain
+/// block: there is nothing to put beside the issues.
+priv fn split_open(mut b: HtmlBuf, two: bool) {
+    b.open("div")
+    if two { b.attr("class", "split") }
+    b.open("div")
+}
+
+/// Closes `split_open`, with the create-issue form as the side column.
+priv fn split_close(mut b: HtmlBuf, v: Viewer, stream: drip.domain.StreamKey, two: bool) {
+    b.close("div")
+    if two {
+        b.open("aside")
+        b.attr("class", "side")
+        create_node_form(mut b, v, stream, .None, "quick", "New issue")
+        b.close("aside")
     }
     b.close("div")
 }
@@ -677,19 +896,14 @@ pub fn render_board_view(st: drip.state.WorldState, v: Viewer, stream: drip.doma
     let b: HtmlBuf = HtmlBuf.new()
     page_head(mut b, "${stream.as_str()} / Board", info.title, "Grouped by status. Cyan cards are on the Ready Frontier: open, unblocked and unclaimed.")
     key_datalist(mut b, "stream-keys", suggested_keys(st, v, stream))
-    b.open("div")
-    b.attr("class", "split")
-    b.open("div")
+    let grant = grant_of(st, v)
+    let creates: bool = allows(grant, .SpawnIssue)
+    split_open(mut b, creates)
     match res {
-        .Nodes { groups, .. } => board_columns_html(mut b, st, v, groups, true, now),
+        .Nodes { groups, .. } => board_columns_html(mut b, st, v, groups, true, allows(grant, .Write), now),
         _ => {},
     }
-    b.close("div")
-    b.open("aside")
-    b.attr("class", "side")
-    create_node_form(mut b, v, stream, .None, "quick", "New issue")
-    b.close("aside")
-    b.close("div")
+    split_close(mut b, v, stream, creates)
     app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "board", crumbs: stream_crumbs(st, stream, "Board") }, "${stream.as_str()} Board", b.finish())
 }
 
@@ -790,6 +1004,9 @@ pub fn render_list_view(st: drip.state.WorldState, v: Viewer, stream: drip.domai
     let res = drip.views.eval_nodes(st, spec, now)
     let b: HtmlBuf = HtmlBuf.new()
     page_head(mut b, "${stream.as_str()} / List", info.title, "Every issue in the stream. Filter by label, or show only the Ready Frontier.")
+    key_datalist(mut b, "stream-keys", suggested_keys(st, v, stream))
+    let creates: bool = allows(grant_of(st, v), .SpawnIssue)
+    split_open(mut b, creates)
     b.open("div")
     b.attr("class", "chips")
     b.attr("aria-label", "Filters")
@@ -817,19 +1034,20 @@ pub fn render_list_view(st: drip.state.WorldState, v: Viewer, stream: drip.domai
     }
     b.close("div")
     b.open("form")
-    b.attr("class", "form-inline")
+    b.attr("class", "form-inline filter-form")
     b.attr("method", "get")
     b.attr("action", list_path(stream))
     for f in good { hidden_field(mut b, "f", f) }
     if ready_only { hidden_field(mut b, "ready", "1") }
-    input_field(mut b, fld("list-filter", "f", "Add filter"), "", "area=web, owner?, !estimate", false)
-    submit_button(mut b, "Apply", "")
+    input_field(mut b, fld("list-filter", "f", "Add filter"), "", "area=web", true)
+    submit_button(mut b, "Add", "")
     b.close("form")
-    b.elem("div", "", "")
+    b.elem("p", "hint filter-hint", "One filter at a time: area=web, area!=web, owner? (has the label) or !estimate (lacks it).")
     match res {
         .Nodes { groups, .. } => list_groups_html(mut b, st, groups, false),
         _ => {},
     }
+    split_close(mut b, v, stream, creates)
     app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "list", crumbs: stream_crumbs(st, stream, "List") }, "${stream.as_str()} List", b.finish())
 }
 
@@ -920,8 +1138,9 @@ pub fn render_dag_view(st: drip.state.WorldState, v: Viewer, stream: drip.domain
         b.close("section")
     }
     frontier_panel(mut b, st, scope.keys, now)
-    add_edge_form(mut b, v, stream, .None, "dag-edge")
-    create_node_form(mut b, v, stream, focus, "dag-child", if focus is .Some(_) { "New child issue" } else { "New issue" })
+    let grant = grant_of(st, v)
+    if allows(grant, .Write) { add_edge_form(mut b, st, v, stream, .None, "dag-edge") }
+    if allows(grant, .SpawnIssue) { create_node_form(mut b, v, stream, focus, "dag-child", if focus is .Some(_) { "New child issue" } else { "New issue" }) }
     b.close("aside")
     b.close("div")
     app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "dag", crumbs: stream_crumbs(st, stream, crumb) }, "${stream.as_str()} Graph", b.finish())
@@ -974,7 +1193,9 @@ priv fn schema_block(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
     b.close("article")
 }
 
-priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, now: u64) {
+/// The live claim on `n`, or the form to take it. Its holder sees the fence and the lease
+/// actions; anyone else sees who holds it and until when.
+priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, may_claim: bool, now: u64) {
     let k = n.key
     b.open("section")
     b.attr("class", "panel panel-pad claim-panel")
@@ -982,13 +1203,19 @@ priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: dri
     b.elem("div", "panel-head", "Claim")
     match st.live_claim(k, now) {
         .Some(c) => {
+            let mine: bool = c.holder == v.principal
+            b.elem("p", "", if mine { "You hold this issue. Only you can change it until the lease ends." } else { "Someone else is working on this issue. You can read it; only the holder can change it until the lease ends." })
             b.open("dl")
             b.attr("class", "kv")
             b.elem("dt", "", "Holder")
             b.open("dd")
             principal_pill(mut b, st, c.holder)
             b.close("dd")
-            b.elem("dt", "", "Fencing token")
+            if mine {
+                b.elem("dt", "", "Fence")
+                b.elem("dd", "fence-now", "${c.fence}")
+            }
+            b.elem("dt", "", "Lease")
             b.open("dd")
             b.elem("span", "fence", "#${c.lease}")
             b.close("dd")
@@ -999,10 +1226,11 @@ priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: dri
             b.elem("dt", "", "Expires")
             b.elem("dd", "", "${fmt_rel(c.expires_at, now)} (${fmt_time(c.expires_at)})")
             b.close("dl")
-            if c.holder == v.principal {
+            if mine {
+                b.elem("p", "hint", "The forms on this page send the fence for you. On the command line, pass --fence ${c.fence}.")
                 form_open(mut b, node_action(k, "renew"), v, "form-inline")
                 fence_field(mut b, c)
-                select_field(mut b, "renew-ttl", "ttl", "Extend by", lease_options(), "3600")
+                select_field(mut b, "renew-ttl", "ttl", "New lease, from now", lease_options(), "3600")
                 submit_button(mut b, "Renew", "")
                 b.close("form")
                 b.open("div")
@@ -1016,8 +1244,6 @@ priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: dri
                 submit_button(mut b, "Release", "btn--danger")
                 b.close("form")
                 b.close("div")
-            } else {
-                b.elem("p", "hint", "Until the lease ends, only the holder can change this issue. Writes carry the fencing token, so a stale holder is refused.")
             }
         },
         .None => {
@@ -1027,8 +1253,10 @@ priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: dri
             }
             if n.is_closed() {
                 b.elem("p", "muted", "Closed issues cannot be claimed.")
+            } else if !may_claim {
+                b.elem("p", "muted", "Nobody holds this issue. Your capability lacks the claim right.")
             } else {
-                b.elem("p", "muted", "Nobody holds this issue.")
+                b.elem("p", "muted", "Nobody holds this issue. Claiming it keeps everyone else from changing it until you release it or the lease ends.")
                 form_open(mut b, node_action(k, "claim"), v, "form-inline")
                 select_field(mut b, "claim-ttl", "ttl", "Lease", lease_options(), "3600")
                 submit_button(mut b, "Claim", "btn--primary")
@@ -1130,6 +1358,52 @@ priv fn history_table(mut b: HtmlBuf, st: drip.state.WorldState, events: [drip.e
     b.close("div")
 }
 
+/// Why the viewer cannot write to an issue now, if they cannot.
+priv fn write_refusal(st: drip.state.WorldState, v: Viewer, claim: Option<drip.state.Claim>, may_write: bool, now: u64) -> Option<str> {
+    if !may_write { return .Some("Your capability lacks the write right.") }
+    if claim is .Some(c) && c.holder != v.principal { return .Some(held_by(st, c, now)) }
+    .None
+}
+
+/// The add-note form: one radio pill per kind of note, posted as `schema`, and the text.
+priv fn note_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, claim: Option<drip.state.Claim>) {
+    form_open(mut b, node_action(k, "blocks"), v, "form panel panel-pad")
+    if claim is .Some(c) { fence_field(mut b, c) }
+    b.open("fieldset")
+    b.attr("class", "field")
+    b.elem("legend", "label", "Kind of note")
+    b.open("div")
+    b.attr("class", "seg")
+    let first: bool = true
+    for x in note_kinds() {
+        let (schema, label) = x
+        b.open("label")
+        b.attr("class", "seg-item")
+        b.void_elem("input")
+        b.attr("type", "radio")
+        b.attr("name", "schema")
+        b.attr("value", schema)
+        if first { b.flag("checked") }
+        first = false
+        b.elem("span", "", label)
+        b.close("label")
+    }
+    b.close("div")
+    b.close("fieldset")
+    area_field(mut b, fld("block-body", "body", "Note"), "", "Plain text or JSON", true)
+    submit_button(mut b, "Post", "btn--primary")
+    b.close("form")
+}
+
+/// The form that gives an issue without a description one: a `body@1` block.
+priv fn description_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey) {
+    form_open(mut b, node_action(k, "blocks"), v, "form panel panel-pad")
+    hidden_field(mut b, "schema", "body@1")
+    area_field(mut b, fld("description-body", "body", "Add a description"), "", "What is this issue about, and when is it done?", true)
+    submit_button(mut b, "Save description", "")
+    b.close("form")
+}
+
 /// One issue: title, description, labels, relations, the live claim with its fencing token and
 /// actions, typed schema blocks with an add-block form, child-issue and subtree-bot forms, and
 /// the raw causal event history for this node.
@@ -1144,6 +1418,9 @@ pub fn render_node_detail(
     let .Some(n) = st.node(key) else { return render_not_found(st, v, "Issue ${key.as_str()} does not exist.") }
     let stream = key.stream()
     let dag = st.dag()
+    let grant = grant_of(st, v)
+    let claim = st.live_claim(key, now)
+    let refused = write_refusal(st, v, claim, allows(grant, .Write), now)
     let b: HtmlBuf = HtmlBuf.new()
     key_datalist(mut b, "stream-keys", suggested_keys(st, v, stream))
     b.open("div")
@@ -1169,59 +1446,38 @@ pub fn render_node_detail(
     b.elem("h2", "section-title", "Description")
     match node_body(st, blobs, key) {
         .Some(t) => b.elem("div", "prose panel panel-pad", t),
-        .None => b.elem("p", "muted", "No description. Append a body@1 block to add one."),
+        .None => {
+            if refused is .Some(_) || claim is .Some(_) { b.elem("p", "muted", "No description yet.") } else { description_form(mut b, v, key) }
+        },
     }
     let blocks = st.blocks_of(key)
     b.elem("h2", "section-title", "Blocks (${blocks.len()})")
     b.open("div")
     b.attr("class", "blocks")
-    if blocks.is_empty() { b.elem("p", "muted", "No schema blocks yet.") }
+    if blocks.is_empty() { b.elem("p", "muted", "No notes yet.") }
     for bl in blocks { schema_block(mut b, st, blobs, bl, now) }
     b.close("div")
-    form_open(mut b, node_action(key, "blocks"), v, "form panel panel-pad")
-    b.elem("div", "panel-head", "Add block")
-    if st.live_claim(key, now) is .Some(c) {
-        if c.holder == v.principal {
-            fence_field(mut b, c)
-        } else {
-            b.elem("p", "hint", "Claimed: blocks from anyone but the holder are refused until the lease ends.")
-        }
+    b.elem("h2", "section-title", "Add note")
+    match refused {
+        .Some(why) => b.elem("p", "callout", if claim is .Some(_) { "${why} Until then only the holder can add notes." } else { why }),
+        .None => note_form(mut b, v, key, claim),
     }
-    b.open("div")
-    b.attr("class", "field")
-    field_label(mut b, "block-schema", "Schema")
-    b.void_elem("input")
-    b.attr("class", "input")
-    b.attr("id", "block-schema")
-    b.attr("name", "schema")
-    b.attr("value", "comment@1")
-    b.attr("list", "schema-tags")
-    b.attr("autocomplete", "off")
-    b.flag("required")
-    b.open("datalist")
-    b.attr("id", "schema-tags")
-    for s in known_schemas() {
-        b.open("option")
-        b.attr("value", s)
-        b.close("option")
-    }
-    b.close("datalist")
-    b.elem("p", "hint", "comment@1, finding@1, decision@1, proof@1 and handoff@1 are conventions. Any name@version works.")
-    b.close("div")
-    area_field(mut b, fld("block-body", "body", "Body"), "", "Write the block. Plain text or JSON.")
-    submit_button(mut b, "Append block", "btn--primary")
-    b.close("form")
     b.elem("h2", "section-title", "Causal history")
     history_table(mut b, st, events, key)
     b.close("div")
     // Side column.
     b.open("aside")
     b.attr("class", "side")
-    claim_panel(mut b, st, v, n, now)
+    claim_panel(mut b, st, v, n, allows(grant, .Claim), now)
     b.open("section")
     b.attr("class", "panel panel-pad")
-    b.elem("div", "panel-head", "Status")
-    status_buttons(mut b, st, v, key, n.status(), drip.views.board_columns(), now)
+    b.attr("id", "status")
+    b.elem("div", "panel-head", "Status: ${n.status()}")
+    if allows(grant, .Write) {
+        status_buttons(mut b, st, v, key, n.status(), drip.views.board_columns(), now)
+    } else {
+        b.elem("p", "hint", "Your capability lacks the write right.")
+    }
     b.close("section")
     b.open("section")
     b.attr("class", "panel panel-pad")
@@ -1240,21 +1496,19 @@ pub fn render_node_detail(
     b.close("a")
     b.close("p")
     b.close("section")
-    add_edge_form(mut b, v, stream, .Some(key.clone()), "node-edge")
-    create_node_form(mut b, v, stream, .Some(key.clone()), "child", "New child issue")
-    form_open(mut b, node_action(key, "bots"), v, "form panel panel-pad")
-    b.elem("div", "panel-head", "Spawn subtree bot")
-    hidden_field(mut b, "scope", "subtree:${key.as_str()}")
-    b.elem("p", "hint", "The bot's capability is scoped to subtree:${key.as_str()} and attenuates yours.")
-    input_field(mut b, fld("bot-name", "display", "Bot name"), "", "worker-1", true)
-    rights_checks(mut b, "bot-rights", worker_defaults())
-    b.open("div")
-    b.attr("class", "form-inline")
-    number_field(mut b, "bot-depth", "max_bot_depth", "Child-bot depth", 0, 0, 8)
-    number_field(mut b, "bot-ttl", "ttl_hours", "Expires in (hours)", 24, 1, 720)
-    b.close("div")
-    submit_button(mut b, "Spawn bot", "btn--primary")
-    b.close("form")
+    if allows(grant, .Write) { add_edge_form(mut b, st, v, stream, .Some(key.clone()), "node-edge") }
+    if allows(grant, .SpawnIssue) { create_node_form(mut b, v, stream, .Some(key.clone()), "child", "New child issue") }
+    if grant is .Some(e) && e.rights.has(.SpawnBot) && e.max_bot_depth > 0 {
+        form_open(mut b, node_action(key, "bots"), v, "form panel panel-pad")
+        b.elem("div", "panel-head", "Spawn subtree bot")
+        hidden_field(mut b, "scope", "subtree:${key.as_str()}")
+        b.elem("p", "hint", "The bot can only touch ${key.as_str()} and what is under it, with no more rights than you have.")
+        input_field(mut b, fld("bot-name", "display", "Bot name"), "", "worker-1", true)
+        rights_checks(mut b, "bot-rights", e.rights)
+        bot_limits(mut b, "bot", e)
+        submit_button(mut b, "Spawn bot", "btn--primary")
+        b.close("form")
+    }
     b.close("aside")
     b.close("div")
     app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "", crumbs: stream_crumbs(st, stream, key.as_str()) }, "${key.as_str()} ${n.title}", b.finish())
@@ -1376,11 +1630,89 @@ priv fn delegation_tree(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<dri
     b.close("div")
 }
 
-priv fn scope_hint(v: Viewer, st: drip.state.WorldState, now: u64) -> str {
-    match (try drip.ocap.resolve(st, v.cap, now)).ok() {
-        .Some(e) => e.scope.label(),
-        .None => "*",
+/// Whether the holder of `e` may revoke `p`: a bot they created or own, or, with the grant right
+/// (or for any bot), a principal whose every capability came through theirs.
+priv fn may_revoke(st: drip.state.WorldState, e: drip.ocap.Effective, p: drip.ocap.Principal) -> bool {
+    if p.kind is .Bot { owner, creator, .. } && (owner == e.holder || creator == e.holder) { return true }
+    if !p.is_bot() && !e.rights.has(.Grant) { return false }
+    let held = st.caps_held_by(p.id)
+    for c in held {
+        if c.id == e.cap || !st.cap_descends_from(c.id, e.cap) { return false }
     }
+    !held.is_empty()
+}
+
+/// The invite, spawn and revoke forms the holder of `e` can use. Every preset is one the kernel
+/// accepts: scope, rights and depth start inside the viewer's own.
+priv fn delegation_forms(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, e: drip.ocap.Effective) {
+    let scope: str = e.scope.label()
+    let person: bool = st.principal(v.principal) is .Some(me) && !me.is_bot()
+    let depth: u64 = e.max_bot_depth.to_u64()
+    if person && e.rights.has(.Grant) {
+        form_open(mut b, INVITE_PERSON_ACTION, v, "form panel panel-pad")
+        b.elem("div", "panel-head", "Invite a person")
+        input_field(mut b, fld("invite-name", "display", "Name"), "", "Grace Hopper", true)
+        input_field(mut b, fld("invite-scope", "scope", "Scope"), scope, "*, stream:KEY or subtree:KEY-1", true)
+        rights_checks(mut b, "invite-rights", e.rights)
+        b.open("div")
+        b.attr("class", "form-inline")
+        number_field(mut b, "invite-depth", "max_bot_depth", "Bot depth", std.num.min(1, depth), 0, std.num.min(8, depth))
+        number_field(mut b, "invite-ttl", "ttl_hours", "Expires in (hours)", 168, 1, 8760)
+        b.close("div")
+        b.elem("p", "hint", "You get a link to send them. It works once and is shown once.")
+        submit_button(mut b, "Create invite", "btn--primary")
+        b.close("form")
+    }
+    if e.rights.has(.SpawnBot) {
+        if depth == 0 {
+            b.open("section")
+            b.attr("class", "panel panel-pad")
+            b.elem("div", "panel-head", "Spawn a child bot")
+            b.elem("p", "muted", "Your capability has no bot depth left, so it cannot spawn bots.")
+            b.close("section")
+        } else {
+            form_open(mut b, SPAWN_BOT_ACTION, v, "form panel panel-pad")
+            b.elem("div", "panel-head", "Spawn a child bot")
+            input_field(mut b, fld("spawn-name", "display", "Bot name"), "", "planner", true)
+            input_field(mut b, fld("spawn-scope", "scope", "Scope"), scope, "subtree:KEY-1", true)
+            rights_checks(mut b, "spawn-rights", e.rights)
+            bot_limits(mut b, "spawn", e)
+            b.elem("p", "hint", "Scope, rights and expiry can only narrow yours. The bot's token is shown once.")
+            submit_button(mut b, "Spawn bot", "btn--primary")
+            b.close("form")
+        }
+    }
+    if !e.rights.has(.Grant) && !e.rights.has(.SpawnBot) { return }
+    let caps: Vec<(str, str)> = [("", "Choose a capability")]
+    for c in st.capabilities() {
+        if c.revoked || c.id == v.cap || !st.cap_descends_from(c.id, v.cap) { continue }
+        caps.push((c.id.as_str(), "${principal_name(st, c.holder)}: ${c.scope.label()} (${c.id.as_str()})"))
+    }
+    let people: Vec<(str, str)> = [("", "Choose a person or bot")]
+    for p in st.principals() {
+        if p.revoked || p.id == v.principal || !may_revoke(st, e, p) { continue }
+        people.push((p.id.as_str(), "${p.display} (${p.id.as_str()})"))
+    }
+    revoke_form(mut b, v, REVOKE_CAP_ACTION, "Revoke a capability", fld("revoke-cap", "cap", "Capability"), caps, "You have granted no live capabilities.", "Every capability minted below it dies too. This cannot be undone.", "Revoke capability")
+    revoke_form(mut b, v, REVOKE_PRINCIPAL_ACTION, "Revoke a person or bot", fld("revoke-principal", "principal", "Person or bot"), people, "There is nobody you can revoke.", "Kills every bot it created and every capability below its own. This cannot be undone.", "Revoke person or bot")
+}
+
+/// A revoke form over `options`, whose first entry is only a prompt.
+priv fn revoke_form(mut b: HtmlBuf, v: Viewer, action: str, heading: str, f: Field, options: Vec<(str, str)>, none: str, warning: str, button: str) {
+    if options.len() < 2 {
+        b.open("section")
+        b.attr("class", "panel panel-pad")
+        b.elem("div", "panel-head", heading)
+        b.elem("p", "muted", none)
+        b.close("section")
+        return
+    }
+    form_open(mut b, action, v, "form panel panel-pad")
+    b.elem("div", "panel-head", heading)
+    select_field(mut b, f.id, f.name, f.label, options, "")
+    b.elem("p", "hint", warning)
+    submit_button(mut b, button, "btn--danger")
+    b.close("form")
 }
 
 /// People & Bots: the Human, Bot, Child-Bot delegation tree with each capability's live
@@ -1425,65 +1757,9 @@ pub fn render_agents_view(st: drip.state.WorldState, v: Viewer, now: u64) -> Saf
         .None => b.elem("div", "callout callout--bad", "Your capability chain is not live. Sign in again."),
     }
     if rows.is_empty() { b.elem("div", "empty panel", "No principals yet.") } else { delegation_tree(mut b, st, rows, now) }
-    let hint: str = scope_hint(v, st, now)
     b.open("div")
     b.attr("class", "forms-grid")
-    form_open(mut b, INVITE_PERSON_ACTION, v, "form panel panel-pad")
-    b.elem("div", "panel-head", "Invite a person")
-    input_field(mut b, fld("invite-name", "display", "Name"), "", "Grace Hopper", true)
-    input_field(mut b, fld("invite-scope", "scope", "Scope"), hint, "*, stream:KEY or subtree:KEY-1", true)
-    rights_checks(mut b, "invite-rights", worker_defaults())
-    b.open("div")
-    b.attr("class", "form-inline")
-    number_field(mut b, "invite-depth", "max_bot_depth", "Bot depth", 1, 0, 8)
-    number_field(mut b, "invite-ttl", "ttl_hours", "Expires in (hours)", 168, 1, 8760)
-    b.close("div")
-    b.elem("p", "hint", "The invite link carries a fresh token. It is shown once.")
-    submit_button(mut b, "Create invite", "btn--primary")
-    b.close("form")
-    form_open(mut b, SPAWN_BOT_ACTION, v, "form panel panel-pad")
-    b.elem("div", "panel-head", "Spawn a child bot")
-    input_field(mut b, fld("spawn-name", "display", "Bot name"), "", "planner", true)
-    input_field(mut b, fld("spawn-scope", "scope", "Scope"), hint, "subtree:KEY-1", true)
-    rights_checks(mut b, "spawn-rights", worker_defaults())
-    b.open("div")
-    b.attr("class", "form-inline")
-    number_field(mut b, "spawn-depth", "max_bot_depth", "Child-bot depth", 0, 0, 8)
-    number_field(mut b, "spawn-ttl", "ttl_hours", "Expires in (hours)", 24, 1, 720)
-    b.close("div")
-    b.elem("p", "hint", "Depth must be below yours. Scope, rights and expiry can only narrow.")
-    submit_button(mut b, "Spawn bot", "btn--primary")
-    b.close("form")
-    form_open(mut b, REVOKE_CAP_ACTION, v, "form panel panel-pad")
-    b.elem("div", "panel-head", "Revoke a capability")
-    let caps: Vec<(str, str)> = []
-    for c in st.capabilities() {
-        if c.revoked || c.id == v.cap || !st.cap_descends_from(c.id, v.cap) { continue }
-        caps.push((c.id.as_str(), "${c.id.as_str()} (${principal_name(st, c.holder)}, ${c.scope.label()})"))
-    }
-    if caps.is_empty() {
-        b.elem("p", "muted", "You have granted no live capabilities.")
-    } else {
-        select_field(mut b, "revoke-cap", "cap", "Capability", caps, "")
-        b.elem("p", "hint", "Every capability minted below it dies too.")
-        submit_button(mut b, "Revoke capability", "btn--danger")
-    }
-    b.close("form")
-    form_open(mut b, REVOKE_PRINCIPAL_ACTION, v, "form panel panel-pad")
-    b.elem("div", "panel-head", "Revoke a person or bot")
-    let people: Vec<(str, str)> = []
-    for p in st.principals() {
-        if p.revoked || p.id == v.principal { continue }
-        people.push((p.id.as_str(), "${p.display} (${p.id.as_str()})"))
-    }
-    if people.is_empty() {
-        b.elem("p", "muted", "Nobody else to revoke.")
-    } else {
-        select_field(mut b, "revoke-principal", "principal", "Principal", people, "")
-        b.elem("p", "hint", "Kills every bot it created and every chain through it.")
-        submit_button(mut b, "Revoke principal", "btn--danger")
-    }
-    b.close("form")
+    if (try drip.ocap.resolve(st, v.cap, now)).ok() is .Some(e) { delegation_forms(mut b, st, v, e) }
     b.close("div")
     app_page(st, v, AppNav { stream: .None, active: "agents", crumbs: ["People and bots"] }, "People and bots", b.finish())
 }
@@ -1501,10 +1777,22 @@ priv fn layout_options() -> Vec<(str, str)> {
     [("board", "Board"), ("list", "List"), ("dag", "Graph"), ("agents", "People and bots"), ("log", "Feed")]
 }
 
-/// The save/edit form for a `ViewSpec`; `doc` pre-fills it.
-priv fn view_form(mut b: HtmlBuf, v: Viewer, doc: Option<drip.views.ViewDoc>, heading: str) {
-    let d: drip.views.ViewDoc = match doc {
-        .Some(x) => x.clone(),
+/// The save form for a view. A saved view's own spec fills it whole. A built-in one lends its spec
+/// but not its slug, which the kernel reserves. Without a spec it starts blank, inside the
+/// viewer's scope.
+priv fn view_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, spec: Option<drip.views.ViewSpec>) {
+    let grant = grant_of(st, v)
+    let builtin: bool = spec is .Some(s) && drip.views.builtin(s.slug.as_str()) is .Some(_)
+    let heading: str = if builtin { "Save as custom view" } else if spec is .Some(_) { "Edit this view" } else { "New view" }
+    let may_save: bool = match (grant, spec) {
+        (.Some(e), .Some(s)) => e.rights.has(.ManageViews) && drip.ocap.covers(st, e.scope, s.target()),
+        (.Some(e), .None) => e.rights.has(.ManageViews),
+        _ => false,
+    }
+    // Reading a view needs no more than this; the form is for those who can save one.
+    if !may_save { return }
+    let d: drip.views.ViewDoc = match spec {
+        .Some(x) => x.to_doc(),
         .None => drip.views.ViewDoc {
             slug: "",
             title: "",
@@ -1519,23 +1807,38 @@ priv fn view_form(mut b: HtmlBuf, v: Viewer, doc: Option<drip.views.ViewDoc>, he
             ready_only: false,
         },
     }
+    if builtin {
+        d.slug = ""
+        d.title = ""
+    }
+    if spec is .None && grant is .Some(e) {
+        if e.scope.stream is .Some(s) { d.stream = .Some(s.as_str()) }
+        if e.scope.subtree is .Some(n) { d.under_node = .Some(n.as_str()) }
+    }
+    b.elem("h2", "section-title", heading)
     form_open(mut b, VIEWS_PATH, v, "form panel panel-pad")
-    b.elem("div", "panel-head", heading)
+    b.elem("p", "form-lead", if builtin {
+        "Built-in views cannot be changed. Adjust the settings below and save them under a new slug to get your own copy."
+    } else if spec is .Some(_) {
+        "Saving replaces this view for everyone. Change the slug to save a copy instead."
+    } else {
+        "Saved views appear in the sidebar for everyone who can see them."
+    })
     b.open("div")
     b.attr("class", "form-inline")
-    input_field(mut b, fld("view-slug", "slug", "Slug"), d.slug, "my-ready-work", true)
-    input_field(mut b, fld("view-title", "title", "Title"), d.title, "My ready work", true)
+    input_field(mut b, slug_field(fld("view-slug", "slug", "Slug (its address)")), d.slug, "my-list", true)
+    input_field(mut b, fld("view-title", "title", "Title"), d.title, "My list", true)
     select_field(mut b, "view-layout", "layout", "Layout", layout_options(), d.layout)
     b.close("div")
     b.open("div")
     b.attr("class", "form-inline")
-    input_field(mut b, fld("view-stream", "stream", "Stream"), opt_str(d.stream), "DRIP", false)
+    input_field(mut b, stream_key_field(fld("view-stream", "stream", "Stream")), opt_str(d.stream), "DRIP", false)
     input_field(mut b, fld("view-group", "group_by", "Group by label"), opt_str(d.group_by), "status", false)
-    input_field(mut b, fld("view-under", "under_node", "Under node"), opt_str(d.under_node), "DRIP-1", false)
-    input_field(mut b, fld("view-schema", "has_schema", "Has schema"), opt_str(d.has_schema), "finding@1", false)
+    input_field(mut b, node_key_field(fld("view-under", "under_node", "Under issue")), opt_str(d.under_node), "DRIP-1", false)
+    input_field(mut b, shaped(fld("view-schema", "has_schema", "Has a note of kind"), "[a-z][a-z0-9_\\-]{0,31}@[1-9][0-9]*", "A schema such as finding@1"), opt_str(d.has_schema), "finding@1", false)
     b.close("div")
     input_field(mut b, fld("view-columns", "columns", "Columns"), std.text.join(d.columns, ", "), "priority, area", false)
-    area_field(mut b, fld("view-filter", "filter", "Filters (one per line)"), std.text.join(d.filter, "\n"), "status!=done\narea=web")
+    area_field(mut b, fld("view-filter", "filter", "Filters (one per line)"), std.text.join(d.filter, "\n"), "status!=done\narea=web", false)
     input_field(mut b, fld("view-sort", "sort", "Sort"), std.text.join(d.sort, ", "), "label:priority, -updated", false)
     b.open("label")
     b.attr("class", "checks")
@@ -1546,7 +1849,7 @@ priv fn view_form(mut b: HtmlBuf, v: Viewer, doc: Option<drip.views.ViewDoc>, he
     if d.ready_only { b.flag("checked") }
     b.text("Ready Frontier only")
     b.close("label")
-    submit_button(mut b, "Save view", "btn--primary")
+    submit_button(mut b, if builtin { "Save custom view" } else if spec is .Some(_) { "Save changes" } else { "Save view" }, "btn--primary")
     b.close("form")
 }
 
@@ -1587,11 +1890,7 @@ priv fn log_table(mut b: HtmlBuf, st: drip.state.WorldState, events: [drip.event
         b.open("tr")
         b.attr("id", "ev-${e.seq}")
         b.elem("td", "mono", "${e.seq}")
-        b.open("td")
-        b.attr("class", "mono")
-        b.attr("title", fmt_time(e.at))
-        b.text("${e.at}")
-        b.close("td")
+        b.elem("td", "mono", fmt_time(e.at))
         b.elem("td", "", principal_name(st, e.actor))
         b.elem("td", "hash", match e.cap {
             .Some(c) => c.as_str(),
@@ -1629,13 +1928,13 @@ priv fn hash_cell(mut b: HtmlBuf, hex: str) {
 pub fn render_custom_view(st: drip.state.WorldState, events: [drip.event.LogEvent], v: Viewer, spec: drip.views.ViewSpec, now: u64) -> SafeHtml {
     let res = drip.views.evaluate(st, events, spec, now)
     let b: HtmlBuf = HtmlBuf.new()
-    page_head(mut b, "View / ${spec.slug.as_str()}", spec.title.as_str(), "${res.row_count()} rows.")
+    page_head(mut b, "View / ${spec.slug.as_str()}", spec.title.as_str(), if res.row_count() == 1 { "1 row." } else { "${res.row_count()} rows." })
     spec_chips(mut b, spec)
     b.elem("div", "", "")
     match res {
         .Nodes { layout, groups, .. } => {
             match layout {
-                .Board => board_columns_html(mut b, st, v, groups, (spec.group_by ?? "status") == "status", now),
+                .Board => board_columns_html(mut b, st, v, groups, (spec.group_by ?? "status") == "status", allows(grant_of(st, v), .Write), now),
                 .Dag => {
                     let keys: Vec<drip.domain.NodeKey> = []
                     for g in groups {
@@ -1653,15 +1952,14 @@ pub fn render_custom_view(st: drip.state.WorldState, events: [drip.event.LogEven
         .Agents { rows } => delegation_tree(mut b, st, rows, now),
         .Log { .. } => log_table(mut b, st, events, false),
     }
-    b.elem("h2", "section-title", "Edit this view")
-    view_form(mut b, v, .Some(spec.to_doc()), "Save as")
+    view_form(mut b, st, v, .Some(spec.clone()))
     app_page(st, v, AppNav { stream: spec.stream.clone(), active: "view:${spec.slug.as_str()}", crumbs: ["Views", spec.title.as_str()] }, spec.title.as_str(), b.finish())
 }
 
 /// Every baked-in and saved view, plus the new-view form.
 pub fn render_views_index(st: drip.state.WorldState, v: Viewer) -> SafeHtml {
     let b: HtmlBuf = HtmlBuf.new()
-    page_head(mut b, "Workspace / Views", "Views", "A view is a saved ViewSpec: layout, grouping, columns, filters, a subtree and a sort. The same spec runs here and in drip view run.")
+    page_head(mut b, "Workspace / Views", "Views", "A view is a saved layout, grouping, filter and sort. The same view runs here and on the command line.")
     b.open("div")
     b.attr("class", "list")
     b.elem("div", "list-group", "Built in")
@@ -1699,8 +1997,7 @@ pub fn render_views_index(st: drip.state.WorldState, v: Viewer) -> SafeHtml {
         b.close("a")
     }
     b.close("div")
-    b.elem("h2", "section-title", "New view")
-    view_form(mut b, v, .None, "New view")
+    view_form(mut b, st, v, .None)
     app_page(st, v, AppNav { stream: .None, active: "views", crumbs: ["Views"] }, "Views", b.finish())
 }
 
@@ -1768,10 +2065,11 @@ var last=body.getAttribute('data-last-id');
 var url=body.getAttribute('data-sse')+(last?('?after='+encodeURIComponent(last)):'');
 var src=new EventSource(url);
 function cell(tr,text,cls){var td=document.createElement('td');if(cls){td.className=cls;}td.textContent=(text===undefined||text===null)?'':String(text);tr.appendChild(td);return td;}
+function when(t){var x=new Date(Number(t)*1000);return isNaN(x)?t:x.toISOString().slice(0,16).replace('T',' ')+' UTC';}
 function add(ev){var d;try{d=JSON.parse(ev.data);}catch(x){return;}
 if(document.getElementById('ev-'+d.seq))return;
 var tr=document.createElement('tr');tr.className='is-new';tr.id='ev-'+d.seq;
-cell(tr,d.seq,'mono');cell(tr,d.at,'mono');cell(tr,d.actor,'');cell(tr,d.cap||'genesis','hash');cell(tr,d.kind,'kind');
+cell(tr,d.seq,'mono');cell(tr,when(d.at),'mono');cell(tr,d.actor,'');cell(tr,d.cap||'genesis','hash');cell(tr,d.kind,'kind');
 var td=cell(tr,'','');if(d.node){var a=document.createElement('a');a.href='/n/'+encodeURIComponent(d.node);a.textContent=String(d.node);td.appendChild(a);}
 cell(tr,String(d.hash||'').slice(0,12),'hash').title=String(d.hash||'');
 cell(tr,String(d.root||'').slice(0,12),'hash').title=String(d.root||'');
@@ -1826,6 +2124,7 @@ pub fn render_signin_page(error: Option<str>) -> SafeHtml {
     b.attr("spellcheck", "false")
     b.attr("autocomplete", "off")
     b.flag("required")
+    b.flag("autofocus")
     b.close("div")
     submit_button(mut b, "Enter workspace", "btn--primary btn--block")
     b.close("form")
@@ -1888,12 +2187,16 @@ pub fn render_invite_page(st: drip.state.WorldState, code: str, now: u64) -> Saf
             b.elem("p", "hint", "Accepting stores a session cookie. Keep the link private until then.")
         },
         .None => {
-            b.elem("div", "callout callout--bad", "This invite link is not valid. It may have expired or been revoked.")
+            if code.is_empty() {
+                b.elem("p", "muted", "Open the link you were sent, or paste its last part here.")
+            } else {
+                b.elem("div", "callout callout--bad", "This invite link is not valid. It may have been used, expired or revoked. Ask whoever sent it for a new one.")
+            }
             b.open("form")
             b.attr("class", "form")
             b.attr("method", "get")
             b.attr("action", INVITE_PATH)
-            input_field(mut b, fld("invite-code", "code", "Invite code"), "", "drip_...", true)
+            input_field(mut b, fld("invite-code", "code", "Invite code"), "", "inv_...", true)
             submit_button(mut b, "Check invite", "btn--block")
             b.close("form")
             b.open("p")
@@ -1906,4 +2209,201 @@ pub fn render_invite_page(st: drip.state.WorldState, code: str, now: u64) -> Saf
         },
     }
     auth_page("Accept invite", b.finish())
+}
+
+// ---------------------------------------------------------------- (j) keyboard layer
+
+/// The keyboard layer of every app page: `g` chords, list and board cursor, quick actions, the
+/// command palette and the shortcut list. Static, authored here. It reads links and `data-*`
+/// attributes off the page and writes only through `textContent` and `classList`, so a title can
+/// never become markup.
+pub fn app_script() -> str {
+    r##"(function(){
+var app=document.querySelector('.app'),palette=document.getElementById('palette'),sheet=document.getElementById('shortcuts');
+if(!app||!palette||!palette.showModal)return;
+var input=document.getElementById('palette-input'),results=document.getElementById('palette-results'),none=document.getElementById('palette-empty');
+var stream=app.getAttribute('data-stream')||'',create=app.getAttribute('data-create')||'';
+var still=window.matchMedia('(prefers-reduced-motion: reduce)');
+var mod=/Mac|iPhone|iPad/.test(navigator.platform||'')?'\u2318K':'Ctrl K';
+document.querySelectorAll('[data-mod]').forEach(function(k){k.textContent=mod;});
+
+function go(href){window.location.assign(href);}
+function streamPage(view){return stream?'/s/'+stream+'/'+view:'/s';}
+function typing(el){return !!el&&(el.isContentEditable||!!(el.closest&&el.closest('input,textarea,select')));}
+function textOf(el,sel){var x=el.querySelector(sel);return x?x.textContent.trim():'';}
+
+var current=null;
+function linkOf(row){return row.matches('a')?row:row.querySelector('.card-title a');}
+function rows(){return Array.prototype.filter.call(document.querySelectorAll('.issue-row,.card,.stream-card'),function(r){return r.offsetParent!==null&&linkOf(r);});}
+function mark(row){
+  if(current){current.classList.remove('is-kbd-focus');}
+  current=row;
+  if(row){row.classList.add('is-kbd-focus');}
+}
+function move(step,quick){
+  var all=rows();if(!all.length)return false;
+  var at=all.indexOf(current);
+  mark(all[at<0?0:Math.max(0,Math.min(all.length-1,at+step))]);
+  linkOf(current).focus({preventScroll:true});
+  current.scrollIntoView({block:'nearest',inline:'nearest',behavior:quick||still.matches?'auto':'smooth'});
+  return true;
+}
+
+function stepStatus(){
+  var home=current&&current.matches('.card')?current:document.getElementById('status');
+  var buttons=home?home.querySelectorAll('.status-form button'):[];
+  if(buttons.length){
+    buttons[(Array.prototype.indexOf.call(buttons,document.activeElement)+1)%buttons.length].focus();
+    return;
+  }
+  var href=current?linkOf(current).getAttribute('href'):'';
+  if(href.indexOf('/n/')===0){go(href+'#status');}
+}
+function titleField(){return document.querySelector('form[action$="/nodes"] input[name="title"]');}
+function newIssue(){
+  var field=titleField();
+  if(field){field.focus({preventScroll:true});field.scrollIntoView({block:'center',behavior:still.matches?'auto':'smooth'});}
+  else if(create){go(create);}
+}
+function filter(){
+  var field=document.querySelector('#list-filter,[data-dag-filter]');
+  if(field){field.focus();field.select();}else{openPalette();}
+}
+function toggleSheet(){if(sheet.open){sheet.close();}else{sheet.showModal();}}
+
+var entries=[],shown=[],active=0;
+function labelOf(a,href){
+  var label;
+  if(a.matches('.dag-link')){label=textOf(a,'title').replace(': ',' ');}
+  else if(a.matches('.issue-row')){label=textOf(a,'.issue-key')+' '+textOf(a,'.issue-title');}
+  else if(a.matches('.rail-item')){label=textOf(a,'.label-text');}
+  else if(a.closest('.card')){label=a.closest('.card').getAttribute('data-key')+' '+a.textContent;}
+  else{label=a.children.length?Array.prototype.map.call(a.children,function(c){return c.textContent;}).join(' '):a.textContent;}
+  label=label.replace(/\s+/g,' ').trim();
+  var key=href.indexOf('/n/')===0?href.slice(3):'';
+  return key&&label.indexOf(key)!==0?key:label;
+}
+function collect(){
+  var seen=new Map(),out=[];
+  function put(href,label,kind,run){
+    var old=seen.get(href);
+    if(old){if(kind==='Issue'&&label.length>old.label.length){old.label=label;}return;}
+    var item={href:href,label:label,kind:kind,run:run};seen.set(href,item);out.push(item);
+  }
+  if(stream){
+    put(streamPage('board'),stream+' Board','Page');put(streamPage('list'),stream+' List','Page');put(streamPage('dag'),stream+' Graph','Page');
+  }
+  put('/s','Streams','Page');put('/agents','People and bots','Page');put('/log','Event log','Page');put('/views','Views','Page');
+  document.querySelectorAll('#nav-streams option').forEach(function(o){put('/s/'+o.value,o.value+' '+o.label,'Stream');});
+  app.querySelectorAll('a[href]').forEach(function(a){
+    var href=a.getAttribute('href');
+    if(a.matches('.stream-card')||!/^\/(s|n|v|agents|log|views)(\/[^?#]*)?$/.test(href))return;
+    var kind=href.indexOf('/n/')===0?'Issue':href.indexOf('/v/')===0?'View':'Page';
+    put(href,labelOf(a,href),kind);
+  });
+  document.querySelectorAll('#stream-keys option').forEach(function(o){put('/n/'+o.value,o.value,'Issue');});
+  if(titleField()||create){put('#new','New issue','Action',newIssue);}
+  put('#keys','Keyboard shortcuts','Action',toggleSheet);
+  return out;
+}
+function score(label,q){
+  var t=label.toLowerCase(),at=t.indexOf(q);
+  if(at>=0){return (at===0?0:/[\s\-]/.test(t.charAt(at-1))?100:200)+Math.min(at,99);}
+  var i=0,last=-1,gaps=0;
+  for(var j=0;j<t.length&&i<q.length;j++){
+    if(t.charAt(j)===q.charAt(i)){if(last>=0){gaps+=j-last-1;}last=j;i++;}
+  }
+  return i===q.length?1000+gaps:-1;
+}
+function search(){
+  var q=input.value.trim().toLowerCase();
+  var hits=entries.map(function(item,i){return {item:item,score:score(item.label,q),at:i};}).filter(function(h){return h.score>=0;});
+  hits.sort(function(a,b){return a.score-b.score||a.at-b.at;});
+  shown=hits.map(function(h){return h.item;});
+  var key=q.toUpperCase();
+  if(/^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]*$/.test(key)&&!entries.some(function(item){return item.href==='/n/'+key;})){
+    shown.unshift({href:'/n/'+key,label:'Open '+key,kind:'Issue'});
+  }
+  shown=shown.slice(0,100);
+  results.textContent='';
+  shown.forEach(function(item,i){
+    var li=document.createElement('li'),label=document.createElement('span'),kind=document.createElement('span');
+    li.className='palette-item';li.id='palette-item-'+i;li.setAttribute('role','option');
+    label.className='palette-text';label.textContent=item.label;
+    kind.className='palette-kind';kind.textContent=item.kind;
+    li.appendChild(label);li.appendChild(kind);
+    li.addEventListener('mousedown',function(e){e.preventDefault();});
+    li.addEventListener('mousemove',function(){if(active!==i){activate(i,true);}});
+    li.addEventListener('click',function(){run(item);});
+    results.appendChild(li);
+  });
+  none.hidden=shown.length>0;
+  results.scrollTop=0;
+  activate(0,true);
+}
+function activate(i,keepScroll){
+  active=i;
+  Array.prototype.forEach.call(results.children,function(li,n){
+    li.classList.toggle('is-active',n===i);li.setAttribute('aria-selected',n===i?'true':'false');
+  });
+  var li=results.children[i];
+  if(!li){input.removeAttribute('aria-activedescendant');return;}
+  input.setAttribute('aria-activedescendant',li.id);
+  if(!keepScroll){li.scrollIntoView({block:'nearest'});}
+}
+function run(item){palette.close();if(item.run){item.run();}else{go(item.href);}}
+function openPalette(){
+  if(palette.open)return;
+  if(sheet.open){sheet.close();}
+  entries=collect();input.value='';palette.showModal();input.focus();search();
+}
+input.addEventListener('input',search);
+input.addEventListener('keydown',function(e){
+  if(e.isComposing)return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault();
+    if(shown.length){activate((active+(e.key==='ArrowDown'?1:-1)+shown.length)%shown.length);}
+  }else if(e.key==='Enter'){
+    e.preventDefault();
+    if(shown[active]){run(shown[active]);}
+  }
+});
+[palette,sheet].forEach(function(d){d.addEventListener('click',function(e){if(e.target===d||e.target.closest('[data-close]')){d.close();}});});
+document.querySelectorAll('[data-palette-open]').forEach(function(btn){btn.addEventListener('click',openPalette);});
+
+var places={b:streamPage('board'),l:streamPage('list'),d:streamPage('dag'),a:'/agents',e:'/log',v:'/views',s:'/s'};
+var chord=0;
+document.addEventListener('keydown',function(e){
+  if(!e.key||e.isComposing||e.defaultPrevented)return;
+  if((e.metaKey||e.ctrlKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='k'){
+    e.preventDefault();
+    if(palette.open){palette.close();}else{openPalette();}
+    return;
+  }
+  if(e.metaKey||e.ctrlKey||e.altKey||palette.open)return;
+  if(sheet.open){if(e.key==='?'){e.preventDefault();sheet.close();}return;}
+  if(typing(e.target)){if(e.key==='Escape'){e.target.blur();}return;}
+  if(chord){
+    clearTimeout(chord);chord=0;
+    if(Object.prototype.hasOwnProperty.call(places,e.key)){e.preventDefault();go(places[e.key]);return;}
+  }
+  var on=document.activeElement;
+  switch(e.key){
+    case 'g':chord=setTimeout(function(){chord=0;},1500);break;
+    case 'j':case 'ArrowDown':if(move(1,e.repeat)){e.preventDefault();}break;
+    case 'k':case 'ArrowUp':if(move(-1,e.repeat)){e.preventDefault();}break;
+    case 'Enter':if(current&&!(on&&on.closest('a,button,summary'))){e.preventDefault();go(linkOf(current).getAttribute('href'));}break;
+    case 'o':if(current){e.preventDefault();go(linkOf(current).getAttribute('href'));}break;
+    case 'c':e.preventDefault();newIssue();break;
+    case 's':e.preventDefault();stepStatus();break;
+    case '/':e.preventDefault();filter();break;
+    case '?':e.preventDefault();toggleSheet();break;
+    case 'Escape':mark(null);if(on&&on!==document.body&&on.blur){on.blur();}break;
+  }
+});
+
+if(window.location.hash==='#status'){stepStatus();}
+else if(/^#(quick|dag-child)-title$/.test(window.location.hash)){newIssue();}
+})();
+"##
 }
