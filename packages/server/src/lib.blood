@@ -75,6 +75,7 @@ pub fn open_workspace(cfg: ServerConfig, demo_token: Option<str>) -> Opened
         if (try s.grant(t)).ok() is .Some(eff) && eff.rights == drip.ocap.CapRights.none().with(.Read) { s.demo = .Some(t) }
     }
     drip.store.save_checkpoint(s.engine) catch { e => fail ServeError.Workspace { why: "${e}" } }
+    s.kept = s.engine.seq()
     Opened { state: s, root_token: root }
 }
 
@@ -174,13 +175,53 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
             _ => fail ServeError.Workspace { why: "cannot read ${demo_token_path(cfg)}" },
         })
     }
-    // Take the port first: a server that cannot listen must not found a workspace.
-    let listener = http.listen_on(addr, cfg.port) catch { e => fail ServeError.Io { why: "listen on ${cfg.host}:${cfg.port}: ${e}" } }
-    defer { std.sys.Net.close(move listener) ?? () }
-    let port = std.sys.Net.local_port(listener) catch { e => fail ServeError.Io { why: "${e}" } }
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail ServeError.Io { why: "signals: ${e}" } }
     defer signals.close() ?? ()
+    // Take the port first: a server that cannot listen must not found a workspace.
+    let (bound, running) = http.BoundServer.bind(http.ServerConfig { addr, port: cfg.port, tick_ms: .Some(1000) }) catch {
+        e => fail ServeError.Io { why: "listen on ${cfg.host}:${cfg.port}: ${e}" },
+    }
+    defer running.release()
+    let handle = match move (try ready_workspace(cfg, addr, bound.port(), auth, saved_token)) {
+        .Ok(h) => h,
+        .Err(e) => {
+            bound.close()
+            fail e
+        },
+    }
+    defer handle.release()
+    // GitHub is the only host this server ever calls: over HTTPS, at public addresses.
+    provide {
+        std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        DripApp(handle), DripApp.Github(handle), DripExchange(handle, running), Upkeep(handle),
+        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+    } {
+        bound.run_on_signals(signals) catch {
+            std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
+            e => fail ServeError.Io { why: "routes: ${e}" },
+        }
+    }
+    let _ = handle.checkpoint()
+    if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal flush failed: ${e.why}") }
+    std.sys.Stdio.eprintln("drip: stopped")
+}
 
+/// What the server does between requests, once a second: checkpoints a log that has grown, and
+/// `ServerState.tend`.
+priv layer Upkeep(h: view ServerHandle): http.Ticker
+    needs { sql.sqlite.Sqlite, drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if h.checkpoint() && (try drip.store.checkpoint_wal(false)) is .Ok(st) && st.log >= 100 && st.busy == 0 {
+            if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal truncate failed: ${e.why}") }
+        }
+        h.tend()
+        .Continue
+    }
+}
+
+/// Opens the workspace for a server that holds `port`, and tells the operator how to reach it.
+priv fn ready_workspace(cfg: ServerConfig, addr: u32, port: u16, auth: AuthBridge, saved_token: Option<str>) -> ServerHandle
+    needs { std.sys.Fs, std.sys.Stdio, drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, drip.engine.IdGen } fails { ServeError } {
     let Opened { state, root_token } = open_workspace(cfg, saved_token)?
     state.auth = auth.clone()
     if state.bridge_fault() is .Some(why) { std.sys.Stdio.eprintln("drip: identity sign-in will refuse everyone: DRIP_AUTH_ROOT_TOKEN: ${why}") }
@@ -202,31 +243,5 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
     }
     say("drip: listening on ${url}")?
 
-    let kept = state.engine.seq()
-    let handle = ServerHandle.new(move state)
-    defer handle.release()
-    let options = http.ServeOptions { addr, tick_ms: .Some(1000) }
-    // GitHub is the only host this server ever calls: over HTTPS, at public addresses.
-    provide {
-        std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        DripApp(handle), DripApp.Github(handle),
-    } {
-        http.serve_on_signals(listener, signals, options, { _ =>
-            let next = handle.checkpoint(kept)
-            if next != kept {
-                kept = next
-                if (try drip.store.checkpoint_wal(false)) is .Ok(st) && st.log >= 100 && st.busy == 0 {
-                    if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal truncate failed: ${e.why}") }
-                }
-            }
-            handle.tend()
-            .Continue
-        }) catch {
-            std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
-            e => fail ServeError.Io { why: "routes: ${e}" },
-        }
-    }
-    let _ = handle.checkpoint(kept)
-    if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal flush failed: ${e.why}") }
-    std.sys.Stdio.eprintln("drip: stopped")
+    ServerHandle.new(move state)
 }
