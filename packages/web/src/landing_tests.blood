@@ -1,0 +1,343 @@
+namespace drip.web
+
+// ------------------------------------------------------------ helpers
+
+/// Whether every non-void element in `html` is closed in order. `<style>` bodies
+/// are skipped, `<!...>` is ignored and `<x/>` (SVG) closes itself.
+priv fn check_balanced(html: str) -> bool {
+    let voids: [str; 6] = ["meta", "br", "input", "link", "img", "hr"]
+    let stack: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = html.len()
+    while i < n {
+        if html.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let end: u64 = html.find_from(">", i) ?? n
+        if end == n { return false }
+        let tag: view str = html[i + 1..end]
+        if tag.starts_with("!") {
+            i = end + 1
+            continue
+        }
+        if tag.starts_with("/") {
+            let name: str = tag_name(tag[1..])
+            if stack.is_empty() { return false }
+            let .Some(top) = stack.get_cloned(stack.len() - 1) else { return false }
+            if top != name { return false }
+            stack.truncate(stack.len() - 1)
+            i = end + 1
+            continue
+        }
+        let name: str = tag_name(tag)
+        if name == "style" {
+            let close: u64 = html.find_from("</style>", end) ?? n
+            if close == n { return false }
+            i = close + 8
+            continue
+        }
+        let is_void: bool = false
+        for v in voids {
+            if v == name { is_void = true }
+        }
+        if !is_void && !tag.ends_with("/") { stack.push(name) }
+        i = end + 1
+    }
+    stack.is_empty()
+}
+
+priv fn tag_name(tag: view str) -> str {
+    let out: str = ""
+    for j in 0..tag.len() {
+        let c: u8 = tag.byte(j)
+        if c == ' ' || c == '/' || c == '\n' { break }
+        out.push(tag[j..j + 1])
+    }
+    out
+}
+
+priv fn count(hay: str, needle: str) -> u64 {
+    loop (at: u64 = 0, k: u64 = 0) {
+        let hit: u64 = hay.find_from(needle, at) ?? hay.len()
+        if hit >= hay.len() { break k }
+        continue(hit + needle.len(), k + 1)
+    }
+}
+
+priv fn render(f: (mut HtmlBuf) -> ()) -> str {
+    let b: HtmlBuf = HtmlBuf.new()
+    f(mut b)
+    b.finish().as_str()
+}
+
+// ------------------------------------------------------------ escaping
+
+test "escape neutralises a script payload" {
+    let out: str = escape("<script>alert('x')</script>")
+    assert out == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
+}
+
+test "escape covers all five entities and leaves other text alone" {
+    assert escape("a & b < c > d \" e ' f") == "a &amp; b &lt; c &gt; d &quot; e &#39; f"
+    assert escape("plain — ünïcødé ◉") == "plain — ünïcødé ◉"
+    assert escape("") == ""
+    assert escape("&amp;") == "&amp;amp;"
+}
+
+test "text cannot inject an element" {
+    let out: str = render { b =>
+        b.open("p")
+        b.text("\"><img src=x onerror=alert(1)>")
+        b.close("p")
+    }
+    assert out == "<p>&quot;&gt;&lt;img src=x onerror=alert(1)&gt;</p>"
+    assert !out.contains("<img")
+}
+
+test "SafeHtml.from_text escapes" {
+    let h: SafeHtml = SafeHtml.from_text("<b>hi</b>")
+    assert h.as_str() == "&lt;b&gt;hi&lt;/b&gt;"
+    assert !h.contains("<b>")
+}
+
+test "attribute values cannot break out of their quotes" {
+    let out: str = render { b =>
+        b.open("div")
+        b.attr("title", "\" onmouseover=\"alert(1)")
+        b.close("div")
+    }
+    assert out == "<div title=\"&quot; onmouseover=&quot;alert(1)\"></div>"
+}
+
+test "inline event handler attributes are dropped" {
+    let out: str = render { b =>
+        b.open("button")
+        b.attr("onclick", "alert(1)")
+        b.attr("OnMouseOver", "alert(2)")
+        b.flag("onfocus")
+        b.attr("class", "btn")
+        b.close("button")
+    }
+    assert out == "<button class=\"btn\"></button>"
+}
+
+test "tag and attribute names are stripped to safe characters" {
+    let out: str = render { b =>
+        b.open("div><script")
+        b.attr("x\"=y onload", "v")
+        b.close("div><script")
+    }
+    assert !out.contains("<script")
+    assert out == "<divscript xyonload=\"v\"></divscript>"
+}
+
+test "attr after content is ignored rather than written into text" {
+    let out: str = render { b =>
+        b.open("p")
+        b.text("x")
+        b.attr("class", "late")
+        b.close("p")
+    }
+    assert out == "<p>x</p>"
+}
+
+test "void elements and elem render" {
+    let out: str = render { b =>
+        b.void_elem("input")
+        b.attr("name", "token")
+        b.flag("required")
+        b.elem("span", "k", "a<b")
+        b.elem("i", "", "")
+    }
+    assert out == "<input name=\"token\" required><span class=\"k\">a&lt;b</span><i></i>"
+}
+
+// ------------------------------------------------------------ URLs
+
+test "SafeUrl rejects script-bearing schemes" {
+    let bad: [str; 9] = ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "  javascript:alert(1)", "java\tscript:alert(1)", "java\nscript:alert(1)", "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)", "file:///etc/passwd", "/\\evil.example"]
+    for u in bad {
+        let rejected: bool = try { SafeUrl.parse(u)?.as_str().is_empty() } catch { UnsafeUrl { .. } => true }
+        assert rejected
+        assert sanitize_url(u) == BLOCKED_URL
+    }
+}
+
+test "SafeUrl accepts http, https, mailto and relative URLs" {
+    let good: [str; 7] = ["https://drip.dev/x?y=1#z", "http://127.0.0.1:7433/", "mailto:team@example.com", "/w/demo", "#signin", "invite/abc", "?page=2"]
+    for u in good {
+        assert sanitize_url(u) == u
+    }
+    assert sanitize_url("  /board  ") == "/board"
+}
+
+test "href attributes run through the sanitizer" {
+    let out: str = render { b =>
+        b.open("a")
+        b.attr("href", "javascript:alert(document.cookie)")
+        b.text("x")
+        b.close("a")
+        b.open("form")
+        b.attr("ACTION", "JAVASCRIPT:alert(1)")
+        b.close("form")
+        b.open("a")
+        b.attr("href", "/w/demo?a=1&b=\"2\"")
+        b.close("a")
+    }
+    assert !out.contains("javascript")
+    assert !out.contains("JAVASCRIPT")
+    assert out.contains("href=\"#blocked\"")
+    assert out.contains("ACTION=\"#blocked\"")
+    assert out.contains("href=\"/w/demo?a=1&amp;b=&quot;2&quot;\"")
+}
+
+test "is_url_attr is case-insensitive" {
+    assert is_url_attr("href") && is_url_attr("SRC") && is_url_attr("xlink:href") && is_url_attr("formAction")
+    assert !is_url_attr("class") && !is_url_attr("title")
+}
+
+// ------------------------------------------------------------ theme
+
+test "stylesheet carries the obsidian design tokens" {
+    let css: str = stylesheet()
+    assert css.contains("--bg:#090b0f")
+    assert css.contains("--cyan:")
+    assert css.contains("--amber:")
+    assert css.contains("--sans:")
+    assert css.contains("--mono:")
+}
+
+test "stylesheet includes every component layer" {
+    let css: str = stylesheet()
+    let classes: [str; 16] = [".rail", ".topbar", ".board", ".col-head", ".issue-row", ".badge--cyan", ".prio--urgent", ".dot--in-progress", ".dag-node--ready", ".dag-edge--blocks", ".deleg-card", ".cap-chip", ".drawer", ".modal", "@media (max-width:720px)", "prefers-reduced-motion"]
+    for c in classes {
+        assert css.contains(c)
+    }
+    assert css.len() == tokens_css().len() + base_css().len() + shell_css().len() + components_css().len() + dag_css().len() + delegation_css().len() + overlay_css().len() + responsive_css().len()
+}
+
+test "stylesheet renders cleanly" {
+    for css in [stylesheet(), landing_css()] {
+        assert count(css, "{") == count(css, "}")
+        assert count(css, "(") == count(css, ")")
+        assert !css.contains("</")
+        assert !css.contains("<script")
+        assert !css.contains("javascript:")
+        assert !css.contains("$${")
+    }
+}
+
+test "status classes fall back for unknown statuses" {
+    assert status_class("in-progress") == "dot--in-progress"
+    assert status_class("done") == "dot--done"
+    assert status_class("\"><script>") == "dot--todo"
+}
+
+test "status_dot escapes its title" {
+    let out: str = render { b => status_dot(mut b, "<x>") }
+    assert out == "<span class=\"dot dot--todo\" title=\"&lt;x&gt;\"></span>"
+}
+
+test "priority glyphs follow the Linear scale" {
+    assert render({ b => priority_glyph(mut b, 1) }).contains("prio--urgent")
+    assert render({ b => priority_glyph(mut b, 2) }).contains("prio--high")
+    assert render({ b => priority_glyph(mut b, 3) }).contains("prio--med")
+    assert render({ b => priority_glyph(mut b, 4) }).contains("prio--low")
+    assert render({ b => priority_glyph(mut b, 0) }).contains("prio--none")
+    assert render({ b => priority_glyph(mut b, 9) }).contains("prio--none")
+}
+
+test "badge, rail and topbar render balanced shell markup" {
+    let out: str = render { b =>
+        badge(mut b, "ready", Tone.Cyan)
+        rail(mut b, "acme <corp>", "DAG")
+        topbar(mut b, "acme", "Board")
+    }
+    assert out.contains("<span class=\"badge badge--cyan\">ready</span>")
+    assert out.contains("rail-item is-active\" href=\"/dag\"")
+    assert count(out, "is-active") == 1
+    assert out.contains("acme &lt;corp&gt;")
+    assert check_balanced(out)
+}
+
+test "page wraps body in a complete document" {
+    let doc: str = page("t & <t>", SafeHtml.empty(), SafeHtml.from_text("body")).as_str()
+    assert doc.starts_with("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    assert doc.contains("<title>t &amp; &lt;t&gt;</title>")
+    assert doc.ends_with("<body>body</body></html>")
+    assert check_balanced(doc)
+}
+
+// ------------------------------------------------------------ landing
+
+test "landing page has every structural section" {
+    let doc: str = landing_page().as_str()
+    let ids: [str; 6] = ["id=\"top\"", "id=\"hero\"", "id=\"quickstart\"", "id=\"architecture\"", "id=\"signin\"", "class=\"l-foot\""]
+    for id in ids {
+        assert count(doc, id) == 1
+    }
+    assert doc.starts_with("<!DOCTYPE html>")
+    assert doc.contains("<title>drip — causal coordination for people &amp; coding agents</title>")
+}
+
+test "landing quickstart shows the four commands" {
+    let doc: str = landing_page().as_str()
+    assert doc.contains("drip up")
+    assert doc.contains("drip issue create &quot;Ship drip v1&quot;")
+    assert doc.contains("drip bot spawn --under DRIP-1")
+    assert doc.contains("drip dag")
+}
+
+test "landing architecture showcase names all four pillars" {
+    let doc: str = landing_page().as_str()
+    let titles: [str; 4] = ["<h3>Bitter Lesson</h3>", "<h3>Blood</h3>", "<h3>Linear GDP Proofs</h3>", "<h3>Merkle Event Log</h3>"]
+    for t in titles {
+        assert doc.contains(t)
+    }
+    assert doc.contains("AuthProof · AcyclicEdgeProof")
+}
+
+test "landing sign-in posts a capability token and links invite and demo" {
+    let doc: str = landing_page().as_str()
+    assert doc.contains("<form class=\"signin-form\" method=\"post\" action=\"/session\"")
+    assert doc.contains("name=\"token\" type=\"password\"")
+    assert doc.contains(" required>")
+    assert doc.contains("href=\"/invite\"")
+    assert doc.contains("href=\"/w/demo\"")
+}
+
+test "landing hero diagram shows the delegation chain and ready frontier" {
+    let svg: str = hero_svg()
+    assert svg.contains("HUMAN")
+    assert svg.contains("BOT · DEPTH 1")
+    assert svg.contains("CHILD-BOT · DEPTH 2")
+    assert svg.contains("subtree:DRIP-3")
+    assert svg.contains("ready frontier")
+    assert count(svg, "dag-node--ready") == 2
+    assert count(svg, "<animateMotion") == 4
+    assert check_balanced(svg)
+}
+
+test "landing markup is balanced and script-free" {
+    let doc: str = landing_page().as_str()
+    assert check_balanced(doc)
+    assert !doc.contains("<script")
+    assert !doc.contains("javascript:")
+    assert !doc.contains(BLOCKED_URL)
+    assert !doc.contains(" onclick")
+}
+
+test "the balance checker rejects broken markup" {
+    assert check_balanced("<div><p>x</p></div>")
+    assert !check_balanced("<div><p>x</div></p>")
+    assert !check_balanced("<div>")
+    assert !check_balanced("</div>")
+    assert check_balanced("<svg><rect/><br></svg>")
+}
+
+test "public_page serves the landing page at root only" {
+    assert public_page("/") is .Some(_)
+    assert public_page("/board") is .None
+    assert web_version() == "0.1.0"
+}
