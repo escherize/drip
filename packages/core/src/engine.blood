@@ -484,6 +484,14 @@ priv fn Engine.fresh(eng: Engine, seq: u64, head: merkle.Digest) fails { EngineE
     }
 }
 
+/// The target that stands for everything `scope` reaches: its subtree, else its stream, else the
+/// workspace.
+priv fn scope_target(scope: drip.ocap.CapScope) -> drip.ocap.Target {
+    if scope.subtree is .Some(n) { return .Node(n.clone()) }
+    if scope.stream is .Some(s) { return .Stream(s.clone()) }
+    .Workspace
+}
+
 /// The grant must be for `right` on `target`.
 priv fn need(g: drip.proofs.AuthGrant, right: drip.ocap.Right, target: drip.ocap.Target) fails { EngineError } {
     if g.right != right {
@@ -899,7 +907,7 @@ priv fn Engine.check_unclaimed(eng: Engine, actor: drip.domain.PrincipalId, node
 /// `comment@1` and `decision@1`. Any writer may leave one on a leased node without a fence, so a
 /// person or coordinator can steer a worker without revoking its lease. Every other schema,
 /// other versions of these two included, stays with the lease holder.
-priv fn is_note(schema: drip.domain.SchemaTag) -> bool {
+pub fn is_note(schema: drip.domain.SchemaTag) -> bool {
     let tag = schema.as_str()
     tag == "comment@1" || tag == "decision@1"
 }
@@ -1061,11 +1069,91 @@ pub fn Engine.acquire_claim(
         if c.holder == g.actor { fail EngineError.Conflict { why: "you already hold ${k} (fence=${c.fence}); renew with --fence ${c.fence}" } }
         fail EngineError.Conflict { why: "${k} is claimed by ${c.holder.as_str()}; only the holder can write to it, with --fence N" }
     }
+    eng.grant_lease(g, node, at, ttl)?
+}
+
+/// Commits the lease of `g`'s actor on `node` from `at` on. The caller has checked that it is free.
+priv fn Engine.grant_lease(
+    mut eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    at: u64,
+    ttl: u64,
+) -> drip.state.Claim needs { EventStore } fails { EngineError } {
     let lease = eng.state.next_lease()
     let kind = drip.event.EventKind.ClaimAcquired { node: node.clone(), holder: g.actor.clone(), cap: g.cap.clone(), lease, expires_at: at + ttl }
     eng.commit_all(at, g.actor, .Some(g.cap.clone()), [Step { kind, text: "" }], .None)?
     let .Some(c) = eng.state.claim(node) else { fail EngineError.NotFound { what: "claim" } }
     c
+}
+
+/// Picks the next ready node and takes its lease, as one step: the choice is made against the very
+/// state the lease commits on, so no other actor can get in between. If another process extended
+/// the log first, the store refuses the commit and this fails with `Stale`, claiming nothing.
+///
+/// Candidates lie in the capability's scope, in `stream` and under `under` if given, carry every
+/// label of `labels` (a value may be `a|b`, as in a view filter) and are on the Ready Frontier.
+/// The most urgent wins (`priority=1` to `4`, then everything else), and among equals the oldest.
+/// Needs a proof for `Claim` on all the capability reaches (`authorize_any`), and `Read` besides,
+/// since the answer tells what is there. Fails with `NotFound` when nothing is ready, whatever may
+/// lie out of scope.
+pub fn Engine.claim_ready(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    stream: Option<drip.domain.StreamKey>,
+    under: Option<drip.domain.NodeKey>,
+    labels: Vec<drip.event.Label>,
+    ttl: u64,
+) -> drip.state.Claim needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, .Claim, scope_target(g.effective.scope))?
+    if !g.effective.rights.has(.Read) { fail auth_err(.MissingRight { right: drip.ocap.Right.Read.name() }) }
+    if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
+    let filters: Vec<drip.views.LabelFilter> = []
+    for l in labels {
+        if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
+        filters.push(.Is { key: l.key.clone(), value: l.value.clone() })
+    }
+    let at = eng.stamp()
+    let .Some(node) = eng.next_ready(g.effective.scope, stream, under, filters, at) else { fail EngineError.NotFound { what: "ready issue" } }
+    eng.grant_lease(g, node, at, ttl)?
+}
+
+/// The node `claim_ready` takes. Nodes come in creation order, which is also that of `created_at`
+/// and, within a stream, of their numbers: the first of the best rank is the oldest.
+priv fn Engine.next_ready(
+    eng: Engine,
+    scope: drip.ocap.CapScope,
+    stream: Option<drip.domain.StreamKey>,
+    under: Option<drip.domain.NodeKey>,
+    filters: Vec<drip.views.LabelFilter>,
+    now: u64,
+) -> Option<drip.domain.NodeKey> {
+    let best: Option<drip.domain.NodeKey> = .None
+    let best_rank = NO_PRIORITY + 1
+    for n in eng.state.nodes() {
+        let rank = priority_rank(n)
+        if rank >= best_rank || !drip.views.is_in_place(eng.state, n.key, stream, under) { continue }
+        if filters.any({ f => !f.matches(n) }) { continue }
+        if !drip.ocap.covers(eng.state, scope, .Node(n.key.clone())) || !eng.state.is_ready(n.key, now) { continue }
+        best = .Some(n.key.clone())
+        best_rank = rank
+    }
+    best
+}
+
+/// The rank of a node without a priority, after `1` (urgent) to `4` (low).
+priv const NO_PRIORITY: u64 = 5
+
+priv fn priority_rank(n: drip.state.Node) -> u64 {
+    match n.label("priority") ?? "" {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        _ => NO_PRIORITY,
+    }
 }
 
 /// Consumes proofs that the actor has `right` on a node and holds the live lease on it.
@@ -1249,6 +1337,8 @@ pub enum Command {
     /// claimed node. A fence that is given is always checked.
     AppendBlock { node: drip.domain.NodeKey, schema: drip.domain.SchemaTag, body: str, expected_seq: Option<u64> = .None, fence: Option<u64> = .None }
     AcquireClaim { node: drip.domain.NodeKey, ttl: u64 }
+    /// Claims the next ready node in one step (`Engine.claim_ready`); answers `Outcome.Claimed`.
+    ClaimReady { stream: Option<drip.domain.StreamKey>, under: Option<drip.domain.NodeKey>, labels: Vec<drip.event.Label> = [], ttl: u64 }
     /// `fence`, when given, must be the live lease's fencing token (`Claim.fence`).
     RenewClaim { node: drip.domain.NodeKey, ttl: u64, fence: Option<u64> = .None }
     ReleaseClaim { node: drip.domain.NodeKey, fence: Option<u64> = .None }
@@ -1335,6 +1425,21 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             fields(mut b, "AcquireClaim", [node.as_str()])
             drip.event.field_u64(mut b, ttl)
         },
+        .ClaimReady { stream, under, labels, ttl } => {
+            fields(mut b, "ClaimReady", [])
+            let place: Option<str> = match stream {
+                .Some(s) => .Some(s.as_str()),
+                .None => .None,
+            }
+            let root: Option<str> = match under {
+                .Some(n) => .Some(n.as_str()),
+                .None => .None,
+            }
+            drip.event.field_opt(mut b, place)
+            drip.event.field_opt(mut b, root)
+            drip.event.field_labels(mut b, labels)
+            drip.event.field_u64(mut b, ttl)
+        },
         .RenewClaim { node, ttl, fence } => {
             fields(mut b, "RenewClaim", [node.as_str()])
             drip.event.field_u64(mut b, ttl)
@@ -1397,14 +1502,7 @@ priv fn Engine.mint_proofs(
     right: drip.ocap.Right,
     request: drip.ocap.CapRequest,
 ) -> (drip.proofs.AuthProof, drip.proofs.AttenuationProof) needs { Clock } fails { EngineError } {
-    let target: drip.ocap.Target = match request.scope.subtree {
-        .Some(n) => .Node(n.clone()),
-        .None => match request.scope.stream {
-            .Some(s) => .Stream(s.clone()),
-            .None => .Workspace,
-        },
-    }
-    let auth = eng.authorize(token, right, target)?
+    let auth = eng.authorize(token, right, scope_target(request.scope))?
     let att = match move (try eng.prove_attenuation(auth, request)) {
         .Ok(a) => a,
         .Err(e) => {
@@ -1509,6 +1607,10 @@ pub fn Engine.run(
         .AcquireClaim { node, ttl } => {
             let auth = eng.authorize(token, .Claim, .Node(node.clone()))?
             .Claimed(eng.acquire_claim(move auth, node, ttl)?)
+        },
+        .ClaimReady { stream, under, labels, ttl } => {
+            let auth = eng.authorize_any(token, .Claim)?
+            .Claimed(eng.claim_ready(move auth, stream, under, labels, ttl)?)
         },
         .RenewClaim { node, ttl, fence } => {
             let (auth, held) = eng.claim_proofs(token, .Claim, node, fence)?
@@ -1638,15 +1740,7 @@ pub fn Engine.authorize_any(
     token: drip.domain.RawToken,
     right: drip.ocap.Right,
 ) -> drip.proofs.AuthProof needs { Clock } fails { EngineError } {
-    let eff = eng.whoami(token)?
-    let target: drip.ocap.Target = match eff.scope.subtree {
-        .Some(n) => .Node(n.clone()),
-        .None => match eff.scope.stream {
-            .Some(s) => .Stream(s.clone()),
-            .None => .Workspace,
-        },
-    }
-    eng.authorize(token, right, target)?
+    eng.authorize(token, right, scope_target(eng.whoami(token)?.scope))?
 }
 
 /// Authorizes a revocation: with `Grant`, else with `SpawnBot` for a bot tidying up after itself.

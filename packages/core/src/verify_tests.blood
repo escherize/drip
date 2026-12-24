@@ -1646,3 +1646,311 @@ test "model: a note whose stale fence goes unchecked is caught" {
 test "model: a kernel that takes every block for a note is caught letting unfenced work in" {
     assert lease_verdict(.EveryBlockANote) == "unfenced-work-commits"
 }
+
+// ---------------------------------------------------------------------------------------------
+// Model 7: claim_ready through the real engine — racing agents never share a node, and nobody is
+// handed one that is blocked, in review or out of scope
+// ---------------------------------------------------------------------------------------------
+
+/// Two agents confined to the subtree of an epic in review, which holds three issues:
+///
+/// - 0: `priority=3`, blocks issue 1
+/// - 1: `priority=1`, so the first choice as soon as it is free
+/// - 2: no priority
+///
+/// Outside it lies an open issue with `priority=1`, older than all of them: the bait. Per issue (2
+/// bits each in `held`): 0 open, 1 or 2 the holding agent, 3 done. Every lease is taken for
+/// `READY_TTL` seconds, and `left` (2 bits each) is what remains of it.
+@derive(Copy, Eq, Hash)
+pub struct ReadyState {
+    pub held: u8
+    pub left: u8
+    /// 0, or the first rule the engine broke: see `ready_rule`.
+    pub bad: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ReadyAct {
+    Claim { agent: u8 }
+    /// Two server processes over one log pick for both agents from the same state, `first` first.
+    /// The loser asks again.
+    Race { first: u8 }
+    Release { agent: u8, issue: u8 }
+    Complete { agent: u8, issue: u8 }
+    Tick
+}
+
+/// What is planted wrong with the kernel.
+@derive(Copy, Eq)
+pub enum ReadyFlaw {
+    Sound
+    /// The store takes any batch, whatever was appended meanwhile.
+    BlindStore
+    /// Capabilities reach the whole stream.
+    Unscoped
+    /// `blocks` edges are not there.
+    Unlinked
+}
+
+pub const READY_ISSUES: u8 = 3
+
+pub const READY_TTL: u8 = 2
+
+/// What an agent was given: an issue, or one of these.
+priv const GOT_NOTHING: u8 = 8
+
+priv const GOT_BAIT: u8 = 9
+
+/// An `EventStore` without the compare-and-set: a commit always "succeeds", and is lost.
+priv layer EventStore.Blind: drip.engine.EventStore needs { drip.engine.EventStore } {
+    fn commit(_batch: drip.engine.Batch) fails { drip.engine.StoreError } {}
+    ..
+}
+
+priv fn two_bits(word: u8, i: u8) -> u8 { (word >> (i * 2)) & 3 }
+
+priv fn put_bits(word: u8, i: u8, v: u8) -> u8 { (word & ~(3u8 << (i * 2))) | (v << (i * 2)) }
+
+priv fn with_issue(s: ReadyState, i: u8, held: u8, left: u8) -> ReadyState {
+    ReadyState { held: put_bits(s.held, i, held), left: put_bits(s.left, i, left), ..s }
+}
+
+/// The issue the rules hand out in `s`, or `GOT_NOTHING`.
+priv fn ready_pick(s: ReadyState) -> u8 {
+    if two_bits(s.held, 1) == 0 && two_bits(s.held, 0) == 3 { return 1 }
+    if two_bits(s.held, 0) == 0 { return 0 }
+    if two_bits(s.held, 2) == 0 { 2 } else { GOT_NOTHING }
+}
+
+priv fn ready_grant(s: ReadyState, agent: u8, issue: u8) -> ReadyState {
+    if issue >= READY_ISSUES { s } else { with_issue(s, issue, agent, READY_TTL) }
+}
+
+/// What must happen: the issue each racer (or the one claimant) gets, and the state after.
+priv fn ready_expected(s: ReadyState, a: ReadyAct) -> (u8, u8, ReadyState) {
+    match a {
+        .Claim { agent } => {
+            let got = ready_pick(s)
+            (got, GOT_NOTHING, ready_grant(s, agent, got))
+        },
+        .Race { first } => {
+            let one = ready_pick(s)
+            let mid = ready_grant(s, first, one)
+            let two = ready_pick(mid)
+            (one, two, ready_grant(mid, 3 - first, two))
+        },
+        .Release { issue, .. } => (GOT_NOTHING, GOT_NOTHING, with_issue(s, issue, 0, 0)),
+        .Complete { issue, .. } => (GOT_NOTHING, GOT_NOTHING, with_issue(s, issue, 3, 0)),
+        .Tick => {
+            let out = s
+            for i in 0..READY_ISSUES {
+                let left = two_bits(s.left, i)
+                if left == 1 { out = with_issue(out, i, 0, 0) }
+                if left > 1 { out = with_issue(out, i, two_bits(s.held, i), left - 1) }
+            }
+            (GOT_NOTHING, GOT_NOTHING, out)
+        },
+    }
+}
+
+priv fn ready_actions(s: ReadyState, mut out: Vec<ReadyAct>) {
+    if s.bad != 0 { return }
+    for agent in 1u8..3 {
+        out.push(ReadyAct.Claim { agent })
+        out.push(ReadyAct.Race { first: agent })
+        for issue in 0..READY_ISSUES {
+            if two_bits(s.held, issue) != agent { continue }
+            out.push(ReadyAct.Release { agent, issue })
+            out.push(ReadyAct.Complete { agent, issue })
+        }
+    }
+    if s.left != 0 { out.push(ReadyAct.Tick) }
+}
+
+/// A real workspace arranged as some `ReadyState`.
+priv struct Pool {
+    eng: drip.engine.Engine
+    agents: Vec<drip.domain.RawToken>
+    issues: Vec<drip.domain.NodeKey>
+}
+
+priv fn pool_node(mut eng: drip.engine.Engine, token: drip.domain.RawToken, parent: Option<drip.domain.NodeKey>, labels: Vec<drip.event.Label>) -> drip.domain.NodeKey
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let stream = drip.domain.StreamKey.parse("RDY") catch { e => fail .Domain(e.clone()) }
+    match eng.run(token, .CreateNode { stream, parent: parent.clone(), title: desk_text("n")?, labels: labels.clone() })? {
+        .Node(k) => k,
+        _ => fail desk_fault("expected a node"),
+    }
+}
+
+priv fn pool_open(s: ReadyState, flaw: ReadyFlaw) -> Pool
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let root = eng.bootstrap_workspace(desk_text("Root")?)?.token
+    let stream = drip.domain.StreamKey.parse("RDY") catch { e => fail .Domain(e.clone()) }
+    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: desk_text("Ready")? })?
+    let _ = pool_node(mut eng, root, .None, [drip.event.Label.of("priority", "1")])?
+    let epic = pool_node(mut eng, root, .None, [drip.event.Label.of("status", "in-review")])?
+    let issues: Vec<drip.domain.NodeKey> = []
+    for p in ["3", "1", "0"] { issues.push(pool_node(mut eng, root, .Some(epic.clone()), [drip.event.Label.of("priority", p)])?) }
+    if flaw != ReadyFlaw.Unlinked { let _ = eng.run(root, .AddEdge { from: issues[0].clone(), to: issues[1].clone(), kind: .Blocks })? }
+    let scope = if flaw == ReadyFlaw.Unscoped { drip.ocap.CapScope.stream_only(stream) } else { drip.ocap.CapScope.subtree_of(epic) }
+    let agents: Vec<drip.domain.RawToken> = []
+    for name in ["Ann", "Bob"] {
+        let request = drip.ocap.CapRequest {
+            scope: scope.clone(), rights: drip.ocap.CapRights { read: true, write: true, claim: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn,
+        }
+        if eng.run(root, .SpawnBot { display: desk_text(name)?, request })? is .Spawned(b) { agents.push(b.token) }
+    }
+    for i in 0..READY_ISSUES {
+        let node = issues[i.to_u64()].clone()
+        match two_bits(s.held, i) {
+            0 => {},
+            3 => { let _ = eng.run(root, .UpdateNode { node, title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })? },
+            h => { let _ = eng.run(agents[(h - 1).to_u64()], .AcquireClaim { node, ttl: two_bits(s.left, i).to_u64() })? },
+        }
+    }
+    Pool { eng, agents, issues }
+}
+
+/// Which issue `cmd` claimed for `agent`, on the server process `eng`.
+priv fn pool_claim(mut eng: drip.engine.Engine, agent: drip.domain.RawToken, issues: Vec<drip.domain.NodeKey>) -> u8
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match try eng.run(agent, .ClaimReady { stream: .None, under: .None, ttl: READY_TTL.to_u64() }) {
+        .Ok(.Claimed(c)) => {
+            for i in 0..READY_ISSUES {
+                if issues[i.to_u64()] == c.node { return i }
+            }
+            GOT_BAIT
+        },
+        .Ok(_) => fail desk_fault("expected a claim"),
+        .Err(.NotFound { .. }) => GOT_NOTHING,
+        .Err(e) => fail e,
+    }
+}
+
+/// The second racer's turn: its process has not heard of the first one's claim. The refusal makes
+/// it reload, so asking again is all it takes.
+priv fn pool_late(mut late: drip.engine.Engine, agent: drip.domain.RawToken, issues: Vec<drip.domain.NodeKey>) -> u8
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match try pool_claim(mut late, agent, issues) {
+        .Ok(got) => got,
+        .Err(.Stale { .. }) => pool_claim(mut late, agent, issues)?,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pool_run(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> (u8, u8, ReadyState)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let p = pool_open(s, flaw)?
+    let one = GOT_NOTHING
+    let two = GOT_NOTHING
+    match a {
+        .Claim { agent } => { one = pool_claim(mut p.eng, p.agents[(agent - 1).to_u64()], p.issues)? },
+        .Race { first } => {
+            let late = drip.engine.Engine.open()?
+            one = pool_claim(mut p.eng, p.agents[(first - 1).to_u64()], p.issues)?
+            let other = p.agents[(2 - first).to_u64()].clone()
+            if flaw == ReadyFlaw.BlindStore {
+                two = provide { EventStore.Blind } { pool_late(mut late, other, p.issues)? }
+            } else {
+                two = pool_late(mut late, other, p.issues)?
+                p.eng.reload()?
+            }
+        },
+        .Release { agent, issue } => { let _ = p.eng.run(p.agents[(agent - 1).to_u64()], .ReleaseClaim { node: p.issues[issue.to_u64()].clone() })? },
+        .Complete { agent, issue } => { let _ = p.eng.run(p.agents[(agent - 1).to_u64()], .CompleteNode { node: p.issues[issue.to_u64()].clone() })? },
+        .Tick => drip.engine.ClockControl.advance(1),
+    }
+    let now = drip.engine.Clock.now()
+    let out = ReadyState { held: 0, left: 0, bad: 0 }
+    for i in 0..READY_ISSUES {
+        let k = p.issues[i.to_u64()].clone()
+        if p.eng.node(k) is .Some(n) && n.is_closed() { out = with_issue(out, i, 3, 0) }
+        if p.eng.state().live_claim(k, now) is .Some(c) {
+            let h: u8 = if c.holder == p.eng.whoami(p.agents[0])?.holder { 1 } else { 2 }
+            out = with_issue(out, i, h, (c.expires_at - now).to_u8())
+        }
+    }
+    (one, two, out)
+}
+
+priv fn run_ready(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> Option<(u8, u8, ReadyState)> {
+    let r: Option<(u8, u8, ReadyState)> = provide { drip.engine.TestKernel } { try pool_run(s, a, flaw) }
+    r
+}
+
+/// The rule that `got` breaks when handed out in `s`, 0 if none.
+priv fn ready_wrong(s: ReadyState, got: u8) -> u8 {
+    if got == GOT_NOTHING { return 0 }
+    if got == GOT_BAIT { return 2 }
+    if got == 1 && two_bits(s.held, 0) != 3 { return 3 }
+    if two_bits(s.held, got) != 0 { 1 } else { 0 }
+}
+
+priv fn ready_rule(bad: u8) -> str {
+    match bad {
+        1 => "claimed-twice",
+        2 => "claimed-out-of-scope",
+        3 => "claimed-while-blocked",
+        _ => "engine-diverged",
+    }
+}
+
+priv fn ready_step(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> Option<ReadyState> {
+    if s.bad != 0 { return .None }
+    let .Some(ran) = run_ready(s, a, flaw) else { return .Some(ReadyState { bad: 4, ..s }) }
+    let (one, two, after) = ran
+    let bad = ready_wrong(s, one)
+    if bad == 0 && one != GOT_NOTHING && one == two { bad = 1 }
+    if bad == 0 { bad = ready_wrong(s, two) }
+    let (want_one, want_two, want) = ready_expected(s, a)
+    if bad == 0 && (one != want_one || two != want_two || after != want) { bad = 4 }
+    if bad != 0 { return .Some(ReadyState { bad, ..s }) }
+    if after == s { .None } else { .Some(after) }
+}
+
+@derive(Copy)
+pub struct ReadyModel {
+    pub flaw: ReadyFlaw
+}
+
+impl verify.Model<ReadyState, ReadyAct> for ReadyModel {
+    fn init(_m: Self, mut out: Vec<ReadyState>) { out.push(ReadyState { held: 0, left: 0, bad: 0 }) }
+    fn actions(_m: Self, s: ReadyState, mut out: Vec<ReadyAct>) { ready_actions(s, mut out) }
+    fn step(m: Self, s: ReadyState, a: ReadyAct) -> Option<ReadyState> { ready_step(s, a, m.flaw) }
+    fn check(_m: Self, s: ReadyState, mut broken: Vec<verify.FailureId>) {
+        if s.bad != 0 { broken.push(verify.FailureId.invariant(ready_rule(s.bad), verify.FailureKind.Custom("engine-broke-the-rules"))) }
+    }
+}
+
+/// The first rule the explorer finds broken under `flaw`, or `""`.
+priv fn ready_verdict(flaw: ReadyFlaw) -> str {
+    let sp = verify.spec<ReadyModel, ReadyState, ReadyAct>(ReadyModel { flaw })
+    let found = sp.try_explore(.{ name: "claim_ready" })
+    if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
+}
+
+test "model: racing claim_ready calls never share an issue nor get a blocked or out-of-scope one" {
+    let sp = verify.spec<ReadyModel, ReadyState, ReadyAct>(ReadyModel { flaw: .Sound })
+    let found = sp.try_explore(.{ name: "claim_ready" })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
+        assert states == 66
+        assert edges == 328
+        assert depth == 6
+    } else {
+        assert false
+    }
+}
+
+test "model: a store without compare-and-set is caught handing one issue to both racers" {
+    assert ready_verdict(.BlindStore) == "claimed-twice"
+}
+
+test "model: a claim_ready that forgets its scope is caught taking the bait" {
+    assert ready_verdict(.Unscoped) == "claimed-out-of-scope"
+}
+
+test "model: a claim_ready that forgets blockers is caught taking a blocked issue" {
+    assert ready_verdict(.Unlinked) == "claimed-while-blocked"
+}
