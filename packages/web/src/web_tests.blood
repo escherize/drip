@@ -1062,3 +1062,188 @@ test "the scripts never write markup and wire every shortcut" {
     ] { assert js.contains(want) }
     assert app_css().contains(".is-kbd-focus")
 }
+
+// ------------------------------------------------------------ milestones and granularity
+
+/// The fixture plus a milestone DRIP-8 with an XSS title over DRIP-9 (closed), DRIP-10 (ready)
+/// and DRIP-11, whose child DRIP-12 is itself a closed milestone. DRIP-13 is `kind=bug`.
+priv fn milestone_setup() -> WebFx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let fx = web_setup()?
+    let kind = drip.event.Label.of("kind", "milestone")
+    let done = drip.event.Label.of("status", "done")
+    let _ = wmk(mut fx.eng, fx.root, .None, "\"><img src=x onerror=alert('ms')> beta", [kind.clone()])?
+    let _ = wmk(mut fx.eng, fx.root, .Some("DRIP-8"), "closed", [done.clone()])?
+    let _ = wmk(mut fx.eng, fx.root, .Some("DRIP-8"), "ready", [])?
+    let _ = wmk(mut fx.eng, fx.root, .Some("DRIP-8"), "parent", [])?
+    let _ = wmk(mut fx.eng, fx.root, .Some("DRIP-11"), "deep", [kind, done])?
+    let _ = wmk(mut fx.eng, fx.root, .None, "bug", [drip.event.Label.of("kind", "bug")])?
+    fx
+}
+
+/// `html` from the first `from` up to the next `to` after it; empty when either is missing.
+priv fn cut_out(html: str, from: str, to: str) -> str {
+    let a: u64 = html.find(from) ?? html.len()
+    let z: u64 = html.find_from(to, a) ?? html.len()
+    if z >= html.len() { "" } else { html[a..z].clone() }
+}
+
+test "rollups count every descendant once per ancestor" {
+    provide { drip.engine.TestKernel } {
+        let fx = milestone_setup()?
+        let rolls = rollups(fx.eng.state(), drip.engine.Clock.now())
+        // DRIP-10 is ready, and so is DRIP-11: its only child is closed.
+        assert rolls.get(wk("DRIP-8")?)? == Rollup { total: 4, done: 2, ready: 2 }
+        assert rolls.get(wk("DRIP-11")?)? == Rollup { total: 1, done: 1, ready: 0 }
+        assert rolls.get(wk("DRIP-1")?)? == Rollup { total: 4, done: 1, ready: 1 }
+        assert rolls.get_cloned(wk("DRIP-10")?) is .None
+    }
+}
+
+test "milestones are labeled nodes and top-level parents, open ones first" {
+    provide { drip.engine.TestKernel } {
+        let fx = milestone_setup()?
+        // DRIP-6, DRIP-7 and DRIP-13 are top-level but have no children; DRIP-3 is a nested parent.
+        assert stream_milestones(fx.eng.state(), fx.stream) == [wk("DRIP-1")?, wk("DRIP-8")?, wk("DRIP-12")?]
+        assert is_milestone([drip.event.Label.of("kind", "milestone")])
+        assert !is_milestone([drip.event.Label.of("kind", "bug")]) && !is_milestone([drip.event.Label.of("area", "milestone")])
+    }
+}
+
+test "the milestone strip shows rolled-up progress and focus links" {
+    provide { drip.engine.TestKernel } {
+        let fx = milestone_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let html: str = render_dag_view(st, founder_viewer(fx), fx.stream, .None, now).as_str()
+        assert check_page(html)
+        let strip: str = cut_out(html, "<section class=\"ms-strip\"", "</section>")
+        assert hits(strip, "class=\"ms-card\"") == 3
+        assert (html.find("class=\"ms-strip\"") ?? 0) < (html.find("data-dag=\"1\"") ?? 0)
+        let one: str = cut_out(strip, "href=\"/s/DRIP/dag/DRIP-8\"", "</a>")
+        assert one.contains("2/4 done") && one.contains("2 ready")
+        assert one.contains("<rect width=\"50\"") && one.contains("MILESTONE")
+        assert one.contains("&quot;&gt;&lt;img src=x onerror=alert(&#39;ms&#39;)&gt; beta") && check_no_xss(one)
+        // A plain top-level parent is listed without the badge; a childless milestone has no count.
+        let root: str = cut_out(strip, "href=\"/s/DRIP/dag/DRIP-1\"", "</a>")
+        assert root.contains("1/4 done") && root.contains("1 ready") && !root.contains("MILESTONE")
+        assert cut_out(strip, "href=\"/s/DRIP/dag/DRIP-12\"", "</a>").contains("No child issues")
+        // Focusing one marks it and keeps the others a click away.
+        let focus: str = render_dag_view(st, founder_viewer(fx), fx.stream, .Some(wk("DRIP-8")?), now).as_str()
+        assert check_page(focus)
+        assert hits(focus, "class=\"ms-card is-on\" href=\"/s/DRIP/dag/DRIP-8\"") == 1 && hits(focus, "class=\"ms-card\"") == 2
+    }
+}
+
+test "a stream without milestones has no strip" {
+    provide { drip.engine.TestKernel } {
+        let eng = drip.engine.Engine.new()
+        let boot = eng.bootstrap_workspace(wtitle("F")?)?
+        let stream = drip.domain.StreamKey.parse("DRIP")?
+        let _ = eng.run(boot.token, .CreateStream { key: stream.clone(), title: wtitle("S")? })?
+        let _ = wmk(mut eng, boot.token, .None, "alone", [])?
+        let v = Viewer { principal: boot.founder.clone(), cap: boot.root_cap.clone(), csrf: "c" }
+        let html: str = render_dag_view(eng.state(), v, stream, .None, drip.engine.Clock.now()).as_str()
+        assert check_page(html) && !html.contains("class=\"ms-strip\"")
+    }
+}
+
+test "milestones are badged on the DAG, the board and the list" {
+    provide { drip.engine.TestKernel } {
+        let fx = milestone_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(fx)
+        let svg: str = dag_svg(st, stream_scope(st, fx.stream), now).as_str()
+        assert web_balanced(svg) && check_tags_allowed(svg) && check_no_xss(svg)
+        assert hits(svg, ">MILESTONE</text>") == 2 && hits(svg, "dag-node--milestone") == 2
+        for page in [render_board_view(st, v, fx.stream, now).as_str(), render_list_view(st, v, fx.stream, [], false, now).as_str()] {
+            assert check_page(page)
+            assert hits(page, "<span class=\"badge badge--violet ms-badge\">MILESTONE</span>") == 2
+            // The badge replaces the milestone chip and no other.
+            assert !page.contains("<span class=\"label-chip\">kind=milestone</span>")
+            assert page.contains("<span class=\"label-chip\">kind=bug</span>")
+        }
+    }
+}
+
+test "DAG nodes carry their place in the tree, their rollup and a collapse button" {
+    provide { drip.engine.TestKernel } {
+        let fx = milestone_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let svg: str = dag_svg(st, stream_scope(st, fx.stream), now).as_str()
+        assert svg.contains("data-parent=\"\" data-depth=\"0\" data-milestone=\"1\" data-desc-total=\"4\" data-desc-done=\"2\" data-desc-ready=\"2\"")
+        assert svg.contains("data-parent=\"DRIP-11\" data-depth=\"2\" data-milestone=\"1\" data-desc-total=\"0\" data-desc-done=\"0\" data-desc-ready=\"0\"")
+        assert svg.contains("data-from=\"DRIP-8\" data-to=\"DRIP-11\" data-edge-kind=\"parent_of\"")
+        assert svg.contains("data-from=\"DRIP-4\" data-to=\"DRIP-6\" data-edge-kind=\"blocks\"")
+        // The parents, and only they, have a progress pill and a button.
+        assert hits(svg, "class=\"dag-progress") == 4 && hits(svg, "class=\"dag-toggle\"") == 4
+        assert svg.contains(">2/4 done</text>") && svg.contains("class=\"dag-progress is-complete\"")
+        for k in ["DRIP-1", "DRIP-3", "DRIP-8", "DRIP-11"] {
+            assert svg.contains("data-toggle=\"${k}\" role=\"button\" tabindex=\"0\" aria-expanded=\"true\" aria-label=\"Collapse ${k}\"")
+        }
+        // Buttons sit outside the links, so a click never navigates.
+        assert !cut_out(svg, "data-key=\"DRIP-8\"", "</a>").contains("dag-toggle")
+        // A drawing that leaves out DRIP-3 hangs its children from the nearest drawn ancestor.
+        let gap = DagScope { keys: [wk("DRIP-1")?, wk("DRIP-4")?], context: [], focus: .None }
+        assert dag_svg(st, gap, now).contains("data-parent=\"DRIP-1\" data-depth=\"1\"")
+        // Depth counts from the focused node.
+        assert dag_svg(st, subtree_scope(st, wk("DRIP-3")?), now).contains("data-parent=\"DRIP-3\" data-depth=\"1\"")
+    }
+}
+
+test "a claimed milestone fits its badge, claim and count on one row" {
+    provide { drip.engine.TestKernel } {
+        let fx = milestone_setup()?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: wnode("DRIP-8")?, ttl: 3600 })?
+        let st = fx.eng.state()
+        let svg: str = dag_svg(st, stream_scope(st, fx.stream), drip.engine.Clock.now()).as_str()
+        let node: str = cut_out(svg, "data-key=\"DRIP-8\"", "</a>")
+        assert node.contains(">MILESTONE</text>") && node.contains("class=\"dag-claim\"") && node.contains(">2/4</text>")
+        // Badge to x=72, claim from 76, count from 160.
+        assert node.contains("class=\"dag-claim\" transform=\"translate(76 46)\"") && node.contains("translate(160 46)")
+        assert web_balanced(svg) && check_no_xss(svg)
+    }
+}
+
+test "the DAG toolbar offers three levels and the script collapses in place" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let html: str = render_dag_view(fx.eng.state(), founder_viewer(fx), fx.stream, .None, drip.engine.Clock.now()).as_str()
+        for level in [("milestones", "false", "Milestones"), ("projects", "false", "Projects"), ("all", "true", "All tasks")] {
+            let (name, on, label) = level
+            let button: str = cut_out(html, "data-dag-level=\"${name}\"", "</button>")
+            assert button.contains("aria-pressed=\"${on}\"") && button.ends_with(">${label}")
+        }
+        assert html.contains("data-dag-zoom=\"fit\"") && html.contains(">Fit view</button>")
+    }
+    let js: str = dag_script()
+    for want in [
+        "[data-dag-level]", "setLevel(btn.getAttribute('data-dag-level'))", "level==='projects'?1:0", "querySelector('.dag-toggle')",
+        "'aria-expanded'", "' hidden ('", "z==='fit'", "e.key==='Enter'||e.key===' '", "closest('a,.dag-toggle')", "data-edge-kind", "'is-rolled'", "'is-hidden'",
+        "link(n,'desc-done')", "num(link,'depth')", "link(n,'parent')", "[data-dag-filter]", "[data-dag-ready]", "'wheel'", "'pointerdown'",
+    ] { assert js.contains(want) }
+    assert app_css().contains(".is-live .dag-toggle{display:inline}") && app_css().contains(".dag .is-hidden{display:none}")
+}
+
+test "the create form offers a milestone box that edits the labels field" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(fx)
+        let pages: Vec<(str, str)> = [
+            (render_board_view(st, v, fx.stream, now).as_str(), "quick"), (render_list_view(st, v, fx.stream, [], false, now).as_str(), "quick"),
+            (render_dag_view(st, v, fx.stream, .None, now).as_str(), "dag-child"),
+        ]
+        for p in pages {
+            let (html, id) = p
+            assert check_page(html)
+            // Hidden until the script runs, and never submitted itself: the server reads the first `labels`.
+            assert html.contains("<label class=\"check\" hidden><input type=\"checkbox\" data-milestone-for=\"${id}-labels\">Milestone (kind=milestone)</label>")
+            assert hits(html, "name=\"labels\"") == 1 && html.contains("id=\"${id}-labels\" name=\"labels\"")
+        }
+    }
+    let js: str = app_script()
+    assert js.contains("[data-milestone-for]") && js.contains("rest.push('kind=milestone')") && js.contains("closest('label').hidden=false")
+}
