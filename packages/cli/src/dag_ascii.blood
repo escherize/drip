@@ -1,0 +1,163 @@
+namespace drip.cli
+
+/// Render a stream forest or one subtree. Focus changes which rows are printed,
+/// while readiness and dependency information still come from the full state.
+pub fn render_ascii_dag(
+    st: drip.state.WorldState,
+    stream: drip.domain.StreamKey,
+    focus: Option<drip.domain.NodeKey>,
+    now: u64,
+) -> str {
+    let dag = st.dag()
+    let out: str = ""
+    let ready: Vec<str> = []
+    if focus is .Some(root) {
+        if root.stream() == stream && dag.contains(root) {
+            render_tree(st, dag, root, now, mut out, mut ready)
+        }
+    } else {
+        for key in dag.nodes() {
+            if key.stream() != stream { continue }
+            if dag.parent_of(key) is .Some(parent) && parent.stream() == stream { continue }
+            render_tree(st, dag, key, now, mut out, mut ready)
+        }
+    }
+    out.push("Ready Frontier (${ready.len()})")
+    if !ready.is_empty() { out.push(": ${std.text.join(ready, ", ")}") }
+    out.push("\n")
+    out
+}
+
+priv struct Branch {
+    key: drip.domain.NodeKey
+    prefix: str
+    last: bool
+}
+
+priv fn render_tree(
+    st: drip.state.WorldState,
+    dag: drip.state.Dag,
+    root: drip.domain.NodeKey,
+    now: u64,
+    mut out: str,
+    mut ready: Vec<str>,
+) {
+    let stack: Vec<Branch> = [Branch { key: root.clone(), prefix: "", last: true }]
+    while (try stack.pop()).ok() is .Some(branch) {
+        let .Some(node) = st.node(branch.key) else { continue }
+        let prefix = branch.prefix.clone()
+        if branch.key != root {
+            out.push(prefix)
+            out.push(if branch.last { "└── " } else { "├── " })
+            prefix.push(if branch.last { "    " } else { "│   " })
+        }
+        render_node(st, dag, node, now, mut out, mut ready)
+
+        // Reverse push preserves sibling order without recursion on deep trees.
+        let children = dag.children(branch.key)
+        let i = children.len()
+        let last = true
+        while i > 0 {
+            i -= 1
+            if children[i].stream() != root.stream() { continue }
+            stack.push(Branch { key: children[i].clone(), prefix: prefix.clone(), last })
+            last = false
+        }
+    }
+}
+
+// Keep user text on one terminal row and neutralize escape sequences.
+priv fn terminal_text(value: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        bytes.push_byte(if b < 32 || b == 127 { ' ' } else { b })
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn render_node(
+    st: drip.state.WorldState,
+    dag: drip.state.Dag,
+    node: drip.state.Node,
+    now: u64,
+    mut out: str,
+    mut ready: Vec<str>,
+) {
+    out.push("${node.key.as_str()} ${terminal_text(node.title)} [${terminal_text(node.status())}]")
+    if node.label("priority") is .Some(priority) {
+        out.push(" [P${terminal_text(priority)}]")
+    }
+    if st.is_ready(node.key, now) {
+        out.push(" [READY]")
+        ready.push(node.key.as_str())
+    } else if st.live_claim(node.key, now) is .Some(claim) {
+        let handle = match st.principal(claim.holder) {
+            .Some(p) => terminal_text(p.display),
+            .None => claim.holder.as_str(),
+        }
+        out.push(" [CLAIMED @$handle fence=${claim.fence}]")
+    }
+    let open: Vec<str> = []
+    for key in dag.blockers(node.key) {
+        if st.node(key) is .Some(blocker) && !blocker.is_closed() {
+            open.push(key.as_str())
+        }
+    }
+    if !open.is_empty() { out.push(" (blocked by: ${std.text.join(open, ", ")})") }
+    out.push("\n")
+}
+
+namespace drip.cli.preview
+
+/// Render an isolated example without opening a store or requiring a running server.
+/// Run with blood run drip.cli.preview.main.
+pub fn main() -> u8 needs { std.sys.Stdio }
+    fails { drip.domain.DomainError, drip.engine.EngineError, std.sys.IoError } {
+    let stream = drip.domain.StreamKey.parse("DRIP")?
+    let eng = example(stream)?
+    let tree = drip.cli.render_ascii_dag(eng.state(), stream, .None, drip.engine.MANUAL_EPOCH)
+    std.sys.Stdio.write_out(tree)?
+    0
+}
+
+pub fn example(stream: drip.domain.StreamKey) -> drip.engine.Engine
+    fails { drip.domain.DomainError, drip.engine.EngineError } {
+    provide { drip.engine.EventStore.Memory, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.new()
+        let boot = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("alex")?)?
+        let _ = eng.run(boot.token, .CreateStream {
+            key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Release")?,
+        })?
+        let titles = ["Ship", "Build", "Compile", "Test", "Publish", "Docs", "Design"]
+        let parents: Vec<u64> = [0, 1, 2, 2, 1, 0, 0]
+        for i in 0..parents.len() {
+            let parent: Option<drip.domain.NodeKey> = if parents[i] == 0 {
+                .None
+            } else {
+                .Some(drip.domain.NodeKey.of(stream, parents[i]))
+            }
+            let labels: Vec<drip.event.Label> = []
+            if i == 2 {
+                labels.push(drip.event.Label { key: "status", value: "todo" })
+                labels.push(drip.event.Label { key: "priority", value: "1" })
+            }
+            if i == 6 { labels.push(drip.event.Label { key: "status", value: "done" }) }
+            let _ = eng.run(boot.token, .CreateNode {
+                stream: stream.clone(), parent, title: drip.domain.NonEmptyTitle.parse(titles[i])?, labels,
+            })?
+        }
+        let blockers: Vec<u64> = [3, 7, 6]
+        for number in blockers {
+            let _ = eng.run(boot.token, .AddEdge {
+                from: drip.domain.NodeKey.of(stream, number),
+                to: drip.domain.NodeKey.of(stream, 5),
+                kind: .Blocks,
+            })?
+        }
+        let _ = eng.run(boot.token, .AcquireClaim {
+            node: drip.domain.NodeKey.of(stream, 4), ttl: 60,
+        })?
+        eng
+    }
+}
