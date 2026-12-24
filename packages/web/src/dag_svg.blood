@@ -1,0 +1,643 @@
+namespace drip.web
+
+// The layered work-graph drawing.
+//
+// A deterministic Sugiyama pipeline over `drip.state.Dag`:
+//   1. layering: longest path inside the drawn node set, so every `parent_of` and `blocks`
+//      edge points strictly downward;
+//   2. dummy vertices on every edge that spans more than one layer;
+//   3. crossing reduction: barycentre sweeps (down, then up), keeping the ordering with the
+//      fewest crossings, ties broken by creation order;
+//   4. coordinates: each layer centred, ports spread along node edges.
+// `parent_of` containment edges are drawn as quiet orthogonal steps; `blocks` dependencies as
+// amber cubic Bezier curves with arrowheads. Ready Frontier nodes glow cyan.
+
+/// Node box width, in SVG user units.
+pub const DAG_NODE_W: u64 = 200
+
+/// Node box height, in SVG user units.
+pub const DAG_NODE_H: u64 = 64
+
+priv const DAG_DUMMY_W: u64 = 12
+priv const DAG_HGAP: u64 = 28
+priv const DAG_VGAP: u64 = 80
+priv const DAG_PAD: u64 = 32
+priv const DAG_SWEEPS: u64 = 8
+priv const DAG_TITLE_MAX: u64 = 27
+
+/// A point in the drawing.
+@derive(Copy, Eq, Show)
+pub struct DagPoint {
+    pub x: u64
+    pub y: u64
+}
+
+/// One vertex of the layered drawing: a real node, or a dummy carrying a long edge.
+@derive(Eq, Show)
+pub struct DagVertex {
+    pub key: Option<drip.domain.NodeKey>
+    pub layer: u64
+    /// Position within its layer, left to right.
+    pub order: u64
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// One edge, routed through its dummy vertices.
+@derive(Eq, Show)
+pub struct DagRoute {
+    pub from: drip.domain.NodeKey
+    pub to: drip.domain.NodeKey
+    pub kind: drip.event.EdgeKind
+    pub points: Vec<DagPoint>
+}
+
+/// A finished layout.
+@derive(Eq, Show)
+pub struct DagLayout {
+    pub vertices: Vec<DagVertex>
+    pub routes: Vec<DagRoute>
+    pub layers: u64
+    /// Edge crossings left after reduction.
+    pub crossings: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// The nodes a drawing shows: `keys` in full, `context` (outside a focused subtree but joined
+/// to it by a `blocks` edge) dimmed.
+@derive(Eq, Show)
+pub struct DagScope {
+    pub keys: Vec<drip.domain.NodeKey>
+    pub context: Vec<drip.domain.NodeKey>
+    pub focus: Option<drip.domain.NodeKey>
+}
+
+/// Every node of `stream`, in creation order.
+pub fn stream_scope(st: drip.state.WorldState, stream: drip.domain.StreamKey) -> DagScope {
+    let keys: Vec<drip.domain.NodeKey> = []
+    for k in st.dag().nodes() {
+        if k.stream() == stream { keys.push(k.clone()) }
+    }
+    DagScope { keys, context: [], focus: .None }
+}
+
+/// `root`, its descendants, and every node outside the subtree that blocks or is blocked by one
+/// of them (as context).
+pub fn subtree_scope(st: drip.state.WorldState, root: drip.domain.NodeKey) -> DagScope {
+    let dag = st.dag()
+    let inner: Vec<drip.domain.NodeKey> = dag.subtree(root)
+    let inside: Set<drip.domain.NodeKey> = []
+    for k in inner { inside.insert(k.clone()) }
+    let seen: Set<drip.domain.NodeKey> = []
+    let context: Vec<drip.domain.NodeKey> = []
+    for k in inner {
+        for o in dag.blockers(k) {
+            if !inside.contains(o) && seen.insert(o.clone()) { context.push(o.clone()) }
+        }
+        for o in dag.blocking(k) {
+            if !inside.contains(o) && seen.insert(o.clone()) { context.push(o.clone()) }
+        }
+    }
+    let ordered: Vec<drip.domain.NodeKey> = []
+    for k in dag.nodes() {
+        if inside.contains(k) || seen.contains(k) { ordered.push(k.clone()) }
+    }
+    let ctx: Vec<drip.domain.NodeKey> = []
+    for k in ordered {
+        if seen.contains(k) { ctx.push(k.clone()) }
+    }
+    DagScope { keys: ordered, context: ctx, focus: .Some(root.clone()) }
+}
+
+/// The Ready Frontier among `keys` at `now`, in the order given.
+pub fn ready_among(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>, now: u64) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for k in keys {
+        if st.is_ready(k, now) { out.push(k.clone()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- layout
+
+/// Lays out the subgraph of `dag` induced by `keys`. Deterministic: the same graph and keys
+/// always give the same drawing.
+pub fn layout_dag(dag: drip.state.Dag, keys: Vec<drip.domain.NodeKey>) -> DagLayout {
+    let members: Set<drip.domain.NodeKey> = []
+    for k in keys { members.insert(k.clone()) }
+    // 1. Longest-path layering inside the member set.
+    let topo: Vec<drip.domain.NodeKey> = dag.topo_order() ?? dag.nodes()
+    let level: Map<drip.domain.NodeKey, u64> = Map.new()
+    let max_level: u64 = 0
+    for k in topo {
+        if !members.contains(k) { continue }
+        let lvl: u64 = 0
+        if dag.parent_of(k) is .Some(p) && members.contains(p) {
+            lvl = std.num.max(lvl, (level.get_cloned(p) ?? 0) + 1)
+        }
+        for bl in dag.blockers(k) {
+            if members.contains(bl) { lvl = std.num.max(lvl, (level.get_cloned(bl) ?? 0) + 1) }
+        }
+        level.insert(k.clone(), lvl)
+        max_level = std.num.max(max_level, lvl)
+    }
+    // 2. Real vertices in creation order, then one dummy per skipped layer on long edges.
+    let verts: Vec<DagVertex> = []
+    let vid: Map<drip.domain.NodeKey, u64> = Map.new()
+    for k in dag.nodes() {
+        if !members.contains(k) { continue }
+        vid.insert(k.clone(), verts.len())
+        verts.push(DagVertex { key: .Some(k.clone()), layer: level.get_cloned(k) ?? 0, order: 0, x: 0, y: 0, w: DAG_NODE_W, h: DAG_NODE_H })
+    }
+    if verts.is_empty() {
+        return DagLayout { vertices: [], routes: [], layers: 0, crossings: 0, width: DAG_NODE_W + 2 * DAG_PAD, height: DAG_NODE_H + 2 * DAG_PAD }
+    }
+    let edge_list: Vec<(drip.domain.NodeKey, drip.domain.NodeKey, drip.event.EdgeKind)> = []
+    for e in dag.edges() {
+        let (from, to, _kind) = e
+        if members.contains(from) && members.contains(to) { edge_list.push(e.clone()) }
+    }
+    let chains: Vec<Vec<u64>> = []
+    for e in edge_list {
+        let (from, to, _kind) = e
+        let a: u64 = vid.get_cloned(from) ?? 0
+        let z: u64 = vid.get_cloned(to) ?? 0
+        let la: u64 = verts[a].layer
+        let lz: u64 = verts[z].layer
+        let chain: Vec<u64> = [a]
+        if lz > la + 1 {
+            for l in la + 1..lz {
+                chain.push(verts.len())
+                verts.push(DagVertex { key: .None, layer: l, order: 0, x: 0, y: 0, w: DAG_DUMMY_W, h: DAG_NODE_H })
+            }
+        }
+        chain.push(z)
+        chains.push(chain)
+    }
+    let n: u64 = verts.len()
+    let up: Vec<Vec<u64>> = []
+    let down: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        up.push([])
+        down.push([])
+    }
+    for c in chains {
+        for i in 1..c.len() {
+            let a: u64 = c[i - 1]
+            let z: u64 = c[i]
+            let d: Vec<u64> = std.mem.take(mut down[a])
+            d.push(z)
+            down[a] = d
+            let u: Vec<u64> = std.mem.take(mut up[z])
+            u.push(a)
+            up[z] = u
+        }
+    }
+    // 3. Barycentre crossing reduction.
+    let layer_count: u64 = max_level + 1
+    let rows: Vec<Vec<u64>> = []
+    for _ in 0..layer_count { rows.push([]) }
+    for v in 0..n {
+        let l: u64 = verts[v].layer
+        let r: Vec<u64> = std.mem.take(mut rows[l])
+        r.push(v)
+        rows[l] = r
+    }
+    let pos: Vec<u64> = []
+    for _ in 0..n { pos.push(0) }
+    renumber(rows, mut pos)
+    let best_rows: Vec<Vec<u64>> = rows.clone()
+    let best: u64 = count_crossings(rows, down, pos)
+    for s in 0..DAG_SWEEPS {
+        if best == 0 { break }
+        if s % 2 == 0 {
+            for l in 1..layer_count { reorder_layer(mut rows, l, up, mut pos) }
+        } else {
+            let l: u64 = layer_count - 1
+            while l > 0 {
+                l -= 1
+                reorder_layer(mut rows, l, down, mut pos)
+            }
+        }
+        let c: u64 = count_crossings(rows, down, pos)
+        if c < best {
+            best = c
+            best_rows = rows.clone()
+        }
+    }
+    rows = best_rows
+    renumber(rows, mut pos)
+    // 4. Coordinates: centre each layer under the widest.
+    let widths: Vec<u64> = []
+    let max_w: u64 = 0
+    for r in rows {
+        let w: u64 = 0
+        for i in 0..r.len() {
+            if i > 0 { w += DAG_HGAP }
+            w += verts[r[i]].w
+        }
+        widths.push(w)
+        max_w = std.num.max(max_w, w)
+    }
+    for l in 0..layer_count {
+        let x: u64 = DAG_PAD + (max_w - widths[l]) / 2
+        let y: u64 = DAG_PAD + l * (DAG_NODE_H + DAG_VGAP)
+        for v in rows[l] {
+            verts[v].x = x
+            verts[v].y = y
+            verts[v].order = pos[v]
+            x += verts[v].w + DAG_HGAP
+        }
+    }
+    // Ports: spread each node's outgoing and incoming edges along its bottom and top sides.
+    let out_port: Vec<u64> = []
+    let in_port: Vec<u64> = []
+    for _ in 0..chains.len() {
+        out_port.push(0)
+        in_port.push(0)
+    }
+    for v in 0..n {
+        if verts[v].key is .None { continue }
+        let outs: Vec<u64> = []
+        let ins: Vec<u64> = []
+        for ci in 0..chains.len() {
+            let c = chains[ci]
+            if c[0] == v { outs.push(ci) }
+            if c[c.len() - 1] == v { ins.push(ci) }
+        }
+        outs.sort_by { a, b => cmp_pair(centre(verts, chains[a][1]), a, centre(verts, chains[b][1]), b) }
+        ins.sort_by { a, b => cmp_pair(centre(verts, chains[a][chains[a].len() - 2]), a, centre(verts, chains[b][chains[b].len() - 2]), b) }
+        for i in 0..outs.len() { out_port[outs[i]] = verts[v].x + verts[v].w * (i + 1) / (outs.len() + 1) }
+        for i in 0..ins.len() { in_port[ins[i]] = verts[v].x + verts[v].w * (i + 1) / (ins.len() + 1) }
+    }
+    let routes: Vec<DagRoute> = []
+    for ci in 0..chains.len() {
+        let c = chains[ci]
+        let (from, to, kind) = edge_list[ci]
+        let head = verts[c[0]]
+        let tail = verts[c[c.len() - 1]]
+        let pts: Vec<DagPoint> = [DagPoint { x: out_port[ci], y: head.y + head.h }]
+        for i in 1..c.len() - 1 {
+            let d = verts[c[i]]
+            pts.push(DagPoint { x: d.x + d.w / 2, y: d.y })
+            pts.push(DagPoint { x: d.x + d.w / 2, y: d.y + d.h })
+        }
+        pts.push(DagPoint { x: in_port[ci], y: tail.y })
+        routes.push(DagRoute { from: from.clone(), to: to.clone(), kind, points: pts })
+    }
+    DagLayout {
+        vertices: verts,
+        routes,
+        layers: layer_count,
+        crossings: best,
+        width: max_w + 2 * DAG_PAD,
+        height: 2 * DAG_PAD + layer_count * DAG_NODE_H + (layer_count - 1) * DAG_VGAP,
+    }
+}
+
+priv fn centre(verts: Vec<DagVertex>, v: u64) -> u64 { verts[v].x + verts[v].w / 2 }
+
+priv fn cmp_u64_web(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Orders by `ka`, then by `ta` (a deterministic tie-break).
+priv fn cmp_pair(ka: u64, ta: u64, kb: u64, tb: u64) -> Ordering {
+    let o = cmp_u64_web(ka, kb)
+    if o != Ordering.Equal { return o }
+    cmp_u64_web(ta, tb)
+}
+
+/// Writes each vertex's index within its layer into `pos`.
+priv fn renumber(rows: Vec<Vec<u64>>, mut pos: Vec<u64>) {
+    for r in rows {
+        for i in 0..r.len() { pos[r[i]] = i }
+    }
+}
+
+/// Sorts layer `l` by the barycentre of each vertex's neighbours in `adj` (scaled by 1024);
+/// a vertex with no neighbours keeps its own position as its barycentre.
+priv fn reorder_layer(mut rows: Vec<Vec<u64>>, l: u64, adj: Vec<Vec<u64>>, mut pos: Vec<u64>) {
+    let row: Vec<u64> = std.mem.take(mut rows[l])
+    let keys: Map<u64, u64> = Map.new()
+    for v in row {
+        let nb = adj[v]
+        let bary: u64 = pos[v] * 1024
+        if !nb.is_empty() {
+            let sum: u64 = 0
+            for u in nb { sum += pos[u] * 1024 }
+            bary = sum / nb.len()
+        }
+        keys.insert(v, bary)
+    }
+    row.sort_by { a, b => cmp_pair(keys.get_cloned(a) ?? 0, pos[a], keys.get_cloned(b) ?? 0, pos[b]) }
+    for i in 0..row.len() { pos[row[i]] = i }
+    rows[l] = row
+}
+
+/// Edge crossings between every pair of adjacent layers.
+priv fn count_crossings(rows: Vec<Vec<u64>>, down: Vec<Vec<u64>>, pos: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for r in rows {
+        let segs: Vec<(u64, u64)> = []
+        for a in r {
+            for z in down[a] { segs.push((pos[a], pos[z])) }
+        }
+        for i in 0..segs.len() {
+            for j in i + 1..segs.len() {
+                let (a1, b1) = segs[i]
+                let (a2, b2) = segs[j]
+                if (a1 < a2 && b1 > b2) || (a1 > a2 && b1 < b2) { total += 1 }
+            }
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// The SVG path for a route: orthogonal steps for `parent_of`, cubic Bezier curves for
+/// `blocks`.
+pub fn route_path(r: DagRoute) -> str {
+    let d: str = ""
+    if r.points.is_empty() { return d }
+    let p0 = r.points[0]
+    d.push("M${p0.x} ${p0.y}")
+    for i in 1..r.points.len() {
+        let a = r.points[i - 1]
+        let z = r.points[i]
+        let dy: u64 = if z.y > a.y { (z.y - a.y) / 2 } else { 0 }
+        match r.kind {
+            .ParentOf => {
+                if a.x == z.x {
+                    d.push(" V${z.y}")
+                } else {
+                    d.push(" V${a.y + dy} H${z.x} V${z.y}")
+                }
+            },
+            .Blocks => d.push(" C${a.x} ${a.y + dy} ${z.x} ${z.y - dy} ${z.x} ${z.y}"),
+        }
+    }
+    d
+}
+
+/// `s` cut to at most `max` bytes on a character boundary, with `...` when cut.
+pub fn clip_text(s: str, max: u64) -> str {
+    if s.len() <= max || max < 4 { return s.clone() }
+    let cut: u64 = s.floor_char_boundary(max - 3)
+    let out: str = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+/// The visual state of a node in the drawing: `ready`, `done`, `active`, `blocked` or `open`.
+pub fn node_state(st: drip.state.WorldState, k: drip.domain.NodeKey, now: u64) -> str {
+    let .Some(n) = st.node(k) else { return "open" }
+    if n.is_closed() { return "done" }
+    if st.is_ready(k, now) { return "ready" }
+    if st.live_claim(k, now) is .Some(_) { return "active" }
+    for bl in st.dag().blockers(k) {
+        if st.node(bl) is .Some(m) && !m.is_closed() { return "blocked" }
+    }
+    "open"
+}
+
+/// The display name of a principal (its id when unknown).
+pub fn principal_name(st: drip.state.WorldState, p: drip.domain.PrincipalId) -> str {
+    match st.principal(p) {
+        .Some(x) => x.display.clone(),
+        .None => p.as_str(),
+    }
+}
+
+/// The work graph of `scope` as a standalone `<svg>`; every node links to `/n/{key}`.
+pub fn dag_svg(st: drip.state.WorldState, scope: DagScope, now: u64) -> SafeHtml {
+    let lay = layout_dag(st.dag(), scope.keys)
+    let b: HtmlBuf = HtmlBuf.new()
+    if lay.vertices.is_empty() {
+        b.elem("div", "empty", "No issues to draw yet.")
+        return b.finish()
+    }
+    b.open("svg")
+    b.attr("class", "dag")
+    b.attr("xmlns", "http://www.w3.org/2000/svg")
+    b.attr("viewBox", "0 0 ${lay.width} ${lay.height}")
+    b.attr("width", "${lay.width}")
+    b.attr("height", "${lay.height}")
+    b.attr("preserveAspectRatio", "xMidYMin meet")
+    b.attr("role", "img")
+    b.attr("aria-label", "Work graph: ${lay.vertices.len()} vertices in ${lay.layers} layers")
+    b.open("defs")
+    b.open("marker")
+    b.attr("id", "dag-arrow")
+    b.attr("viewBox", "0 0 10 10")
+    b.attr("refX", "9")
+    b.attr("refY", "5")
+    b.attr("markerWidth", "9")
+    b.attr("markerHeight", "9")
+    b.attr("markerUnits", "userSpaceOnUse")
+    b.attr("orient", "auto")
+    b.open("path")
+    b.attr("class", "dag-arrowhead")
+    b.attr("d", "M0 0L10 5L0 10z")
+    b.close("path")
+    b.close("marker")
+    b.close("defs")
+    b.open("g")
+    b.attr("class", "dag-edges")
+    for r in lay.routes {
+        if r.kind is .ParentOf { draw_route(mut b, r) }
+    }
+    for r in lay.routes {
+        if r.kind is .Blocks { draw_route(mut b, r) }
+    }
+    b.close("g")
+    b.open("g")
+    b.attr("class", "dag-nodes")
+    for v in lay.vertices {
+        if v.key is .Some(k) { draw_node(mut b, st, scope, k, v, now) }
+    }
+    b.close("g")
+    b.close("svg")
+    b.finish()
+}
+
+priv fn draw_route(mut b: HtmlBuf, r: DagRoute) {
+    b.open("path")
+    match r.kind {
+        .ParentOf => b.attr("class", "dag-edge dag-edge--contain"),
+        .Blocks => {
+            b.attr("class", "dag-edge dag-edge--dep")
+            b.attr("marker-end", "url(#dag-arrow)")
+        },
+    }
+    b.attr("d", route_path(r))
+    b.attr("data-from", r.from.as_str())
+    b.attr("data-to", r.to.as_str())
+    b.attr("data-kind", r.kind.name())
+    b.open("title")
+    b.text("${r.from.as_str()} ${r.kind.name()} ${r.to.as_str()}")
+    b.close("title")
+    b.close("path")
+}
+
+priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, k: drip.domain.NodeKey, v: DagVertex, now: u64) {
+    let .Some(n) = st.node(k) else { return }
+    let state: str = node_state(st, k, now)
+    let is_context: bool = scope.context.contains(k)
+    let is_focus: bool = scope.focus is .Some(f) && f == k
+    let cls: str = "dag-node dag-node--${state}"
+    if is_context { cls.push(" dag-node--context") }
+    if is_focus { cls.push(" dag-node--focus") }
+    b.open("a")
+    b.attr("class", "dag-link")
+    b.attr("href", node_path(k))
+    b.attr("data-key", k.as_str())
+    b.attr("data-title", lower_ascii(n.title))
+    b.attr("data-status", lower_ascii(n.status()))
+    b.attr("data-ready", if state == "ready" { "1" } else { "0" })
+    b.open("g")
+    b.attr("class", cls)
+    b.attr("transform", "translate(${v.x} ${v.y})")
+    b.open("title")
+    b.text("${k.as_str()}: ${n.title}")
+    b.close("title")
+    b.open("rect")
+    b.attr("width", "${v.w}")
+    b.attr("height", "${v.h}")
+    b.attr("rx", "8")
+    b.close("rect")
+    b.open("text")
+    b.attr("class", "k")
+    b.attr("x", "12")
+    b.attr("y", "20")
+    b.text(k.as_str())
+    b.close("text")
+    b.open("text")
+    b.attr("class", "s")
+    b.attr("x", "${v.w - 12}")
+    b.attr("y", "20")
+    b.attr("text-anchor", "end")
+    b.text(if state == "ready" { "ready" } else { clip_text(n.status(), 14) })
+    b.close("text")
+    b.open("text")
+    b.attr("class", "t")
+    b.attr("x", "12")
+    b.attr("y", "40")
+    b.text(clip_text(n.title, DAG_TITLE_MAX))
+    b.close("text")
+    if st.live_claim(k, now) is .Some(c) {
+        let who: str = clip_text(principal_name(st, c.holder), 18)
+        let w: u64 = 22 + who.len() * 6
+        b.open("g")
+        b.attr("class", "dag-claim")
+        b.attr("transform", "translate(12 46)")
+        b.open("rect")
+        b.attr("width", "${w}")
+        b.attr("height", "13")
+        b.attr("rx", "6.5")
+        b.close("rect")
+        b.open("text")
+        b.attr("x", "7")
+        b.attr("y", "10")
+        b.text("@ ${who}")
+        b.close("text")
+        b.close("g")
+    }
+    b.close("g")
+    b.close("a")
+}
+
+/// The interactive DAG frame: filter and zoom tools (shown once the script runs), the SVG, a
+/// legend, and the pan/zoom/filter script. Without JavaScript the drawing and its links still
+/// work.
+pub fn dag_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, now: u64) {
+    b.open("div")
+    b.attr("class", "dag-frame")
+    b.attr("data-dag", "1")
+    b.open("div")
+    b.attr("class", "dag-toolbar")
+    b.attr("data-dag-tools", "1")
+    b.flag("hidden")
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("type", "search")
+    b.attr("placeholder", "Filter by key, title or status")
+    b.attr("aria-label", "Filter nodes")
+    b.attr("data-dag-filter", "1")
+    b.open("label")
+    b.attr("class", "chip")
+    b.void_elem("input")
+    b.attr("type", "checkbox")
+    b.attr("data-dag-ready", "1")
+    b.text("Ready only")
+    b.close("label")
+    zoom_button(mut b, "in", "Zoom in", "+")
+    zoom_button(mut b, "out", "Zoom out", "-")
+    zoom_button(mut b, "reset", "Reset view", "Fit")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "dag-wrap")
+    b.html(dag_svg(st, scope, now))
+    b.close("div")
+    b.open("div")
+    b.attr("class", "dag-legend")
+    legend_item(mut b, "", "parent_of: contains")
+    legend_item(mut b, "lg-dep", "blocks: must finish first")
+    legend_item(mut b, "lg-ready", "Ready Frontier")
+    b.close("div")
+    b.open("script")
+    b.raw_trusted(dag_script())
+    b.close("script")
+    b.close("div")
+}
+
+priv fn zoom_button(mut b: HtmlBuf, which: str, label: str, glyph: str) {
+    b.open("button")
+    b.attr("class", "btn btn--sm")
+    b.attr("type", "button")
+    b.attr("data-dag-zoom", which)
+    b.attr("aria-label", label)
+    b.text(glyph)
+    b.close("button")
+}
+
+priv fn legend_item(mut b: HtmlBuf, cls: str, label: str) {
+    b.open("span")
+    b.elem("i", cls, "")
+    b.text(label)
+    b.close("span")
+}
+
+/// Pan (drag), zoom (wheel and buttons) and filter (text and Ready only) for every
+/// `[data-dag]` frame. Static, authored here; reads only `data-*` attributes and never writes
+/// markup.
+pub fn dag_script() -> str {
+    r##"(function(){
+document.querySelectorAll('[data-dag]').forEach(function(root){
+var svg=root.querySelector('svg.dag');if(!svg)return;
+var b0=svg.viewBox.baseVal;var base=[b0.x,b0.y,b0.width,b0.height];
+function vb(){var v=svg.viewBox.baseVal;return [v.x,v.y,v.width,v.height];}
+function set(v){svg.setAttribute('viewBox',v.join(' '));}
+function at(e){var r=svg.getBoundingClientRect(),v=vb();return [v[0]+(e.clientX-r.left)*v[2]/r.width,v[1]+(e.clientY-r.top)*v[3]/r.height];}
+function zoom(f,c){var v=vb();var w=Math.max(base[2]/6,Math.min(base[2]*4,v[2]*f));var k=w/v[2];if(!c){c=[v[0]+v[2]/2,v[1]+v[3]/2];}set([c[0]-(c[0]-v[0])*k,c[1]-(c[1]-v[1])*k,v[2]*k,v[3]*k]);}
+svg.addEventListener('wheel',function(e){e.preventDefault();zoom(e.deltaY>0?1.12:1/1.12,at(e));},{passive:false});
+var drag=null;
+svg.addEventListener('pointerdown',function(e){if(e.button!==0||e.target.closest('a'))return;drag={x:e.clientX,y:e.clientY};svg.setPointerCapture(e.pointerId);root.classList.add('is-panning');});
+svg.addEventListener('pointermove',function(e){if(!drag)return;var r=svg.getBoundingClientRect(),v=vb();set([v[0]-(e.clientX-drag.x)*v[2]/r.width,v[1]-(e.clientY-drag.y)*v[3]/r.height,v[2],v[3]]);drag.x=e.clientX;drag.y=e.clientY;});
+function stop(){drag=null;root.classList.remove('is-panning');}
+svg.addEventListener('pointerup',stop);svg.addEventListener('pointercancel',stop);
+var tools=root.querySelector('[data-dag-tools]');if(tools){tools.hidden=false;}
+root.querySelectorAll('[data-dag-zoom]').forEach(function(btn){btn.addEventListener('click',function(){var z=btn.getAttribute('data-dag-zoom');if(z==='reset'){set(base);}else{zoom(z==='in'?0.8:1.25);}});});
+var q=root.querySelector('[data-dag-filter]');var ro=root.querySelector('[data-dag-ready]');
+function apply(){var t=q?q.value.trim().toLowerCase():'';var r=ro&&ro.checked;var off={};
+root.querySelectorAll('.dag-link').forEach(function(a){var hit=!t||a.getAttribute('data-key').toLowerCase().indexOf(t)!==-1||a.getAttribute('data-title').indexOf(t)!==-1||a.getAttribute('data-status').indexOf(t)!==-1;var ok=hit&&(!r||a.getAttribute('data-ready')==='1');a.classList.toggle('is-dim',!ok);if(!ok){off[a.getAttribute('data-key')]=1;}});
+root.querySelectorAll('.dag-edge').forEach(function(p){p.classList.toggle('is-dim',!!(off[p.getAttribute('data-from')]||off[p.getAttribute('data-to')]));});}
+if(q){q.addEventListener('input',apply);}if(ro){ro.addEventListener('change',apply);}
+});
+})();
+"##
+}
