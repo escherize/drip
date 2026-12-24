@@ -14,6 +14,9 @@ pub const MENTION: str = "mention"
 /// Someone left a `comment@1` or `decision@1` on work the actor holds or created.
 pub const STEERING_NOTE: str = "steering_note"
 
+/// Someone put work the actor created up for review, and it still is.
+pub const REVIEW: str = "review"
+
 /// The node joined the Ready Frontier.
 pub const READY: str = "ready"
 
@@ -25,7 +28,7 @@ pub const MAX_SNIPPET_BYTES: u64 = 160
 pub struct InboxItem {
     pub node: str
     pub title: str
-    /// `MENTION`, `STEERING_NOTE` and `READY`, most pressing first, each at most once.
+    /// `MENTION`, `STEERING_NOTE`, `REVIEW` and `READY`, most pressing first, each at most once.
     pub reasons: Vec<str>
     /// The newest event behind `reasons` that the actor may see, and its time. It can precede the
     /// cursor, when what readied the node was a lease running out or something out of scope.
@@ -42,11 +45,14 @@ pub struct InboxItem {
 /// What `eval_inbox` found.
 @derive(Eq, Show, std.Json)
 pub struct InboxView {
-    /// Nodes with a mention, then with a steering note, then those merely ready; within each, the
+    /// Nodes with a mention, then with a steering note, then up for review, then those merely ready; within each, the
     /// newest activity first.
     pub items: Vec<InboxItem>
     /// The `seq` of the newest event this answer covers: the next call's `after_seq`.
     pub cursor: u64
+    /// The time of this answer, when a lease has run out since that event. Running out leaves no
+    /// event, so the cursor alone would find the same issue again: pass this back as `seen_at`.
+    pub at: Option<u64>
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -142,6 +148,16 @@ priv fn before(events: [drip.event.LogEvent], after_seq: u64) -> Before {
         b.fold(e)
     }
     b
+}
+
+/// Whether an issue in reach is ready only because a lease ran out after the newest event.
+priv fn has_run_out(st: drip.state.WorldState, r: drip.state.Reach, events: [drip.event.LogEvent], now: u64) -> bool {
+    if st.live_claims(0).is_empty() { return false }
+    let last = before(events, st.seq())
+    for k in st.ready_frontier(now) {
+        if r.nodes.contains(k) && !last.is_ready(k) { return true }
+    }
+    false
 }
 
 priv fn Before.fold(mut b: Before, e: drip.event.LogEvent) {
@@ -243,6 +259,7 @@ priv fn stirred(st: drip.state.WorldState, r: drip.state.Reach, events: [drip.ev
 priv struct Found {
     mention: bool = false
     steering: bool = false
+    review: bool = false
     ready: bool = false
     latest: Moment = Moment { seq: 0, at: 0 }
     note: Option<merkle.Digest> = .None
@@ -259,7 +276,8 @@ priv fn compare_items(a: InboxItem, b: InboxItem) -> Ordering {
 
 priv fn urgency(x: InboxItem) -> u64 {
     if x.reasons.contains(MENTION) { return 0 }
-    if x.reasons.contains(STEERING_NOTE) { 1 } else { 2 }
+    if x.reasons.contains(STEERING_NOTE) { return 1 }
+    if x.reasons.contains(REVIEW) { 2 } else { 3 }
 }
 
 /// What concerns the holder of `eff` and happened after event `after_seq`, at `now`:
@@ -268,13 +286,16 @@ priv fn urgency(x: InboxItem) -> u64 {
 ///   (`extract_handle` of their display name, in any case) or by principal id.
 /// - `STEERING_NOTE`: somebody else appended a `comment@1` or `decision@1` to a node the holder has a
 ///   live claim on, or created and is still open.
+/// - `REVIEW`: somebody else set the status of a node the holder created to one of review, where it
+///   still is. Nothing else says so: such a node is not ready, and proofs are not notes.
 /// - `READY`: a node is ready now and was not at the cursor: it is new, or was unblocked, reopened,
 ///   released, or freed by an expired or revoked lease. `stream` and `under` narrow this reason
 ///   only, so that asking for work in one place never hides a message about another.
 ///
 /// The holder's own notes are never news. Its own work may be: closing an issue readies the next.
 ///
-/// `events` is the whole log `st` was folded from. With `after_seq` 0 nothing has been seen yet, so
+/// `seen_at` is the time of the answer the cursor came from (`InboxView.at`): a lease that had run
+/// out by then is no news. `events` is the whole log `st` was folded from. With `after_seq` 0 nothing has been seen yet, so
 /// everything counts as new. Without `Read` there is nothing to see.
 pub fn eval_inbox(
     st: drip.state.WorldState,
@@ -283,12 +304,13 @@ pub fn eval_inbox(
     eff: drip.ocap.Effective,
     now: u64,
     after_seq: u64,
+    seen_at: Option<u64>,
     stream: Option<drip.domain.StreamKey>,
     under: Option<drip.domain.NodeKey>,
 ) -> InboxView {
     let cursor = if st.seq() == 0 { 0 } else { st.seq() - 1 }
     let items: Vec<InboxItem> = []
-    if !eff.rights.has(.Read) { return InboxView { items, cursor } }
+    if !eff.rights.has(.Read) { return InboxView { items, cursor, at: .None } }
     let r = drip.state.Reach.of(st, eff)
     let found: Map<drip.domain.NodeKey, Found> = Map.new()
     let names = names_of(st, eff.holder)
@@ -303,11 +325,23 @@ pub fn eval_inbox(
         found.insert(b.node.clone(), Found {
             mention: f.mention || mention,
             steering: f.steering || steering,
+            review: false,
             latest: Moment { seq: b.seq, at: b.at },
             note: .Some(b.payload),
         })
     }
+    for e in events {
+        if e.seq <= after_seq || e.actor == eff.holder { continue }
+        let .NodeUpdated { node, set, .. } = e.kind else { continue }
+        if !r.nodes.contains(node) || !set.any({ l => l.key == "status" && drip.state.is_review_status(l.value) }) { continue }
+        if !(st.node(node) is .Some(n) && n.created_by == eff.holder && drip.state.is_review_status(n.status())) { continue }
+        let f = found.get_cloned(node) ?? Found {}
+        f.review = true
+        if e.seq > f.latest.seq { f.latest = Moment { seq: e.seq, at: e.at } }
+        found.insert(node.clone(), f)
+    }
     let old = before(events, after_seq)
+    if seen_at is .Some(t) { old.at = std.num.max(old.at, t) }
     let moments = stirred(st, r, events)
     for k in st.ready_frontier(now) {
         if !r.nodes.contains(k) || !drip.views.is_in_place(st, k, stream, under) || old.is_ready(k) { continue }
@@ -321,6 +355,7 @@ pub fn eval_inbox(
         let reasons: Vec<str> = []
         if f.mention { reasons.push(MENTION.clone()) }
         if f.steering { reasons.push(STEERING_NOTE.clone()) }
+        if f.review { reasons.push(REVIEW.clone()) }
         if f.ready { reasons.push(READY.clone()) }
         items.push(InboxItem {
             node: n.key.as_str(),
@@ -341,7 +376,7 @@ pub fn eval_inbox(
         })
     }
     items.sort_by { a, b => compare_items(a, b) }
-    InboxView { items, cursor }
+    InboxView { items, cursor, at: if has_run_out(st, r, events, now) { .Some(now) } else { .None } }
 }
 
 /// Whether `k` is `who`'s to look after: claimed by them, or created by them and still open.

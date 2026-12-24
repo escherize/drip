@@ -13,9 +13,24 @@ priv const MAX_TEXT_DEPTH: u64 = 8
 /// How deep emphasis and link labels may nest.
 priv const MAX_INLINE_DEPTH: u64 = 4
 
-/// How far a code span, an emphasis or a link may reach, in bytes. It keeps a body full of
-/// unclosed marks linear to scan.
+/// How far a code span, an emphasis or a link may reach, in bytes. It keeps an
+/// unclosed mark from having the rest of the body read for it.
 priv const MAX_SPAN: u64 = 2000
+
+/// How many bytes the searches for closing marks in one block may read, all together. Without a
+/// limit a scoped writer could make a page cost `MAX_SPAN` times its size, and hold up everyone:
+/// the server answers one request at a time. Marks past the limit stay plain text.
+@derive(Copy)
+priv struct Scan {
+    left: u64
+}
+
+priv fn scan_for(text: str) -> Scan { Scan { left: 65_536 + 8 * text.len() } }
+
+priv fn Scan.spend(mut c: Scan, bytes: u64) { c.left -= std.num.min(bytes, c.left) }
+
+/// Where a search from `at` must stop: nowhere past it once nothing is left.
+priv fn Scan.end(c: Scan, s: str, at: u64) -> u64 { if c.left == 0 { std.num.min(at, s.len()) } else { std.num.min(s.len(), at + MAX_SPAN) } }
 
 /// How deep a JSON body may nest and still be drawn as a tree.
 priv const MAX_JSON_DEPTH: u64 = 64
@@ -34,7 +49,8 @@ pub fn block_text_html(mut b: HtmlBuf, text: str, streams: Vec<str>) {
         b.close("details")
     } else {
         b.attr("class", "md")
-        md_blocks(mut b, text_lines(text), streams, 0)
+        let scan = scan_for(text)
+        md_blocks(mut b, mut scan, text_lines(text), streams, 0)
     }
     b.close("div")
 }
@@ -206,14 +222,14 @@ priv fn md_code(mut b: HtmlBuf, lang: str, code: str) {
     b.close("div")
 }
 
-priv fn paragraph(mut b: HtmlBuf, text: str, streams: Vec<str>) {
+priv fn paragraph(mut b: HtmlBuf, mut scan: Scan, text: str, streams: Vec<str>) {
     b.open("p")
-    md_inline(mut b, text, streams, 0, false)
+    md_inline(mut b, mut scan, text, streams, 0, false)
     b.close("p")
 }
 
-priv fn md_blocks(mut b: HtmlBuf, lines: Vec<str>, streams: Vec<str>, depth: u64) {
-    if depth >= MAX_TEXT_DEPTH { return paragraph(mut b, std.text.join(lines, "\n"), streams) }
+priv fn md_blocks(mut b: HtmlBuf, mut scan: Scan, lines: Vec<str>, streams: Vec<str>, depth: u64) {
+    if depth >= MAX_TEXT_DEPTH { return paragraph(mut b, mut scan, std.text.join(lines, "\n"), streams) }
     let i: u64 = 0
     while i < lines.len() {
         if is_blank(lines[i]) {
@@ -230,7 +246,7 @@ priv fn md_blocks(mut b: HtmlBuf, lines: Vec<str>, streams: Vec<str>, depth: u64
             // The page has its own h1 and h2.
             let tag: str = if level == 1 { "h3" } else if level == 2 { "h4" } else { "h5" }
             b.open(tag)
-            md_inline(mut b, lines[i][level..].trim(), streams, 0, false)
+            md_inline(mut b, mut scan, lines[i][level..].trim(), streams, 0, false)
             b.close(tag)
             i += 1
             continue
@@ -243,12 +259,12 @@ priv fn md_blocks(mut b: HtmlBuf, lines: Vec<str>, streams: Vec<str>, depth: u64
                 i += 1
             }
             b.open("blockquote")
-            md_blocks(mut b, inner, streams, depth + 1)
+            md_blocks(mut b, mut scan, inner, streams, depth + 1)
             b.close("blockquote")
             continue
         }
         if list_mark(lines[i]) is .Some(m) {
-            i = md_list(mut b, lines, i, m, streams, depth)
+            i = md_list(mut b, mut scan, lines, i, m, streams, depth)
             continue
         }
         let para: Vec<str> = [lines[i].clone()]
@@ -257,7 +273,7 @@ priv fn md_blocks(mut b: HtmlBuf, lines: Vec<str>, streams: Vec<str>, depth: u64
             para.push(lines[i].clone())
             i += 1
         }
-        paragraph(mut b, std.text.join(para, "\n"), streams)
+        paragraph(mut b, mut scan, std.text.join(para, "\n"), streams)
     }
 }
 
@@ -285,7 +301,7 @@ priv fn skip_blank(lines: Vec<str>, at: u64) -> u64 {
 
 /// The list whose first item is at `lines[at]`; returns the line after it. Lines indented past an
 /// item's marker belong to that item, which can hold any block.
-priv fn md_list(mut b: HtmlBuf, lines: Vec<str>, at: u64, first: ListMark, streams: Vec<str>, depth: u64) -> u64 {
+priv fn md_list(mut b: HtmlBuf, mut scan: Scan, lines: Vec<str>, at: u64, first: ListMark, streams: Vec<str>, depth: u64) -> u64 {
     let tag: str = if first.ordered { "ol" } else { "ul" }
     b.open(tag)
     if first.ordered && first.number != 1 { b.attr("start", "${first.number}") }
@@ -303,7 +319,7 @@ priv fn md_list(mut b: HtmlBuf, lines: Vec<str>, at: u64, first: ListMark, strea
             i = to + 1
         }
         b.open("li")
-        md_blocks(mut b, item, streams, depth + 1)
+        md_blocks(mut b, mut scan, item, streams, depth + 1)
         b.close("li")
         // Items may stand apart; anything else after a blank line is left to the caller.
         let next: u64 = skip_blank(lines, i)
@@ -331,11 +347,9 @@ priv fn byte_or_space(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else 
 /// The byte before `i`, or a space at the start.
 priv fn byte_before(s: str, i: u64) -> u8 { if i == 0 { ' ' } else { s.byte(i - 1) } }
 
-priv fn span_end(s: str, at: u64) -> u64 { std.num.min(s.len(), at + MAX_SPAN) }
-
 /// The inline content of a paragraph, heading or label. `linked` says it is already inside a link,
 /// which cannot hold another.
-priv fn md_inline(mut b: HtmlBuf, s: str, streams: Vec<str>, depth: u64, linked: bool) {
+priv fn md_inline(mut b: HtmlBuf, mut scan: Scan, s: str, streams: Vec<str>, depth: u64, linked: bool) {
     if depth >= MAX_INLINE_DEPTH { return b.text(s) }
     // `s[plain..i]` is text not written yet.
     let plain: u64 = 0
@@ -344,7 +358,7 @@ priv fn md_inline(mut b: HtmlBuf, s: str, streams: Vec<str>, depth: u64, linked:
         let c: u8 = s.byte(i)
         if c == '`' {
             let n: u64 = run_of(s, i, '`')
-            if code_close(s, i + n, n) is .Some(z) {
+            if code_close(mut scan, s, i + n, n) is .Some(z) {
                 b.text(s[plain..i])
                 let pad: u64 = if code_padded(s, i + n, z) { 1 } else { 0 }
                 b.elem("code", "", s[i + n + pad..z - pad])
@@ -358,11 +372,11 @@ priv fn md_inline(mut b: HtmlBuf, s: str, streams: Vec<str>, depth: u64, linked:
         if c == '*' {
             let run: u64 = run_of(s, i, '*')
             let n: u64 = if run >= 2 { 2 } else { 1 }
-            if emphasis_close(s, i, n) is .Some(z) {
+            if emphasis_close(mut scan, s, i, n) is .Some(z) {
                 let tag: str = if n == 2 { "strong" } else { "em" }
                 b.text(s[plain..i])
                 b.open(tag)
-                md_inline(mut b, s[i + n..z], streams, depth + 1, linked)
+                md_inline(mut b, mut scan, s[i + n..z], streams, depth + 1, linked)
                 b.close(tag)
                 i = z + n
                 plain = i
@@ -374,12 +388,12 @@ priv fn md_inline(mut b: HtmlBuf, s: str, streams: Vec<str>, depth: u64, linked:
         if !linked && (c == '[' || (c == '!' && byte_or_space(s, i + 1) == '[')) {
             // An image is only linked to: loading it would tell its host who reads the issue.
             let open: u64 = if c == '!' { i + 1 } else { i }
-            if link_at(s, open) is .Some(l) {
+            if link_at(mut scan, s, open) is .Some(l) {
                 b.text(s[plain..i])
                 b.open("a")
                 b.attr("href", l.href)
                 if !l.href.starts_with("/") { b.attr("rel", "noopener noreferrer") }
-                md_inline(mut b, s[open + 1..l.label_end], streams, depth + 1, true)
+                md_inline(mut b, mut scan, s[open + 1..l.label_end], streams, depth + 1, true)
                 b.close("a")
                 i = l.end
                 plain = i
@@ -416,8 +430,8 @@ priv fn md_inline(mut b: HtmlBuf, s: str, streams: Vec<str>, depth: u64, linked:
 }
 
 /// Where the run of exactly `n` backticks that closes a code span starts.
-priv fn code_close(s: str, at: u64, n: u64) -> Option<u64> {
-    let end: u64 = span_end(s, at)
+priv fn code_close(mut scan: Scan, s: str, at: u64, n: u64) -> Option<u64> {
+    let end: u64 = scan.end(s, at)
     let i: u64 = at
     while i < end {
         if s.byte(i) != '`' {
@@ -425,9 +439,13 @@ priv fn code_close(s: str, at: u64, n: u64) -> Option<u64> {
             continue
         }
         let k: u64 = run_of(s, i, '`')
-        if k == n { return .Some(i) }
+        if k == n {
+            scan.spend(i - at)
+            return .Some(i)
+        }
         i += k
     }
+    scan.spend(end - at)
     .None
 }
 
@@ -437,10 +455,10 @@ priv fn code_padded(s: str, at: u64, end: u64) -> bool { end - at > 2 && s.byte(
 
 /// Where the emphasis that `n` stars open at `at` closes. Stars inside words, paths and globs, or
 /// beside a space, open and close nothing.
-priv fn emphasis_close(s: str, at: u64, n: u64) -> Option<u64> {
+priv fn emphasis_close(mut scan: Scan, s: str, at: u64, n: u64) -> Option<u64> {
     let before: u8 = byte_before(s, at)
     if is_word(before) || before == '/' || is_space(byte_or_space(s, at + n)) { return .None }
-    let end: u64 = span_end(s, at)
+    let end: u64 = scan.end(s, at)
     let i: u64 = at + n
     // The stars that open an emphasis nested right inside this one.
     i += run_of(s, i, '*')
@@ -452,9 +470,13 @@ priv fn emphasis_close(s: str, at: u64, n: u64) -> Option<u64> {
         let k: u64 = run_of(s, i, '*')
         let prev: u8 = byte_before(s, i)
         let fits: bool = if n == 2 { k >= 2 } else { k % 2 == 1 && !is_word(byte_or_space(s, i + k)) }
-        if fits && !is_space(prev) && prev != '/' { return .Some(i + k - n) }
+        if fits && !is_space(prev) && prev != '/' {
+            scan.spend(i - at)
+            return .Some(i + k - n)
+        }
         i += k
     }
+    scan.spend(end - at)
     .None
 }
 
@@ -466,10 +488,10 @@ priv struct TextLink {
 }
 
 /// The `[label](destination)` whose bracket opens at `at`, if its destination is safe.
-priv fn link_at(s: str, at: u64) -> Option<TextLink> {
-    let label_end: u64 = matching(s, at, '[', ']') ?? 0
+priv fn link_at(mut scan: Scan, s: str, at: u64) -> Option<TextLink> {
+    let label_end: u64 = matching(mut scan, s, at, '[', ']') ?? 0
     if label_end <= at + 1 || byte_or_space(s, label_end + 1) != '(' { return .None }
-    let z: u64 = matching(s, label_end + 1, '(', ')') ?? 0
+    let z: u64 = matching(mut scan, s, label_end + 1, '(', ')') ?? 0
     if z == 0 { return .None }
     let href = safe_link(s[label_end + 2..z]) ?? ""
     if href.is_empty() { return .None }
@@ -477,16 +499,21 @@ priv fn link_at(s: str, at: u64) -> Option<TextLink> {
 }
 
 /// The `shut` that balances the `open` at `at`.
-priv fn matching(s: str, at: u64, open: u8, shut: u8) -> Option<u64> {
+priv fn matching(mut scan: Scan, s: str, at: u64, open: u8, shut: u8) -> Option<u64> {
     let depth: u64 = 0
-    for i in at..span_end(s, at) {
+    let end: u64 = scan.end(s, at)
+    for i in at..end {
         let c: u8 = s.byte(i)
         if c == open { depth += 1 }
         if c == shut {
             depth -= 1
-            if depth == 0 { return .Some(i) }
+            if depth == 0 {
+                scan.spend(i - at)
+                return .Some(i)
+            }
         }
     }
+    scan.spend(end - at)
     .None
 }
 

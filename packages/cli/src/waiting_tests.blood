@@ -19,6 +19,13 @@ test "a flag other tools have is answered with what drip has instead" {
         (["show", "ENG-1", "--board", "ENG"], "names its stream"),
         (["edit", "ENG-1", "--set", "status=done"], "use 'drip edit KEY --status S --label K=V'"),
         (["claim", "ENG-1", "--lease", "2h"], "use '--ttl DURATION'"),
+        (["claim", "ENG-1", "--for", "2h"], "use '--ttl DURATION'"),
+        (["claim", "--next"], "use '--ready'"),
+        (["new", "-t", "One"], "drip new TITLE"),
+        (["note", "ENG-1", "--title", "One"], "use 'drip edit KEY --title T'"),
+        (["ls", "--stream", "ENG"], "drip ls STREAM"),
+        (["new", "One", "--priority", "P1"], "use '--label priority=N', from 1 (urgent) to 4 (low)"),
+        (["note", "ENG-1", "--type", "proof@1", "text"], "drip note KEY proof@1 BODY"),
     ]
     for g in guesses {
         assert (try parse(g.0)) is .Err(e) && e.exit == Exit.Usage && e.message.starts_with("unknown option '-") && e.message.contains(g.1)
@@ -112,6 +119,151 @@ test "a wait ends as its event says" {
         assert said is .Err(e) && e.exit.status() == c.1 && e.code == c.0 && e.message == "why"
     }
     assert (try ending_of("event: match\ndata: nope\n\n")) is .Err(e) && e.code == "bad_response"
+}
+
+test "the inbox says once that a lease ran out, when its next command is followed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let lease = applied(cli_as(root, ["claim", "ENG-1", "--ttl", "60", "--json"])?)?
+                drip.engine.ClockControl.advance(60)
+                let first = cli_as(root, ["inbox", "--after", "${lease.seq}"])?.out
+                assert first == "ENG-1  [backlog]  (ready)  One\nnext: drip inbox --wait 10m --after ${lease.seq} --at ${drip.engine.Clock.now()}\n"
+                let tries: Vec<Vec<str>> = [["inbox", "--after", "${lease.seq}", "--at", "${drip.engine.Clock.now()}", "--wait", "1s"], ["inbox", "--after", "${lease.seq}", "--at", "${drip.engine.Clock.now()}"]]
+                for args in tries {
+                    assert cli_as(root, args)?.out.starts_with("nothing new\nnext: drip inbox --wait 10m --after ${lease.seq} --at ")
+                }
+                assert cli_as(root, ["wait", "--inbox", "--after", "${lease.seq}", "--at", "${drip.engine.Clock.now()}", "--timeout", "1s"])?.status == 5
+            }
+        }
+    }
+}
+
+test "done takes its result from stdin, and refuses an empty one" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let fence = "${applied(cli_as(root, ["claim", "ENG-1", "--json"])?)?.seq}"
+                assert cli_as(root, ["done", "ENG-1", "--fence", fence.clone(), "--result", "-"])?.status == 2
+                std.sys.Stdio.Capture.feed_text("all\ngood\n")
+                assert cli_as(root, ["done", "ENG-1", "--fence", fence, "--result", "-"])?.status == 0
+                assert cli_as(root, ["show", "ENG-1"])?.out.contains("    all\n    good\n")
+            }
+        }
+    }
+}
+
+test "a replayed claim is not shown as held once its lease has ended" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let ways: Vec<Vec<str>> = [["claim", "--ready", "--ttl", "60", "--idem", "a"], ["claim", "ENG-1", "--ttl", "60", "--idem", "b"]]
+                for args in ways {
+                    assert cli_as(root, args)?.out.starts_with("claimed ENG-1 ") && cli_as(root, args)?.out.starts_with("already claimed ENG-1 ")
+                    drip.engine.ClockControl.advance(60)
+                    let gone = cli_as(root, args)?
+                    assert gone.status == 4 && gone.out == "" && gone.err.contains("that lease has ended; claim again with a new key")
+                }
+                // A stream where an issue belongs is told apart, and an empty result is no result.
+                assert cli_as(root, ["claim", "ENG"])?.err.contains("drip claim --ready ENG") && cli_as(root, ["wait", "ENG"])?.err.contains("drip wait --ready ENG")
+                let fence = "${applied(cli_as(root, ["claim", "ENG-1", "--json"])?)?.seq}"
+                assert cli_as(root, ["done", "ENG-1", "--fence", fence, "--result", " "])?.status == 2
+            }
+        }
+    }
+}
+
+test "a priority that would not be ranked is warned about" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for ok in ["0", "1", "4"] { assert cli_as(root, ["new", "One", "--label", "priority=${ok}"])?.err == "" }
+                let made = cli_as(root, ["new", "Two", "--label", "priority=P1"])?
+                assert made.status == 0 && made.err.contains("priority 'P1' is not one of 1 (urgent) to 4 (low)")
+                assert cli_as(root, ["edit", "ENG-1", "--label", "priority=9"])?.err.contains("priority '9'") && cli_as(root, ["edit", "ENG-1", "--status", "Done"])?.err.contains("did you mean 'done'?")
+            }
+        }
+    }
+}
+
+test "new creates an issue and its body in one write" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let args: Vec<str> = ["new", "One", "--body", "Why", "--idem", "k", "--json"]
+                let made = applied(cli_as(root, args)?)?
+                assert made.updated_seq == .Some(made.seq + 1) && cli_as(root, ["show", "ENG-1"])?.out.contains("    Why\n")
+                // A retry finds both, even when the issue has been claimed since.
+                assert cli_as(root, ["claim", "ENG-1"])?.status == 0
+                let again = applied(cli_as(root, args)?)?
+                assert again.replayed && again.seq == made.seq && again.updated_seq == made.updated_seq
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks.len() == 1
+            }
+        }
+    }
+}
+
+test "renewing without --ttl never cuts a lease short" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let held = applied(cli_as(root, ["claim", "ENG-1", "--ttl", "2h", "--json"])?)?
+                let fence = "${held.seq}"
+                assert applied(cli_as(root, ["claim", "ENG-1", "--fence", fence.clone(), "--json"])?)?.claim is .Some(a) && a.expires_at == drip.engine.MANUAL_EPOCH + 7200
+                drip.engine.ClockControl.advance(5400)
+                assert applied(cli_as(root, ["claim", "ENG-1", "--fence", fence.clone(), "--json"])?)?.claim is .Some(b) && b.expires_at == drip.engine.MANUAL_EPOCH + 5400 + 3600
+                assert applied(cli_as(root, ["claim", "ENG-1", "--fence", fence, "--ttl", "60", "--json"])?)?.claim is .Some(c) && c.expires_at == drip.engine.MANUAL_EPOCH + 5460
+            }
+        }
+    }
+}
+
+test "an issue that does not exist is not found, wherever it is named" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One", "--label", "team=x"])?.status == 0
+                assert cli_as(root, ["new", "Two"])?.status == 0
+                let small = "{\"slug\":\"min\",\"title\":\"Min\",\"layout\":\"list\""
+                let lost: Vec<Vec<str>> = [["new", "x", "--parent", "ENG-9", "--json-errors"], ["spawn", "b", "--under", "ENG-9", "--json-errors"], ["invite", "p", "--under", "ENG-9", "--json-errors"], ["view", "--save", "${small},\"under_node\":\"ENG-9\"}", "--json-errors"]]
+                for args in lost {
+                    let no = refusal(cli_as(root, args)?)?
+                    assert no.exit == 3 && no.message == "node ENG-9 not found"
+                }
+                // A scoped caller learns nothing: hidden and missing issues read alike.
+                let bot = applied(cli_as(root, ["spawn", "leaf", "--under", "ENG-2", "--json"])?)?.token ?? ""
+                let hidden = refusal(cli_as(bot, ["new", "x", "--parent", "ENG-1", "--json-errors"])?)?
+                let missing = refusal(cli_as(bot, ["new", "x", "--parent", "ENG-9", "--json-errors"])?)?
+                assert hidden.exit == 4 && missing.exit == 4 && hidden.message.replace("ENG-1", "ENG-9") == missing.message
+                let blind = applied(cli_as(root, ["spawn", "blind", "--rights", "spawn_issue", "--json"])?)?.token ?? ""
+                assert refusal(cli_as(blind, ["new", "x", "--parent", "ENG-9", "--json-errors"])?)?.exit == 4
+                // The three required fields make a view, and a missing one is named.
+                assert cli_as(root, ["view", "--save", "${small}}"])?.status == 0
+                assert cli_as(root, ["view", "--save", "{\"slug\":\"min\",\"layout\":\"list\"}"])?.err == "drip: view: field 'title' is missing or holds the wrong kind of value\n"
+                assert cli_as(root, ["ls", "--label", "team=y|x"])?.out.starts_with("ENG-1 ") && cli_as(root, ["ls", "--label", "team=y|z"])?.out == ""
+            }
+        }
+    }
 }
 
 test "the inbox lists what is new and how to go on" {

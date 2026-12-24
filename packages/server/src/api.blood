@@ -211,6 +211,8 @@ pub struct InboxDoc {
     pub items: Vec<drip.inbox.InboxItem>
     /// Pass as `?after=` to see only what is newer.
     pub cursor: u64
+    /// Pass as `?at=` too, when there is one: see `drip.inbox.InboxView.at`.
+    pub at: Option<u64> = .None
     pub total: u64
 }
 
@@ -234,6 +236,8 @@ pub struct NodeBody {
     pub title: str
     pub parent: Option<str>
     pub labels: Option<Map<str, str>>
+    /// The text of a first `body@1` block, created with the node.
+    pub body: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -457,6 +461,14 @@ priv fn cursor_of(req: http.Request) -> Option<u64> fails { ApiError } {
     if req.header("last-event-id") is .Some(id) && !id.is_empty() { return .Some(number("Last-Event-ID", id)?) }
     match value_of(query_of(req)?, "after") {
         .Some(v) => .Some(number("after", v)?),
+        .None => .None,
+    }
+}
+
+/// The `at` of an inbox query.
+priv fn seen_at(q: [(str, str)]) -> Option<u64> fails { ApiError } {
+    match value_of(q, "at") {
+        .Some(v) => .Some(number("at", v)?),
         .None => .None,
     }
 }
@@ -706,7 +718,7 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
     }
     match done.outcome {
         .None => {
-            s.recall(mut doc)?
+            s.recall(mut doc, if cmd is .CreateNode { body: .Some(_), .. } { doc.seq + 1 } else { doc.seq })?
             return doc
         },
         .Some(out) => match out {
@@ -739,8 +751,8 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
 }
 
 /// Fills `doc` for a retry from the log as it stood when the first run ended, never from the
-/// current state: a version or a fence from later writes would let the retry overwrite them.
-priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.engine.EventStore } fails { ApiError } {
+/// current state (its last event is `last`): a version or a fence from later writes would let the retry overwrite them.
+priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc, last: u64) needs { drip.engine.EventStore } fails { ApiError } {
     let events = all_events(s.engine)?
     let .Some(first) = events.get_cloned(doc.seq) else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
     match first.kind {
@@ -759,7 +771,7 @@ priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.eng
     let .Some(k) = doc.node.clone() else { return }
     let about = node_key(k)?
     let claim: Option<ClaimDoc> = .None
-    for i in 0..doc.seq + 1 {
+    for i in 0..last + 1 {
         let e = events[i]
         if e.kind.node() is .Some(n) && n != about { continue }
         match e.kind {
@@ -780,6 +792,7 @@ priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc) needs { drip.eng
 /// single-use code.
 pub fn ServerState.invite(mut s: ServerState, c: Caller, retry: Option<Retry>, ask: GrantAsk) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    s.known_scope(c, ask.scope)?
     let request = ask.request(c.eff, .Delegate, drip.engine.Clock.now())?
     let code = fresh_secret("inv_")?
     let doc = s.apply_as(c, retry, .InvitePerson { display: ask.display.clone(), request }, .Some(code.clone()))?
@@ -902,7 +915,8 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
                 .Some(p) => .Some(node_key(p)?),
                 .None => .None,
             }
-            .CreateNode { stream: stream_key(segment(req, 0))?, parent, title: title_of(b.title)?, labels: labels_of(b.labels)? }
+            s.known(c, parent)?
+            .CreateNode { stream: stream_key(segment(req, 0))?, parent, title: title_of(b.title)?, labels: labels_of(b.labels)?, body: b.body }
         },
         .UpdateNode => {
             let b = body_of<UpdateBody>(req)?
@@ -935,11 +949,12 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
             let Place { stream, under } = s.place(c, b.stream, b.under)?
             .ClaimReady { stream, under, labels: wanted_labels(b.labels)?, ttl: b.ttl ?? DEFAULT_LEASE }
         },
-        .Renew => .RenewClaim { node: s.target(req, c)?, ttl: lease_ttl(req)?, fence: .Some(lease_fence(req)?) },
+        .Renew => .RenewClaim { node: s.target(req, c)?, ttl: s.renewal_ttl(req, c)?, fence: .Some(lease_fence(req)?) },
         .Release => .ReleaseClaim { node: s.target(req, c)?, fence: .Some(lease_fence(req)?) },
         .Complete => .CompleteNode { node: s.target(req, c)?, fence: .Some(lease_fence(req)?) },
         .SpawnBot => {
             let ask = grant_ask(req)?
+            s.known_scope(c, ask.scope)?
             .SpawnBot { display: ask.display.clone(), request: ask.request(c.eff, .BotSpawn, drip.engine.Clock.now())? }
         },
         .RevokeCap => .RevokeCapability { cap: cap_id(segment(req, 0))? },
@@ -950,7 +965,9 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
         },
         .SaveView => {
             let doc = body_of<drip.views.ViewDoc>(req)?
-            .SaveView { spec: drip.views.ViewSpec.from_doc(doc) catch { e => fail from_view(e) } }
+            let spec = drip.views.ViewSpec.from_doc(doc) catch { e => fail from_view(e) }
+            s.known(c, spec.under_node)?
+            .SaveView { spec }
         },
         .DeleteView => .DeleteView { slug: view_slug(segment(req, 0))? },
         _ => fail ApiError.of(405, "method_not_allowed", "this endpoint is read-only"),
@@ -963,6 +980,17 @@ pub fn ServerState.reach(s: ServerState, c: Caller, k: drip.domain.NodeKey) fail
     if drip.ocap.covers(s.engine.state(), c.eff.scope, .Node(k.clone())) { return }
     if c.eff.scope.stream is .None && c.eff.scope.subtree is .None { fail ApiError.not_found("node ${k.as_str()}") }
     fail ApiError.outside(c.eff.scope, k.as_str())
+}
+
+/// Tells a caller who may read everything that `k` does not exist. The kernel answers for any other,
+/// and says the same whether or not it does.
+priv fn ServerState.known(s: ServerState, c: Caller, k: Option<drip.domain.NodeKey>) fails { ApiError } {
+    if c.eff.scope.stream is .Some(_) || c.eff.scope.subtree is .Some(_) || !c.eff.rights.has(.Read) { return }
+    if k is .Some(n) && s.engine.node(n) is .None { fail ApiError.not_found("node ${n.as_str()}") }
+}
+
+priv fn ServerState.known_scope(s: ServerState, c: Caller, scope: Option<drip.ocap.CapScope>) fails { ApiError } {
+    if scope is .Some(x) { s.known(c, x.subtree)? }
 }
 
 /// A part of the workspace the caller asked about, known to be in reach.
@@ -1016,9 +1044,19 @@ priv fn ServerState.edge(s: ServerState, req: http.Request, c: Caller) -> (drip.
 
 /// How long a lease lasts unless the caller says, in seconds. The kernel refuses one above
 /// `drip.engine.MAX_CLAIM_TTL`.
-priv const DEFAULT_LEASE: u64 = 3600
+pub const DEFAULT_LEASE: u64 = 3600
 
 priv fn lease_ttl(req: http.Request) -> u64 fails { ApiError } { body_of<LeaseBody>(req)?.ttl ?? DEFAULT_LEASE }
+
+/// How long a renewed lease lasts from now. One that does not say never cuts the lease short.
+priv fn ServerState.renewal_ttl(s: ServerState, req: http.Request, c: Caller) -> u64 needs { drip.engine.Clock } fails { ApiError } {
+    if body_of<LeaseBody>(req)?.ttl is .Some(t) { return t }
+    let now = drip.engine.Clock.now()
+    match s.engine.state().live_claim(s.target(req, c)?, now) {
+        .Some(l) => std.num.max(DEFAULT_LEASE, l.expires_at - now),
+        .None => DEFAULT_LEASE,
+    }
+}
 
 priv fn lease_fence(req: http.Request) -> u64 fails { ApiError } {
     let .Some(f) = body_of<LeaseBody>(req)?.fence else {
@@ -1095,8 +1133,8 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
                 .None => 0,
             }
             let events = all_events(s.engine)?
-            let found = drip.inbox.eval_inbox(s.engine.state(), s.engine.blobs(), events, c.eff, drip.engine.Clock.now(), after, stream, under)
-            json<InboxDoc>(200, InboxDoc { items: found.items.clone(), cursor: found.cursor, total: found.items.len() })
+            let found = drip.inbox.eval_inbox(s.engine.state(), s.engine.blobs(), events, c.eff, drip.engine.Clock.now(), after, seen_at(q)?, stream, under)
+            json<InboxDoc>(200, InboxDoc { items: found.items.clone(), cursor: found.cursor, at: found.at, total: found.items.len() })
         },
         .Views => {
             let w = s.world(c, false)?

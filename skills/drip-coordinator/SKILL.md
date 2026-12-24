@@ -10,7 +10,7 @@ Use [drip](../drip/SKILL.md) for the CLI contract and [drip-worker](../drip-work
 ## Build the issue DAG
 
 - Put the outcome and acceptance checks on the root. Mark structural release roots and release gates with `--milestone` (`kind=milestone`); rollups count `parent_of` descendants on roots and incoming `blocks` prerequisites on childless gates. Give each child a deliverable, a write boundary, a verification command or procedure, and an expected result.
-- Use `parent_of` from goal to unit (`drip new TITLE --parent GOAL`). Use `blocks` from prerequisite to dependent (`drip link PREREQUISITE DEPENDENT`) only where the dependent needs that result. Decomposition alone establishes no execution order.
+- Use `parent_of` from goal to unit (`drip new TITLE --parent GOAL`). Use `blocks` from prerequisite to dependent (`drip link PREREQUISITE DEPENDENT`) only where the dependent needs that result. Decomposition alone establishes no execution order. A `blocks` link into a scoped worker's subtree shows that worker the key of the outside issue, but no title or text. The worker's issue is not `[READY]` while the outside one is open.
 - Check for a return path from destination to source before adding an edge. On cycle rejection, reread the graph and correct the dependency or split the unit. Preserve any already-created node and inspect its edges before retrying.
 - Record cross-unit choices as `decision@1` and make the relevant context available on each delegated node. Give concurrent units separate write boundaries and worktrees where needed.
 
@@ -20,7 +20,7 @@ For example, DRIP-40 can parent DRIP-41 (publish fixture) and DRIP-42 (verify im
 
 Use `drip dag` (or `drip dag --milestones` / `--depth 0` for high-level progress) to check eligible open nodes with satisfied prerequisites and no live claim. Apply team conventions for review and parking on top. Refresh after claims, acceptance decisions, dependency changes, and lease expiry. A ready snapshot reserves nothing. You can leave unfenced `comment@1` or `decision@1` steering notes on a claimed issue without revoking the worker's lease.
 
-Between dispatches, run `drip inbox --wait 10m --after CURSOR` with the cursor of the last answer: it returns when a worker mentions you, comments on work you created, or an issue becomes ready. To follow one node, use `drip wait KEY --after SEQ --timeout 10m`. For a pool of interchangeable workers, scope them to a common parent and let each take its next node with `drip claim --ready --under KEY --wait 10m`. Pass long acceptance criteria to `drip new TITLE --parent GOAL --body -` on stdin.
+Between dispatches, run `drip inbox --wait 10m --after CURSOR` with the cursor of the last answer: it returns when a worker mentions you, comments on work you created or sets it to `in-review`, or when an issue becomes ready. To follow one node, use `drip wait KEY --after SEQ --timeout 10m`. For a pool of interchangeable workers, scope them to a common parent and let each take its next node with `drip claim --ready --under KEY --wait 10m`. Pass long acceptance criteria to `drip new TITLE --parent GOAL --body -` on stdin.
 
 From the authorized coordinator identity, mint a leaf capability for DRIP-42:
 
@@ -34,8 +34,8 @@ Give the worker its issue, approved paths, base revision, prerequisite evidence,
 
 ## Review and retire
 
-1. Take released `status=in-review` nodes into review. Compare the deliverable to the issue criteria at the submitted revision. Examine the proof's actual exits and output. Rerun decisive checks where possible.
-2. Record acceptance or specific rework as `decision@1`. For rework, return the unit to the team's eligible status with the missing behavior or evidence. Close accepted work via an authorized reviewer, acquiring a review claim where completion requires a held lease.
+1. Take released `status=in-review` nodes into review. `drip inbox` lists those you created under `review`; `drip ls --status in-review` lists all. Compare the deliverable to the issue criteria at the submitted revision. Examine the proof's actual exits and output. Rerun decisive checks where possible.
+2. Record acceptance or specific rework as `decision@1`. For rework, return the unit to the team's eligible status with the missing behavior or evidence. Close accepted work via an authorized reviewer. `drip done` needs a held lease: once the worker has released, run `drip claim KEY`, then `drip done KEY --fence N` with the fence it printed.
 3. Retire finished workers. Confirm their final blocks and release, revoke the worker capability with `drip revoke cap_...`, and remove the credential from the runner. Check descendant access when revoking a delegating worker. If a worker vanishes, revoke promptly and reconcile any outstanding lease before redispatching.
    `drip agents` hides expired capabilities; `drip agents --all` shows them.
 4. Refresh downstream readiness after accepted completion. Close the goal only after checking the integrated outcome.

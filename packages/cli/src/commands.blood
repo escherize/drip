@@ -200,6 +200,24 @@ priv fn status_note(raw: str) -> Option<Note> {
     .Some(Note.of("unconventional_status", "status '${raw}' is not one of ${std.text.join(known, ", ")}, and only done and cancelled close an issue${hint}"))
 }
 
+/// What to say about setting priority `raw`, if `claim --ready` would not rank it. 0 is no priority.
+priv fn priority_note(raw: str) -> Option<Note> {
+    if raw == "0" || raw == "1" || raw == "2" || raw == "3" || raw == "4" { return .None }
+    .Some(Note.of("unranked_priority", "priority '${raw}' is not one of 1 (urgent) to 4 (low), so 'drip claim --ready' takes the issue last, as if it had none"))
+}
+
+/// What to say about setting `labels`.
+priv fn label_notes(labels: Map<str, str>) -> Vec<Note> {
+    let notes: Vec<Note> = []
+    if labels.get_cloned("status") is .Some(s) {
+        if status_note(s) is .Some(n) { notes.push(n.clone()) }
+    }
+    if labels.get_cloned("priority") is .Some(p) {
+        if priority_note(p) is .Some(n) { notes.push(n.clone()) }
+    }
+    notes
+}
+
 /// Epoch seconds as RFC 3339, or as the bare number past what that can say.
 priv fn when(at: u64) -> str {
     if at > 9_000_000_000 { return "${at}" }
@@ -320,6 +338,9 @@ priv fn node_line(n: drip.server.NodeDoc) -> str {
     out
 }
 
+/// Whether a label's value `have` is `want`, or one of its alternatives `A|B`.
+priv fn takes(want: str, have: Option<str>) -> bool { have is .Some(v) && (v == want || std.text.split(want, "|").contains(v)) }
+
 priv fn issue_list(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let under = node_option(inv, "--under")?
     let named = named_stream(inv.operands.get_cloned(0), "--under", under)?
@@ -341,7 +362,7 @@ priv fn issue_list(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
         for k in want.keys() {
             // An issue without a status label still has a status.
             let have: Option<str> = if k == "status" { .Some(n.status.clone()) } else { n.labels.get_cloned(k) }
-            if have != want.get_cloned(k) { matches = false }
+            if !takes(want.get_cloned(k) ?? "", have) { matches = false }
         }
         if !matches { continue }
         text.push(node_line(n))
@@ -362,7 +383,7 @@ priv fn check_block(body: str) fails { CliError } {
 
 /// The schema for free text notes, and for an issue's description body.
 priv const COMMENT: str = "comment@1"
-priv const BODY: str = "body@1"
+priv const BODY: str = drip.engine.BODY_SCHEMA
 
 /// Appends a comment block.
 priv fn comment(s: Server, node: str, text: str, fence: Option<u64>, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
@@ -381,25 +402,32 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
         .Some(k) => .Some(k.as_str()),
         .None => .None,
     }
-    let node = drip.server.NodeBody { title: title_of(inv.operands[0])?.as_str(), parent, labels: .Some(labels_of(inv)?) }
+    let labels = labels_of(inv)?
+    let node = drip.server.NodeBody { title: title_of(inv.operands[0])?.as_str(), parent, labels: .Some(labels.clone()) }
     let body = inv.value("--body")
     if body is .Some(given) && given == "-" {
         let text = body_from_stdin()?
         if text.trim().is_empty() { fail CliError.usage("--body - reads the body from stdin, which held none") }
         body = .Some(text)
     }
-    if body is .Some(text) { check_block(text)? }
+    if body is .Some(text) {
+        check_block(text)?
+        if !text.is_empty() { node.body = .Some(text.clone()) }
+    }
     let stream = s.stream_or_default(named)?
     let doc = s.write(.Post, "/streams/${stream.as_str()}/nodes", std.json.encode<drip.server.NodeBody>(node), idem)?
     let key = doc.node ?? ""
-    if body is .Some(text) && !text.is_empty() {
+    // The body is an event of its own after the issue's. A server too old to know the field made none.
+    if node.body is .Some(text) && doc.updated_seq == .Some(doc.seq) {
         // The issue exists now, so a failure here must say so or a retry would duplicate it.
         let block = description_block(s, key, text, idem) catch {
             e => fail CliError.of(e.exit, e.code, "created ${key}, but its body was not added: ${e.message}"),
         }
         doc.updated_seq = block.updated_seq
     }
-    either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", key))
+    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", key))
+    for n in label_notes(labels) { r.notes.push(n.clone()) }
+    r
 }
 
 @derive(std.Json)
@@ -446,7 +474,6 @@ priv fn issue_update(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
         .None => .None,
     }
     let labels = labels_of(inv)?
-    let status = labels.get_cloned("status")
     let clear = inv.values("--clear-label")
     for k in clear {
         if labels.contains(k) { fail CliError.usage("label '${k}' is both set and cleared") }
@@ -455,12 +482,12 @@ priv fn issue_update(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
         fail CliError.of(.NothingToDo, "nothing_to_do", "nothing to change: give --title, --status, --label or --clear-label")
     }
     let body = drip.server.UpdateBody {
-        title, labels: .Some(labels), clear: .Some(clear),
+        title, labels: .Some(labels.clone()), clear: .Some(clear),
         expected_node_seq: number_option(inv, "--expected-seq")?, fence: number_option(inv, "--fence")?,
     }
     let doc = s.write(.Patch, "/nodes/${key}", std.json.encode<drip.server.UpdateBody>(body), idem)?
     let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "updated", "${key} ${at_seq(doc)}"))
-    if status is .Some(raw) && status_note(raw) is .Some(n) { r.notes.push(n.clone()) }
+    for n in label_notes(labels) { r.notes.push(n.clone()) }
     r
 }
 
@@ -514,7 +541,7 @@ priv fn note(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Re
 // ---------------------------------------------------------------------------------------------
 
 priv fn fence_of(inv: Invocation) -> u64 fails { CliError } {
-    let .Some(f) = number_option(inv, "--fence")? else { fail CliError.usage("--fence is required: pass the fence the claim printed") }
+    let .Some(f) = number_option(inv, "--fence")? else { fail CliError.usage("--fence is required: pass the fence that 'drip claim ${inv.operands[0]}' printed, or claim it first") }
     f
 }
 
@@ -543,12 +570,30 @@ priv fn leased(key: str, doc: drip.server.AppliedDoc) -> str {
     }
 }
 
+/// Refuses the replay of a claim whose lease has since ended: it would read as work still held.
+/// The server's answer stays that of the first run.
+priv fn still_leased(s: Server, doc: drip.server.AppliedDoc) needs { http.Call } fails { CliError } {
+    if !doc.replayed { return }
+    let .Some(c) = doc.claim else { return }
+    if !(node_doc_of(s, c.node)?.claim is .Some(now) && now.fence == c.fence) {
+        fail CliError.of(.Conflict, "lease_ended", "this --idem key took ${c.node} (fence=${c.fence}), but that lease has ended; claim again with a new key")
+    }
+}
+
+/// The issue named to `drip ${words}`, which also takes a stream, though only with `--ready`.
+priv fn issue_not_stream(raw: str, words: str) -> drip.domain.NodeKey fails { CliError } {
+    if (try node_key(raw)).is_err() && (try stream_key(raw)) is .Ok(k) {
+        fail CliError.usage("${k.as_str()} is a stream; for any ready issue in it: drip ${words} --ready ${k.as_str()}")
+    }
+    node_key(raw)?
+}
+
 priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     if inv.op == Op.Claim {
         if inv.operands.is_empty() { fail CliError.usage("missing KEY; usage: drip claim KEY, or drip claim --ready for any ready issue") }
         only(inv, "claim KEY", 1, ["--fence", "--ttl", "--idem"])?
     }
-    let key = node_key(inv.operands[0])?.as_str()
+    let key = issue_not_stream(inv.operands[0], "claim")?.as_str()
     let ttl = duration_option(inv, "--ttl")?
     let fence: Option<u64> = if inv.op == Op.Claim { number_option(inv, "--fence")? } else { .Some(fence_of(inv)?) }
     // Claiming with a fence can only mean the lease that has it, so it renews.
@@ -562,6 +607,7 @@ priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> R
     // Read first, because a claimed issue is never ready. Failing to read it does not stop the claim.
     let before: Option<drip.server.NodeDoc> = if verb == "claim" { (try node_doc_of(s, key)).ok() } else { .None }
     let doc = s.write(.Post, "/nodes/${key}/${verb}", lease_body(ttl, fence), idem)?
+    still_leased(s, doc)?
     let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, done, leased(key, doc)))
     if before is .Some(n) && !n.ready {
         let open = s.open_blockers(n)
@@ -570,10 +616,15 @@ priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> R
     r
 }
 
-priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
     let key = node_key(inv.operands[0])?.as_str()
     let fence = fence_of(inv)?
     let result = inv.value("--result") ?? ""
+    if result == "-" {
+        result = body_from_stdin()?
+        if result.trim().is_empty() { fail CliError.usage("--result - reads the text from stdin, which held none") }
+    }
+    if inv.has("--result") && result.trim().is_empty() { fail CliError.usage("--result must not be empty; leave it out to record nothing") }
     check_block(result)?
     if !result.is_empty() {
         // Recorded atomically under the live fence, so a finished issue always has its result.
@@ -868,7 +919,7 @@ priv fn view_save(s: Server, given: str, idem: Option<str>, as_json: bool) -> Re
             std.Malformed { .. } => fail CliError.usage("${given} is not UTF-8"),
         }
     }
-    let spec = drip.views.ViewSpec.parse_json(raw) catch { e => fail CliError.usage("view: ${e}") }
+    let spec = drip.views.ViewSpec.parse_json(raw) catch { e => fail CliError.usage("view: ${drip.server.from_view(e).message}") }
     let doc = s.write(.Post, "/views", std.json.encode<drip.views.ViewDoc>(spec.to_doc()), idem)?
     either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "saved", "view ${spec.slug.as_str()}"))
 }
@@ -971,6 +1022,9 @@ priv struct SkillDoc {
 /// Lists the skills, prints one, or with `--install` writes them all.
 priv fn skill(inv: Invocation, as_json: bool) -> Reply needs { std.sys.Fs } fails { CliError } {
     let operand = inv.operands.get_cloned(0)
+    if inv.has("--install") && operand is .Some(name) && skill_content(name) is .Some(_) {
+        fail CliError.usage("--install writes every skill into a directory, and '${name}' is a skill; print that one with 'drip skill ${name}', or name the directory ./${name}")
+    }
     if inv.has("--install") { return skill_install(operand ?? SKILL_DIR, as_json)? }
     match operand {
         .Some(name) => skill_get(name, as_json)?,

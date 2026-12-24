@@ -23,8 +23,9 @@ Keep workflow vocabulary in labels, ViewSpecs, and skills. The same graph can su
 }
 ```
 
+- Only `slug`, `title`, and `layout` are required. An `under_node` must exist when you save the view.
 - Pick `board` for grouped columns, `list` for a backlog or queue, `dag` for dependencies, `agents` for delegation, or `log` for activity.
-- Set `group_by` to a label key (boards group by it, with `status` ordered `backlog`, `todo`, `in-progress`, `in-review`, `done`, `cancelled`) and `columns` to label keys extracted into each row's `cells` in JSON/CLI evaluation.
+- Set `group_by` to a label key (boards group by it, with `status` ordered `backlog`, `todo`, `in-progress`, `in-review`, `done`, `cancelled`) and `columns` to the label keys that matter to readers. `drip view SLUG --json` returns whole issues, so read a column from the row's `labels`.
 - Put label predicates in `filter` (`key=value`, `key!=value`, `key?`, or `!key`). `under_node` selects the root and its `parent_of` descendants. `has_schema` selects nodes carrying the exact schema version. Set `ready_only` to `true` for the Ready Frontier. Combine these constraints to narrow the authorized projection.
 - Use `sort` (`number`, `title`, `created`, `updated`, or `label:<key>`, with a leading `-` for descending) for deterministic display order. End with `number` if earlier sort fields can tie.
 

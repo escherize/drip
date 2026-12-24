@@ -808,6 +808,7 @@ pub fn Engine.spawn_bot(
     let .Some(actor) = eng.state.principal(g.actor) else { fail EngineError.NotFound { what: "actor" } }
     let depth = actor.depth()
     if depth >= 254 { fail EngineError.Invalid { why: "bot depth overflow" } }
+    eng.not_a_person(display)?
     let bot = eng.fresh_principal()?
     let kind = drip.ocap.PrincipalKind.Bot { owner: actor.owner(), creator: g.actor.clone(), depth: depth + 1 }
     let created = Step { kind: .PrincipalCreated { principal: bot.clone(), kind }, text: display.as_str() }
@@ -816,19 +817,36 @@ pub fn Engine.spawn_bot(
     Spawned { bot, cap: m.cap, token: m.token }
 }
 
+/// Refuses to name a bot like a person, revoked or not: its notes would read as theirs, and it
+/// would be told what others write to them. People may share a handle; whoever holds `Grant`
+/// vouches for each of them.
+priv fn Engine.not_a_person(eng: Engine, display: drip.domain.NonEmptyTitle) fails { EngineError } {
+    let .Some(name) = drip.inbox.extract_handle(display.as_str()) else { return }
+    for p in eng.state.principals() {
+        if !p.is_bot() && drip.inbox.extract_handle(p.display) is .Some(h) && h.eq_ignore_ascii_case(name) {
+            fail EngineError.Conflict { why: "@${name} is the handle of a person; give the bot another name" }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Nodes and edges
 // ---------------------------------------------------------------------------------------------
 
+/// The schema of a node's description.
+pub const BODY_SCHEMA: str = "body@1"
+
 /// Creates a node at the place a fresh-node `AcyclicEdgeProof` reserved (the next key of its
 /// stream, under an optional parent). Needs `SpawnIssue` on the parent node, or on the stream
-/// for a root-level node.
+/// for a root-level node; and `Write` for a `body`, which is committed with the node, so that
+/// nobody can see or claim the node without it.
 pub fn Engine.create_node(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
     move place: drip.proofs.AcyclicEdgeProof,
     title: drip.domain.NonEmptyTitle,
     labels: Vec<drip.event.Label>,
+    body: Option<str>,
 ) -> drip.domain.NodeKey needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     let p = drip.proofs.consume_acyclic(move place)
@@ -843,7 +861,14 @@ pub fn Engine.create_node(
     for l in labels {
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
-    eng.commit(g, .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, title.as_str())?
+    let steps: Vec<Step> = [Step { kind: .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, text: title.as_str() }]
+    if body is .Some(text) {
+        if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
+        if text.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+        let schema = drip.domain.SchemaTag.parse(BODY_SCHEMA) catch { e => fail EngineError.Domain(e.clone()) }
+        steps.push(Step { kind: .BlockAppended { node: p.to.clone(), schema }, text: text.clone() })
+    }
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), steps, .None)?
     p.to
 }
 
@@ -1072,6 +1097,15 @@ pub fn Engine.acquire_claim(
     eng.grant_lease(g, node, at, ttl)?
 }
 
+/// When a lease of `ttl` seconds from `at` ends: no later than the grant it is taken with, whose
+/// holder could neither renew nor release it afterwards and would keep everyone else out.
+priv fn lease_end(g: drip.proofs.AuthGrant, at: u64, ttl: u64) -> u64 {
+    match g.effective.expires_at {
+        .Some(end) => std.num.min(at + ttl, end),
+        .None => at + ttl,
+    }
+}
+
 /// Commits the lease of `g`'s actor on `node` from `at` on. The caller has checked that it is free.
 priv fn Engine.grant_lease(
     mut eng: Engine,
@@ -1081,7 +1115,7 @@ priv fn Engine.grant_lease(
     ttl: u64,
 ) -> drip.state.Claim needs { EventStore } fails { EngineError } {
     let lease = eng.state.next_lease()
-    let kind = drip.event.EventKind.ClaimAcquired { node: node.clone(), holder: g.actor.clone(), cap: g.cap.clone(), lease, expires_at: at + ttl }
+    let kind = drip.event.EventKind.ClaimAcquired { node: node.clone(), holder: g.actor.clone(), cap: g.cap.clone(), lease, expires_at: lease_end(g, at, ttl) }
     eng.commit_all(at, g.actor, .Some(g.cap.clone()), [Step { kind, text: "" }], .None)?
     let .Some(c) = eng.state.claim(node) else { fail EngineError.NotFound { what: "claim" } }
     c
@@ -1183,7 +1217,7 @@ pub fn Engine.renew_claim(
     let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
     let at = eng.stamp()
-    let kind = drip.event.EventKind.ClaimRenewed { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease, expires_at: at + ttl }
+    let kind = drip.event.EventKind.ClaimRenewed { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease, expires_at: lease_end(g, at, ttl) }
     eng.commit_all(at, g.actor, .Some(g.cap.clone()), [Step { kind, text: "" }], .None)?
     let .Some(c) = eng.state.claim(h.node) else { fail EngineError.NotFound { what: "claim" } }
     c
@@ -1320,7 +1354,7 @@ pub enum Command {
     RevokeCapability { cap: drip.domain.CapId }
     RevokePrincipal { principal: drip.domain.PrincipalId }
     SpawnBot { display: drip.domain.NonEmptyTitle, request: drip.ocap.CapRequest }
-    CreateNode { stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, title: drip.domain.NonEmptyTitle, labels: Vec<drip.event.Label> }
+    CreateNode { stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, title: drip.domain.NonEmptyTitle, labels: Vec<drip.event.Label>, body: Option<str> = .None }
     /// `expected_seq`: causal compare-and-set against the node's `updated_seq`. `fence`: a fenced
     /// write by the live lease holder, required while the node is claimed.
     UpdateNode {
@@ -1392,7 +1426,7 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             fields(mut b, "SpawnBot", [display.as_str()])
             field_request(mut b, request)
         },
-        .CreateNode { stream, parent, title, labels } => {
+        .CreateNode { stream, parent, title, labels, body } => {
             fields(mut b, "CreateNode", [stream.as_str(), title.as_str()])
             let under: Option<str> = match parent {
                 .Some(p) => .Some(p.as_str()),
@@ -1400,6 +1434,8 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             }
             drip.event.field_opt(mut b, under)
             drip.event.field_labels(mut b, labels)
+            // Only when there is one, so the fingerprints stored before bodies existed still match.
+            if body is .Some(t) { drip.event.field(mut b, t) }
         },
         .UpdateNode { node, title, set, clear, expected_seq, fence } => {
             fields(mut b, "UpdateNode", [node.as_str()])
@@ -1551,7 +1587,7 @@ pub fn Engine.run(
             let (auth, att) = eng.mint_proofs(token, .SpawnBot, request)?
             .Spawned(eng.spawn_bot(move auth, move att, display)?)
         },
-        .CreateNode { stream, parent, title, labels } => {
+        .CreateNode { stream, parent, title, labels, body } => {
             let target: drip.ocap.Target = match parent {
                 .Some(p) => .Node(p.clone()),
                 .None => .Stream(stream.clone()),
@@ -1564,7 +1600,7 @@ pub fn Engine.run(
                     fail e
                 },
             }
-            .Node(eng.create_node(move auth, move place, title, labels)?)
+            .Node(eng.create_node(move auth, move place, title, labels, body)?)
         },
         .UpdateNode { node, title, set, clear, expected_seq, fence } => {
             if fence is .Some(_) {

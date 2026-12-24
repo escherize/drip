@@ -8,7 +8,7 @@ priv fn inbox_of(
     stream: Option<drip.domain.StreamKey>,
     under: Option<drip.domain.NodeKey>,
 ) -> drip.inbox.InboxView needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
-    drip.inbox.eval_inbox(eng.state(), eng.blobs(), eng.events()?, eng.whoami(token)?, drip.engine.Clock.now(), after_seq, stream, under)
+    drip.inbox.eval_inbox(eng.state(), eng.blobs(), eng.events()?, eng.whoami(token)?, drip.engine.Clock.now(), after_seq, .None, stream, under)
 }
 
 /// The inbox of `token` since `after_seq`, unfiltered, as `KEY:reason+reason` words.
@@ -96,6 +96,42 @@ test "a steering note reaches whoever holds the claim or created the open issue,
     }
 }
 
+test "work put up for review reaches whoever created it, until it is reviewed" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let goal = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Goal")?
+        let unit = mk_node(mut fx.eng, fx.root, fx.stream, .Some(goal.clone()), "Unit")?
+        let aside = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Aside")?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.subtree_of(goal), worker_rights(), 0)?
+        let peer = spawn(mut fx.eng, fx.root, "peer", drip.ocap.CapScope.subtree_of(goal), worker_rights(), 0)?
+        let from = seen_all(fx.eng)
+        // What the worker skill says to do: claim, prove, submit, release. None of it is a note.
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: unit.clone(), ttl: 60 })?
+        let fence = fx.eng.seq() - 1
+        let _ = fx.eng.run(bot.token, .AppendBlock { node: unit.clone(), schema: schema("proof@1")?, body: "tests pass", fence: .Some(fence) })?
+        assert inbox_line(fx.eng, fx.root, from)? == ""
+        let _ = fx.eng.run(bot.token, .UpdateNode { node: unit.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [], fence: .Some(fence) })?
+        let submitted = seen_all(fx.eng)
+        let _ = fx.eng.run(bot.token, .ReleaseClaim { node: unit.clone() })?
+        let v = inbox_of(fx.eng, fx.root, from, .None, .None)?
+        assert line_of(v) == "DRIP-2:review" && v.items[0].latest_seq == submitted && v.items[0].status == "in-review" && !v.items[0].ready
+        // Neither who submitted it nor a bystander is told, and what was seen is not repeated.
+        assert inbox_line(fx.eng, bot.token, from)? == "" && inbox_line(fx.eng, peer.token, from)? == ""
+        assert inbox_line(fx.eng, fx.root, submitted)? == ""
+        // The creator's own move is no news to them.
+        set_status(mut fx.eng, fx.root, aside, "in-review")?
+        assert inbox_line(fx.eng, fx.root, submitted)? == ""
+        // Rework and a second submission are, and a reviewed issue is not.
+        set_status(mut fx.eng, fx.root, unit, "todo")?
+        assert !inbox_line(fx.eng, fx.root, from)?.contains("review")
+        let again = seen_all(fx.eng)
+        set_status(mut fx.eng, bot.token, unit, "in-review")?
+        assert inbox_line(fx.eng, fx.root, again)? == "DRIP-2:review"
+        set_status(mut fx.eng, fx.root, unit, "done")?
+        assert !inbox_line(fx.eng, fx.root, from)?.contains("review")
+    }
+}
+
 test "an issue is ready news when it is created, unblocked, reopened, released or its lease dies" {
     provide { drip.engine.TestKernel } {
         let fx = setup()?
@@ -140,6 +176,30 @@ test "an issue is ready news when it is created, unblocked, reopened, released o
         from = seen_all(fx.eng)
         let _ = fx.eng.run(fx.root, .RemoveEdge { from: a, to: b, kind: .Blocks })?
         assert inbox_line(fx.eng, fx.root, from)? == "DRIP-2:ready"
+    }
+}
+
+test "a lease that ran out is news once to a reader who passes the time back" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "N")?
+        let eff = fx.eng.whoami(fx.root)?
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: n.clone(), ttl: 60 })?
+        let from = seen_all(fx.eng)
+        assert inbox_of(fx.eng, fx.root, from, .None, .None)?.at is .None
+        drip.engine.ClockControl.advance(60)
+        let v = inbox_of(fx.eng, fx.root, from, .None, .None)?
+        assert line_of(v) == "DRIP-1:ready" && v.cursor == from && v.at == .Some(drip.engine.Clock.now())
+        drip.engine.ClockControl.advance(5)
+        let next = drip.inbox.eval_inbox(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, eff, drip.engine.Clock.now(), v.cursor, v.at, .None, .None)
+        assert next.items.is_empty() && next.at == .Some(drip.engine.Clock.now())
+        // The next lease to run out is news again.
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: n, ttl: 60 })?
+        let held = drip.inbox.eval_inbox(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, eff, drip.engine.Clock.now(), next.cursor, next.at, .None, .None)
+        assert held.items.is_empty() && held.at is .None
+        drip.engine.ClockControl.advance(60)
+        assert line_of(drip.inbox.eval_inbox(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, eff, drip.engine.Clock.now(), held.cursor, held.at, .None, .None)) == "DRIP-1:ready"
     }
 }
 
@@ -251,7 +311,7 @@ priv fn inbox_diverges(eng: drip.engine.Engine, token: drip.domain.RawToken, aft
     let then = events[after_seq].at
     let now = drip.engine.Clock.now()
     let st = eng.state()
-    let v = drip.inbox.eval_inbox(st, eng.blobs(), events, eff, now, after_seq, .None, .None)
+    let v = drip.inbox.eval_inbox(st, eng.blobs(), events, eff, now, after_seq, .None, .None, .None)
     let shown = [i.node.clone() for i in v.items if i.reasons.contains(drip.inbox.READY)]
     shown.sort()
     let want: Vec<str> = []

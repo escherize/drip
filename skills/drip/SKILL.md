@@ -17,7 +17,7 @@ drip ls --ready                                  # issues that can start now
 drip show DRIP-42                                # an issue and its blocks
 drip new "Verify the importer" --parent DRIP-42 --body "Acceptance criteria"
 drip new "Verify the importer" --body - < body.md # a multiline description from stdin
-drip new "Ship v0.2.0" --milestone               # label kind=milestone
+drip new "Ship v0.3.0" --milestone               # label kind=milestone
 drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fence
 drip claim --ready --under DRIP-42 --wait 10m    # take the next ready issue, waiting for one
 drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
@@ -27,7 +27,7 @@ drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
 drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
-drip inbox --after 359                           # mentions, notes on your work, new ready issues
+drip inbox --after 359                           # mentions, notes, work to review, new ready issues
 drip wait DRIP-43 --after 359 --timeout 10m      # sleep until the issue changes
 drip agents --all                                # people and bots, expired capabilities included
 drip backup drip-backup.db                       # verified copy of .drip/drip.db; needs no server
@@ -37,9 +37,9 @@ drip backup drip-backup.db                       # verified copy of .drip/drip.d
 
 Wait with these commands instead of polling. The server answers as soon as something happens.
 
-- `drip claim --ready [STREAM] [--under KEY] [--label K=V]` picks and claims one ready issue in one atomic step, the highest priority first and then the oldest, so workers sharing a queue never get the same one. It exits 5 when nothing is ready. With `--wait 10m` it waits that long first, and tries again when another worker is faster. It does not combine with `--fence`; renew with `drip claim KEY --fence N`.
-- `drip wait KEY [--after SEQ]` returns when the issue changes or gets a block. Without `--after` only changes from now on count; pass the `seq` you last read to miss nothing in between. `drip wait --ready` and `drip wait --inbox` wait for a ready issue, without claiming it, and for an inbox item. All exit 5 when `--timeout` (default 30s) runs out.
-- `drip inbox [STREAM] [--under KEY] [--after SEQ]` shows who mentioned your `@handle` or principal ID, comments and decisions on work you hold or created, and issues that became ready. STREAM and `--under` narrow only the ready issues, never the messages. Nothing is marked as read. The last line is the command for what comes next, with the cursor filled in; in `--json` it is `cursor`. With `--wait 10m` an empty inbox waits for its first item. An inbox that stays empty exits zero.
+- `drip claim --ready [STREAM] [--under KEY] [--label K=V]` picks and claims one ready issue in one atomic step, so workers sharing a queue never get the same one. It takes label `priority=1` (urgent) first, then `2`, `3`, `4` (low), then every other issue, and the oldest among equals. It exits 5 when nothing is ready. With `--wait 10m` it waits that long first, and tries again when another worker is faster. It does not combine with `--fence`; renew with `drip claim KEY --fence N`.
+- `drip wait KEY [--after SEQ]` returns when the issue gets a new title, status, label, or block, or a link to it. A claim, a release, and a blocker closing do not count; `drip wait --ready --under KEY` sees those. Without `--after` only changes from now on count; pass the `seq` you last read to miss nothing in between. `drip wait --ready` and `drip wait --inbox` wait for a ready issue, without claiming it, and for an inbox item. All exit 5 when `--timeout` (default 30s) runs out.
+- `drip inbox [STREAM] [--under KEY] [--after SEQ]` shows notes that mention your `@handle` or principal ID (`drip show KEY` says who wrote them), comments and decisions on work you hold or created, issues you created that someone else set to `in-review`, and issues that became ready. STREAM and `--under` narrow only the ready issues, never the messages. Nothing is marked as read. The last line is the command for what comes next, with the cursor filled in; in `--json` it is `cursor`. When that line also has `--at TIME` (`at` in `--json`), a lease ran out: pass it too, or the same issue is reported again. With `--wait 10m` an empty inbox waits for its first item. An inbox that stays empty exits zero.
 
 Keep a wait shorter than the time limit your shell tool puts on one command.
 
@@ -51,7 +51,7 @@ Keep a wait shorter than the time limit your shell tool puts on one command.
 
 `drip link A B` makes A block B, and `drip link A B --kind parent` puts B under A. `drip unlink` takes the same arguments. Issue keys work in either case.
 
-`[READY]` marks an open issue that nobody holds and whose blockers and children are all closed. Statuses are open text, but only `done` and `cancelled` close an issue. `drip edit` warns when a status is not one of `backlog`, `todo`, `in-progress`, `in-review`, `done`, or `cancelled`. Check the status before you claim: an issue in `in-review` is waiting for a reviewer. A claim on a blocked issue succeeds with a warning on stderr.
+`[READY]` marks an open issue that is not `in-review`, that nobody holds, and whose blockers and children are all closed. Statuses are open text, but only `done` and `cancelled` close an issue. `drip edit` warns when a status is not one of `backlog`, `todo`, `in-progress`, `in-review`, `done`, or `cancelled`. Check the status before you claim: an issue in `in-review` is waiting for a reviewer. A claim on a blocked issue succeeds with a warning on stderr.
 
 ## CLI contract
 
@@ -74,7 +74,7 @@ A contested claim, stale fence, and cycle rejection exit 4 with structured confl
 1. Run `drip whoami --json --json-errors`. Check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment.
 2. Use `drip dag` to inspect the authorized graph. Follow `parent_of` from goals to work units and `blocks` from prerequisites to dependents. Find the Ready Frontier and inspect the selected node's blockers and active claim.
 3. Read the selected node's blocks and visible parent, sibling, and prerequisite context. Search visible `finding@1` blocks for exact repo-relative paths and enclosing directories before opening files. Check each finding's revision against the current checkout. Ask for a scoped handoff when context is outside your subtree.
-4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, work blocks (`proof@1`, `finding@1`, `handoff@1`, `body@1`), renewals, release, and completion while the node is claimed; any authorized writer may append unfenced `comment@1` or `decision@1` steering notes on a claimed issue (if `--fence` is passed, it is still strictly checked). Renew with `drip claim KEY --fence N` ahead of expiry. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
+4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, work blocks (`proof@1`, `finding@1`, `handoff@1`, `body@1`), renewals, release, and completion while the node is claimed; any authorized writer may append unfenced `comment@1` or `decision@1` steering notes on a claimed issue (if `--fence` is passed, it is still strictly checked). Renew with `drip claim KEY --fence N --ttl 2h` ahead of expiry; `--ttl` counts from now, even if that is sooner than the old end. Without `--ttl` a new lease lasts 1h, and a renewal lasts at least 1h and never cuts the lease short. A lease never outlasts the capability it was taken with. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
 
 ## Write durable context
 
