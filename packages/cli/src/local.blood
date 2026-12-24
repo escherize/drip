@@ -1,0 +1,64 @@
+/// drip.cli — Reading a workspace database directly, without a server.
+namespace drip.cli
+
+/// Refuses a path with no file, which SQLite would otherwise create.
+priv fn existing(path: str) needs { std.sys.Fs } fails { CliError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail CliError.of(.NotFound, "not_found", "database ${path} not found") }
+}
+
+priv fn unreadable(path: str, why: str) -> CliError { CliError.of(.Failed, "storage_error", "${path}: ${why}") }
+
+/// Replays the whole log in the database at `path`: hash chain, payloads, Merkle root and state,
+/// then its newest checkpoint, which is the only evidence that no tail was cut off.
+pub fn verify_db(path: str) -> drip.server.VerifyDoc needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    existing(path)?
+    let ran: Result<drip.server.VerifyDoc, CliError> = try {
+        provide { sql.sqlite.Open(path, .{}), drip.store.SqliteStore } { try replay_and_check(path) }
+    } catch { e => fail unreadable(path, "${e}") }
+    match move ran {
+        .Ok(doc) => doc,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn corrupt(path: str, why: str) -> CliError { CliError.of(.Failed, "log_corrupt", "${path}: ${why}") }
+
+priv fn replay_and_check(path: str) -> drip.server.VerifyDoc needs { drip.engine.EventStore, drip.store.Checkpoints } fails { CliError } {
+    let rep = drip.store.verify_full_replay() catch { e => fail corrupt(path, "${e}") }
+    let saved = drip.store.latest_checkpoint() catch { e => fail unreadable(path, "${e}") }
+    if saved is .Some(point) && point.seq > 0 {
+        let events = drip.engine.EventStore.events() catch { e => fail unreadable(path, "${e}") }
+        let intact = point.seq <= events.len() && events[point.seq - 1].hash == point.head && events[point.seq - 1].root == point.root
+        if !intact { fail corrupt(path, "the log does not match its checkpoint at ${point.seq} events; it was truncated or altered") }
+    }
+    drip.server.VerifyDoc { ok: true, len: rep.len, head: rep.head.to_hex(), root: rep.root.to_hex() }
+}
+
+/// The work graph of `stream` (or of the only stream) replayed from the database at `path`.
+pub fn db_graph(path: str, stream: Option<drip.domain.StreamKey>) -> Graph needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    existing(path)?
+    let ran: Result<Graph, CliError> = try {
+        provide { sql.sqlite.Open(path, .{}), drip.store.SqliteStore, drip.server.Clock.Live } { try replay_graph(path, stream) }
+    } catch { e => fail unreadable(path, "${e}") }
+    match move ran {
+        .Ok(g) => g,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn replay_graph(path: str, stream: Option<drip.domain.StreamKey>) -> Graph needs { drip.engine.EventStore, drip.engine.Clock } fails { CliError } {
+    let eng = drip.engine.Engine.open() catch { e => fail corrupt(path, "${e}") }
+    let key = match stream {
+        .Some(k) => k.clone(),
+        .None => only_stream([s.key.as_str() for s in eng.streams()])?,
+    }
+    if eng.state().stream(key) is .None { fail CliError.of(.NotFound, "not_found", "stream ${key.as_str()} not found") }
+    Graph.of_state(eng.state(), key, drip.engine.Clock.now())
+}
+
+/// The stream meant when none is named.
+priv fn only_stream(keys: Vec<str>) -> drip.domain.StreamKey fails { CliError } {
+    if keys.is_empty() { fail CliError.of(.NotFound, "not_found", "there are no streams yet") }
+    if keys.len() > 1 { fail CliError.usage("name a stream: ${std.text.join(keys, ", ")}") }
+    drip.domain.StreamKey.parse(keys[0]) catch { e => fail bad_value(e) }
+}

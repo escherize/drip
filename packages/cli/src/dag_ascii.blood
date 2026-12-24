@@ -1,25 +1,104 @@
+/// drip.cli — The work graph as a terminal tree.
+///
+/// Trees are drawn from the API's `DagDoc`, so a graph from a server and one replayed from a local
+/// database look the same.
 namespace drip.cli
 
-/// Render a stream forest or one subtree. Focus changes which rows are printed,
-/// while readiness and dependency information still come from the full state.
-pub fn render_ascii_dag(
-    st: drip.state.WorldState,
-    stream: drip.domain.StreamKey,
-    focus: Option<drip.domain.NodeKey>,
-    now: u64,
-) -> str {
+/// A work graph and what drawing it needs from outside the document.
+pub struct Graph {
+    pub doc: drip.server.DagDoc
+    /// How to name a lease holder; one that is absent is shown by id.
+    pub names: Map<str, str>
+    /// Blockers outside the document that are known to be closed. Any other counts as open.
+    pub closed: Set<str>
+}
+
+/// One stream of a replayed state, as the server would describe it to an unscoped reader.
+pub fn Graph.of_state(st: drip.state.WorldState, stream: drip.domain.StreamKey, now: u64) -> Graph {
     let dag = st.dag()
+    let doc = drip.server.DagDoc { nodes: [], edges: [], layers: [], ready: [] }
+    let g = Graph { doc, names: Map.new(), closed: [] }
+    let members: Set<drip.domain.NodeKey> = []
+    for n in st.stream_nodes(stream) {
+        members.insert(n.key.clone())
+        let d = node_doc(st, dag, n, now)
+        if d.ready { g.doc.ready.push(d.key.clone()) }
+        g.doc.nodes.push(d)
+        for b in dag.blockers(n.key) {
+            if st.node(b) is .Some(blocker) && blocker.is_closed() { g.closed.insert(b.as_str()) }
+        }
+    }
+    for e in dag.edges() {
+        let (from, to, kind) = e
+        if members.contains(from) || members.contains(to) {
+            g.doc.edges.push(drip.server.EdgeDoc { from: from.as_str(), to: to.as_str(), kind: kind.name() })
+        }
+    }
+    // The kernel admits no cycle, so a replayed graph always has layers.
+    for l in dag.layers() ?? [] {
+        let row: Vec<str> = [k.as_str() for k in l if members.contains(k)]
+        if !row.is_empty() { g.doc.layers.push(row) }
+    }
+    for p in st.principals() { g.names.insert(p.id.as_str(), p.display.clone()) }
+    g
+}
+
+priv fn node_doc(st: drip.state.WorldState, dag: drip.state.Dag, n: drip.state.Node, now: u64) -> drip.server.NodeDoc {
+    let labels: Map<str, str> = Map.new()
+    for l in n.labels { labels.insert(l.key.clone(), l.value.clone()) }
+    let claim: Option<drip.server.ClaimDoc> = match st.live_claim(n.key, now) {
+        .Some(c) => .Some(drip.server.ClaimDoc {
+            node: c.node.as_str(), holder: c.holder.as_str(), cap: c.cap.as_str(), lease: c.lease, fence: c.fence, expires_at: c.expires_at,
+        }),
+        .None => .None,
+    }
+    drip.server.NodeDoc {
+        key: n.key.as_str(),
+        title: n.title.clone(),
+        status: n.status(),
+        labels,
+        parent: match dag.parent_of(n.key) {
+            .Some(p) => .Some(p.as_str()),
+            .None => .None,
+        },
+        children: [k.as_str() for k in dag.children(n.key)],
+        blocked_by: [k.as_str() for k in dag.blockers(n.key)],
+        blocks: [k.as_str() for k in dag.blocking(n.key)],
+        ready: st.is_ready(n.key, now),
+        claim,
+        updated_seq: n.updated_seq,
+        created_by: n.created_by.as_str(),
+        created_at: n.created_at,
+        updated_at: n.updated_at,
+    }
+}
+
+/// Node key to its place in the document.
+priv fn positions(doc: drip.server.DagDoc) -> Map<str, u64> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..doc.nodes.len() { at.insert(doc.nodes[i].key.clone(), i) }
+    at
+}
+
+priv struct Branch {
+    key: str
+    prefix: str
+    last: bool
+}
+
+/// Draws the whole forest, or one subtree. Focus changes which rows are printed, while readiness
+/// and blockers still come from the full graph.
+pub fn Graph.render(g: Graph, focus: Option<drip.domain.NodeKey>) -> str {
+    let at = positions(g.doc)
     let out: str = ""
     let ready: Vec<str> = []
     if focus is .Some(root) {
-        if root.stream() == stream && dag.contains(root) {
-            render_tree(st, dag, root, now, mut out, mut ready)
-        }
+        if at.contains(root.as_str()) { render_tree(g, at, root.as_str(), mut out, mut ready) }
     } else {
-        for key in dag.nodes() {
-            if key.stream() != stream { continue }
-            if dag.parent_of(key) is .Some(parent) && parent.stream() == stream { continue }
-            render_tree(st, dag, key, now, mut out, mut ready)
+        for n in g.doc.nodes {
+            // An issue whose parent is out of view starts its own tree.
+            if n.parent is .Some(p) && at.contains(p) { continue }
+            render_tree(g, at, n.key, mut out, mut ready)
         }
     }
     out.push("Ready Frontier (${ready.len()})")
@@ -28,136 +107,97 @@ pub fn render_ascii_dag(
     out
 }
 
-priv struct Branch {
-    key: drip.domain.NodeKey
-    prefix: str
-    last: bool
-}
-
-priv fn render_tree(
-    st: drip.state.WorldState,
-    dag: drip.state.Dag,
-    root: drip.domain.NodeKey,
-    now: u64,
-    mut out: str,
-    mut ready: Vec<str>,
-) {
+priv fn render_tree(g: Graph, at: Map<str, u64>, root: str, mut out: str, mut ready: Vec<str>) {
     let stack: Vec<Branch> = [Branch { key: root.clone(), prefix: "", last: true }]
     while (try stack.pop()).ok() is .Some(branch) {
-        let .Some(node) = st.node(branch.key) else { continue }
+        let .Some(i) = at.get_cloned(branch.key) else { continue }
         let prefix = branch.prefix.clone()
         if branch.key != root {
             out.push(prefix)
             out.push(if branch.last { "└── " } else { "├── " })
             prefix.push(if branch.last { "    " } else { "│   " })
         }
-        render_node(st, dag, node, now, mut out, mut ready)
+        render_node(g, at, g.doc.nodes[i], mut out, mut ready)
 
         // Reverse push preserves sibling order without recursion on deep trees.
-        let children = dag.children(branch.key)
-        let i = children.len()
+        let children = g.doc.nodes[i].children.clone()
+        let left = children.len()
         let last = true
-        while i > 0 {
-            i -= 1
-            if children[i].stream() != root.stream() { continue }
-            stack.push(Branch { key: children[i].clone(), prefix: prefix.clone(), last })
+        while left > 0 {
+            left -= 1
+            if !at.contains(children[left]) { continue }
+            stack.push(Branch { key: children[left].clone(), prefix: prefix.clone(), last })
             last = false
         }
     }
 }
 
-// Keep user text on one terminal row and neutralize escape sequences.
+/// The part of the graph at and below `root`, or `.None` when `root` is not in it.
+pub fn Graph.subtree(g: Graph, root: drip.domain.NodeKey) -> Option<drip.server.DagDoc> {
+    let at = positions(g.doc)
+    if !at.contains(root.as_str()) { return .None }
+    let kept: Set<str> = []
+    let todo: Vec<str> = [root.as_str()]
+    while (try todo.pop()).ok() is .Some(key) {
+        let .Some(i) = at.get_cloned(key) else { continue }
+        kept.insert(key)
+        for c in g.doc.nodes[i].children { todo.push(c.clone()) }
+    }
+    let out = drip.server.DagDoc { nodes: [], edges: [], layers: [], ready: [k.clone() for k in g.doc.ready if kept.contains(k)] }
+    for n in g.doc.nodes {
+        if kept.contains(n.key) { out.nodes.push(n.clone()) }
+    }
+    for e in g.doc.edges {
+        if kept.contains(e.from) || kept.contains(e.to) { out.edges.push(e.clone()) }
+    }
+    for l in g.doc.layers {
+        let row: Vec<str> = [k.clone() for k in l if kept.contains(k)]
+        if !row.is_empty() { out.layers.push(row) }
+    }
+    .Some(out)
+}
+
+// Keep user text on one terminal row and neutralize escape sequences, including the C1 controls
+// (U+0080 to U+009F, encoded as 0xC2 then 0x80 to 0x9F) that some terminals obey.
 priv fn terminal_text(value: str) -> str {
     let bytes = std.bytes.Bytes.with_capacity(value.len())
     for i in 0..value.len() {
         let b = value.byte(i)
-        bytes.push_byte(if b < 32 || b == 127 { ' ' } else { b })
+        let c1 = (b == 0xC2 && value.byte(i + 1) < 0xA0) || (i > 0 && value.byte(i - 1) == 0xC2 && b < 0xA0)
+        bytes.push_byte(if b < 32 || b == 127 || c1 { ' ' } else { b })
     }
     bytes.to_str() ?? ""
 }
 
-priv fn render_node(
-    st: drip.state.WorldState,
-    dag: drip.state.Dag,
-    node: drip.state.Node,
-    now: u64,
-    mut out: str,
-    mut ready: Vec<str>,
-) {
-    out.push("${node.key.as_str()} ${terminal_text(node.title)} [${terminal_text(node.status())}]")
-    if node.label("priority") is .Some(priority) {
+/// A display name as a mention: `@ada` for `Ada Lovelace (@ada)`, `@ada` and `ada`.
+priv fn mention(display: str) -> str {
+    let shown = terminal_text(display)
+    if shown.starts_with("@") { return shown }
+    if shown.ends_with(")") && (try shown.find("(@")).ok() is .Some(i) { return shown[i + 1..shown.len() - 1].clone() }
+    "@${shown}"
+}
+
+priv fn render_node(g: Graph, at: Map<str, u64>, node: drip.server.NodeDoc, mut out: str, mut ready: Vec<str>) {
+    out.push("${node.key} ${terminal_text(node.title)} [${terminal_text(node.status)}]")
+    if node.labels.get_view("priority") is .Some(priority) {
         out.push(" [P${terminal_text(priority)}]")
     }
-    if st.is_ready(node.key, now) {
+    if node.ready {
         out.push(" [READY]")
-        ready.push(node.key.as_str())
-    } else if st.live_claim(node.key, now) is .Some(claim) {
-        let handle = match st.principal(claim.holder) {
-            .Some(p) => terminal_text(p.display),
-            .None => claim.holder.as_str(),
-        }
-        out.push(" [CLAIMED @$handle fence=${claim.fence}]")
+        ready.push(node.key.clone())
+    } else if node.claim is .Some(claim) {
+        out.push(" [CLAIMED ${mention(g.names.get_cloned(claim.holder) ?? claim.holder)} fence=${claim.fence}]")
     }
-    let open: Vec<str> = []
-    for key in dag.blockers(node.key) {
-        if st.node(key) is .Some(blocker) && !blocker.is_closed() {
-            open.push(key.as_str())
+    if !node.ready {
+        let open: Vec<str> = []
+        for key in node.blocked_by {
+            let closed = match at.get_cloned(key) {
+                .Some(i) => drip.state.is_closed_status(g.doc.nodes[i].status),
+                .None => g.closed.contains(key),
+            }
+            if !closed { open.push(key.clone()) }
         }
+        if !open.is_empty() { out.push(" (blocked by: ${std.text.join(open, ", ")})") }
     }
-    if !open.is_empty() { out.push(" (blocked by: ${std.text.join(open, ", ")})") }
     out.push("\n")
-}
-
-namespace drip.cli.preview
-
-/// Render an isolated example without opening a store or requiring a running server.
-/// Run with blood run drip.cli.preview.main.
-pub fn main() -> u8 needs { std.sys.Stdio }
-    fails { drip.domain.DomainError, drip.engine.EngineError, std.sys.IoError } {
-    let stream = drip.domain.StreamKey.parse("DRIP")?
-    let eng = example(stream)?
-    let tree = drip.cli.render_ascii_dag(eng.state(), stream, .None, drip.engine.MANUAL_EPOCH)
-    std.sys.Stdio.write_out(tree)?
-    0
-}
-
-pub fn example(stream: drip.domain.StreamKey) -> drip.engine.Engine
-    fails { drip.domain.DomainError, drip.engine.EngineError } {
-    provide { drip.engine.EventStore.Memory, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
-        let eng = drip.engine.Engine.new()
-        let boot = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("alex")?)?
-        let _ = eng.run(boot.token, .CreateStream {
-            key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Release")?,
-        })?
-        let titles = ["Ship", "Build", "Compile", "Test", "Publish", "Docs", "Design"]
-        let parents: Vec<u64> = [0, 1, 2, 2, 1, 0, 0]
-        for i in 0..parents.len() {
-            let parent: Option<drip.domain.NodeKey> = if parents[i] == 0 {
-                .None
-            } else {
-                .Some(drip.domain.NodeKey.of(stream, parents[i]))
-            }
-            let labels: Vec<drip.event.Label> = []
-            if i == 2 {
-                labels.push(drip.event.Label { key: "status", value: "todo" })
-                labels.push(drip.event.Label { key: "priority", value: "1" })
-            }
-            if i == 6 { labels.push(drip.event.Label { key: "status", value: "done" }) }
-            let _ = eng.run(boot.token, .CreateNode {
-                stream: stream.clone(), parent, title: drip.domain.NonEmptyTitle.parse(titles[i])?, labels,
-            })?
-        }
-        let blockers: Vec<u64> = [3, 7, 6]
-        for number in blockers {
-            let _ = eng.run(boot.token, .AddEdge {
-                from: drip.domain.NodeKey.of(stream, number),
-                to: drip.domain.NodeKey.of(stream, 5),
-                kind: .Blocks,
-            })?
-        }
-        let _ = eng.run(boot.token, .AcquireClaim {
-            node: drip.domain.NodeKey.of(stream, 4), ttl: 60,
-        })?
-        eng
-    }
 }

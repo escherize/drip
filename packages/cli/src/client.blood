@@ -1,0 +1,115 @@
+/// drip.cli — The HTTP/1.1 client for the server's JSON API.
+///
+/// The transport is `http.Call`: `main` provides `http.ClientFetch`, tests an in-memory loopback.
+namespace drip.cli
+
+/// Where `drip up` listens and the client looks when nothing else is said.
+pub const DEFAULT_PORT: u16 = 4747
+pub const DEFAULT_URL: str = "http://127.0.0.1:4747"
+
+/// A list or a log can be much larger than one ordinary answer.
+priv const MAX_ANSWER_BYTES: u64 = 268_435_456
+
+/// The server caps `Idempotency-Key` here; the CLI may append a suffix of its own.
+priv const MAX_IDEM: u64 = drip.engine.MAX_IDEM_KEY_BYTES - 16
+
+/// A server, and who is asking it.
+pub struct Server {
+    /// `scheme://host[:port]`, with no trailing slash.
+    pub url: str
+    pub token: Option<drip.domain.RawToken>
+}
+
+/// The transport policy: plain HTTP and private addresses are what local and LAN servers use.
+pub fn transport() -> http.ClientFetchConfig { http.ClientFetchConfig { allow_http: true, allow_private_ips: true } }
+
+/// Parses a server address and an optional token. An empty token counts as absent.
+pub fn Server.at(url: str, token: Option<str>) -> Server fails { CliError } {
+    let base = url.trim()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let bad = CliError.usage("server address '${url}' must look like ${DEFAULT_URL}")
+    if !base.starts_with("http://") && !base.starts_with("https://") { fail bad }
+    if base.contains("?") || base.contains("#") || base.contains("@") { fail bad }
+    for i in 0..base.len() {
+        let c = base.byte(i)
+        if c <= ' ' || c >= 127 || c == '\'' || c == '"' || c == '\\' { fail bad }
+    }
+    let _ = http.parse_url("${base}/") catch { _ => fail bad }
+    let raw = (token ?? "").trim()
+    let parsed: Option<drip.domain.RawToken> = if raw.is_empty() {
+        .None
+    } else {
+        .Some(drip.domain.RawToken.parse(raw) catch { e => fail CliError.of(.Unauthenticated, "bad_token", "the token is malformed: ${e.why}") })
+    }
+    Server { url: base, token: parsed }
+}
+
+/// An idempotency key as typed, once it is known to fit a header.
+pub fn idem_key(raw: Option<str>) -> Option<str> fails { CliError } {
+    let .Some(k) = raw else { return .None }
+    if k.is_empty() || k.len() > MAX_IDEM { fail CliError.usage("--idem must be 1..=${MAX_IDEM} bytes") }
+    for i in 0..k.len() {
+        if k.byte(i) <= ' ' || k.byte(i) >= 127 { fail CliError.usage("--idem may hold only printable ASCII without spaces") }
+    }
+    .Some(k.clone())
+}
+
+/// Sends an authenticated `GET /api/v1{path}` and returns the JSON text.
+pub fn Server.get(s: Server, path: str) -> str needs { http.Call } fails { CliError } {
+    s.send(.Get, path, "", .None)?
+}
+
+/// Sends an authenticated write with a JSON body and returns what it did.
+pub fn Server.write(s: Server, method: http.Method, path: str, body: str, idem: Option<str>) -> drip.server.AppliedDoc
+    needs { http.Call } fails { CliError } {
+    decoded<drip.server.AppliedDoc>(s.send(method, path, body, idem)?)?
+}
+
+/// Reads a server document.
+priv fn decoded<T: std.Json>(text: str) -> T fails { CliError } {
+    std.json.decode<T>(text) catch { e => fail CliError.of(.Failed, "bad_response", "the server's answer is not the expected document: ${e}") }
+}
+
+priv fn Server.send(s: Server, method: http.Method, path: str, body: str, idem: Option<str>) -> str needs { http.Call } fails { CliError } {
+    let .Some(token) = s.token else {
+        fail CliError.of(.Unauthenticated, "unauthenticated", "no token: set DRIP_TOKEN or pass --token")
+    }
+    let req = try {
+        let r = http.ClientRequest.new(method, "${s.url}/api/v1${path}").with_bearer(token.reveal())?
+        if idem is .Some(k) { r = r.with_header("Idempotency-Key", k)? }
+        if !body.is_empty() { r = r.with_json_body(body) }
+        r
+    } catch { _ => fail CliError.usage("the token or --idem cannot be sent in a header") }
+    exchange(req)?
+}
+
+/// Whether the server answers at all; the one call that needs no token.
+pub fn Server.health(s: Server) -> str needs { http.Call } fails { CliError } {
+    exchange(http.ClientRequest.get("${s.url}/api/v1/health"))?
+}
+
+priv fn exchange(req: http.ClientRequest) -> str needs { http.Call } fails { CliError } {
+    let asked = http.ClientRequest { max_response_bytes: MAX_ANSWER_BYTES, ..req.clone() }
+    let r = http.Call.execute(asked) catch { e => fail unreachable(e, req.method) }
+    let text = r.text() catch { _ => fail CliError.of(.Failed, "bad_response", "the server's answer is not text") }
+    if r.status >= 200 && r.status < 300 { return text }
+    match try std.json.decode<drip.server.ErrorDoc>(text) {
+        .Ok(d) => fail CliError.of_status(r.status, d.error.code, d.error.message),
+        // Not this API's refusal, so its status says nothing about the request.
+        .Err(_) => fail CliError.of(.Failed, "bad_response", "HTTP ${r.status} without a drip error document; is ${req.url} a drip server?"),
+    }
+}
+
+/// A failure below HTTP. A write that may have arrived says so.
+priv fn unreachable(e: http.ClientError, method: http.Method) -> CliError {
+    let sent = match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .InvalidUrl { .. } | .Tls { .. } | .Insecure => false,
+            .Timeout { phase } => !(phase is .Connect),
+            _ => true,
+        },
+        .Response { .. } => true,
+    }
+    let doubt = if sent && !(method is .Get) { "; the write may have been applied, so read back before retrying" } else { "" }
+    CliError.of(.Failed, "transport", "${e}${doubt}")
+}

@@ -1,0 +1,554 @@
+/// Command-line tests. Each command below runs through `entry`, the function `main` calls, against
+/// the real server application over `http.Call.Loopback`, with its streams captured.
+namespace drip.cli
+
+// ---------------------------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------------------------
+
+/// What one command line did.
+priv struct Ran {
+    status: u8
+    out: str
+    err: str
+}
+
+priv fn cli(args: Vec<str>) -> Ran
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let status = entry(args)
+    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+/// `cli` as the holder of `token`.
+priv fn cli_as(token: str, args: Vec<str>) -> Ran
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    let full: Vec<str> = ["--url", "http://local", "--token", token.clone()]
+    for a in args { full.push(a.clone()) }
+    cli(full)?
+}
+
+/// The refusal a `--json-errors` run wrote; stdout must stay empty and the exit must agree.
+priv fn refusal(r: Ran) -> ErrorDetail fails { std.json.Bad } {
+    assert r.out == ""
+    let d = std.json.decode<ErrorLine>(r.err)?.error
+    assert d.exit == r.status
+    d.clone()
+}
+
+priv fn applied(r: Ran) -> drip.server.AppliedDoc fails { std.json.Bad } {
+    assert r.status == 0 && r.err == ""
+    std.json.decode<drip.server.AppliedDoc>(r.out)?
+}
+
+/// A founded in-memory server and its root token.
+priv fn new_server() -> (drip.server.ServerHandle, str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let s = drip.server.ServerState.new(drip.engine.Engine.new())
+    let b = s.engine.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Ada (@ada)")?)?
+    (drip.server.ServerHandle.new(move s), b.token.reveal())
+}
+
+priv fn invocation(args: Vec<str>) -> Invocation fails { CliError } {
+    match parse(args)? {
+        .Run(i) => i.clone(),
+        _ => fail CliError.usage("not a command"),
+    }
+}
+
+/// The exit status `parse` refuses `args` with, `0` when it accepts them.
+priv fn parse_status(args: Vec<str>) -> u8 {
+    match try parse(args) {
+        .Ok(_) => 0,
+        .Err(e) => e.exit.status(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------------------------
+
+test "options may come anywhere, in either spelling, and repeat only where allowed" {
+    let inv = invocation(["--json", "issue", "--url=http://h", "create", "ENG", "--label", "a=1", "A title", "--label=b=2=3", "--body", "- item"])?
+    assert inv.op == Op.IssueCreate && inv.operands == ["ENG", "A title"]
+    assert inv.values("--label") == ["a=1", "b=2=3"] && inv.value("--body") == .Some("- item") && inv.value("--url") == .Some("http://h")
+    assert inv.has("--json") && !inv.has("--parent")
+    assert invocation(["issue", "create", "ENG", "--", "--dashed"])?.operands == ["ENG", "--dashed"]
+    assert parse_status(["claim", "ENG-1", "--ttl", "1", "--ttl", "2"]) == 2
+}
+
+test "malformed command lines are usage errors" {
+    assert parse_status([]) == 2
+    assert parse_status(["bogus"]) == 2
+    assert parse_status(["issue"]) == 2
+    assert parse_status(["issue", "edge"]) == 2
+    assert parse_status(["issue", "view"]) == 2
+    assert parse_status(["issue", "view", "ENG-1", "ENG-2"]) == 2
+    assert parse_status(["health", "--fence", "1"]) == 2
+    assert parse_status(["claim", "ENG-1", "--ttl"]) == 2
+    assert parse_status(["claim", "--ttl", "--json", "ENG-1"]) == 2
+    assert parse_status(["health", "--json=yes"]) == 2
+    assert parse_status(["dag"]) == 0 && parse_status(["dag", "ENG"]) == 0
+}
+
+test "help covers every command, its options and every exit status" {
+    let all = help_text("")
+    for c in commands() {
+        assert all.contains("drip ${c.words}")
+        let one = help_text(c.words)
+        for f in c.flags { assert one.contains(f.name) }
+        let asked: Vec<str> = []
+        for w in std.text.split(c.words, " ") { asked.push(w.clone()) }
+        asked.push("--help")
+        let explained = match parse(asked)? {
+            .Help { words } => words == c.words,
+            _ => false,
+        }
+        assert explained
+    }
+    for n in 0..7 { assert all.contains("${n} ") }
+    assert help_text("issue").contains("drip issue edge add FROM TO") && !help_text("issue").contains("drip claim")
+    assert help_text("renew").contains("drip renew KEY --fence N [--ttl TIME]")
+    assert all.contains(DEFAULT_URL) && DEFAULT_URL.ends_with(":${DEFAULT_PORT}")
+}
+
+test "durations take plain seconds or a unit" {
+    assert seconds("--ttl", "90")? == 90 && seconds("--ttl", "90s")? == 90 && seconds("--ttl", "15m")? == 900
+    assert seconds("--ttl", "2h")? == 7200 && seconds("--ttl", "7d")? == 604_800
+    for bad in ["", "0", "0h", "h", "-1", "2w", "1.5h", "18446744073709551615d"] { assert (try seconds("--ttl", bad)).is_err() }
+}
+
+test "server addresses and tokens are checked before anything is sent" {
+    assert Server.at("http://10.0.0.2:4747//", .None)?.url == "http://10.0.0.2:4747"
+    for bad in ["", "localhost:4747", "ftp://h", "http://", "http://u:p@h", "http://h?x", "http://h'; rm"] {
+        assert (try Server.at(bad, .None)) is .Err(e) && e.exit == Exit.Usage
+    }
+    assert Server.at("http://h", .Some(" "))?.token is .None
+    assert (try Server.at("http://h", .Some("nope"))) is .Err(e) && e.exit == Exit.Unauthenticated
+    assert shell_word("http://h:1/x_y-z.w") == "http://h:1/x_y-z.w" && shell_word("a'b;c") == "'a'\\''b;c'"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exit statuses and streams
+// ---------------------------------------------------------------------------------------------
+
+test "each HTTP refusal has one exit status" {
+    let cases: Vec<(u16, u8)> = [(400, 2), (413, 2), (422, 2), (401, 6), (403, 4), (404, 3), (409, 4), (405, 1), (500, 1), (503, 1)]
+    for c in cases { assert CliError.of_status(c.0, "c", "m").exit.status() == c.1 }
+}
+
+test "every exit status is reachable, with a JSON diagnostic and an empty stdout" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["issue", "create", "ENG", "One"])?.status == 0
+                assert refusal(cli_as(root, ["issue", "view", "nope", "--json-errors"])?)?.exit == 2
+                assert refusal(cli_as(root, ["issue", "view", "ENG-9", "--json-errors"])?)?.exit == 3
+                assert refusal(cli_as(root, ["renew", "ENG-1", "--fence", "1", "--json-errors"])?)?.code == "not_claimed"
+                let idle = refusal(cli_as(root, ["issue", "update", "ENG-1", "--json-errors"])?)?
+                assert idle.exit == 5 && idle.code == "nothing_to_do"
+                assert refusal(cli_as("drip_unknownunknownunknownunknown", ["whoami", "--json-errors"])?)?.exit == 6
+                assert refusal(cli(["whoami", "--url", "http://local", "--json-errors"])?)?.code == "unauthenticated"
+                // Without --json-errors the same refusal is one plain line.
+                let plain = cli_as(root, ["issue", "view", "ENG-9"])?
+                assert plain.status == 3 && plain.out == "" && plain.err == "drip: node ENG-9 not found\n"
+                // The switch works even when the rest of the line does not parse.
+                assert refusal(cli(["bogus", "--json-errors"])?)?.exit == 2
+            }
+        }
+    }
+}
+
+/// A port that was just free: bound to learn its number, then closed.
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = http.listen_on(http.LOOPBACK, 0)?
+    defer { std.sys.Net.close(move l) ?? () }
+    std.sys.Net.local_port(l)?
+}
+
+test "an unreachable server exits 1 through the real client transport" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+            let port = closed_port()?
+            let r = refusal(cli(["health", "--url", "http://127.0.0.1:${port}", "--json-errors"])?)?
+            assert r.exit == 1 && r.code == "transport"
+        }
+    }
+}
+
+test "a server that is not drip exits 1 whatever its status" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 404, "<h1>Not Found</h1>")
+            let r = refusal(cli(["health", "--url", "http://local", "--json-errors"])?)?
+            assert r.exit == 1 && r.code == "bad_response"
+            http.ClientStubCtrl.on_get("/api/v1/whoami", 200, "<h1>Welcome</h1>")
+            let w = refusal(cli(["whoami", "--url", "http://local", "--token", "drip_unknownunknownunknownunknown", "--json-errors"])?)?
+            assert w.exit == 1 && w.code == "bad_response"
+        }
+    }
+}
+
+test "the environment supplies the address and token, and options win" {
+    provide { std.sys.Host } {
+        provide { drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_URL", "http://local"), ("DRIP_TOKEN", root)])?) } {
+                provide { drip.server.DripApp(h), http.Call.Loopback } {
+                    let me = std.json.decode<drip.server.WhoamiDoc>(cli(["whoami", "--json"])?.out)?
+                    assert me.display == "Ada (@ada)" && me.scope == "*"
+                    assert cli(["whoami", "--token", "drip_unknownunknownunknownunknown"])?.status == 6
+                    assert cli(["whoami", "--url", "nonsense"])?.status == 2
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+test "issues are created, listed, updated and viewed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let made = cli_as(root, ["stream", "create", "ENG", "Engineering", "--accent", "#a0b1c2"])?
+                assert made.status == 0 && made.out == "created stream ENG\n" && made.err.contains("warning")
+                assert cli_as(root, ["stream", "create", "OPS", "Ops", "--accent", "red"])?.status == 2
+                assert cli_as(root, ["stream", "list"])?.out == "ENG  Engineering\n"
+                // A retry with the same key adds neither an issue nor a second body.
+                let create: Vec<str> = ["issue", "create", "ENG", "First", "--body", "why\nhow", "--label", "area=core", "--idem", "k1", "--json"]
+                let first = applied(cli_as(root, create)?)?
+                assert first.node == .Some("ENG-1") && !first.replayed
+                assert applied(cli_as(root, create)?)?.replayed
+                assert applied(cli_as(root, ["issue", "create", "ENG", "Second", "--parent", "ENG-1", "--json"])?)?.node == .Some("ENG-2")
+
+                let seen = std.json.decode<IssueDoc>(cli_as(root, ["issue", "view", "ENG-1", "--json"])?.out)?
+                assert seen.blocks.len() == 1 && seen.blocks[0].schema == "comment@1" && seen.blocks[0].body == .Some("why\nhow")
+                assert seen.node.children == ["ENG-2"] && first.updated_seq == .Some(seen.node.updated_seq)
+
+                assert cli_as(root, ["issue", "update", "ENG-2", "--status", "todo", "--label", "area=web"])?.status == 0
+                assert cli_as(root, ["issue", "list", "ENG", "--status", "todo"])?.out.starts_with("ENG-2  [todo]")
+                assert cli_as(root, ["issue", "list", "ENG", "--status", "backlog"])?.out.starts_with("ENG-1  [backlog]")
+                assert cli_as(root, ["issue", "list", "ENG", "--label", "area=core", "--search", "FIRST"])?.out.starts_with("ENG-1")
+                assert cli_as(root, ["issue", "list", "ENG", "--under", "ENG-2"])?.out.starts_with("ENG-2")
+                // No match is a success.
+                let none = cli_as(root, ["issue", "list", "ENG", "--claimed", "--json"])?
+                assert none.status == 0 && none.out == "[]\n"
+                assert applied(cli_as(root, ["issue", "update", "ENG-2", "--clear-label", "area", "--title", "Renamed", "--json"])?)?.updated_seq is .Some(_)
+                let after = std.json.decode<IssueDoc>(cli_as(root, ["issue", "view", "ENG-2", "--json"])?.out)?.node
+                assert after.title == "Renamed" && !after.labels.contains("area")
+                // A stale version loses.
+                assert cli_as(root, ["issue", "update", "ENG-2", "--status", "done", "--expected-seq", "1"])?.status == 4
+                assert cli_as(root, ["issue", "update", "ENG-2", "--status", "a", "--label", "status=b"])?.status == 2
+            }
+        }
+    }
+}
+
+test "leases are fenced from claim to completion" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["issue", "create", "ENG", t.clone()])?.status == 0 }
+                let .Some(lease) = applied(cli_as(root, ["claim", "ENG-1", "--ttl", "2h", "--json"])?)?.claim else { fail std.NotFound {} }
+                assert lease.expires_at == drip.engine.MANUAL_EPOCH + 7200
+                let fence = "${lease.fence}"
+                assert cli_as(root, ["claim", "ENG-1"])?.status == 4
+                assert cli_as(root, ["renew", "ENG-1"])?.status == 2
+                assert cli_as(root, ["renew", "ENG-1", "--fence", "1"])?.status == 4
+                assert cli_as(root, ["renew", "ENG-1", "--fence", fence.clone(), "--ttl", "60"])?.out.starts_with("renewed ENG-1 fence=${fence}")
+                // A block with a dead fence is refused before it is written.
+                assert refusal(cli_as(root, ["issue", "block", "add", "ENG-1", "finding@1", "x", "--fence", "1", "--json-errors"])?)?.code == "stale_fence"
+                assert refusal(cli_as(root, ["issue", "block", "add", "ENG-2", "finding@1", "x", "--fence", "1", "--json-errors"])?)?.code == "not_claimed"
+                assert cli_as(root, ["issue", "block", "add", "ENG-1", "finding@1", "x", "--fence", fence.clone()])?.status == 0
+                // So is the result of a completion that cannot succeed.
+                assert cli_as(root, ["complete", "ENG-1", "--fence", "1", "--result", "wrong"])?.status == 4
+                assert cli_as(root, ["complete", "ENG-1", "--fence", "1", "--result", "wrong", "--idem", "bad"])?.status == 4
+                let finish: Vec<str> = ["complete", "ENG-1", "--fence", fence, "--result", "all good", "--idem", "done-1"]
+                assert cli_as(root, finish)?.out == "completed ENG-1\n"
+                assert cli_as(root, finish)?.status == 0
+                let done = std.json.decode<IssueDoc>(cli_as(root, ["issue", "view", "ENG-1", "--json"])?.out)?
+                assert done.node.status == "done" && done.node.claim is .None
+                assert [b.body.clone() ?? "" for b in done.blocks] == ["x", "all good"]
+                let two = applied(cli_as(root, ["claim", "ENG-2", "--json"])?)?
+                assert two.claim is .Some(c) && cli_as(root, ["release", "ENG-2", "--fence", "${c.fence}"])?.out == "released ENG-2\n"
+            }
+        }
+    }
+}
+
+test "the work graph is drawn from the server document, across streams" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["dag"])?.status == 3
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                for t in ["Ship", "Build", "Test"] { assert cli_as(root, ["issue", "create", "ENG", t.clone()])?.status == 0 }
+                for k in ["ENG-2", "ENG-3"] { assert cli_as(root, ["issue", "edge", "add", "ENG-1", k.clone(), "--kind", "parent"])?.status == 0 }
+                assert cli_as(root, ["issue", "edge", "add", "ENG-2", "ENG-3"])?.out == "added ENG-2 blocks ENG-3\n"
+                assert refusal(cli_as(root, ["issue", "edge", "add", "ENG-3", "ENG-2", "--json-errors"])?)?.code == "dag_cycle"
+                let lease = applied(cli_as(root, ["claim", "ENG-2", "--json"])?)?
+                assert lease.claim is .Some(c) && cli_as(root, ["dag"])?.out == "ENG-1 Ship [backlog]\n├── ENG-2 Build [backlog] [CLAIMED @ada fence=${c.fence}]\n└── ENG-3 Test [backlog] (blocked by: ENG-2)\nReady Frontier (0)\n"
+
+                // With two streams one must be named, directly or through --under.
+                assert cli_as(root, ["stream", "create", "OPS", "Ops"])?.status == 0
+                assert cli_as(root, ["issue", "create", "OPS", "Deploy"])?.status == 0
+                assert cli_as(root, ["issue", "edge", "add", "OPS-1", "ENG-3"])?.status == 0
+                assert cli_as(root, ["dag"])?.status == 2
+                assert cli_as(root, ["dag", "--under", "ENG-3"])?.out.starts_with("ENG-3 Test [backlog] (blocked by: ENG-2, OPS-1)\n")
+                assert cli_as(root, ["issue", "update", "OPS-1", "--status", "done"])?.status == 0
+                assert cli_as(root, ["dag", "--under", "ENG-3"])?.out.starts_with("ENG-3 Test [backlog] (blocked by: ENG-2)\n")
+                assert cli_as(root, ["dag", "ENG", "--under", "OPS-1"])?.status == 2
+                assert cli_as(root, ["dag", "--under", "ENG-9"])?.status == 3
+
+                let part = std.json.decode<drip.server.DagDoc>(cli_as(root, ["dag", "ENG", "--under", "ENG-3", "--json"])?.out)?
+                assert [n.key.clone() for n in part.nodes] == ["ENG-3"] && part.edges.len() == 3
+                assert cli_as(root, ["issue", "edge", "rm", "ENG-2", "ENG-3"])?.status == 0
+                assert cli_as(root, ["issue", "edge", "rm", "ENG-2", "ENG-3"])?.status == 3
+                assert cli_as(root, ["issue", "edge", "add", "ENG-2", "ENG-3", "--kind", "likes"])?.status == 2
+            }
+        }
+    }
+}
+
+test "a spawned bot's exports work, stay in scope, and die on revocation" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["issue", "create", "ENG", t.clone()])?.status == 0 }
+                let spawn: Vec<str> = ["bot", "spawn", "worker-42", "--under", "ENG-2", "--rights", "read,write,claim", "--depth", "0", "--ttl", "2h", "--idem", "w42", "--env"]
+                let r = cli_as(root, spawn)?
+                let lead = "export DRIP_URL=http://local DRIP_TOKEN="
+                assert r.status == 0 && r.out.starts_with(lead) && r.out.ends_with("\n")
+                let token = r.out[lead.len()..r.out.len() - 1].clone()
+                assert !token.contains(" ") && !r.err.contains(token)
+                // The token is shown once: a retry must not print an empty one.
+                assert refusal(cli_as(root, ["bot", "spawn", "worker-42", "--idem", "w42", "--env", "--json-errors"])?)?.code == "token_already_shown"
+                assert cli_as(root, ["bot", "spawn", "x", "--env", "--json"])?.status == 2
+
+                let me = std.json.decode<drip.server.WhoamiDoc>(cli_as(token, ["whoami", "--json"])?.out)?
+                assert me.is_bot && me.scope == "subtree:ENG-2" && me.max_bot_depth == 0
+                assert me.rights == ["read", "write", "claim"] && me.expires_at == .Some(drip.engine.MANUAL_EPOCH + 7200)
+                assert cli_as(token, ["dag"])?.out.starts_with("ENG-2 Two")
+                assert cli_as(token, ["issue", "view", "ENG-1"])?.status == 4
+                assert cli_as(token, ["bot", "spawn", "child"])?.status == 4
+
+                let listed = std.json.decode<Vec<drip.server.AgentDoc>>(cli_as(root, ["agents", "--json"])?.out)?
+                assert listed.len() == 2 && listed[1].display == "worker-42"
+                let gone = cli_as(root, ["cap", "revoke", me.cap, "--reason", "done", "--json-errors"])?
+                assert gone.status == 0 && std.json.decode<NoteLine>(gone.err)?.warning.code == "reason_not_stored"
+                assert cli_as(token, ["whoami"])?.status == 6
+                assert cli_as(root, ["principal", "revoke", me.principal])?.status == 0
+                assert cli_as(root, ["principal", "revoke", "cap_x"])?.status == 2
+                assert cli_as(root, ["agents"])?.out.contains("REVOKED")
+            }
+        }
+    }
+}
+
+test "grants are checked before they are sent" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["bot", "spawn", "a b"])?.status == 2
+                assert cli_as(root, ["bot", "spawn", "a", "--rights", "read,fly"])?.status == 2
+                assert cli_as(root, ["bot", "spawn", "a", "--depth", "256"])?.status == 2
+                assert cli_as(root, ["bot", "spawn", "a", "--stream", "OPS", "--under", "ENG-1"])?.status == 2
+                let doc = applied(cli_as(root, ["invite", "create", "@bob", "--name", "Bob", "--stream", "ENG", "--rights", "read", "--json"])?)?
+                assert doc.token is .None && doc.invite_url is .Some(u) && u.starts_with("http://local/invite/inv_")
+                assert cli_as(root, ["agents"])?.out.contains("Bob (@bob)")
+            }
+        }
+    }
+}
+
+test "views, the log and redaction" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["issue", "create", "ENG", "Core", "--label", "area=core"])?.status == 0
+                assert cli_as(root, ["issue", "create", "ENG", "Web", "--label", "area=web"])?.status == 0
+                let spec = "{\"slug\":\"core-only\",\"title\":\"Core only\",\"layout\":\"list\",\"stream\":\"ENG\",\"group_by\":null,\"columns\":[],\"filter\":[\"area=core\"],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-view")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let file = std.path.join(std.r#test.TempDir.path(dir), "view.json")
+                std.sys.write_text(file, spec)?
+                assert cli_as(root, ["view", "save", spec])?.out == "saved view core-only\n"
+                assert cli_as(root, ["view", "save", file.clone()])?.status == 0
+                assert cli_as(root, ["view", "save", "${file}.missing"])?.status == 3
+                assert cli_as(root, ["view", "save", "{\"slug\":1}"])?.status == 2
+                assert cli_as(root, ["view", "list"])?.out.contains("core-only  list  Core only\n")
+                let run = std.json.decode<drip.server.ViewRunDoc>(cli_as(root, ["view", "run", "core-only", "--json"])?.out)?
+                assert run.groups.len() == 1 && [n.key.clone() for n in run.groups[0].nodes] == ["ENG-1"]
+                assert cli_as(root, ["view", "delete", "core-only"])?.status == 0
+                assert cli_as(root, ["view", "run", "core-only"])?.status == 3
+
+                let block = applied(cli_as(root, ["issue", "block", "add", "ENG-1", "note@1", "password", "--json"])?)?
+                let seen = std.json.decode<IssueDoc>(cli_as(root, ["issue", "view", "ENG-1", "--json"])?.out)?
+                assert cli_as(root, ["redact", seen.blocks[0].payload.clone(), "--reason", "leak"])?.status == 0
+                assert cli_as(root, ["redact", "beef"])?.status == 2
+                let hidden = cli_as(root, ["issue", "view", "ENG-1"])?.out
+                assert hidden.contains("(redacted)") && !hidden.contains("password")
+                let tail = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--after", "${block.seq - 1}", "--json"])?.out)?
+                assert [e.kind.clone() for e in tail.events] == ["BlockAppended", "PayloadRedacted"]
+                let about = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--node", "ENG-1", "--json"])?.out)?
+                assert [e.kind.clone() for e in about.events] == ["NodeCreated", "BlockAppended"]
+                assert cli_as(root, ["verify-log"])?.out.starts_with("ok ")
+            }
+        }
+    }
+}
+
+test "the log is read past one page" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "create", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["issue", "create", "ENG", "One"])?.status == 0
+                let s = Server.at("http://local", .Some(root.clone()))?
+                for i in 0..drip.server.EVENT_PAGE { let _ = comment(s, "ENG-1", "${i}", .None)? }
+                let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--json"])?.out)?
+                assert seen.events.len() > drip.server.EVENT_PAGE
+                for i in 0..seen.events.len() { assert seen.events[i].seq == i }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Without a server
+// ---------------------------------------------------------------------------------------------
+
+/// A server no test here may reach.
+priv layer NoServer: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { let _ = b }
+    fn handle(mut req: http.Request) -> http.Response {
+        let _ = req
+        http.Response.status(500)
+    }
+}
+
+test "skills are listed, printed and installed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            assert std.json.decode<Vec<str>>(cli(["skill", "list", "--json"])?.out)? == skill_names()
+            let bundled = skill_content("drip") ?? ""
+            assert !bundled.is_empty() && cli(["skill", "get", "drip"])?.out == bundled
+            assert std.json.decode<SkillDoc>(cli(["skill", "get", "drip", "--json"])?.out)?.content == bundled
+            assert cli(["skill", "get", "nope"])?.status == 3
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-skill")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let dest = std.path.join(std.r#test.TempDir.path(dir), "a/b")
+            let paths = std.json.decode<Vec<str>>(cli(["skill", "install", dest.clone(), "--json"])?.out)?
+            assert paths.len() == skill_names().len() && std.sys.Fs.read_text(paths[0])? == bundled
+            std.sys.write_text("${dest}/file", "")?
+            assert cli(["skill", "install", "${dest}/file"])?.status == 1
+            assert cli(["--version"])?.out == "drip ${drip.core.version()}\n"
+            assert std.json.decode<HelpDoc>(cli(["claim", "--help", "--json"])?.out)?.help == help_text("claim")
+        }
+    }
+}
+
+/// Fills the database at `path` with a small stream and checkpoints it.
+priv fn plant(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, drip.engine.EngineError, drip.engine.StoreError, drip.domain.DomainError } {
+    provide { sql.sqlite.Open(path, .{}), drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let boot = eng.bootstrap_workspace(title_text("Ada")?)?
+        let stream = drip.domain.StreamKey.parse("ENG")?
+        let _ = eng.run(boot.token, .CreateStream { key: stream.clone(), title: title_text("Engineering")? })?
+        for t in ["One", "Two"] {
+            let _ = eng.run(boot.token, .CreateNode { stream: stream.clone(), parent: .None, title: title_text(t)?, labels: [] })?
+        }
+        drip.store.save_checkpoint(eng)?
+    }
+}
+
+priv fn title_text(s: str) -> drip.domain.NonEmptyTitle fails { drip.domain.DomainError } { drip.domain.NonEmptyTitle.parse(s)? }
+
+/// Runs one statement on the database at `path`, as someone tampering with it would.
+priv fn tamper(path: str, q: sql.Query) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, .{}) } {
+        sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(q)? })?
+    }
+}
+
+test "a local database is verified and drawn without a server, and tampering shows" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-db")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            assert cli(["verify-log", "--db", db.clone()])?.status == 3
+            assert !std.sys.Fs.exists(db)?
+            plant(db)?
+            let ok = std.json.decode<drip.server.VerifyDoc>(cli(["verify-log", "--db", db.clone(), "--json"])?.out)?
+            assert ok.ok && ok.len == 5 && ok.root.len() == 64
+            assert cli(["dag", "--db", db.clone()])?.out == "ENG-1 One [backlog] [READY]\nENG-2 Two [backlog] [READY]\nReady Frontier (2): ENG-1, ENG-2\n"
+            assert std.json.decode<drip.server.DagDoc>(cli(["dag", "ENG", "--db", db.clone(), "--json"])?.out)?.ready == ["ENG-1", "ENG-2"]
+            assert cli(["dag", "OPS", "--db", db.clone()])?.status == 3
+
+            // Cutting the tail leaves a valid chain; only the checkpoint gives it away.
+            tamper(db, sql"DELETE FROM events WHERE seq = (SELECT MAX(seq) FROM events)")?
+            let cut = refusal(cli(["verify-log", "--db", db.clone(), "--json-errors"])?)?
+            assert cut.exit == 1 && cut.code == "log_corrupt" && cut.message.contains("checkpoint")
+            tamper(db, sql"UPDATE blobs SET content = 'forged'")?
+            assert refusal(cli(["verify-log", "--db", db, "--json-errors"])?)?.code == "log_corrupt"
+        }
+    }
+}
+
+test "the server's settings come from options, then the environment" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("USER", "ada")])?) } {
+        let plain = server_config(invocation(["up"])?)?
+        assert plain.db_path == DEFAULT_DB && plain.host == "127.0.0.1" && plain.port == DEFAULT_PORT && plain.founder_handle == "ada" && !plain.demo
+        let set = server_config(invocation(["serve", "--db", "x.db", "--host", "0.0.0.0", "--port", "0", "--demo", "--founder-handle", "bo", "--founder-name", "Bo"])?)?
+        assert set.db_path == "x.db" && set.host == "0.0.0.0" && set.port == 0 && set.demo && set.founder_handle == "bo" && set.founder_name == "Bo"
+        assert (try server_config(invocation(["up", "--port", "65536"])?)).is_err()
+    }
+}
+
+test "a server that cannot start says why" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            assert cli(["up", "--json"])?.status == 2
+            assert cli(["up", "--db", "/tmp/unused.db", "--host", "not-an-address"])?.status == 2
+            assert refusal(cli(["up", "--db", "/nonexistent/w.db", "--port", "0", "--json-errors"])?)?.code == "storage_error"
+        }
+    }
+}
+
+test "control characters in user text never reach the terminal" {
+    assert terminal_text("a\x1b[31m\u{9b}b\nc é") == "a [31m  b c é"
+    assert mention("Ada Lovelace (@ada)") == "@ada" && mention("@ada") == "@ada" && mention("w-1") == "@w-1"
+}

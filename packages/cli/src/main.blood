@@ -1,6 +1,102 @@
+/// drip — The `drip` program: runs the server, or one command against it.
 namespace drip.cli
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("drip ${drip.core.version()}")
-    0u8
+/// Where `drip up` keeps its workspace unless told otherwise.
+priv const DEFAULT_DB_DIR: str = ".drip"
+priv const DEFAULT_DB: str = ".drip/drip.db"
+
+@derive(std.Json)
+priv struct VersionDoc {
+    version: str
+}
+
+@derive(std.Json)
+priv struct HelpDoc {
+    help: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient } {
+        // A reader that closes the pipe early must not kill the process mid-write.
+        std.sys.Process.ignore_sigpipe()
+        entry(std.os.args())
+    }
+}
+
+/// Runs one command line, prints its result, and returns the exit status.
+pub fn entry(args: Vec<str>) -> u8
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+    } {
+    let json_errors = switch_given(args, "--json-errors")
+    match try answer(args) {
+        .Ok(r) => {
+            for n in r.notes { std.sys.Stdio.eprintln(note_line(n, json_errors)) }
+            match try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(r.out)) {
+                .Ok(_) => 0,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(error_line(CliError.of(.Failed, "io_error", "cannot write to stdout: ${e.kind}"), json_errors))
+                    Exit.Failed.status()
+                },
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_line(e, json_errors))
+            e.exit.status()
+        },
+    }
+}
+
+priv fn answer(args: Vec<str>) -> Reply
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+    } fails { CliError } {
+    let as_json = switch_given(args, "--json")
+    let inv = match parse(args)? {
+        .Version => return either<VersionDoc>(as_json, VersionDoc { version: drip.core.version() }, "drip ${drip.core.version()}\n"),
+        .Help { words } => {
+            if !words.is_empty() && find_command(words) is .None && !is_group(words) { fail unknown_command(words) }
+            return either<HelpDoc>(as_json, HelpDoc { help: help_text(words) }, help_text(words))
+        },
+        .Run(i) => i.clone(),
+    }
+    if inv.op == Op.Serve {
+        if as_json { fail CliError.usage("the server prints plain text; run it without --json") }
+        serve(inv)?
+        return reply("")
+    }
+    let token = inv.value("--token")
+    if token is .None { token = std.sys.Env.var("DRIP_TOKEN") }
+    let url = inv.value("--url") ?? (std.sys.Env.var_non_empty("DRIP_URL") ?? DEFAULT_URL)
+    run(inv, Settings { url, token, json: as_json })?
+}
+
+/// The server configuration `inv` asks for.
+priv fn server_config(inv: Invocation) -> drip.server.ServerConfig needs { std.sys.Env } fails { CliError } {
+    let port = number_option(inv, "--port")? ?? DEFAULT_PORT.to_u64()
+    if port > 65_535 { fail CliError.usage("--port must be at most 65535") }
+    let db = inv.value("--db") ?? DEFAULT_DB
+    if db.is_empty() { fail CliError.usage("--db must not be empty") }
+    drip.server.ServerConfig {
+        db_path: db,
+        host: inv.value("--host") ?? "127.0.0.1",
+        port: port.to_u16(),
+        demo: inv.has("--demo"),
+        founder_handle: inv.value("--founder-handle") ?? (std.sys.Env.var_non_empty("USER") ?? "founder"),
+        founder_name: inv.value("--founder-name") ?? "",
+    }
+}
+
+/// Runs the server until it is told to stop.
+priv fn serve(inv: Invocation)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let cfg = server_config(inv)?
+    if cfg.db_path == DEFAULT_DB {
+        std.sys.Fs.make_dir_all(DEFAULT_DB_DIR) catch { e => fail CliError.of(.Failed, "io_error", "cannot create ${DEFAULT_DB_DIR}: ${e.kind}") }
+    }
+    drip.server.serve(cfg) catch {
+        drip.server.ServeError.Config { why } => fail CliError.usage(why),
+        drip.server.ServeError.Workspace { why } => fail CliError.of(.Failed, "storage_error", why),
+        drip.server.ServeError.Io { why } => fail CliError.of(.Failed, "io_error", why),
+    }
 }
