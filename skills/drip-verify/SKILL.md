@@ -1,0 +1,38 @@
+---
+name: drip-verify
+description: Verify drip with Blood checks, model checking, Merkle replay, and live multi-actor CLI and HTTP/SSE scenarios.
+---
+
+# Prove drip works
+
+Record the revision, Blood version, fixture, exact commands, and observations in `proof@1`. Mark missing prerequisites and unrun checks explicitly. Use a disposable store and separate temporary credentials. The [README](../../README.md) identifies which surfaces this checkout provides.
+
+## Build and check the model
+
+```sh
+blood check
+blood test
+blood lint
+blood build
+```
+
+Require executed tests and inspect their counts. Run the core suite containing the `pkg/verify` model checks. Record the explored bounds and any counterexample. Cover cycle rejection over both edge types, claim exclusivity and expiry, attenuation in each dimension, transitive revocation, and deterministic event projection. Run the server loopback HTTP/SSE tests as part of the workspace suite.
+
+## Exercise the compiled binary
+
+Start `drip up` on an isolated loopback endpoint with a fresh store. Create an in-scope prerequisite and dependent plus an unrelated subtree. Capture the authorized graph and event head before each expected denial. Give each actor a distinct credential.
+
+| Actor or scenario | Observable check |
+| --- | --- |
+| Human | Create issues and edges. Reject an edge that closes a cycle and confirm the graph stayed intact. |
+| Read-only viewer | List visible nodes through CLI and web. Deny mutations and filter HTTP/SSE to authorized events. |
+| Parent bot | Spawn a narrower child. Reject broader scope, extra rights, excessive lifetime, and nondecreasing depth. |
+| Child bot | Claim a ready in-scope issue, add typed evidence, and release. Deny access outside its subtree and bot spawning at depth zero. |
+| Claim race | Run eligible claims on the same node concurrently. Exactly one succeeds. After expiry and reacquisition, deny release with the old lease. |
+| Revocation | Revoke the parent grant. Confirm the existing child token immediately fails on subsequent requests, including subsequent protected SSE delivery. |
+
+Exercise the JSON output and exit codes from the [CLI contract](../drip/SKILL.md). Check rejected requests for absence of the requested mutation. Reconnect SSE and compare its ordered authorized events with a fresh projection. Shut down the server after collecting evidence.
+
+## Replay the event log
+
+Run `drip verify-log` against the scenario store. Record the verified event count and Merkle root. Restart on the same store, rerun verification, and compare the event head and projected state at the same log position. In the disposable fixture, redact a test payload through the supported operation. Verify that the blob now resolves to a tombstone, the redaction event is present, and the resulting chain and root verify.

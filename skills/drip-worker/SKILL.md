@@ -1,0 +1,17 @@
+---
+name: drip-worker
+description: Execute one ready drip node with a scoped bot credential and hand verified work to a reviewer.
+---
+
+# Execute a bounded assignment
+
+1. Run `drip whoami --json --json-errors` with the assigned bot credential. Confirm the identity, subtree, expiry, and necessary rights. Raise discrepancies with the coordinator before writing.
+2. Check `drip dag` for the assigned node and claim it while ready. On conflict, refresh and report the blocker or active lease. Begin edits only after the claim succeeds.
+3. Read the node, visible parent and siblings, and their relevant `finding@1` and `decision@1` blocks. Check prerequisite artifacts and path findings against the assigned revision. Request a scoped handoff for missing context.
+4. Work within the approved paths and worktree. Run the acceptance checks on the revision you intend to submit. Keep the lease alive. If scope needs to expand, ask the coordinator to revise the assignment. If the lease is lost, stop mutations and preserve the revision for handoff.
+5. Post a `proof@1` block with revision, command, expected behavior, observed behavior, exit status, and evidence location. Post a `finding@1` block with affected paths and a durable observation useful to the reviewer or next worker. Use `handoff@1` to identify the deliverable and any remaining checks.
+6. Once the submission is ready and blocks are visible, set `status=in-review`, then release the claim. Never close your own node. Send the reviewer the issue ID and revision.
+
+For blocked work, record the exact blocker, last successful check, and what would unblock the node. Follow the coordinator's blocked-work convention and release once the handoff is durable. After an ambiguous status update or release, reread state before retrying. Only attempt release while you still hold the lease.
+
+See the [primary skill](../drip/SKILL.md) for exit codes, block content, and credential handling.
