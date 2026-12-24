@@ -1,0 +1,221 @@
+namespace drip.store
+
+test "store checkpoints select the latest matching projection after reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let expected = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert latest_checkpoint()?.is_none()
+            let eng = drip.engine.Engine.open()?
+            save_checkpoint(eng)?
+            let _ = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
+            save_checkpoint(eng)?
+            let p = Checkpoint { version: PROJECTION_VERSION, seq: eng.seq(), head: eng.head(), root: eng.root() }
+            Checkpoints.save(Checkpoint { version: PROJECTION_VERSION + 1, seq: 99, ..p.clone() })?
+            p
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert latest_checkpoint()? == .Some(expected.clone())
+            assert Checkpoints.latest(0)?.is_none()
+            assert verify_full_replay()?.len == expected.seq
+        }
+    }
+}
+
+
+test "actor scoped retries keep the original sequence across reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let cmd = drip.engine.Command.CreateStream {
+            key: drip.domain.StreamKey.parse("DRIP")?,
+            title: drip.domain.NonEmptyTitle.parse("Stream")?,
+        }
+        let (boot, seq) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
+            let first = eng.run_idempotent(b.token, .Some("retry"), cmd)?
+            assert first.outcome.is_some()
+            drip.engine.EventStore.record_idem(b.founder, "retry", 999)?
+            (b, first.seq)
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let before = eng.seq()
+            let retry = eng.run_idempotent(boot.token, .Some("retry"), cmd)?
+            assert retry.seq == seq && retry.outcome.is_none()
+            assert eng.seq() == before
+            let other = drip.domain.PrincipalId.parse("p_other")?
+            assert drip.engine.EventStore.lookup_idem(other, "retry")?.is_none()
+        }
+    }
+}
+
+
+test "redaction empties the SQLite blob and preserves the log" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let secret = "private payload"
+        let d = drip.event.payload_digest(secret)
+        let address = d.to_hex()
+        let root = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
+            let _ = eng.run(b.token, .CreateStream {
+                key: drip.domain.StreamKey.parse("DRIP")?,
+                title: drip.domain.NonEmptyTitle.parse(secret)?,
+            })?
+            assert eng.payload_text(d) == .Some(secret.clone())
+            let _ = eng.run(b.token, .RedactPayload { payload: d, reason: "sensitive" })?
+            eng.root()
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let row = sql"SELECT address, content, redacted_at FROM blobs WHERE address = $address".query_one<BlobRow>()?
+            assert row.content.is_empty() && row.redacted_at.is_some()
+            assert drip.engine.EventStore.put_blob(secret)? == d
+            let eng = drip.engine.Engine.open()?
+            assert eng.payload_text(d) == .Some(drip.event.TOMBSTONE)
+            assert drip.event.verify_chain(eng.events()?)?.root == root
+            assert eng.verify_log()?.root == root
+        }
+    }
+}
+
+
+priv fn workflow() -> drip.engine.Engine
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen }
+    fails { drip.engine.EngineError, drip.domain.DomainError, drip.views.ViewError } {
+    let eng = drip.engine.Engine.open()?
+    let boot = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
+    let root = boot.token
+    let s = drip.domain.StreamKey.parse("DRIP")?
+    let title = drip.domain.NonEmptyTitle.parse("Project")?
+    let _ = eng.run(root, .CreateStream { key: s.clone(), title: title.clone() })?
+    let a = drip.domain.NodeKey.of(s, 1)
+    let b = drip.domain.NodeKey.of(s, 2)
+    let c = drip.domain.NodeKey.of(s, 3)
+    for i in 0..3 {
+        let parent: Option<drip.domain.NodeKey> = if i == 0 { .None } else { .Some(a.clone()) }
+        let _ = eng.run(root, .CreateNode {
+            stream: s.clone(), parent, title: title.clone(),
+            labels: [drip.event.Label.of("status", "todo"), drip.event.Label.of("note", "é:;雪")],
+        })?
+    }
+    let _ = eng.run(root, .AddEdge { from: b.clone(), to: c.clone(), kind: .Blocks })?
+    let _ = eng.run(root, .RemoveEdge { from: b.clone(), to: c.clone(), kind: .Blocks })?
+    let _ = eng.run(root, .AddEdge { from: c, to: b.clone(), kind: .Blocks })?
+
+    let display = drip.domain.NonEmptyTitle.parse("Ann")?
+    let .Principal(person) = eng.run(root, .CreatePerson { display })? else {
+        fail drip.engine.EngineError.Invalid { why: "missing person" }
+    }
+    let req = drip.ocap.CapRequest {
+        scope: drip.ocap.CapScope.stream_only(s),
+        rights: drip.ocap.CapRights { read: true, write: true, claim: true, spawn_bot: true },
+        max_bot_depth: 2, expires_at: .Some(drip.engine.MANUAL_EPOCH + 3600), kind: .Delegate,
+    }
+    let .Minted(grant) = eng.run(root, .MintCapability { holder: person.clone(), request: req.clone() })? else {
+        fail drip.engine.EngineError.Invalid { why: "missing grant" }
+    }
+    let .Spawned(bot) = eng.run(grant.token, .SpawnBot {
+        display: drip.domain.NonEmptyTitle.parse("Bot")?,
+        request: drip.ocap.CapRequest { kind: .BotSpawn, max_bot_depth: 1, ..req.clone() },
+    })? else { fail drip.engine.EngineError.Invalid { why: "missing bot" } }
+    let .Spawned(child) = eng.run(bot.token, .SpawnBot {
+        display: drip.domain.NonEmptyTitle.parse("Child")?,
+        request: drip.ocap.CapRequest {
+            kind: .BotSpawn, scope: drip.ocap.CapScope.subtree_of(a), max_bot_depth: 0,
+            rights: drip.ocap.CapRights { read: true, write: true, claim: true }, ..req
+        },
+    })? else { fail drip.engine.EngineError.Invalid { why: "missing child" } }
+
+    let .Claimed(claim) = eng.run(child.token, .AcquireClaim { node: b.clone(), ttl: 60 })? else {
+        fail drip.engine.EngineError.Invalid { why: "missing claim" }
+    }
+    let fence: Option<u64> = .Some(claim.fence)
+    let _ = eng.run(child.token, .RenewClaim { node: b.clone(), ttl: 120, fence })?
+    let _ = eng.run(child.token, .UpdateNode {
+        node: b.clone(), title: .Some(drip.domain.NonEmptyTitle.parse("New title")?),
+        set: [drip.event.Label.of("status", "started")], clear: ["note"], fence,
+    })?
+    let _ = eng.run(child.token, .AppendBlock {
+        node: b.clone(), schema: drip.domain.SchemaTag.parse("comment@1")?, body: "block body",
+    })?
+    let _ = eng.run(child.token, .ReleaseClaim { node: b, fence })?
+    let _ = eng.run(root, .RevokeCapability { cap: child.cap })?
+    let _ = eng.run(root, .RevokePrincipal { principal: person })?
+    let json = "{\"slug\":\"triage\",\"title\":\"Triage\",\"layout\":\"board\",\"stream\":\"DRIP\",\"group_by\":\"priority\",\"columns\":[\"status\"],\"filter\":[\"status!=done\"],\"under_node\":null,\"has_schema\":null,\"sort\":[\"-number\"],\"ready_only\":false}"
+    let spec = drip.views.ViewSpec.parse_json(json)?
+    let _ = eng.run(root, .SaveView { spec: spec.clone() })?
+    let _ = eng.run(root, .DeleteView { slug: spec.slug.clone() })?
+    let _ = eng.run(root, .SaveView { spec })?
+    eng
+}
+
+test "WAL replay matches every sealed event and the complete live projection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let expected = provide { drip.engine.EventStore.Memory, drip.engine.IdGen.Counter } {
+            let reference = workflow()?
+            reference.events()?
+        }
+        let live = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+            let eng = workflow()?
+            assert eng.events()? == expected
+            assert (try drip.engine.EventStore.append(expected[0])).is_err()
+            assert eng.verify_log()?.len == expected.len()
+            eng
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let fresh = drip.engine.Engine.open()?
+            assert fresh.events()? == expected
+            assert fresh.state() == live.state()
+            assert fresh.blobs() == live.blobs()
+            assert fresh.verify_log()?.root == live.root()
+            assert verify_full_replay()?.head == live.head()
+        }
+    }
+}
+
+
+test "missing redaction target rolls back the append and leaves the writer usable" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
+        let payload = drip.event.payload_digest("target")
+        let draft = drip.event.Draft {
+            at: 18446744073709551615,
+            actor: drip.domain.PrincipalId.parse("p_actor")?,
+            cap: .None,
+            kind: .PayloadRedacted { payload },
+            payload_hash: drip.engine.EventStore.put_blob("reason")?,
+        }
+        let hasher = drip.event.new_hasher()
+        let e = drip.event.seal(0, move draft, drip.event.genesis_prev(), mut hasher)
+        assert (try drip.engine.EventStore.append(e)).is_err()
+        assert drip.engine.EventStore.events()?.is_empty()
+        assert drip.engine.EventStore.put_blob("target")? == payload
+        drip.engine.EventStore.append(e)?
+        assert drip.engine.EventStore.events()? == [e.clone()]
+        let blobs = drip.engine.EventStore.blobs()?
+        assert blobs.blob(payload) is .Some(b) && b.bytes.is_empty() && b.redacted_at == .Some(e.at)
+    }
+}
+
+test "full replay rejects altered hashes and malformed headers despite a checkpoint" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let _ = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Founder")?)?
+        save_checkpoint(eng)?
+        let zero = drip.event.genesis_prev().to_hex()
+        let _ = sql"UPDATE events SET event_hash = $zero".exec()?
+        assert (try verify_full_replay()).is_err()
+        let _ = sql"UPDATE events SET header = '1:雪;'".exec()?
+        assert (try drip.engine.EventStore.events()).is_err()
+    }
+}
