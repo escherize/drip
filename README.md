@@ -2,8 +2,6 @@
 
 drip is a causal work tracker for people and coding agents. Model a goal as a graph of verifiable work, claim a node before editing, and give each worker a credential bounded to its assignment. Keep the evidence with the issue so the next person or agent can pick up where you left off.
 
-**Checkout status.** This branch contains the architecture, Blood package scaffolding, and operating skills. The CLI currently prints a version banner. The quickstart, exit codes, and ViewSpec examples specify target behavior.
-
 ## Thesis
 
 The Bitter Lesson favors coordination primitives that stay useful as agents improve. In drip, the kernel owns causal edges, exclusive leases, typed evidence, and delegated authority. Teams put their review queues, workflow labels, and playbooks in views and skills.
@@ -33,17 +31,25 @@ flowchart LR
 
 ## Quickstart
 
-On a build with the target CLI implemented, start a local instance with `drip up`. From a second terminal with the instance's bootstrap credential, open a goal and inspect the graph:
+Build the native binary and start a local instance with a seeded demo workspace:
 
 ```sh
-drip issue "Verify the importer against a representative fixture"
-drip dag
+blood build drip.cli.main -o drip
+./drip up --demo
 ```
 
-Use the issue ID returned by `drip issue` in the delegation command. This example assumes DRIP-42:
+From a second terminal with the printed `DRIP_URL` and `DRIP_TOKEN` exported, open a stream, create an issue, and inspect the graph:
 
 ```sh
-drip bot spawn worker-42 --under DRIP-42 --rights read,write,claim --depth 0 --ttl 2h --env
+./drip stream create DRIP "Core"
+./drip issue create DRIP "Verify the importer against a representative fixture"
+./drip dag DRIP
+```
+
+Use the issue ID returned by `drip issue create` in the delegation command. This example assumes DRIP-1:
+
+```sh
+./drip bot spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
 ```
 
 Deliver the emitted credential privately to the worker process. The worker checks `drip whoami`, claims the ready node, runs the acceptance checks, and attaches findings and proof. The reviewer checks the evidence and closes the node. The coordinator retires the capability.

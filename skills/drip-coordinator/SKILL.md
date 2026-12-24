@@ -5,7 +5,7 @@ description: Run a drip project from /hq, maintain the Ready Frontier, delegate 
 
 # Coordinate from /hq
 
-Use [drip](../drip/SKILL.md) for the target CLI contract and [drip-worker](../drip-worker/SKILL.md) for the worker handoff.
+Use [drip](../drip/SKILL.md) for the CLI contract and [drip-worker](../drip-worker/SKILL.md) for the worker handoff.
 
 ## Build the issue DAG
 

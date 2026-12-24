@@ -168,7 +168,7 @@ priv fn second_key(k: Option<str>) -> Option<str> {
 
 priv fn health(s: Server, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let d = decoded<drip.server.HealthDoc>(s.health()?)?
-    either<drip.server.HealthDoc>(as_json, d, "${d.status} ${s.url} (drip ${d.version}, ${d.seq} events)\n")
+    either<drip.server.HealthDoc>(as_json, d, "${d.status} ${s.url} (drip ${d.version})\n")
 }
 
 priv fn whoami(s: Server, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
@@ -258,8 +258,8 @@ priv fn issue_list(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     either<Vec<drip.server.NodeDoc>>(as_json, kept, text)
 }
 
-priv fn block_body(schema: str, body: str, expected: Option<u64>) -> str {
-    std.json.encode<drip.server.BlockBody>(drip.server.BlockBody { schema: schema.clone(), body: body.clone(), expected_node_seq: expected })
+priv fn block_body(schema: str, body: str, expected: Option<u64>, fence: Option<u64>) -> str {
+    std.json.encode<drip.server.BlockBody>(drip.server.BlockBody { schema: schema.clone(), body: body.clone(), expected_node_seq: expected, fence })
 }
 
 priv fn check_block(body: str) fails { CliError } {
@@ -267,8 +267,8 @@ priv fn check_block(body: str) fails { CliError } {
 }
 
 /// Appends a `comment@1` block, the schema for free text.
-priv fn comment(s: Server, node: str, text: str, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
-    s.write(.Post, "/nodes/${node}/blocks", block_body("comment@1", text, .None), second_key(idem))?
+priv fn comment(s: Server, node: str, text: str, fence: Option<u64>, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
+    s.write(.Post, "/nodes/${node}/blocks", block_body("comment@1", text, .None, fence), second_key(idem))?
 }
 
 priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
@@ -284,7 +284,7 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
     let key = doc.node ?? ""
     if body is .Some(text) && !text.is_empty() {
         // The issue exists now, so a failure here must say so or a retry would duplicate it.
-        let block = comment(s, key, text, idem) catch {
+        let block = comment(s, key, text, .None, idem) catch {
             e => fail CliError.of(e.exit, e.code, "created ${key}, but its body was not added: ${e.message}"),
         }
         doc.updated_seq = block.updated_seq
@@ -365,23 +365,13 @@ priv fn edge(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Re
     either<drip.server.AppliedDoc>(as_json, doc, "${if adding { "added" } else { "removed" }} ${from} ${kind} ${to}\n")
 }
 
-/// Refuses to go on unless `fence` is the live lease on `key`, and returns the issue's version.
-priv fn check_fence(s: Server, key: str, fence: u64) -> u64 needs { http.Call } fails { CliError } {
-    let n = decoded<drip.server.NodeDoc>(s.get("/nodes/${key}")?)?
-    let .Some(c) = n.claim else { fail CliError.of(.Conflict, "not_claimed", "${key} has no live claim") }
-    if c.fence != fence { fail CliError.of(.Conflict, "stale_fence", "fence ${fence} on ${key} is stale; the live lease is ${c.fence}") }
-    n.updated_seq
-}
-
 priv fn block_add(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let key = node_key(inv.operands[0])?.as_str()
     let schema = drip.domain.SchemaTag.parse(inv.operands[1]) catch { e => fail bad_value(e) }
     check_block(inv.operands[2])?
     let expected = number_option(inv, "--expected-seq")?
     let fence = number_option(inv, "--fence")?
-    // The API takes no fence with a block, so the lease is checked just before the write.
-    if fence is .Some(f) { let _ = check_fence(s, key, f)? }
-    let doc = s.write(.Post, "/nodes/${key}/blocks", block_body(schema.as_str(), inv.operands[2], expected), idem)?
+    let doc = s.write(.Post, "/nodes/${key}/blocks", block_body(schema.as_str(), inv.operands[2], expected, fence), idem)?
     either<drip.server.AppliedDoc>(as_json, doc, "added ${schema.as_str()} to ${key} ${at_seq(doc)}\n")
 }
 
@@ -417,12 +407,8 @@ priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -
     let result = inv.value("--result") ?? ""
     check_block(result)?
     if !result.is_empty() {
-        // Recorded while the lease is still held, so a finished issue always has its result.
-        let _ = check_fence(s, key, fence) catch {
-            // A retry that names its key may find the lease already given back by the first run.
-            e => if idem is .Some(_) && e.code == "not_claimed" { 0u64 } else { fail e },
-        }
-        let _ = comment(s, key, result, idem)?
+        // Recorded atomically under the live fence, so a finished issue always has its result.
+        let _ = comment(s, key, result, .Some(fence), idem)?
     }
     let doc = s.write(.Post, "/nodes/${key}/complete", lease_body(.None, .Some(fence)), idem) catch {
         e => fail if result.is_empty() { e.clone() } else { CliError.of(e.exit, e.code, "the result was recorded, but ${key} was not completed: ${e.message}") },

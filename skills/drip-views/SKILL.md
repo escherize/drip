@@ -5,24 +5,28 @@ description: Author declarative ViewSpecs for custom layouts, label conventions,
 
 # Author workflow views
 
-Keep workflow vocabulary in labels, ViewSpecs, and skills. The same graph can support an intake board, a project DAG, and an evidence queue. Use the target ViewSpec below as the contract for this checkout.
+Keep workflow vocabulary in labels, ViewSpecs, and skills. The same graph can support an intake board, a project DAG, and an evidence queue.
 
 ```json
 {
+  "slug": "import-proofs",
+  "title": "Import Proofs",
   "layout": "board",
+  "stream": "DRIP",
   "group_by": "status",
   "columns": ["todo", "in-progress", "in-review", "done"],
-  "filter": {"labels": {"team": "import"}},
+  "filter": ["team=import"],
   "under_node": "DRIP-42",
   "has_schema": "proof@1",
-  "sort": [{"by": "key", "direction": "asc"}]
+  "sort": ["number"],
+  "ready_only": false
 }
 ```
 
-- Pick `board` for grouped columns, `list` for a backlog or queue, `dag` for dependencies, or `feed` for activity.
+- Pick `board` for grouped columns, `list` for a backlog or queue, `dag` for dependencies, `agents` for delegation, or `log` for activity.
 - Set `group_by` to a label key and `columns` to the ordered label values the board displays. Include an appropriate column for each status the team expects to see.
-- Put label filters in `filter` (singular). `under_node` selects the root and its `parent_of` descendants. `has_schema` selects nodes carrying the exact schema version. Combine these constraints to narrow the authorized projection.
-- Use `sort` for deterministic display order. End with a stable key if earlier sort fields can tie.
+- Put label predicates in `filter` (`key=value`, `key!=value`, `key?`, or `!key`). `under_node` selects the root and its `parent_of` descendants. `has_schema` selects nodes carrying the exact schema version. Set `ready_only` to `true` for the Ready Frontier. Combine these constraints to narrow the authorized projection.
+- Use `sort` (`number`, `title`, `created`, `updated`, or `label:<key>`, with a leading `-` for descending) for deterministic display order. End with `number` if earlier sort fields can tie.
 
 The example shows work in one subtree with a submitted proof. For an active-work board, omit `has_schema`. The presence of a proof says only that evidence was submitted. Use a review decision to record acceptance.
 

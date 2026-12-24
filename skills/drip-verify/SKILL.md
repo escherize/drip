@@ -5,15 +5,15 @@ description: Verify drip with Blood checks, model checking, Merkle replay, and l
 
 # Prove drip works
 
-Record the revision, Blood version, fixture, exact commands, and observations in `proof@1`. Mark missing prerequisites and unrun checks explicitly. Use a disposable store and separate temporary credentials. The [README](../../README.md) identifies which surfaces this checkout provides.
+Record the revision, Blood version, fixture, exact commands, and observations in `proof@1`. Mark missing prerequisites and unrun checks explicitly. Use a disposable store and separate temporary credentials.
 
 ## Build and check the model
 
 ```sh
 blood check
 blood test
-blood lint
-blood build
+blood lint packages/core packages/store packages/web packages/server packages/cli
+blood build drip.cli.main -o drip
 ```
 
 Require executed tests and inspect their counts. Run the core suite containing the `pkg/verify` model checks. Record the explored bounds and any counterexample. Cover cycle rejection over both edge types, claim exclusivity and expiry, attenuation in each dimension, transitive revocation, and deterministic event projection. Run the server loopback HTTP/SSE tests as part of the workspace suite.
