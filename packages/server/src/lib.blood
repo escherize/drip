@@ -1,3 +1,168 @@
+/// drip.server — Multi-user HTTP/1.1 server for a drip workspace: HTML UI, JSON API and event
+/// streams over one SQLite-backed kernel.
 namespace drip.server
 
 pub fn server_version() -> str { drip.core.version() }
+
+/// How to run a server.
+pub struct ServerConfig {
+    /// The SQLite file, created when missing.
+    pub db_path: str
+    /// The IPv4 address to listen on, `localhost`, or `0.0.0.0` for every interface.
+    pub host: str
+    /// The port to listen on; `0` takes a free one.
+    pub port: u16
+    /// Seeds a new workspace with a demo stream and opens it read-only to everyone at `/demo`.
+    pub demo: bool
+    /// Who founds a new workspace. Ignored once the workspace exists.
+    pub founder_handle: str
+    pub founder_name: str
+}
+
+/// Why the server did not start, or stopped.
+@derive(Show)
+pub enum ServeError {
+    /// The configuration makes no sense.
+    Config { why: str }
+    /// The workspace database could not be opened, verified or written.
+    Workspace { why: str }
+    /// The listening socket or the serving loop failed.
+    Io { why: str }
+}
+
+/// `host` as an IPv4 address in host byte order.
+priv fn bind_addr(host: str) -> u32 fails { ServeError } {
+    if host == "localhost" { return http.LOOPBACK }
+    match http.parse_ip(host) {
+        .Some(ip) => match ip {
+            .V4 { addr } => addr,
+            .V6 { .. } => fail ServeError.Config { why: "host '${host}': IPv6 is not supported" },
+        },
+        .None => fail ServeError.Config { why: "host '${host}' is not an IPv4 address" },
+    }
+}
+
+/// The founder's display name: `Ada Lovelace (@ada)`.
+priv fn founder_title(cfg: ServerConfig) -> drip.domain.NonEmptyTitle fails { ServeError } {
+    let handle = cfg.founder_handle.trim()
+    if handle.starts_with("@") { handle = handle[1..].clone() }
+    let name = cfg.founder_name.trim()
+    let shown = if handle.is_empty() { name } else if name.is_empty() { "@${handle}" } else { "${name} (@${handle})" }
+    drip.domain.NonEmptyTitle.parse(shown) catch { e => fail ServeError.Config { why: "founder ${e.what}: ${e.why}" } }
+}
+
+/// A workspace ready to serve. `root_token` is set only by the call that founded it.
+pub struct Opened {
+    pub state: ServerState
+    pub root_token: Option<drip.domain.RawToken>
+}
+
+/// Replays and verifies the log, founding (and with `cfg.demo` seeding) the workspace if the log
+/// is empty. `demo_token` is the demo token an earlier run saved.
+pub fn open_workspace(cfg: ServerConfig, demo_token: Option<str>) -> Opened
+    needs { drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, drip.engine.IdGen } fails { ServeError } {
+    let engine = drip.engine.Engine.open() catch { e => fail ServeError.Workspace { why: "${e}" } }
+    check_against_checkpoint(engine)?
+    let s = ServerState.new(move engine)
+    let root: Option<drip.domain.RawToken> = .None
+    if s.engine.seq() == 0 {
+        let founder = founder_title(cfg)?
+        let made = s.engine.bootstrap_workspace(founder) catch { e => fail ServeError.Workspace { why: "${e}" } }
+        root = .Some(made.token.clone())
+        if cfg.demo { s.demo = .Some(s.seed_demo(made.token) catch { e => fail ServeError.Workspace { why: e.message.clone() } }) }
+    } else if cfg.demo && demo_token is .Some(raw) && (try drip.domain.RawToken.parse(raw.trim())).ok() is .Some(t) {
+        // Only ever the seeded viewer: a token with more than `read` must not become public.
+        if (try s.grant(t)).ok() is .Some(eff) && eff.rights == drip.ocap.CapRights.none().with(.Read) { s.demo = .Some(t) }
+    }
+    drip.store.save_checkpoint(s.engine) catch { e => fail ServeError.Workspace { why: "${e}" } }
+    Opened { state: s, root_token: root }
+}
+
+/// Refuses a log that is shorter than, or differs from, what an earlier run checkpointed: the
+/// hash chain alone cannot tell that its tail was cut off.
+priv fn check_against_checkpoint(engine: drip.engine.Engine) needs { drip.engine.EventStore, drip.store.Checkpoints } fails { ServeError } {
+    let saved = drip.store.latest_checkpoint() catch { e => fail ServeError.Workspace { why: "${e}" } }
+    let .Some(point) = saved else { return }
+    if point.seq == 0 { return }
+    let at = engine.event_at(point.seq - 1) catch { e => fail ServeError.Workspace { why: "${e}" } }
+    if at is .Some(e) && e.hash == point.head && e.root == point.root { return }
+    fail ServeError.Workspace { why: "the event log does not match its checkpoint at ${point.seq} events; it was truncated or altered" }
+}
+
+/// Where a demo server keeps the public demo token between runs.
+priv fn demo_token_path(cfg: ServerConfig) -> str { "${cfg.db_path}.demo-token" }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { ServeError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) catch { e => fail ServeError.Io { why: "stdout: ${e}" } }
+}
+
+/// Runs the server until SIGINT or SIGTERM, then drains open connections and returns. Founding
+/// a new workspace prints its root token, once, to stdout.
+pub fn serve(cfg: ServerConfig)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
+    let addr = bind_addr(cfg.host)?
+    let _ = founder_title(cfg)?
+    let ran: Result<(), ServeError> = try {
+        provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } { try serve_workspace(cfg, addr) }
+    } catch {
+        e => fail ServeError.Workspace { why: "${cfg.db_path}: ${e}" },
+    }
+    match move ran {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn serve_workspace(cfg: ServerConfig, addr: u32)
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+        drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, drip.engine.IdGen,
+    } fails { ServeError } {
+    let saved_token: Option<str> = .None
+    if cfg.demo && (std.sys.Fs.exists(demo_token_path(cfg)) ?? false) {
+        saved_token = .Some(std.sys.Fs.read_text(demo_token_path(cfg)) catch {
+            _ => fail ServeError.Workspace { why: "cannot read ${demo_token_path(cfg)}" },
+        })
+    }
+    // Take the port first: a server that cannot listen must not found a workspace.
+    let listener = http.listen_on(addr, cfg.port) catch { e => fail ServeError.Io { why: "listen on ${cfg.host}:${cfg.port}: ${e}" } }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener) catch { e => fail ServeError.Io { why: "${e}" } }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail ServeError.Io { why: "signals: ${e}" } }
+    defer signals.close() ?? ()
+
+    let Opened { state, root_token } = open_workspace(cfg, saved_token)?
+    let url = "http://${if addr == http.ANY_ADDR { "localhost" } else { cfg.host.clone() }}:${port}"
+    if root_token is .Some(t) {
+        if state.demo is .Some(d) {
+            std.sys.Fs.write(demo_token_path(cfg), std.slice.to_vec(std.bytes.of_str(d.reveal()))) catch {
+                e => fail ServeError.Workspace { why: "${demo_token_path(cfg)}: ${e}" },
+            }
+        }
+        say("drip: founded a new workspace in ${cfg.db_path}")?
+        say("drip: root token (shown once, keep it safe): ${t.reveal()}")?
+        say("drip: sign in with it at ${url}${drip.web.SIGNIN_PATH}")?
+    }
+    if state.demo is .Some(_) {
+        say("drip: read-only demo at ${url}/demo")?
+    } else if cfg.demo {
+        std.sys.Stdio.eprintln("drip: demo mode needs a workspace founded with it, and its ${demo_token_path(cfg)}; serving without /demo")
+    }
+    say("drip: listening on ${url}")?
+
+    let kept = state.engine.seq()
+    let handle = ServerHandle.new(move state)
+    defer handle.release()
+    let options = http.ServeOptions { addr, tick_ms: .Some(1000) }
+    provide { DripApp(handle) } {
+        http.serve_on_signals(listener, signals, options, { _ =>
+            kept = handle.checkpoint(kept)
+            .Continue
+        }) catch {
+            std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
+            e => fail ServeError.Io { why: "routes: ${e}" },
+        }
+    }
+    let _ = handle.checkpoint(kept)
+    std.sys.Stdio.eprintln("drip: stopped")
+}
