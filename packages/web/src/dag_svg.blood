@@ -11,6 +11,9 @@ namespace drip.web
 //   4. coordinates: each layer centred, ports spread along node edges.
 // `parent_of` containment edges are drawn as quiet orthogonal steps; `blocks` dependencies as
 // amber cubic Bezier curves with arrowheads. Ready Frontier nodes glow cyan.
+//
+// The server always draws the full tree. `dag_script` hides collapsed subtrees in the browser,
+// closes the gaps they leave and rolls their edges up to the nearest visible ancestor.
 
 /// Node box width, in SVG user units.
 pub const DAG_NODE_W: u64 = 200
@@ -119,6 +122,58 @@ pub fn ready_among(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>, no
         if st.is_ready(k, now) { out.push(k.clone()) }
     }
     out
+}
+
+// ---------------------------------------------------------------- milestones and rollups
+
+/// Progress over the strict descendants of a node.
+@derive(Copy, Eq, Show)
+pub struct Rollup {
+    pub total: u64 = 0
+    /// Descendants that are closed (`done` or `cancelled`).
+    pub done: u64 = 0
+    /// Descendants on the Ready Frontier.
+    pub ready: u64 = 0
+}
+
+/// Whether `labels` mark a milestone: `kind=milestone`.
+pub fn is_milestone(labels: Vec<drip.event.Label>) -> bool {
+    for l in labels {
+        if l.key == "kind" && l.value == "milestone" { return true }
+    }
+    false
+}
+
+/// The rollup of every node that has descendants.
+pub fn rollups(st: drip.state.WorldState, now: u64) -> Map<drip.domain.NodeKey, Rollup> {
+    let out: Map<drip.domain.NodeKey, Rollup> = Map.new()
+    for n in st.nodes() {
+        let closed: bool = n.is_closed()
+        let ready: bool = st.is_ready(n.key, now)
+        for a in st.dag().ancestors(n.key) {
+            let r: Rollup = out.get_cloned(a) ?? Rollup {}
+            r.total += 1
+            if closed { r.done += 1 }
+            if ready { r.ready += 1 }
+            out.insert(a.clone(), r)
+        }
+    }
+    out
+}
+
+/// The milestones of `stream`: nodes labeled `kind=milestone`, and top-level nodes that have
+/// children. Open ones come first, each group in creation order.
+pub fn stream_milestones(st: drip.state.WorldState, stream: drip.domain.StreamKey) -> Vec<drip.domain.NodeKey> {
+    let dag = st.dag()
+    let open: Vec<drip.domain.NodeKey> = []
+    let closed: Vec<drip.domain.NodeKey> = []
+    for n in st.stream_nodes(stream) {
+        let root: bool = dag.parent_of(n.key) is .None && !dag.children(n.key).is_empty()
+        if !root && !is_milestone(n.labels) { continue }
+        if n.is_closed() { closed.push(n.key.clone()) } else { open.push(n.key.clone()) }
+    }
+    for k in closed { open.push(k.clone()) }
+    open
 }
 
 // ---------------------------------------------------------------- layout
@@ -413,6 +468,36 @@ pub fn principal_name(st: drip.state.WorldState, p: drip.domain.PrincipalId) -> 
     }
 }
 
+/// What drawing one node needs to know about the rest of the drawing.
+priv struct DagTree {
+    rolls: Map<drip.domain.NodeKey, Rollup>
+    /// The nearest drawn ancestor of each node that has one.
+    parent: Map<drip.domain.NodeKey, drip.domain.NodeKey>
+    /// How many drawn ancestors each node has.
+    depth: Map<drip.domain.NodeKey, u64>
+    /// Nodes with a drawn descendant: the ones that collapse.
+    parents: Set<drip.domain.NodeKey>
+}
+
+priv fn dag_tree(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>, now: u64) -> DagTree {
+    let members: Set<drip.domain.NodeKey> = []
+    for k in keys { members.insert(k.clone()) }
+    let t = DagTree { rolls: rollups(st, now), parent: Map.new(), depth: Map.new(), parents: [] }
+    for k in keys {
+        let depth: u64 = 0
+        for a in st.dag().ancestors(k) {
+            if !members.contains(a) { continue }
+            if depth == 0 {
+                t.parent.insert(k.clone(), a.clone())
+                t.parents.insert(a.clone())
+            }
+            depth += 1
+        }
+        t.depth.insert(k.clone(), depth)
+    }
+    t
+}
+
 /// The work graph of `scope` as a standalone `<svg>`; every node links to `/n/{key}`.
 pub fn dag_svg(st: drip.state.WorldState, scope: DagScope, now: u64) -> SafeHtml {
     let lay = layout_dag(st.dag(), scope.keys)
@@ -428,7 +513,12 @@ pub fn dag_svg(st: drip.state.WorldState, scope: DagScope, now: u64) -> SafeHtml
     b.attr("width", "${lay.width}")
     b.attr("height", "${lay.height}")
     b.attr("preserveAspectRatio", "xMidYMin meet")
-    b.attr("role", "img")
+    b.attr("data-node-w", "${DAG_NODE_W}")
+    b.attr("data-node-h", "${DAG_NODE_H}")
+    b.attr("data-hgap", "${DAG_HGAP}")
+    b.attr("data-vgap", "${DAG_VGAP}")
+    b.attr("data-pad", "${DAG_PAD}")
+    b.attr("role", "group")
     b.attr("aria-label", "Work graph: ${lay.vertices.len()} vertices in ${lay.layers} layers")
     b.open("defs")
     b.open("marker")
@@ -457,8 +547,9 @@ pub fn dag_svg(st: drip.state.WorldState, scope: DagScope, now: u64) -> SafeHtml
     b.close("g")
     b.open("g")
     b.attr("class", "dag-nodes")
+    let tree = dag_tree(st, scope.keys, now)
     for v in lay.vertices {
-        if v.key is .Some(k) { draw_node(mut b, st, scope, k, v, now) }
+        if v.key is .Some(k) { draw_node(mut b, st, scope, tree, k, v, now) }
     }
     b.close("g")
     b.close("svg")
@@ -477,14 +568,14 @@ priv fn draw_route(mut b: HtmlBuf, r: DagRoute) {
     b.attr("d", route_path(r))
     b.attr("data-from", r.from.as_str())
     b.attr("data-to", r.to.as_str())
-    b.attr("data-kind", r.kind.name())
+    b.attr("data-edge-kind", r.kind.name())
     b.open("title")
     b.text("${r.from.as_str()} ${r.kind.name()} ${r.to.as_str()}")
     b.close("title")
     b.close("path")
 }
 
-priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, k: drip.domain.NodeKey, v: DagVertex, now: u64) {
+priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tree: DagTree, k: drip.domain.NodeKey, v: DagVertex, now: u64) {
     let .Some(n) = st.node(k) else { return }
     let state: str = node_state(st, k, now)
     let is_context: bool = scope.context.contains(k)
@@ -492,6 +583,12 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, k:
     let cls: str = "dag-node dag-node--${state}"
     if is_context { cls.push(" dag-node--context") }
     if is_focus { cls.push(" dag-node--focus") }
+    let milestone: bool = is_milestone(n.labels)
+    if milestone { cls.push(" dag-node--milestone") }
+    let roll: Rollup = tree.rolls.get_cloned(k) ?? Rollup {}
+    b.open("g")
+    b.attr("class", "dag-cell")
+    b.attr("transform", "translate(${v.x} ${v.y})")
     b.open("a")
     b.attr("class", "dag-link")
     b.attr("href", node_path(k))
@@ -499,9 +596,17 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, k:
     b.attr("data-title", lower_ascii(n.title))
     b.attr("data-status", lower_ascii(n.status()))
     b.attr("data-ready", if state == "ready" { "1" } else { "0" })
+    b.attr("data-parent", match tree.parent.get_cloned(k) {
+        .Some(p) => p.as_str(),
+        .None => "",
+    })
+    b.attr("data-depth", "${tree.depth.get_cloned(k) ?? 0}")
+    b.attr("data-milestone", if milestone { "1" } else { "0" })
+    b.attr("data-desc-total", "${roll.total}")
+    b.attr("data-desc-done", "${roll.done}")
+    b.attr("data-desc-ready", "${roll.ready}")
     b.open("g")
     b.attr("class", cls)
-    b.attr("transform", "translate(${v.x} ${v.y})")
     b.open("title")
     b.text("${k.as_str()}: ${n.title}")
     b.close("title")
@@ -529,29 +634,78 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, k:
     b.attr("y", "40")
     b.text(clip_text(n.title, DAG_TITLE_MAX))
     b.close("text")
-    if st.live_claim(k, now) is .Some(c) {
-        let who: str = clip_text(principal_name(st, c.holder), 18)
-        let w: u64 = 22 + who.len() * 6
-        b.open("g")
-        b.attr("class", "dag-claim")
-        b.attr("transform", "translate(12 46)")
-        b.open("rect")
-        b.attr("width", "${w}")
-        b.attr("height", "13")
-        b.attr("rx", "6.5")
-        b.close("rect")
-        b.open("text")
-        b.attr("x", "7")
-        b.attr("y", "10")
-        b.text("@ ${who}")
-        b.close("text")
-        b.close("g")
+    // The bottom row, left to right: milestone badge, claim, progress.
+    let claim = st.live_claim(k, now)
+    let left: u64 = 12
+    let right: u64 = v.w - 12
+    if milestone {
+        draw_pill(mut b, "dag-milestone", left, MILESTONE_PILL_W, "MILESTONE")
+        left += MILESTONE_PILL_W + 4
+    }
+    if roll.total > 0 {
+        // A claimed milestone has all three; the count drops its unit to make room.
+        let label: str = if milestone && claim is .Some(_) { "${roll.done}/${roll.total}" } else { "${roll.done}/${roll.total} done" }
+        let w: u64 = 12 + label.len() * 11 / 2
+        draw_pill(mut b, if roll.done == roll.total { "dag-progress is-complete" } else { "dag-progress" }, right - w, w, label)
+        right -= w + 4
+    }
+    if claim is .Some(c) {
+        let room: u64 = right.saturating_sub(left + 22) / 6
+        let who: str = clip_text(principal_name(st, c.holder), std.num.max(4, std.num.min(18, room)))
+        draw_pill(mut b, "dag-claim", left, 22 + who.len() * 6, "@ ${who}")
     }
     b.close("g")
     b.close("a")
+    if tree.parents.contains(k) { draw_toggle(mut b, k, v) }
+    b.close("g")
 }
 
-/// The interactive DAG frame: filter and zoom tools (shown once the script runs), the SVG, a
+priv const MILESTONE_PILL_W: u64 = 60
+
+/// A small labelled pill on the bottom row of a node.
+priv fn draw_pill(mut b: HtmlBuf, cls: str, x: u64, w: u64, label: str) {
+    b.open("g")
+    b.attr("class", cls)
+    b.attr("transform", "translate(${x} 46)")
+    b.open("rect")
+    b.attr("width", "${w}")
+    b.attr("height", "13")
+    b.attr("rx", "6.5")
+    b.close("rect")
+    b.open("text")
+    b.attr("x", "7")
+    b.attr("y", "10")
+    b.text(label)
+    b.close("text")
+    b.close("g")
+}
+
+/// The collapse button hanging below a parent node. It sits beside the node's link, not in it,
+/// and stays out of sight until the script runs.
+priv fn draw_toggle(mut b: HtmlBuf, k: drip.domain.NodeKey, v: DagVertex) {
+    b.open("g")
+    b.attr("class", "dag-toggle")
+    b.attr("data-toggle", k.as_str())
+    b.attr("role", "button")
+    b.attr("tabindex", "0")
+    b.attr("aria-expanded", "true")
+    b.attr("aria-label", "Collapse ${k.as_str()}")
+    b.attr("transform", "translate(${v.w / 2} ${v.h})")
+    b.open("rect")
+    b.attr("x", "-12")
+    b.attr("width", "24")
+    b.attr("height", "16")
+    b.attr("rx", "8")
+    b.close("rect")
+    b.open("text")
+    b.attr("y", "11.5")
+    b.attr("text-anchor", "middle")
+    b.text("-")
+    b.close("text")
+    b.close("g")
+}
+
+/// The interactive DAG frame: granularity, filter and zoom tools (shown once the script runs), the SVG, a
 /// legend, and the pan/zoom/filter script. Without JavaScript the drawing and its links still
 /// work.
 pub fn dag_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, now: u64) {
@@ -562,11 +716,20 @@ pub fn dag_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, no
     b.attr("class", "dag-toolbar")
     b.attr("data-dag-tools", "1")
     b.flag("hidden")
+    b.open("div")
+    b.attr("class", "dag-levels")
+    b.attr("role", "group")
+    b.attr("aria-label", "Level of detail")
+    level_button(mut b, "milestones", "Milestones", "Top-level issues and milestones only", false)
+    level_button(mut b, "projects", "Projects", "Milestones and one level below the top", false)
+    level_button(mut b, "all", "All tasks", "The full tree", true)
+    b.close("div")
     b.void_elem("input")
     b.attr("class", "input")
     b.attr("type", "search")
     b.attr("placeholder", "Filter by key, title or status")
     b.attr("aria-label", "Filter nodes")
+    b.attr("title", "Press Enter to expand to the matches")
     b.attr("data-dag-filter", "1")
     b.open("label")
     b.attr("class", "chip")
@@ -577,7 +740,7 @@ pub fn dag_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, no
     b.close("label")
     zoom_button(mut b, "in", "Zoom in", "+")
     zoom_button(mut b, "out", "Zoom out", "-")
-    zoom_button(mut b, "reset", "Reset view", "Fit")
+    zoom_button(mut b, "fit", "Fit view to the visible issues", "Fit view")
     b.close("div")
     b.open("div")
     b.attr("class", "dag-wrap")
@@ -593,6 +756,17 @@ pub fn dag_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, no
     b.raw_trusted(dag_script())
     b.close("script")
     b.close("div")
+}
+
+priv fn level_button(mut b: HtmlBuf, level: str, label: str, what: str, on: bool) {
+    b.open("button")
+    b.attr("class", "dag-level")
+    b.attr("type", "button")
+    b.attr("data-dag-level", level)
+    b.attr("aria-pressed", if on { "true" } else { "false" })
+    b.attr("title", what)
+    b.text(label)
+    b.close("button")
 }
 
 priv fn zoom_button(mut b: HtmlBuf, which: str, label: str, glyph: str) {
@@ -612,31 +786,210 @@ priv fn legend_item(mut b: HtmlBuf, cls: str, label: str) {
     b.close("span")
 }
 
-/// Pan (drag), zoom (wheel and buttons) and filter (text and Ready only) for every
-/// `[data-dag]` frame. Static, authored here; reads only `data-*` attributes and never writes
-/// markup.
+/// Pan (drag), zoom (wheel and buttons), filter (text and Ready only) and collapse (level
+/// presets and a button per parent) for every `[data-dag]` frame. Static, authored here; reads
+/// only `data-*` attributes and never writes markup.
+///
+/// With nothing collapsed the server's drawing stands. Otherwise the visible nodes are laid out
+/// again, keeping their left-to-right order: longest-path rows, dummies on long edges, and nodes
+/// with no visible edge in a grid below. An edge into a collapsed subtree moves to the nearest
+/// visible ancestor, unless that would have an issue block its own ancestor or descendant. The two
+/// coarse levels keep every milestone visible, however deep.
 pub fn dag_script() -> str {
     r##"(function(){
 document.querySelectorAll('[data-dag]').forEach(function(root){
 var svg=root.querySelector('svg.dag');if(!svg)return;
-var b0=svg.viewBox.baseVal;var base=[b0.x,b0.y,b0.width,b0.height];
+function num(el,name){return Number(el.getAttribute('data-'+name));}
+var W=num(svg,'node-w'),H=num(svg,'node-h'),HGAP=num(svg,'hgap'),VGAP=num(svg,'vgap'),PAD=num(svg,'pad'),HANG=18,VIA=12;
+
+var nodes=[],byKey=new Map();
+svg.querySelectorAll('.dag-cell').forEach(function(cell){
+  var link=cell.querySelector('.dag-link'),at=/(\d+) (\d+)/.exec(cell.getAttribute('transform'));
+  var n={key:link.getAttribute('data-key'),cell:cell,link:link,toggle:cell.querySelector('.dag-toggle'),x0:Number(at[1]),y0:Number(at[2]),
+    depth:num(link,'depth'),milestone:link.getAttribute('data-milestone')==='1',kids:[],shown:true,hidden:0};
+  n.x=n.x0;n.y=n.y0;nodes.push(n);byKey.set(n.key,n);
+});
+nodes.forEach(function(n){n.parent=byKey.get(link(n,'parent'))||null;if(n.parent){n.parent.kids.push(n);}});
+function link(n,name){return n.link.getAttribute('data-'+name);}
+var topDown=nodes.slice().sort(function(a,b){return a.depth-b.depth;});
+var edges=Array.prototype.map.call(svg.querySelectorAll('.dag-edge'),function(el){
+  var title=el.querySelector('title');
+  return {el:el,title:title,from:byKey.get(el.getAttribute('data-from')),to:byKey.get(el.getAttribute('data-to')),
+    kind:el.getAttribute('data-edge-kind'),d0:el.getAttribute('d'),title0:title.textContent,ends:null};
+});
+
+var collapsed=new Set(),pinned=new Set();
+function standIn(n){while(!n.shown){n=n.parent;}return n;}
+function inside(n,top){for(var p=n.parent;p;p=p.parent){if(p===top)return true;}return false;}
+function eachBelow(n,f){n.kids.forEach(function(k){f(k);eachBelow(k,f);});}
+function resolve(){
+  topDown.forEach(function(n){n.hidden=0;n.shown=!n.parent||pinned.has(n)||(n.parent.shown&&!collapsed.has(n.parent));});
+  nodes.forEach(function(n){if(!n.shown){for(var p=n.parent;p;p=p.parent){p.hidden++;}}});
+  nodes.forEach(function(n){if(!n.hidden){collapsed.delete(n);}});
+}
+
+function joined(){
+  var links=new Map();
+  edges.forEach(function(e){
+    var a=standIn(e.from),b=standIn(e.to);e.ends=null;
+    if(a===b||(e.kind==='blocks'&&(a!==e.from||b!==e.to)&&(inside(a,b)||inside(b,a))))return;
+    var id=e.kind+' '+a.key+' '+b.key,l=links.get(id);
+    if(!l){l={from:a,to:b,kind:e.kind,lead:e,count:0,via:[]};links.set(id,l);}
+    if(e.from===a&&e.to===b){l.lead=e;}
+    l.count++;
+  });
+  return Array.from(links.values());
+}
+function row(items,wide,y){
+  var x=(wide-rowWidth(items))/2;
+  items.forEach(function(it){it.x=Math.round(x);it.y=y;x+=it.w+HGAP;if(it.node){it.node.x=it.x;it.node.y=y;}});
+}
+function rowWidth(items){return items.reduce(function(sum,it){return sum+it.w+HGAP;},-HGAP);}
+function relayout(links){
+  var live=nodes.filter(function(n){return n.shown;}),rows=[],loose=[];
+  live.forEach(function(n){n.ins=[];n.outs=[];n.rank=-1;n.busy=false;});
+  links.forEach(function(l){l.from.outs.push(l);l.to.ins.push(l);});
+  function rank(n){
+    if(n.rank<0){
+      var r=0;n.busy=true;
+      n.ins.forEach(function(l){if(!l.from.busy){r=Math.max(r,rank(l.from)+1);}});
+      n.busy=false;n.rank=r;
+    }
+    return n.rank;
+  }
+  function put(r,item){while(rows.length<=r){rows.push([]);}rows[r].push(item);return item;}
+  live.forEach(function(n){
+    var item={w:W,sort:n.x0+W/2,node:n};
+    if(n.ins.length||n.outs.length){put(rank(n),item);}else{loose.push(item);}
+  });
+  links.forEach(function(l){
+    var a=l.from,b=l.to,span=b.rank-a.rank;
+    for(var r=a.rank+1;r<b.rank;r++){l.via.push(put(r,{w:VIA,sort:a.x0+W/2+(b.x0-a.x0)*(r-a.rank)/span}));}
+  });
+  var wide=rows.reduce(function(w,items){return Math.max(w,rowWidth(items));},0),y=PAD;
+  rows.forEach(function(items){items.sort(function(a,b){return a.sort-b.sort;});row(items,wide,y);y+=H+VGAP;});
+  var perRow=Math.max(1,Math.ceil(Math.sqrt(loose.length)),Math.floor((Math.max(wide,svg.parentNode.clientWidth-2*PAD)+HGAP)/(W+HGAP)));
+  var gridW=rowWidth(loose.slice(0,perRow)),left=(wide-gridW)/2;
+  loose.forEach(function(it,i){it.node.x=Math.round(left+(i%perRow)*(W+HGAP));it.node.y=y+Math.floor(i/perRow)*(H+HANG+HGAP);});
+  function ports(n,list,far,field){
+    list.sort(function(p,q){return far(p)-far(q);});
+    list.forEach(function(l,i){l[field]=Math.round(n.x+W*(i+1)/(list.length+1));});
+  }
+  live.forEach(function(n){
+    ports(n,n.outs,function(l){return l.via.length?l.via[0].x:l.to.x+W/2;},'out');
+    ports(n,n.ins,function(l){return l.via.length?l.via[l.via.length-1].x:l.from.x+W/2;},'into');
+  });
+}
+function path(l){
+  var a=[l.out,l.from.y+H],d='M'+a[0]+' '+a[1],stops=[];
+  l.via.forEach(function(v){stops.push([v.x+VIA/2,v.y],[v.x+VIA/2,v.y+H]);});
+  stops.push([l.into,l.to.y]);
+  stops.forEach(function(z){
+    var half=(z[1]-a[1])/2;
+    if(l.kind==='parent_of'&&half>0){d+=a[0]===z[0]?' V'+z[1]:' V'+(a[1]+half)+' H'+z[0]+' V'+z[1];}
+    else{var k=half>0?half:VGAP;d+=' C'+a[0]+' '+(a[1]+k)+' '+z[0]+' '+(z[1]-k)+' '+z[0]+' '+z[1];}
+    a=z;
+  });
+  return d;
+}
+function drawEdges(links,whole){
+  links.forEach(function(l){l.lead.ends=l;});
+  edges.forEach(function(e){
+    var l=e.ends,rolled=!!l&&(e.from!==l.from||e.to!==l.to);
+    e.el.classList.toggle('is-hidden',!l);
+    e.el.classList.toggle('is-rolled',rolled);
+    if(!l)return;
+    e.el.setAttribute('d',whole?e.d0:path(l));
+    e.title.textContent=l.count>1||rolled?l.from.key+' '+l.kind+' '+l.to.key+' (rolled up from '+l.count+')':e.title0;
+  });
+}
+function drawToggle(n){
+  if(!n.toggle)return;
+  var shut=collapsed.has(n),text=shut?'+'+n.hidden+' hidden ('+link(n,'desc-done')+'/'+link(n,'desc-total')+')':'-';
+  var w=shut?Math.round(text.length*5.7)+18:24,rect=n.toggle.querySelector('rect');
+  n.toggle.querySelector('text').textContent=text;
+  rect.setAttribute('width',w);rect.setAttribute('x',-w/2);
+  n.toggle.classList.toggle('is-collapsed',shut);
+  n.toggle.setAttribute('aria-expanded',shut?'false':'true');
+  n.toggle.setAttribute('aria-label',shut?'Expand '+n.key+', '+n.hidden+' hidden':'Collapse '+n.key);
+}
+function refresh(){
+  resolve();
+  var links=joined(),whole=nodes.every(function(n){return n.shown;});
+  if(whole){nodes.forEach(function(n){n.x=n.x0;n.y=n.y0;});}else{relayout(links);}
+  nodes.forEach(function(n){n.cell.classList.toggle('is-hidden',!n.shown);n.cell.setAttribute('transform','translate('+n.x+' '+n.y+')');drawToggle(n);});
+  drawEdges(links,whole);
+  applyFilter();
+}
+
+var base=[0,0,1,1];
 function vb(){var v=svg.viewBox.baseVal;return [v.x,v.y,v.width,v.height];}
 function set(v){svg.setAttribute('viewBox',v.join(' '));}
-function at(e){var r=svg.getBoundingClientRect(),v=vb();return [v[0]+(e.clientX-r.left)*v[2]/r.width,v[1]+(e.clientY-r.top)*v[3]/r.height];}
+function fit(){
+  var x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+  nodes.forEach(function(n){
+    if(!n.shown)return;
+    x0=Math.min(x0,n.x);y0=Math.min(y0,n.y);x1=Math.max(x1,n.x+W);y1=Math.max(y1,n.y+H+(n.toggle?HANG:0));
+  });
+  var w=Math.max(x1-x0+2*PAD,svg.parentNode.clientWidth),h=Math.max(y1-y0+2*PAD,240);
+  base=[(x0+x1-w)/2,(y0+y1-h)/2,w,h];set(base);
+  svg.setAttribute('width',w);svg.setAttribute('height',h);
+}
+function at(e){var p=svg.createSVGPoint();p.x=e.clientX;p.y=e.clientY;p=p.matrixTransform(svg.getScreenCTM().inverse());return [p.x,p.y];}
 function zoom(f,c){var v=vb();var w=Math.max(base[2]/6,Math.min(base[2]*4,v[2]*f));var k=w/v[2];if(!c){c=[v[0]+v[2]/2,v[1]+v[3]/2];}set([c[0]-(c[0]-v[0])*k,c[1]-(c[1]-v[1])*k,v[2]*k,v[3]*k]);}
 svg.addEventListener('wheel',function(e){e.preventDefault();zoom(e.deltaY>0?1.12:1/1.12,at(e));},{passive:false});
 var drag=null;
-svg.addEventListener('pointerdown',function(e){if(e.button!==0||e.target.closest('a'))return;drag={x:e.clientX,y:e.clientY};svg.setPointerCapture(e.pointerId);root.classList.add('is-panning');});
-svg.addEventListener('pointermove',function(e){if(!drag)return;var r=svg.getBoundingClientRect(),v=vb();set([v[0]-(e.clientX-drag.x)*v[2]/r.width,v[1]-(e.clientY-drag.y)*v[3]/r.height,v[2],v[3]]);drag.x=e.clientX;drag.y=e.clientY;});
+svg.addEventListener('pointerdown',function(e){if(e.button!==0||e.target.closest('a,.dag-toggle'))return;drag=at(e);svg.setPointerCapture(e.pointerId);root.classList.add('is-panning');});
+svg.addEventListener('pointermove',function(e){if(!drag)return;var p=at(e),v=vb();set([v[0]-p[0]+drag[0],v[1]-p[1]+drag[1],v[2],v[3]]);});
 function stop(){drag=null;root.classList.remove('is-panning');}
 svg.addEventListener('pointerup',stop);svg.addEventListener('pointercancel',stop);
+
+var levels=root.querySelectorAll('[data-dag-level]');
+function mark(level){levels.forEach(function(btn){btn.setAttribute('aria-pressed',btn.getAttribute('data-dag-level')===level?'true':'false');});}
+function setLevel(level){
+  collapsed.clear();pinned.clear();
+  if(level!=='all'){
+    var deepest=level==='projects'?1:0;
+    nodes.forEach(function(n){if(n.kids.length&&n.depth>=deepest){collapsed.add(n);}if(n.milestone){pinned.add(n);}});
+  }
+  refresh();fit();mark(level);
+}
+function flip(n){
+  if(collapsed.has(n)){collapsed.delete(n);}else{collapsed.add(n);eachBelow(n,function(k){pinned.delete(k);});}
+  var x=n.x,y=n.y;
+  refresh();
+  var v=vb();set([v[0]+n.x-x,v[1]+n.y-y,v[2],v[3]]);
+  mark(collapsed.size?'':'all');
+}
+levels.forEach(function(btn){btn.addEventListener('click',function(){setLevel(btn.getAttribute('data-dag-level'));});});
+nodes.forEach(function(n){
+  if(!n.toggle)return;
+  n.toggle.addEventListener('click',function(){flip(n);});
+  n.toggle.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();if(!e.repeat){flip(n);}}});
+});
+
 var tools=root.querySelector('[data-dag-tools]');if(tools){tools.hidden=false;}
-root.querySelectorAll('[data-dag-zoom]').forEach(function(btn){btn.addEventListener('click',function(){var z=btn.getAttribute('data-dag-zoom');if(z==='reset'){set(base);}else{zoom(z==='in'?0.8:1.25);}});});
+root.querySelectorAll('[data-dag-zoom]').forEach(function(btn){btn.addEventListener('click',function(){var z=btn.getAttribute('data-dag-zoom');if(z==='fit'){fit();}else{zoom(z==='in'?0.8:1.25);}});});
 var q=root.querySelector('[data-dag-filter]');var ro=root.querySelector('[data-dag-ready]');
-function apply(){var t=q?q.value.trim().toLowerCase():'';var r=ro&&ro.checked;var off={};
-root.querySelectorAll('.dag-link').forEach(function(a){var hit=!t||a.getAttribute('data-key').toLowerCase().indexOf(t)!==-1||a.getAttribute('data-title').indexOf(t)!==-1||a.getAttribute('data-status').indexOf(t)!==-1;var ok=hit&&(!r||a.getAttribute('data-ready')==='1');a.classList.toggle('is-dim',!ok);if(!ok){off[a.getAttribute('data-key')]=1;}});
-root.querySelectorAll('.dag-edge').forEach(function(p){p.classList.toggle('is-dim',!!(off[p.getAttribute('data-from')]||off[p.getAttribute('data-to')]));});}
-if(q){q.addEventListener('input',apply);}if(ro){ro.addEventListener('change',apply);}
+function hits(){
+  var t=q?q.value.trim().toLowerCase():'',r=ro&&ro.checked;
+  return nodes.filter(function(n){return (!t||n.key.toLowerCase().indexOf(t)!==-1||link(n,'title').indexOf(t)!==-1||link(n,'status').indexOf(t)!==-1)&&(!r||link(n,'ready')==='1');});
+}
+function applyFilter(){
+  var lit=new Set(hits().map(standIn));
+  nodes.forEach(function(n){n.link.classList.toggle('is-dim',!lit.has(n));});
+  edges.forEach(function(e){if(e.ends){e.el.classList.toggle('is-dim',!lit.has(e.ends.from)||!lit.has(e.ends.to));}});
+}
+function reveal(){
+  if(!q.value.trim())return;
+  hits().forEach(function(n){for(var p=n.parent;p;p=p.parent){collapsed.delete(p);}});
+  refresh();fit();mark(collapsed.size?'':'all');
+}
+if(q){q.addEventListener('input',applyFilter);q.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.isComposing){e.preventDefault();reveal();}});}
+if(ro){ro.addEventListener('change',applyFilter);}
+
+root.classList.add('is-live');
+refresh();fit();
 });
 })();
 "##
