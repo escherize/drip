@@ -1,0 +1,178 @@
+namespace drip.store
+
+pub const PROJECTION_VERSION: u64 = 1
+
+// Checkpoints commit to the projection frontier only. Never duplicate
+// redactable payloads here. Full verification always starts at genesis.
+@derive(Eq, Show)
+pub struct Checkpoint {
+    pub version: u64
+    pub seq: u64
+    pub head: merkle.Digest
+    pub root: merkle.Digest
+}
+
+pub service Checkpoints {
+    fn save(point: Checkpoint) fails { drip.engine.StoreError };
+    fn latest(version: u64) -> Option<Checkpoint> fails { drip.engine.StoreError };
+}
+
+pub fn save_checkpoint(engine: drip.engine.Engine) needs { Checkpoints } fails { drip.engine.StoreError } {
+    Checkpoints.save(Checkpoint {
+        version: PROJECTION_VERSION, seq: engine.seq(), head: engine.head(), root: engine.root(),
+    })?
+}
+
+pub fn latest_checkpoint() -> Option<Checkpoint> needs { Checkpoints } fails { drip.engine.StoreError } {
+    Checkpoints.latest(PROJECTION_VERSION)?
+}
+
+pub fn verify_full_replay() -> drip.event.ChainReport needs { drip.engine.EventStore } fails { drip.engine.EngineError } {
+    let engine = drip.engine.Engine.open()?
+    engine.verify_log()?
+}
+
+@derive(sql.Row)
+priv struct PointRow {
+    seq: str
+    head: str
+    root: str
+}
+
+@derive(sql.Row)
+priv struct BlobRow {
+    address: str
+    content: Vec<u8>
+    redacted_at: Option<str>
+}
+
+priv fn storage_error(err: sql.Error) -> drip.engine.StoreError {
+    drip.engine.StoreError { why: "SQLite: ${err}" }
+}
+
+priv fn initialize() -> Shared<Mutex<()>> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS events(seq TEXT PRIMARY KEY NOT NULL, header TEXT NOT NULL, event_hash TEXT NOT NULL, merkle_root TEXT NOT NULL)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS blobs(address TEXT PRIMARY KEY NOT NULL, content BLOB NOT NULL, redacted_at TEXT)")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS idempotency_keys(actor TEXT NOT NULL, request_key TEXT NOT NULL, seq TEXT NOT NULL, PRIMARY KEY(actor, request_key))")?
+        let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS checkpoints(version INTEGER NOT NULL, seq TEXT NOT NULL, head TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(version, seq))")?
+    })?
+    Shared.new_mutex<()>(())
+}
+
+priv fn scrub(d: merkle.Digest, at: u64) -> sql.Query {
+    let address = d.to_hex()
+    let stamp = ordinal(at)
+    let empty: Vec<u8> = []
+    sql"UPDATE blobs SET content = $empty, redacted_at = $stamp WHERE address = $address"
+}
+
+priv fn transact(query: sql.Query, follow: Option<sql.Query>) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let changed = tx.exec(query)?
+        if follow is .Some(q) {
+            if tx.exec(q)? == 0 { fail sql.Error.NotFound }
+        }
+        changed
+    })?
+}
+
+priv fn serialized(writer: Shared<Mutex<()>>, query: sql.Query, follow: Option<sql.Query>)
+    -> i64 needs { sql.Db } fails { drip.engine.StoreError } {
+    let result = Shared.with_mutex<(), Result<i64, sql.Error>>(writer, { mut _guard: () =>
+        try transact(query, follow)
+    })
+    match result {
+        .Ok(n) => n,
+        .Err(err) => fail storage_error(err),
+    }
+}
+
+priv fn write(writer: Shared<Mutex<()>>, query: sql.Query) -> i64 needs { sql.Db } fails { drip.engine.StoreError } {
+    serialized(writer, query, .None)?
+}
+
+/// Provide after sql.sqlite.Open(path, .{}) for WAL or sql.sqlite.Memory
+/// for an isolated database. The outer layer closes the pool on scope exit.
+pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db } fails { sql.Error } {
+    let writer: Shared<Mutex<()>> = initialize()?
+
+    fn append(e: drip.event.LogEvent) fails { drip.engine.StoreError } {
+        let seq = ordinal(e.seq)
+        let header = encode_header(e)?
+        let hash = e.hash.to_hex()
+        let root = e.root.to_hex()
+        let insert = sql"INSERT INTO events(seq, header, event_hash, merkle_root) VALUES($seq, $header, $hash, $root)"
+        // Commit the scrub with its event, even if the process exits before
+        // Engine.redact_payload calls redact_blob again.
+        let follow: Option<sql.Query> = match e.kind {
+            .PayloadRedacted { payload } => .Some(scrub(payload, e.at)),
+            _ => .None,
+        }
+        let _ = serialized(writer, insert, follow)?
+    }
+
+    fn events() -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
+        let rows = sql"SELECT seq, header, event_hash, merkle_root FROM events ORDER BY seq".query_as<EventRow>() catch { err => fail storage_error(err) }
+        let out: Vec<drip.event.LogEvent> = []
+        for row in rows { out.push(decode_event(row)?) }
+        out
+    }
+
+    fn put_blob(text: str) -> merkle.Digest fails { drip.engine.StoreError } {
+        let d = drip.event.payload_digest(text)
+        let address = d.to_hex()
+        let content = std.bytes.of_str(text)
+        let _ = write(writer, sql"INSERT OR IGNORE INTO blobs(address, content) VALUES($address, $content)")?
+        d
+    }
+
+    fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } {
+        let rows = sql"SELECT address, content, redacted_at FROM blobs ORDER BY rowid".query_as<BlobRow>() catch { err => fail storage_error(err) }
+        let out = drip.event.BlobStore.new()
+        for row in rows {
+            let redacted_at: Option<u64> = match row.redacted_at {
+                .Some(s) => .Some(number(s)?),
+                .None => .None,
+            }
+            if redacted_at.is_some() && !row.content.is_empty() { fail malformed() }
+            let blob = drip.event.Blob { bytes: row.content.clone(), redacted_at }
+            out.restore(digest(row.address)?, move blob)
+        }
+        out
+    }
+
+    fn redact_blob(d: merkle.Digest, at: u64) fails { drip.engine.StoreError } {
+        let changed = write(writer, scrub(d, at))?
+        if changed == 0 { fail drip.engine.StoreError { why: "no blob ${d.to_hex()}" } }
+    }
+
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<u64> fails { drip.engine.StoreError } {
+        let id = actor.as_str()
+        let row = sql"SELECT seq FROM idempotency_keys WHERE actor = $id AND request_key = $key".scalar_opt<str>() catch { err => fail storage_error(err) }
+        match row {
+            .Some(s) => .Some(number(s)?),
+            .None => .None,
+        }
+    }
+
+    fn record_idem(actor: drip.domain.PrincipalId, key: str, seq: u64) fails { drip.engine.StoreError } {
+        let id = actor.as_str()
+        let pos = ordinal(seq)
+        let _ = write(writer, sql"INSERT OR IGNORE INTO idempotency_keys(actor, request_key, seq) VALUES($id, $key, $pos)")?
+    }
+
+    fn save(point: Checkpoint) fails { drip.engine.StoreError } {
+        let version = point.version
+        let pos = ordinal(point.seq)
+        let head = point.head.to_hex()
+        let root = point.root.to_hex()
+        let _ = write(writer, sql"INSERT OR REPLACE INTO checkpoints(version, seq, head, root) VALUES($version, $pos, $head, $root)")?
+    }
+
+    fn latest(version: u64) -> Option<Checkpoint> fails { drip.engine.StoreError } {
+        let row = sql"SELECT seq, head, root FROM checkpoints WHERE version = $version ORDER BY seq DESC LIMIT 1".query_opt<PointRow>() catch { err => fail storage_error(err) }
+        let .Some(r) = row else { return .None }
+        .Some(Checkpoint { version, seq: number(r.seq)?, head: digest(r.head)?, root: digest(r.root)? })
+    }
+}

@@ -1,0 +1,233 @@
+namespace drip.store
+
+// Inverse of drip.event.header_bytes. Decode lengths in bytes, including for
+// labels containing Unicode, separators and embedded NULs.
+priv struct Header {
+    data: str
+    pos: u64 = 0
+}
+
+priv fn malformed() -> drip.engine.StoreError {
+    drip.engine.StoreError { why: "invalid stored event or blob" }
+}
+
+priv fn number(s: str) -> u64 fails { drip.engine.StoreError } {
+    std.num.parse_u64(s) catch { _ => fail malformed() }
+}
+
+priv fn digest(s: str) -> merkle.Digest fails { drip.engine.StoreError } {
+    merkle.Digest.from_hex(s) catch { _ => fail malformed() }
+}
+
+priv fn Header.field(mut h: Header) -> str fails { drip.engine.StoreError } {
+    let start = h.pos
+    let end = std.text.find_byte_in(h.data, start, h.data.len(), ':')
+    if end == h.data.len() { fail malformed() }
+    let n = number(h.data[start..end])?
+    let first = end + 1
+    if n >= h.data.len() - first { fail malformed() }
+    let last = first + n
+    if !h.data.is_char_boundary(last) || !h.data[last..].starts_with(";") { fail malformed() }
+    h.pos = last + 1
+    h.data[first..last].clone()
+}
+
+priv fn Header.num(mut h: Header) -> u64 fails { drip.engine.StoreError } {
+    number(h.field()?)?
+}
+
+priv fn Header.byte(mut h: Header) -> u8 fails { drip.engine.StoreError } {
+    let n = h.num()?
+    if n > 255 { fail malformed() }
+    n.to_u8()
+}
+
+priv fn Header.present(mut h: Header) -> bool fails { drip.engine.StoreError } {
+    match h.field()? {
+        "some" => true,
+        "none" => false,
+        _ => fail malformed(),
+    }
+}
+
+priv fn Header.labels(mut h: Header) -> Vec<drip.event.Label> fails { drip.engine.StoreError } {
+    let out: Vec<drip.event.Label> = []
+    let n = h.num()?
+    for _ in 0..n {
+        let key = h.field()?
+        out.push(drip.event.Label { key, value: h.field()? })
+    }
+    out
+}
+
+priv fn Header.principal(mut h: Header) -> drip.domain.PrincipalId fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.PrincipalId.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.cap(mut h: Header) -> drip.domain.CapId fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.CapId.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.stream(mut h: Header) -> drip.domain.StreamKey fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.StreamKey.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.node(mut h: Header) -> drip.domain.NodeKey fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.NodeKey.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.slug(mut h: Header) -> drip.domain.ViewSlug fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.ViewSlug.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.schema(mut h: Header) -> drip.domain.SchemaTag fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.SchemaTag.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.token_hash(mut h: Header) -> drip.domain.TokenHash fails { drip.engine.StoreError } {
+    let raw = h.field()?
+    drip.domain.TokenHash.parse(raw) catch { _ => fail malformed() }
+}
+
+priv fn Header.optional_cap(mut h: Header) -> Option<drip.domain.CapId> fails { drip.engine.StoreError } {
+    if h.present()? { .Some(h.cap()?) } else { .None }
+}
+
+priv fn Header.optional_node(mut h: Header) -> Option<drip.domain.NodeKey> fails { drip.engine.StoreError } {
+    if h.present()? { .Some(h.node()?) } else { .None }
+}
+
+priv fn Header.kind(mut h: Header) -> drip.event.EventKind fails { drip.engine.StoreError } {
+    let tag = h.field()?
+    match tag {
+        "StreamCreated" => .StreamCreated { stream: h.stream()? },
+        "PrincipalCreated" => {
+            let principal = h.principal()?
+            let kind: drip.ocap.PrincipalKind = match h.field()? {
+                "person" => .Person,
+                "bot" => {
+                    let owner = h.principal()?
+                    let creator = h.principal()?
+                    .Bot { owner, creator, depth: h.byte()? }
+                },
+                _ => fail malformed(),
+            }
+            .PrincipalCreated { principal, kind }
+        },
+        "PrincipalRevoked" => .PrincipalRevoked { principal: h.principal()? },
+        "CapabilityMinted" => {
+            let cap = h.cap()?
+            let holder = h.principal()?
+            let parent = h.optional_cap()?
+            let stream: Option<drip.domain.StreamKey> = if h.present()? { .Some(h.stream()?) } else { .None }
+            let scope = drip.ocap.CapScope { stream, subtree: h.optional_node()? }
+            let rights = drip.ocap.CapRights.from_bits(h.byte()?)
+            let max_bot_depth = h.byte()?
+            let expires_at: Option<u64> = if h.present()? { .Some(h.num()?) } else { .None }
+            .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash: h.token_hash()? }
+        },
+        "CapabilityRevoked" => .CapabilityRevoked { cap: h.cap()? },
+        "NodeCreated" => {
+            let node = h.node()?
+            let parent = h.optional_node()?
+            .NodeCreated { node, parent, labels: h.labels()? }
+        },
+        "NodeUpdated" => {
+            let node = h.node()?
+            let set = h.labels()?
+            let clear: Vec<str> = []
+            let count = h.num()?
+            for _ in 0..count { clear.push(h.field()?) }
+            let retitled = match h.field()? {
+                "retitled" => true,
+                "same-title" => false,
+                _ => fail malformed(),
+            }
+            .NodeUpdated { node, set, clear, retitled }
+        },
+        "EdgeAdded" | "EdgeRemoved" => {
+            let from = h.node()?
+            let to = h.node()?
+            let kind: drip.event.EdgeKind = match h.field()? {
+                "parent_of" => .ParentOf,
+                "blocks" => .Blocks,
+                _ => fail malformed(),
+            }
+            if tag == "EdgeAdded" { .EdgeAdded { from, to, kind } }
+            else { .EdgeRemoved { from, to, kind } }
+        },
+        "BlockAppended" => {
+            let node = h.node()?
+            .BlockAppended { node, schema: h.schema()? }
+        },
+        "ClaimAcquired" => {
+            let node = h.node()?
+            let holder = h.principal()?
+            let cap = h.cap()?
+            let lease = h.num()?
+            .ClaimAcquired { node, holder, cap, lease, expires_at: h.num()? }
+        },
+        "ClaimRenewed" => {
+            let node = h.node()?
+            let holder = h.principal()?
+            let lease = h.num()?
+            .ClaimRenewed { node, holder, lease, expires_at: h.num()? }
+        },
+        "ClaimReleased" => {
+            let node = h.node()?
+            let holder = h.principal()?
+            .ClaimReleased { node, holder, lease: h.num()? }
+        },
+        "PayloadRedacted" => .PayloadRedacted { payload: digest(h.field()?)? },
+        "ViewSaved" => .ViewSaved { slug: h.slug()? },
+        "ViewDeleted" => .ViewDeleted { slug: h.slug()? },
+        _ => fail malformed(),
+    }
+}
+
+@derive(sql.Row)
+priv struct EventRow {
+    seq: str
+    header: str
+    event_hash: str
+    merkle_root: str
+}
+
+// Fixed width preserves unsigned sequence order under SQLite text comparison.
+priv fn ordinal(seq: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, seq)
+    let pad: str = ""
+    for _ in s.len()..20 { pad.push("0") }
+    pad.push(s)
+    pad
+}
+
+priv fn encode_header(e: drip.event.LogEvent) -> str fails { drip.engine.StoreError } {
+    let bytes = drip.event.header_bytes(e.seq, e.draft(), e.prev_hash)
+    bytes.to_str() catch { _ => fail malformed() }
+}
+
+priv fn decode_event(row: EventRow) -> drip.event.LogEvent fails { drip.engine.StoreError } {
+    let h = Header { data: row.header.clone() }
+    if h.field()? != drip.event.EVENT_DOMAIN { fail malformed() }
+    let seq = h.num()?
+    let at = h.num()?
+    let actor = h.principal()?
+    let cap = h.optional_cap()?
+    let kind = h.kind()?
+    let payload_hash = digest(h.field()?)?
+    let prev_hash = digest(h.field()?)?
+    let e = drip.event.LogEvent {
+        seq, at, actor, cap, kind, payload_hash, prev_hash,
+        hash: digest(row.event_hash)?, root: digest(row.merkle_root)?,
+    }
+    if ordinal(seq) != row.seq || encode_header(e)? != row.header { fail malformed() }
+    e
+}
