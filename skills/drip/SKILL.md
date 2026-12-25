@@ -15,9 +15,14 @@ drip dag --depth 0                               # top-level tree with rolled-up
 drip dag --milestones                            # kind=milestone release roots and gates
 drip ls --ready                                  # issues that can start now
 drip show DRIP-42                                # an issue and its blocks
+drip show DRIP-42 --after 359                    # only blocks newer than seq 359
+drip whoami --check DRIP-42                      # what you may do to an issue or stream, and why
 drip new "Verify the importer" --parent DRIP-42 --body "Acceptance criteria"
 drip new "Verify the importer" --body - < body.md # a multiline description from stdin
 drip new "Ship v0.3.0" --milestone               # label kind=milestone
+drip new --file plan.json --dry-run              # check a whole plan of issues; writes nothing
+drip new --file plan.json --idem plan-1          # create it: parents first, then the links
+drip run DRIP-43 -- make test                    # hold the lease while a command runs
 drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fence
 drip claim --ready --under DRIP-42 --wait 10m    # take the next ready issue, waiting for one
 drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
@@ -43,6 +48,25 @@ Wait with these commands instead of polling. The server answers as soon as somet
 
 Keep a wait shorter than the time limit your shell tool puts on one command.
 
+To follow one issue, read it once and then run the `next: drip show KEY --after SEQ` line that ends the answer: it prints only newer blocks. `drip inbox` and `drip log` end with such a line too. `--json` never has it: use the last block's `seq`, the inbox's `cursor` and `at`, or the log's `next_after`.
+
+## Create a plan
+
+`drip new --file PATH` (or `-` for stdin) creates many issues and links from one JSON document:
+
+```json
+{"stream": "DRIP", "under": "DRIP-42", "nodes": [
+  {"id": "m1", "title": "Ship it", "milestone": true, "body": "Why"},
+  {"id": "a", "title": "Build", "parent": "m1", "labels": ["priority=1"]},
+  {"id": "b", "title": "Test", "parent": "m1", "needs": ["a"]}]}
+```
+
+Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id` of the plan or an existing issue. A link given from both ends is made once. An unknown name, a bad label, or a cycle is refused before anything is written. Check with `--dry-run` first, and pass `--idem KEY` so that a retry resumes a run that stopped halfway.
+
+## Run a command under a lease
+
+`drip run KEY [--ttl DURATION] [--done] [--result TEXT] -- CMD...` claims KEY, runs CMD with `DRIP_NODE` and `DRIP_FENCE` set, renews the lease while CMD runs, and releases it when CMD ends. It exits with CMD's status. `--done` marks the issue done if CMD exits 0, and `--result` records text first; both are for whoever may close the issue. With `--fence N` it uses the lease you already hold and keeps it afterwards.
+
 ## Backups
 
 `drip backup DEST [--db PATH]` copies a local database, also while a server is using it, replays the copy, and prints its event count, size, head, and Merkle root. It never replaces an existing file. `drip log --verify --db DEST` and `drip dag --db DEST` read any database without writing to it, so a backup can be kept read-only (`chmod 0444`).
@@ -67,11 +91,13 @@ Use `--json` for machine-readable success output on stdout and `--json-errors` f
 | 5 | Nothing to do: no field to update, nothing ready to claim, or a wait that ran out | Pass a field to update, or wait again. |
 | 6 | Missing, invalid, expired, or revoked credential | Obtain a live credential for the assigned identity. |
 
+A mistyped command names the closest real one. When the server knows what to do next, stderr has a `hint: ...` line, and `--json-errors` has it as `hint` beside `error` (otherwise null). Follow the hint before guessing.
+
 A contested claim, stale fence, and cycle rejection exit 4 with structured conflict codes. A hidden resource may appear absent or out of scope. A failed read supplies no evidence that a node is ready.
 
 ## Before editing
 
-1. Run `drip whoami --json --json-errors`. Check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment.
+1. Run `drip whoami --json --json-errors`. Check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment. `drip whoami --check TARGET` explains your access to one issue or stream. It exits 0 for a no as well, so read `check.in_scope` and `check.allowed_rights` in `--json`. With `--cap CAP_ID`, whoever may grant or spawn asks the same about a capability granted from theirs.
 2. Use `drip dag` to inspect the authorized graph. Follow `parent_of` from goals to work units and `blocks` from prerequisites to dependents. Find the Ready Frontier and inspect the selected node's blockers and active claim.
 3. Read the selected node's blocks and visible parent, sibling, and prerequisite context. Search visible `finding@1` blocks for exact repo-relative paths and enclosing directories before opening files. Check each finding's revision against the current checkout. Ask for a scoped handoff when context is outside your subtree.
 4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, work blocks (`proof@1`, `finding@1`, `handoff@1`, `body@1`), renewals, release, and completion while the node is claimed; any authorized writer may append unfenced `comment@1` or `decision@1` steering notes on a claimed issue (if `--fence` is passed, it is still strictly checked). Renew with `drip claim KEY --fence N --ttl 2h` ahead of expiry; `--ttl` counts from now, even if that is sooner than the old end. Without `--ttl` a new lease lasts 1h, and a renewal lasts at least 1h and never cuts the lease short. A lease never outlasts the capability it was taken with. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.

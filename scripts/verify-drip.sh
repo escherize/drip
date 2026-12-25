@@ -308,6 +308,7 @@ section "3. Bots: scope, attenuation, revocation"
 
 run 0 "spawn leaf" drip spawn leaf --under "$milestone" --depth 0 --json
 leaf=$(json "$out" token)
+leaf_cap=$(json "$out" cap)
 run 0 "whoami as leaf" as_bot "$leaf" whoami --json
 same "drip spawn makes a scoped leaf bot" \
   "$(json "$out" is_bot) $(json "$out" scope) $(json "$out" max_bot_depth)" "true subtree:$milestone 0"
@@ -435,11 +436,20 @@ lacks "no refused proof@1 was recorded" "$out" "looks done"
 check 0 "a proof@1 with the live fence is accepted" as_bot "$leaf" note "$parser" proof@1 "tests pass" --fence "$fence"
 
 # ------------------------------------------------------------------------------------------------
-section "6. A wrong flag"
+section "6. A wrong flag, verb or stream"
 # ------------------------------------------------------------------------------------------------
 
 check 2 "drip note KEY -m x exits 2" drip note "$parser" -m x
 has "and says what to type instead" "$err" 'drip note KEY "text"'
+check 2 "drip cliam exits 2" drip cliam "$parser"
+has "and suggests the closest command" "$err" "did you mean 'drip claim'?"
+run 2 "drip frobnicate" drip frobnicate
+lacks "a word like no command gets no suggestion" "$err" "did you mean"
+check 3 "drip ls with a mistyped stream exits 3" drip ls E2F
+has "and passes on the server's hint" "$err" $'\n'"hint: Did you mean stream 'E2E'?"
+run 3 "ls --json-errors with a mistyped stream" drip ls E2F --json-errors
+has "--json-errors keeps the hint" "$(json "$err" hint)" "Did you mean stream 'E2E'?"
+same "--json-errors keeps the code" "$(json "$err" error.code)" not_found
 
 # ------------------------------------------------------------------------------------------------
 section "7. Redaction"
@@ -486,7 +496,128 @@ same "the backup is unchanged" "$(cksum <"$backup")" "$sum"
 same "the backup holds no redacted secret" "$(occurrences "$secret" "$backup")" 0
 
 # ------------------------------------------------------------------------------------------------
-section "9. Shutdown"
+section "9. A plan from one file"
+# ------------------------------------------------------------------------------------------------
+
+log_length() { json "$(drip log --verify --json)" len; }
+
+run 0 "a stream for the plan" drip stream PLAN "Planned"
+# Children first, one level nested in another, and one link given from both ends.
+cat >"$work/plan.json" <<'JSON'
+{"stream": "PLAN", "nodes": [
+  {"id": "test", "title": "Test it", "parent": "build", "needs": ["design"]},
+  {"id": "build", "title": "Build it", "parent": "top", "labels": ["priority=1"]},
+  {"id": "top", "title": "Ship it", "milestone": true, "body": "Why we ship"},
+  {"id": "design", "title": "Design it", "parent": "top", "blocks": ["test"]}]}
+JSON
+before=$(log_length)
+check 0 "drip new --file --dry-run accepts the plan" drip new --file "$work/plan.json" --dry-run
+has "and says what it would create" "$out" "would create 4 issues and 1 link in PLAN; nothing was written"
+same "and writes no event" "$(log_length)" "$before"
+
+cyclic_plan() {
+  printf '%s' '{"stream": "PLAN", "nodes": [{"id": "a", "title": "A", "needs": ["b"]}, {"id": "b", "title": "B", "needs": ["a"]}]}' |
+    drip new --file -
+}
+check 2 "a plan with a cycle is refused" cyclic_plan
+has "and the refusal names the cycle" "$err" "has a cycle: "
+same "and nothing of it is written" "$(log_length)" "$before"
+
+plan_from_stdin() { drip new --file - --json <"$work/plan.json"; }
+check 0 "drip new --file - creates the plan from stdin" plan_from_stdin
+made=$out
+same "parents come before children" "$(json "$made" created.0.id) $(json "$made" created.1.id) $(json "$made" created.2.id)" "top build test"
+same "a link given from both ends is made once" "$(json "$made" edges)" '[{"from": "PLAN-4", "to": "PLAN-3", "kind": "blocks"}]'
+run 0 "show the planned milestone" drip show PLAN-1 --json
+same "the milestone has its label, body and children" \
+  "$(json "$out" node.labels.kind) $(json "$out" blocks.0.body) $(json "$out" node.children)" 'milestone Why we ship ["PLAN-2", "PLAN-4"]'
+run 0 "show the nested issue" drip show PLAN-3 --json
+same "the nested issue has its parent and blocker" "$(json "$out" node.parent) $(json "$out" node.blocked_by)" 'PLAN-2 ["PLAN-4"]'
+
+# ------------------------------------------------------------------------------------------------
+section "10. A command under a lease"
+# ------------------------------------------------------------------------------------------------
+
+# As the founder, with a PATH for the command to use.
+drip_run() { clean_drip PATH="$PATH" "$bin" run "$@"; }
+# When the lease on issue KEY ends, or 0 when nobody holds it.
+lease_end() {
+  drip show "$1" --json |
+    python3 -c 'import json, sys; c = json.load(sys.stdin)["node"]["claim"]; print(c["expires_at"] if c else 0)'
+}
+
+new "Long job" --stream E2E; job=$key
+new "Quick job" --stream E2E; quick=$key
+new "Failing job" --stream E2E; failing=$key
+# It lasts longer than its lease, and the checks of the next section run meanwhile.
+drip_run "$job" --ttl 4s -- sh -c 'echo "$DRIP_NODE $DRIP_FENCE"; sleep 5' >"$work/run.out" 2>"$work/run.err" &
+job_run=$!
+leased() { lease_first=$(lease_end "$job") && [ "$lease_first" -gt 0 ]; }
+until_true 3 leased || fail "drip run did not claim $job" "$(<"$work/run.err")"
+# A lease that ends later is one still held, so the command is still running then.
+renewed() { lease_later=$(lease_end "$job") && [ "$lease_later" -gt "$lease_first" ]; }
+until_true 6 renewed &
+renewal=$!
+
+check 0 "drip run --done --result exits 0 with its command" drip_run "$quick" --done --result "built fine" -- sh -c 'exit 0'
+run 0 "show the quick job" drip show "$quick" --json
+same "and marks the issue done, with the result" "$(json "$out" node.status) $(json "$out" node.claim) $(json "$out" blocks.-1.body)" "done null built fine"
+check 23 "drip run --done exits with its command's failure" drip_run "$failing" --done -- sh -c 'exit 23'
+run 0 "show the failing job" drip show "$failing" --json
+same "and frees the issue without closing it" "$(json "$out" node.status) $(json "$out" node.claim)" "backlog null"
+
+# ------------------------------------------------------------------------------------------------
+section "11. Reading on, and explaining access"
+# ------------------------------------------------------------------------------------------------
+
+run 0 "an older note" drip note PLAN-1 "old news" --json
+old=$(json "$out" seq)
+run 0 "a newer note" drip note PLAN-1 "fresh news" --json
+fresh=$(json "$out" seq)
+run 0 "show --after" drip show PLAN-1 --after "$old"
+has "drip show --after shows the newer block" "$out" "fresh news"
+lacks "and not the older one" "$out" "old news"
+same "and ends with the next command" "${out##*$'\n'}" "next: drip show PLAN-1 --after $fresh"
+run 0 "show --after the newest" drip show PLAN-1 --after "$fresh"
+has "with nothing newer it says so" "$out" "(no new blocks after seq=$fresh)"
+run 0 "show --after --json" drip show PLAN-1 --after "$old" --json
+same "--json holds only the newer block" "$(json "$out" blocks.0.seq) $(json "$out" blocks.-1.seq)" "$fresh $fresh"
+lacks "and no next line" "$out" "next:"
+check 2 "a bad --after exits 2" drip show PLAN-1 --after soon
+run 0 "log" drip log --after "$old"
+has "drip log ends with the next command" "${out##*$'\n'}" "next: drip log --after "
+run 0 "inbox" drip inbox
+has "drip inbox ends with the next command" "${out##*$'\n'}" "next: drip inbox "
+
+run 0 "whoami --check in scope" as_bot "$leaf" whoami --check "$parser"
+has "drip whoami --check allows what is in scope" "$out" "access         allowed: read, write, claim (scope subtree:$milestone covers $parser)"
+has "and names the bot's own lease" "$out" "held by you (fence=$fence)"
+run 0 "whoami --check out of scope" as_bot "$leaf" whoami --check "$outside"
+has "drip whoami --check denies what is out of scope" "$out" "access         denied: target $outside is outside scope subtree:$milestone"
+denied=$out
+run 0 "whoami --check a missing issue" as_bot "$leaf" whoami --check E2E-9999
+same "a missing issue gets the same answer" "${out//E2E-9999/$outside}" "$denied"
+run 0 "whoami --check --cap" drip whoami --check "$outside" --cap "$leaf_cap" --json
+same "the founder can ask for the leaf's capability" "$(json "$out" check.cap) $(json "$out" check.in_scope)" "$leaf_cap false"
+check 4 "the leaf cannot ask for a capability" as_bot "$leaf" whoami --check "$parser" --cap "$leaf_cap"
+check 2 "--cap without --check exits 2" drip whoami --cap "$leaf_cap"
+
+# ------------------------------------------------------------------------------------------------
+section "12. The long job's lease"
+# ------------------------------------------------------------------------------------------------
+
+finish "$renewal"
+[ "$status" -eq 0 ] || fail "the lease on $job was not renewed: it ended at $lease_first" "$(<"$work/run.err")"
+ok "drip run renews its lease while the command runs"
+until_true 10 stopped "$job_run" || fail "drip run outlived its command"
+finish "$job_run"
+same "drip run exits 0 after a command longer than its lease" "$status" 0
+[ ! -s "$work/run.err" ] || fail "drip run complained" "$(<"$work/run.err")"
+same "and releases the issue" "$(lease_end "$job")" 0
+has "the command saw its issue in DRIP_NODE" "$(<"$work/run.out")" "$job "
+
+# ------------------------------------------------------------------------------------------------
+section "13. Shutdown"
 # ------------------------------------------------------------------------------------------------
 
 run 0 "a last write" drip note "$outside" "last words"

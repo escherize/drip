@@ -630,7 +630,8 @@ priv fn parse_refusal(args: Vec<str>) -> str {
 
 test "an unknown flag is answered with the command's own flags" {
     assert parse_refusal(["claim", "ENG-1", "--hold", "30m"]) == "unknown option '--hold'; drip claim takes --fence, --ttl, --ready, --under, --label, --wait, --idem"
-    assert parse_refusal(["show", "ENG-1", "--nope=1"]) == "unknown option '--nope'; drip show takes only the global flags"
+    assert parse_refusal(["show", "ENG-1", "--nope=1"]) == "unknown option '--nope'; drip show takes --after"
+    assert parse_refusal(["health", "--nope=1"]) == "unknown option '--nope'; drip health takes only the global flags"
     assert parse_refusal(["--nope"]).contains("run 'drip --help'")
     // Text is not a flag, and for it '--' is the right advice.
     assert parse_refusal(["note", "ENG-1", "- item one"]).contains("put '--' before it")
@@ -648,6 +649,192 @@ test "common guesses at a command name the real one" {
     assert parse_refusal(["bogus"]) == "unknown command 'bogus'; run 'drip --help' for the list"
     assert parse_refusal(["claim", "--ready", "--wait"]).contains("--wait DURATION")
     assert (try view_act(invocation(["view", "ENG-1"])?)) is .Err(e) && e.message.contains("'drip show ENG-1'")
+}
+
+test "a mistyped command suggests the nearest real one, and only a near one" {
+    let slips: Vec<(str, str)> = [
+        ("cliam", "claim"), ("whoiam", "whoami"), ("shwo", "show"), ("relaese", "release"), ("inbxo", "inbox"), ("sl", "ls"), ("lgo", "log"), ("streams", "stream"), ("bakcup", "backup"),
+    ]
+    for s in slips { assert parse_refusal([s.0.clone()]) == "unknown command '${s.0}'; did you mean 'drip ${s.1}'? Run 'drip --help' for the list" }
+    // Two slips in a short word, or three in a long one, are no evidence of anything.
+    for far in ["xx", "foo", "clxyz", "bogus", "frobnicate"] { assert parse_refusal([far.clone()]) == "unknown command '${far}'; run 'drip --help' for the list" }
+    // A word with a meaning of its own keeps it, however near it is to a command.
+    assert parse_refusal(["bot"]).contains("'drip spawn'")
+}
+
+/// Everything in `r` that a person would copy to go on reading: the last line of stdout.
+priv fn last_line(r: Ran) -> str {
+    let lines = std.text.lines(r.out)
+    if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+}
+
+test "show --after reads only newer blocks, and says how to go on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                // Without blocks there is nothing to go on from.
+                assert !cli_as(root, ["show", "ENG-1"])?.out.contains("next:")
+                let one = applied(cli_as(root, ["note", "ENG-1", "first words", "--json"])?)?.seq
+                let two = applied(cli_as(root, ["note", "ENG-1", "second words", "--json"])?)?.seq
+                let next = "next: drip show ENG-1 --after ${two}"
+
+                let all = cli_as(root, ["show", "ENG-1"])?
+                assert all.out.contains("first words") && all.out.contains("second words") && last_line(all) == next
+                let newer = cli_as(root, ["show", "eng-1", "--after", "${one}"])?
+                assert newer.status == 0 && newer.out.starts_with("ENG-1  One\nstatus      backlog [READY]\n")
+                assert !newer.out.contains("first words") && newer.out.contains("second words") && last_line(newer) == next
+                let none = cli_as(root, ["show", "ENG-1", "--after", "${two}"])?
+                assert none.status == 0 && none.out.contains("(no new blocks after seq=${two})\n") && !none.out.contains("words") && last_line(none) == next
+                // A cursor past the end is kept rather than moved back.
+                assert last_line(cli_as(root, ["show", "ENG-1", "--after", "9999"])?) == "next: drip show ENG-1 --after 9999"
+
+                let part = cli_as(root, ["show", "ENG-1", "--after", "${one}", "--json"])?
+                let doc = std.json.decode<IssueDoc>(part.out)?
+                assert doc.node.key == "ENG-1" && [b.seq for b in doc.blocks] == [two] && !part.out.contains("next:")
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json", "--after", "${two}"])?.out)?.blocks.is_empty()
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json", "--after", "0"])?.out)?.blocks.len() == 2
+                for bad in ["x", "-1", "", "1.5", "18446744073709551616"] {
+                    let r = refusal(cli_as(root, ["show", "ENG-1", "--after=${bad}", "--json-errors"])?)?
+                    assert r.exit == 2 && r.code == "usage"
+                }
+            }
+        }
+    }
+}
+
+test "the log ends with the command that shows what comes next, but never in JSON" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let end = applied(cli_as(root, ["new", "Two", "--json"])?)?.seq
+                let next = "next: drip log --after ${end}"
+                assert last_line(cli_as(root, ["log"])?) == next
+                // All of the log was read, though the last event is about another issue.
+                assert last_line(cli_as(root, ["log", "--node", "ENG-1"])?) == "${next} --node ENG-1"
+                assert cli_as(root, ["log", "--after", "${end}"])?.out == "${next}\n"
+                assert applied(cli_as(root, ["note", "ENG-2", "news", "--json"])?)?.seq == end + 1
+                assert std.text.lines(cli_as(root, ["log", "--after", "${end}"])?.out).len() == 2
+                for name in ["log", "inbox"] {
+                    let r = cli_as(root, [name.clone(), "--json"])?
+                    assert r.status == 0 && !r.out.contains("next:")
+                }
+                assert last_line(cli_as(root, ["inbox"])?).starts_with("next: drip inbox ")
+            }
+        }
+    }
+}
+
+test "whoami --check explains access to a target, and plain whoami stays as it was" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let bot = applied(cli_as(root, ["spawn", "w", "--under", "ENG-1", "--json"])?)?
+                let (token, cap) = (bot.token ?? "", bot.cap ?? "")
+                let plain = cli_as(token, ["whoami"])?.out
+                assert std.text.lines(plain).len() == 7 && !plain.contains("access")
+
+                let .Some(lease) = applied(cli_as(token, ["claim", "ENG-1", "--json"])?)?.claim else { fail std.NotFound {} }
+                let held: Vec<str> = ["read", "write", "claim"]
+                let inside = cli_as(token, ["whoami", "--check", "eng-1"])?
+                assert inside.status == 0 && inside.err == "" && inside.out == """
+                    ${plain}
+                    access         allowed: read, write, claim (scope subtree:ENG-1 covers ENG-1)
+                    target         ENG-1
+                    scope          subtree:ENG-1
+                    allowed        read,write,claim
+                    denied         ${std.text.join([r.name() for r in drip.ocap.all_rights() if !held.contains(r.name())], ",")}
+                    capability     ${cap}
+                    claim          held by you (fence=${lease.fence})
+
+                    """
+                // Outside the scope the answer is a no, not a failure, and does not tell what exists.
+                for out_of in ["ENG-2", "ENG-99", "OPS"] {
+                    let r = cli_as(token, ["whoami", "--check", out_of.clone()])?
+                    assert r.status == 0 && r.out.contains("access         denied: target ${out_of} is outside scope subtree:ENG-1\ntarget         ${out_of} (not in scope)\n")
+                    assert r.out.contains("\nallowed        none\n") && !r.out.contains("\nclaim  ")
+                }
+                let doc = std.json.decode<drip.server.WhoamiDoc>(cli_as(token, ["whoami", "--check", "ENG-1", "--json"])?.out)?
+                assert doc.cap == cap && doc.check is .Some(c) && c.in_scope && c.target == "ENG-1" && c.allowed_rights == ["read", "write", "claim"]
+                assert std.json.decode<drip.server.WhoamiDoc>(cli_as(token, ["whoami", "--json"])?.out)?.check is .None
+
+                // The parent may ask about a capability it granted; the bot may not ask about others.
+                let named = cli_as(root, ["whoami", "--check", "ENG-2", "--cap", cap.clone()])?
+                assert named.status == 0 && named.out.starts_with("Ada (@ada)") && named.out.contains("outside scope subtree:ENG-1") && named.out.contains("\ncapability     ${cap}\n")
+                assert cli_as(token, ["whoami", "--check", "ENG-1", "--cap", cap.clone(), "--json-errors"])?.status == 4
+
+                let bad: Vec<Vec<str>> = [["whoami", "--cap", cap.clone()], ["whoami", "--check", ""], ["whoami", "--check", "a&cap=b"], ["whoami", "--check", "ENG-1", "--cap", "nope"]]
+                for args in bad { assert refusal(cli_as(root, plus(args, ["--json-errors"]))?)?.code == "usage" }
+            }
+        }
+    }
+}
+
+test "a server too old to explain access or filter blocks is noticed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let who = ""
+            let node = ""
+            let blocks = ""
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                for t in ["old", "new"] { assert cli_as(root, ["note", "ENG-1", t.clone()])?.status == 0 }
+                let s = Server.at("http://local", .Some(root.clone()))?
+                who = s.get("/whoami")?
+                node = s.get("/nodes/ENG-1")?
+                blocks = s.get("/nodes/ENG-1/blocks")?
+            }
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                let last = std.json.decode<Vec<drip.server.BlockDoc>>(blocks)?[1].seq
+                http.ClientStubCtrl.on(.Get, .Target("/api/v1/whoami?check=ENG-1"), 200, who)
+                assert refusal(cli_as(root, ["whoami", "--check", "ENG-1", "--json-errors"])?)?.code == "bad_response"
+                http.ClientStubCtrl.on_get("/api/v1/nodes/ENG-1", 200, node)
+                http.ClientStubCtrl.on(.Get, .Target("/api/v1/nodes/ENG-1/blocks?after=${last - 1}"), 200, blocks)
+                let r = cli_as(root, ["show", "ENG-1", "--after", "${last - 1}", "--json"])?
+                assert [b.body.clone() ?? "" for b in std.json.decode<IssueDoc>(r.out)?.blocks] == ["new"]
+            }
+        }
+    }
+}
+
+/// The hint of a `--json-errors` refusal.
+priv fn hint_of(r: Ran) -> Option<str> fails { std.json.Bad } { std.json.decode<ErrorLine>(r.err)?.hint }
+
+test "the server's hint reaches stderr in both forms, also through a retold error" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let hint = "Did you mean stream 'ENG'? List streams with 'drip stream'"
+                assert cli_as(root, ["ls", "ENF"])?.err == "drip: stream ENF not found\nhint: ${hint}\n"
+                let typo = cli_as(root, ["ls", "ENF", "--json-errors"])?
+                assert refusal(typo)?.code == "not_found" && hint_of(typo)? == .Some(hint) && std.text.lines(typo.err).len() == 1
+                // None is none, and says nothing.
+                assert cli_as(root, ["show", "ENG-9"])?.err == "drip: node ENG-9 not found\n" && hint_of(cli_as(root, ["show", "ENG-9", "--json-errors"])?)? is .None
+            }
+        }
+    }
+    let e = CliError.of_status(409, "c", "m").hinted(.Some("do\x1b this"))
+    let told = e.retold("while at it: m")
+    assert told.exit == Exit.Conflict && told.code == "c" && told.hint == e.hint
+    assert error_line(told, false) == "drip: while at it: m\nhint: do  this"
+    let cut = cut_short(e, "cannot link", PlanResult { stream: "ENG", created: [], edges: [] }, .None)
+    assert cut.hint == e.hint
+    let refusal_event = drip.server.ErrorDoc { error: drip.server.ErrorBody { code: "out_of_scope", message: "m" }, hint: .Some("h") }
+    assert refused(refusal_event).hint == .Some("h")
 }
 
 test "a status outside the convention suggests the nearest one" {

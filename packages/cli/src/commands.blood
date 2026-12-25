@@ -48,7 +48,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
     let idem = idem_key(inv.value("--idem"))?
     match inv.op {
         .Health => health(s, as_json)?,
-        .Whoami => whoami(s, as_json)?,
+        .Whoami => whoami(s, inv, as_json)?,
         .List => issue_list(s, inv, as_json)?,
         .New => if inv.has("--file") { plan_create(s, inv, idem, as_json)? } else { issue_create(s, inv, idem, as_json)? },
         .Show => issue_view(s, inv, as_json)?,
@@ -261,8 +261,46 @@ priv fn whoami_doc(s: Server) -> drip.server.WhoamiDoc needs { http.Call } fails
 /// How many levels of bots may still be spawned below a capability.
 priv fn levels_left(n: u8) -> str { if n == 0 { "0 (cannot spawn bots)" } else { "${n} (levels of bots it can still spawn below it)" } }
 
-priv fn whoami(s: Server, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
-    let d = whoami_doc(s)?
+/// The query of a `whoami`, from its `?` on: which target to explain access to, and for which
+/// capability. Empty when it asks for neither.
+priv fn access_query(inv: Invocation) -> str fails { CliError } {
+    let .Some(raw) = inv.value("--check") else {
+        if inv.has("--cap") { fail CliError.usage("--cap goes with --check TARGET") }
+        return ""
+    }
+    // As everywhere else, an issue key may be typed in either case.
+    let target = match try node_key(raw) {
+        .Ok(k) => drip.ocap.AccessTarget.Node(k.clone()),
+        .Err(_) => drip.ocap.AccessTarget.parse(raw) catch { e => fail bad_value(e) },
+    }
+    let out = "?check="
+    std.enc.push_percent(mut out, target.as_str(), .Component)
+    if inv.value("--cap") is .Some(id) {
+        let cap = drip.domain.CapId.parse(id) catch { e => fail bad_value(e) }
+        out.push("&cap=")
+        std.enc.push_percent(mut out, cap.as_str(), .Component)
+    }
+    out
+}
+
+/// Names joined by commas, or `none`.
+priv fn or_none(names: Vec<str>) -> str { if names.is_empty() { "none" } else { std.text.join(names, ",") } }
+
+priv fn access_text(r: drip.ocap.AccessReport) -> str {
+    let text = "\naccess         ${terminal_text(r.summary)}\n"
+    text.push("target         ${r.target}${if r.in_scope { "" } else { " (not in scope)" }}\n")
+    text.push("scope          ${r.scope}\n")
+    text.push("allowed        ${or_none(r.allowed_rights)}\n")
+    text.push("denied         ${or_none(r.denied_rights)}\n")
+    text.push("capability     ${r.cap}\n")
+    if r.claim_note is .Some(n) { text.push("claim          ${terminal_text(n)}\n") }
+    text
+}
+
+priv fn whoami(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let query = access_query(inv)?
+    let d = decoded<drip.server.WhoamiDoc>(s.get("/whoami${query}")?)?
+    if !query.is_empty() && d.check is .None { fail CliError.of(.Failed, "bad_response", "the server did not explain access; it may be older than this drip") }
     let kind = if d.is_bot { "bot, owner ${d.owner}, delegation level ${d.depth}" } else { "person" }
     let text = "${terminal_text(d.display)} (${kind})\n"
     text.push("principal      ${d.principal}\n")
@@ -271,6 +309,7 @@ priv fn whoami(s: Server, as_json: bool) -> Reply needs { http.Call } fails { Cl
     text.push("rights         ${std.text.join(d.rights, ",")}\n")
     text.push("max bot depth  ${levels_left(d.max_bot_depth)}\n")
     text.push("expires        ${expiry(d.expires_at)}\n")
+    if d.check is .Some(r) { text.push(access_text(r)) }
     either<drip.server.WhoamiDoc>(as_json, d, text)
 }
 
@@ -411,7 +450,7 @@ priv fn create_node(s: Server, stream: drip.domain.StreamKey, node: drip.server.
         let key = doc.node ?? ""
         // The issue exists now, so a failure here must say so or a retry would duplicate it.
         let block = description_block(s, key, text, idem) catch {
-            e => fail CliError.of(e.exit, e.code, "created ${key}, but its body was not added: ${e.message}"),
+            e => fail e.retold("created ${key}, but its body was not added: ${e.message}"),
         }
         doc.updated_seq = block.updated_seq
     }
@@ -454,8 +493,12 @@ priv struct IssueDoc {
 
 priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let key = node_key(inv.operands[0])?.as_str()
-    let n = decoded<drip.server.NodeDoc>(s.get("/nodes/${key}")?)?
-    let blocks = decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key}/blocks")?)?
+    let after = number_option(inv, "--after")?
+    let n = node_doc_of(s, key)?
+    let path = "/nodes/${key}/blocks"
+    if after is .Some(a) { path.push("?after=${a}") }
+    // A server older than this option sends every block.
+    let blocks = [b.clone() for b in decoded<Vec<drip.server.BlockDoc>>(s.get(path)?)? if !(after is .Some(a) && b.seq <= a)]
     if as_json { return json_reply<IssueDoc>(IssueDoc { node: n, blocks }) }
     let text = "${n.key}  ${terminal_text(n.title)}\n"
     text.push("status      ${terminal_text(n.status)}${if n.ready { " [READY]" } else { "" }}\n")
@@ -468,7 +511,9 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     }
     if n.claim is .Some(c) { text.push("claimed by  ${c.holder} fence=${c.fence} until ${when(c.expires_at)}\n") }
     text.push("seq         ${n.updated_seq}\n")
+    let newest = after
     for b in blocks {
+        newest = .Some(std.num.max(newest ?? 0, b.seq))
         text.push("\n${b.schema}  ${b.author}  ${when(b.at)}  seq=${b.seq}\n")
         text.push("payload ${b.payload}\n")
         if b.redacted {
@@ -477,6 +522,8 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
             for line in std.text.split(b.body ?? "", "\n") { text.push("    ${terminal_text(line)}\n") }
         }
     }
+    if blocks.is_empty() && after is .Some(a) { text.push("\n(no new blocks after seq=${a})\n") }
+    if newest is .Some(seq) { text.push("\nnext: drip show ${key} --after ${seq}\n") }
     reply(text)
 }
 
@@ -659,7 +706,7 @@ priv fn finish(s: Server, key: str, fence: u64, result: str, idem: Option<str>) 
         let _ = comment(s, key, result, .Some(fence), idem)?
     }
     s.write(.Post, "/nodes/${key}/complete", lease_body(.None, .Some(fence)), idem) catch {
-        e => fail if result.is_empty() { e.clone() } else { CliError.of(e.exit, e.code, "the result was recorded, but ${key} was not completed: ${e.message}") },
+        e => fail if result.is_empty() { e.clone() } else { e.retold("the result was recorded, but ${key} was not completed: ${e.message}") },
     }
 }
 
@@ -1030,6 +1077,11 @@ priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKe
         after = page.next_after
     }
     let text = events_text(kept)
+    if after is .Some(n) {
+        text.push("next: drip log --after ${n}")
+        if node is .Some(k) { text.push(" --node ${k}") }
+        text.push("\n")
+    }
     either<drip.server.EventsDoc>(as_json, drip.server.EventsDoc { events: kept, next_after: after }, text)
 }
 
