@@ -476,10 +476,10 @@ priv fn make_row(st: drip.state.WorldState, spec: ViewSpec, n: drip.state.Node, 
         cells,
         parent: dag.parent_of(n.key),
         blocked_by: dag.blockers(n.key),
-        ready: st.is_ready(n.key, now),
+        ready: if claimed is .Some(_) { false } else { st.is_ready(n.key, now) },
         claimed_by: claimed,
         layer: layers.get_cloned(n.key) ?? 0,
-        depth: dag.ancestors(n.key).len(),
+        depth: dag.depth(n.key),
         created_at: n.created_at,
         updated_at: n.updated_at,
     }
@@ -529,23 +529,32 @@ priv fn row_label(r: Row, key: str) -> str {
 
 /// Evaluates a node-shaped view (board, list, dag or a user view with one of those layouts).
 pub fn eval_nodes(st: drip.state.WorldState, spec: ViewSpec, now: u64) -> ViewResult {
-    let layers = layer_map(st)
+    // Only the DAG layout uses Sugiyama layer indices; skip full-graph layering for board/list.
+    let layers: Map<drip.domain.NodeKey, u64> = if spec.layout == Layout.Dag { layer_map(st) } else { Map.new() }
     let rows: Vec<Row> = []
-    for n in st.nodes() {
+    let candidates: Vec<drip.state.Node> = match spec.stream {
+        .Some(k) => st.stream_nodes(k),
+        .None => st.nodes(),
+    }
+    for n in candidates {
         if spec.selects(st, n, now) { rows.push(make_row(st, spec, n, layers, now)) }
     }
     rows.sort_by { a, b => compare_rows(spec.sort, a, b) }
     let groups: Vec<Group> = []
     match spec.layout {
         .Dag => {
-            let max: u64 = 0
-            for r in rows { max = std.num.max(max, r.layer) }
             if !rows.is_empty() {
-                for i in 0..max + 1 {
-                    let g: Vec<Row> = []
-                    for r in rows {
-                        if r.layer == i { g.push(r.clone()) }
-                    }
+                let max: u64 = 0
+                for r in rows { max = std.num.max(max, r.layer) }
+                let buckets: Vec<Vec<Row>> = [[] for _ in 0..max + 1]
+                for r in move rows {
+                    let lvl = r.layer
+                    let bucket: Vec<Row> = std.mem.take(mut buckets[lvl])
+                    bucket.push(r)
+                    buckets[lvl] = bucket
+                }
+                for i in 0..buckets.len() {
+                    let g: Vec<Row> = std.mem.take(mut buckets[i])
                     groups.push(Group { key: "layer ${i}", rows: g })
                 }
             }
@@ -559,18 +568,19 @@ pub fn eval_nodes(st: drip.state.WorldState, spec: ViewSpec, now: u64) -> ViewRe
                 .None => groups.push(Group { key: "all", rows }),
                 .Some(key) => {
                     let order: Vec<str> = if key == "status" { board_columns() } else { [] }
+                    let known: Set<str> = []
+                    for v in order { known.insert(v.clone()) }
                     let extra: Vec<str> = []
-                    for r in rows {
+                    let buckets: Map<str, Vec<Row>> = Map.new()
+                    for r in move rows {
                         let v = row_label(r, key)
-                        if !order.contains(v) && !extra.contains(v) { extra.push(v) }
+                        if !known.contains(v) && known.insert(v.clone()) { extra.push(v.clone()) }
+                        buckets.push_entry(v, r)
                     }
                     extra.sort()
                     for v in extra { order.push(v.clone()) }
                     for v in order {
-                        let g: Vec<Row> = []
-                        for r in rows {
-                            if row_label(r, key) == v { g.push(r.clone()) }
-                        }
+                        let g: Vec<Row> = buckets.remove(v) ?? []
                         groups.push(Group { key: v.clone(), rows: g })
                     }
                 },
@@ -580,9 +590,9 @@ pub fn eval_nodes(st: drip.state.WorldState, spec: ViewSpec, now: u64) -> ViewRe
     ViewResult.Nodes { layout: spec.layout, columns: spec.columns.clone(), groups }
 }
 
-priv fn cap_rows(st: drip.state.WorldState, p: drip.domain.PrincipalId, now: u64) -> Vec<CapRow> {
+priv fn cap_rows_from(st: drip.state.WorldState, caps: Vec<drip.ocap.Capability>, now: u64) -> Vec<CapRow> {
     let out: Vec<CapRow> = []
-    for c in st.caps_held_by(p) {
+    for c in caps {
         let live = (try drip.ocap.resolve(st, c.id, now)).is_ok()
         out.push(CapRow {
             cap: c.id.clone(),
@@ -598,34 +608,22 @@ priv fn cap_rows(st: drip.state.WorldState, p: drip.domain.PrincipalId, now: u64
     out
 }
 
-priv fn agent_row(st: drip.state.WorldState, p: drip.ocap.Principal, indent: u64, now: u64) -> AgentRow {
-    let creator: Option<drip.domain.PrincipalId> = match p.kind {
-        .Bot { creator, .. } => .Some(creator.clone()),
-        .Person => .None,
-    }
-    let claims: Vec<drip.domain.NodeKey> = []
-    for c in st.live_claims(now) {
-        if c.holder == p.id { claims.push(c.node.clone()) }
-    }
-    AgentRow {
-        id: p.id.clone(),
-        display: p.display.clone(),
-        is_bot: p.is_bot(),
-        owner: p.owner(),
-        creator,
-        depth: p.depth(),
-        indent,
-        revoked: p.revoked,
-        caps: cap_rows(st, p.id, now),
-        claims,
-    }
-}
-
 /// The People & Bots delegation tree: each person, then the bots it created (depth-first),
 /// each with every capability it holds and whether that capability's chain is live.
 pub fn eval_agents(st: drip.state.WorldState, now: u64) -> ViewResult {
     let rows: Vec<AgentRow> = []
     let all = st.principals()
+    let caps_by: Map<drip.domain.PrincipalId, Vec<drip.ocap.Capability>> = Map.new()
+    for c in move st.capabilities() {
+        let h = c.holder.clone()
+        caps_by.push_entry(h, move c)
+    }
+    let claims_by: Map<drip.domain.PrincipalId, Vec<drip.domain.NodeKey>> = Map.new()
+    for c in st.live_claims(now) { claims_by.push_entry(c.holder.clone(), c.node.clone()) }
+    let bots_by_creator: Map<drip.domain.PrincipalId, Vec<drip.domain.PrincipalId>> = Map.new()
+    for q in all {
+        if q.kind is .Bot { creator, .. } { bots_by_creator.push_entry(creator.clone(), q.id.clone()) }
+    }
     let stack: Vec<(drip.domain.PrincipalId, u64)> = []
     let i = all.len()
     while i > 0 {
@@ -638,15 +636,30 @@ pub fn eval_agents(st: drip.state.WorldState, now: u64) -> ViewResult {
         if guard > all.len() + 1 { break }
         let (id, indent) = top
         let .Some(p) = st.principal(id) else { continue }
-        rows.push(agent_row(st, p, indent, now))
-        let kids: Vec<drip.domain.PrincipalId> = []
-        for q in all {
-            if q.kind is .Bot { creator, .. } && creator == id { kids.push(q.id.clone()) }
+        let creator: Option<drip.domain.PrincipalId> = match p.kind {
+            .Bot { creator, .. } => .Some(creator.clone()),
+            .Person => .None,
         }
-        let j = kids.len()
-        while j > 0 {
-            j -= 1
-            stack.push((kids[j].clone(), indent + 1))
+        let held_caps = caps_by.remove(p.id) ?? []
+        let held_claims = claims_by.remove(p.id) ?? []
+        rows.push(AgentRow {
+            id: p.id.clone(),
+            display: p.display.clone(),
+            is_bot: p.is_bot(),
+            owner: p.owner(),
+            creator,
+            depth: p.depth(),
+            indent,
+            revoked: p.revoked,
+            caps: cap_rows_from(st, held_caps, now),
+            claims: held_claims,
+        })
+        if bots_by_creator.get_view(id) is .Some(kids) {
+            let j = kids.len()
+            while j > 0 {
+                j -= 1
+                stack.push((kids[j].clone(), indent + 1))
+            }
         }
     }
     ViewResult.Agents { rows }
