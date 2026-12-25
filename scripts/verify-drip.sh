@@ -327,7 +327,7 @@ check 0 "the planner's child bot can write" as_bot "$child" note "$parser" "hell
 
 as_bot "$child" wait "$parser" --timeout 20s >"$work/child.out" 2>&1 &
 child_wait=$!
-sleep 1
+sleep 0.3
 running "$child_wait" || fail "the child's drip wait ended early" "$(<"$work/child.out")"
 check 0 "the founder revokes the planner" drip revoke "$planner_cap" --reason "end of shift"
 check 6 "the planner is cut off" as_bot "$planner" whoami
@@ -354,7 +354,7 @@ for n in 0 1; do
   as_bot "${racers[$n]}" claim E2E --ready --label lane=race --wait 5s --ttl 10m --json >"$work/racer$n.out" 2>"$work/racer$n.err" &
   racer_pids+=($!)
 done
-sleep 1
+sleep 0.3
 for n in 0 1; do
   running "${racer_pids[$n]}" || fail "racer $n did not wait" "$(<"$work/racer$n.err")"
 done
@@ -375,11 +375,10 @@ page "/n/$milestone" milestone
 has "/n/$milestone renders Markdown" "$out" "<strong>first</strong>"
 has "/n/$milestone renders lists" "$out" "<li><p>one</p></li>"
 lacks "/n/$milestone escapes HTML in Markdown" "$out" "<img src=x"
-page "/n/$parser" issue
-has "/n/$parser renders a JSON block" "$out" '<span class="json-key">module</span>'
 run 0 "log --verify" drip log --verify --json
 newest=$(($(json "$out" len) - 1)) # seqs start at 0
 page "/n/$parser" issue
+has "/n/$parser renders a JSON block" "$out" '<span class="json-key">module</span>'
 if [[ $out =~ data-live-seq=\"([0-9]+)\" ]]; then
   same "/n/$parser is live from the newest event" "${BASH_REMATCH[1]}" "$newest"
 else
@@ -413,7 +412,7 @@ run 0 "claim as leaf" as_bot "$leaf" claim "$parser" --ttl 10m --json
 fence=$(json "$out" claim.fence)
 as_bot "$leaf" wait "$parser" --timeout 20s --json >"$work/wait.out" 2>"$work/wait.err" &
 steered=$!
-sleep 1
+sleep 0.3
 running "$steered" || fail "drip wait ended before there was news" "$(<"$work/wait.err")"
 run 0 "an unfenced comment" drip note "$parser" "Please cover tabs too" --json
 ok "the founder comments on a claimed issue without a fence"
@@ -560,9 +559,34 @@ renewal=$!
 check 0 "drip run --done --result exits 0 with its command" drip_run "$quick" --done --result "built fine" -- sh -c 'exit 0'
 run 0 "show the quick job" drip show "$quick" --json
 same "and marks the issue done, with the result" "$(json "$out" node.status) $(json "$out" node.claim) $(json "$out" blocks.-1.body)" "done null built fine"
+new "Stdin result job" --stream E2E; stdin_job=$key
+run_with_stdin_result() { printf 'stdin result\n' | drip_run "$stdin_job" --done --result - -- cat >"$work/stdin-child.out"; }
+check 0 "drip run --done --result - consumes stdin before starting the command" run_with_stdin_result
+[ ! -s "$work/stdin-child.out" ] || fail "the command got --result - on stdin"
+run 0 "show the stdin result job" drip show "$stdin_job" --json
+same "and records the stdin result without leaving a lease" "$(json "$out" node.status) $(json "$out" node.claim) $(json "$out" blocks.-1.body)" "done null stdin result"
 check 23 "drip run --done exits with its command's failure" drip_run "$failing" --done -- sh -c 'exit 23'
 run 0 "show the failing job" drip show "$failing" --json
 same "and frees the issue without closing it" "$(json "$out" node.status) $(json "$out" node.claim)" "backlog null"
+
+new "Signalled job" --stream E2E; sig_job=$key
+env -i HOME="$work/home" TMPDIR="$work/tmp" USER=founder PATH="$PATH" ${url:+DRIP_URL="$url"} \
+  "$bin" run "$sig_job" -- sleep 30 >"$work/sig.out" 2>"$work/sig.err" &
+sig_pid=$!
+sig_leased() { [ "$(lease_end "$sig_job")" -gt 0 ]; }
+until_true 3 sig_leased || fail "drip run did not claim $sig_job" "$(<"$work/sig.err")"
+kill -TERM "$sig_pid"
+finish "$sig_pid"
+same "SIGTERM reaches the command and exits 143" "$status" 143
+same "and frees the signalled issue's lease" "$(lease_end "$sig_job")" 0
+
+new "Piped job" --stream E2E; pipe_job=$key
+run_piped_cat() { printf 'in\n' | drip_run "$pipe_job" -- cat -; }
+run 0 "piped stdin/stdout" run_piped_cat
+same "drip run passes stdin and stdout through to the command" "$out" "in"
+run_sigpipe() { sh -c 'env -i HOME="$1" TMPDIR="$2" USER=founder PATH="$3" DRIP_URL="$4" "$5" run "$6" -- yes | head -n 1 >/dev/null' sh "$work/home" "$work/tmp" "$PATH" "$url" "$bin" "$pipe_job"; }
+check 0 "a closed pipe ends drip run cleanly" run_sigpipe
+same "and frees the piped issue's lease" "$(lease_end "$pipe_job")" 0
 
 # ------------------------------------------------------------------------------------------------
 section "11. Reading on, and explaining access"

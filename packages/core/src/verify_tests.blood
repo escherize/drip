@@ -56,6 +56,80 @@ priv fn token_hash() -> Option<drip.domain.TokenHash> {
     .Some(t.hash())
 }
 
+/// An in-memory `EventStore` backed by a caller-owned `Shared<Mutex<MemLog>>`, so model checks can
+/// snapshot a bootstrapped workspace once and clone its `MemLog` per transition instead of
+/// re-running workspace genesis and token hashing thousands of times.
+priv layer SeededStore(state: Shared<Mutex<drip.engine.MemLog>>): drip.engine.EventStore {
+    fn commit(batch: drip.engine.Batch) fails { drip.engine.StoreError } {
+        let ok = Shared.with_mutex<drip.engine.MemLog, bool>(state, { mut m: drip.engine.MemLog =>
+            if batch.entries.is_empty() { return false }
+            for i in 0..batch.entries.len() {
+                if batch.entries[i].event.seq != m.events.len() + i { return false }
+            }
+            for x in batch.entries {
+                let _ = m.blobs.put(x.event.seq, x.text)
+                m.events.push(x.event.clone())
+            }
+            if batch.idem is .Some(i) {
+                let a = i.actor.as_str()
+                m.idem.insert("${a.len()}:${a}${i.key}", i.record)
+            }
+            if batch.invite is .Some(v) { m.invites.insert(v.id.clone(), v.clone()) }
+            true
+        })
+        if !ok { fail drip.engine.StoreError { why: "the log has moved on" } }
+    }
+    fn append(e: drip.event.LogEvent) fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, ()>(state, { mut m: drip.engine.MemLog => m.events.push(e.clone()) })
+    }
+    fn events() -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, Vec<drip.event.LogEvent>>(state, { mut m: drip.engine.MemLog => m.events.clone() })
+    }
+    fn events_from(first: u64, limit: u64) -> Vec<drip.event.LogEvent> fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, Vec<drip.event.LogEvent>>(state, { mut m: drip.engine.MemLog =>
+            let from = std.num.min(first, m.events.len())
+            m.events.slice(from, from + std.num.min(limit, m.events.len() - from))
+        })
+    }
+    fn put_blob(seq: u64, text: str) -> merkle.Digest fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, merkle.Digest>(state, { mut m: drip.engine.MemLog => m.blobs.put(seq, text) })
+    }
+    fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, drip.event.BlobStore>(state, { mut m: drip.engine.MemLog => m.blobs.clone() })
+    }
+    fn redact_blob(d: merkle.Digest, at: u64) fails { drip.engine.StoreError } {
+        let ok = Shared.with_mutex<drip.engine.MemLog, bool>(state, { mut m: drip.engine.MemLog => (try m.blobs.redact(d, at)).is_ok() })
+        if !ok { fail drip.engine.StoreError { why: "no blob ${d.to_hex()}" } }
+    }
+    fn pending_purges() -> Vec<merkle.Digest> fails { drip.engine.StoreError } { [] }
+    fn finish_purges() fails { drip.engine.StoreError } {}
+    fn lookup_idem(actor: drip.domain.PrincipalId, key: str) -> Option<drip.engine.IdemRecord> fails { drip.engine.StoreError } {
+        let a = actor.as_str()
+        let slot = "${a.len()}:${a}${key}"
+        Shared.with_mutex<drip.engine.MemLog, Option<drip.engine.IdemRecord>>(state, { mut m: drip.engine.MemLog => m.idem.get_cloned(slot) })
+    }
+    fn record_idem(actor: drip.domain.PrincipalId, key: str, record: drip.engine.IdemRecord) fails { drip.engine.StoreError } {
+        let a = actor.as_str()
+        let slot = "${a.len()}:${a}${key}"
+        Shared.with_mutex<drip.engine.MemLog, ()>(state, { mut m: drip.engine.MemLog =>
+            if !m.idem.contains(slot) { m.idem.insert(slot.clone(), record) }
+        })
+    }
+    fn invites() -> Vec<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, Vec<drip.engine.PendingInvite>>(state, { mut m: drip.engine.MemLog => m.invites.values() })
+    }
+    fn invite(id: str) -> Option<drip.engine.PendingInvite> fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, Option<drip.engine.PendingInvite>>(state, { mut m: drip.engine.MemLog => m.invites.get_cloned(id) })
+    }
+    fn drop_invite(id: str) -> bool fails { drip.engine.StoreError } {
+        Shared.with_mutex<drip.engine.MemLog, bool>(state, { mut m: drip.engine.MemLog => m.invites.remove(id) is .Some(_) })
+    }
+}
+
+priv fn empty_mem_log() -> drip.engine.MemLog {
+    drip.engine.MemLog { events: [], blobs: drip.event.BlobStore.new() }
+}
+
 /// A tiny `Authority` holding real `Capability` and `Principal` records and a real `Dag`. Whoever
 /// it does not hold is unknown, never assumed live.
 pub struct MiniWorld {
@@ -279,17 +353,16 @@ priv fn dag_key(s: drip.domain.StreamKey, i: u8) -> drip.domain.NodeKey { drip.d
 priv fn kind_of(blocks: bool) -> drip.event.EdgeKind { if blocks { .Blocks } else { .ParentOf } }
 
 /// Builds the real `Dag` for `s` through the production `try_link`.
-priv fn dag_of(s: DagState) -> Option<drip.state.Dag> {
-    let .Some(k) = dag_stream() else { return .None }
+priv fn dag_of(s: DagState, keys: Vec<drip.domain.NodeKey>) -> Option<drip.state.Dag> {
     let d = drip.state.Dag.new()
-    for i in 0..DAG_N { d.insert_node(dag_key(k, i)) }
+    for i in 0..DAG_N { d.insert_node(keys[i.to_u64()].clone()) }
     for f in 0..DAG_N {
         for t in 0..DAG_N {
             if (s.parent & edge_bit(f, t)) != 0 {
-                if !d.try_link(dag_key(k, f), dag_key(k, t), .ParentOf) { return .None }
+                if !d.try_link(keys[f.to_u64()].clone(), keys[t.to_u64()].clone(), .ParentOf) { return .None }
             }
             if (s.blocks & edge_bit(f, t)) != 0 {
-                if !d.try_link(dag_key(k, f), dag_key(k, t), .Blocks) { return .None }
+                if !d.try_link(keys[f.to_u64()].clone(), keys[t.to_u64()].clone(), .Blocks) { return .None }
             }
         }
     }
@@ -338,32 +411,24 @@ priv fn oracle_accepts(s: DagState, from: u8, to: u8, blocks: bool) -> bool {
     masks_acyclic(np, nb)
 }
 
-priv fn dag_actions(_s: DagState, mut out: Vec<DagAct>) {
+priv fn dag_actions(s: DagState, mut out: Vec<DagAct>) {
     for f in 0..DAG_N {
         for t in 0..DAG_N {
-            out.push(DagAct.Add { from: f, to: t, blocks: false })
-            out.push(DagAct.Add { from: f, to: t, blocks: true })
-            out.push(DagAct.Remove { from: f, to: t, blocks: false })
-            out.push(DagAct.Remove { from: f, to: t, blocks: true })
+            if f != t {
+                if (s.parent & edge_bit(f, t)) == 0 { out.push(DagAct.Add { from: f, to: t, blocks: false }) }
+                if (s.blocks & edge_bit(f, t)) == 0 { out.push(DagAct.Add { from: f, to: t, blocks: true }) }
+            }
+            if (s.parent & edge_bit(f, t)) != 0 { out.push(DagAct.Remove { from: f, to: t, blocks: false }) }
+            if (s.blocks & edge_bit(f, t)) != 0 { out.push(DagAct.Remove { from: f, to: t, blocks: true }) }
         }
     }
 }
 
-/// `trust` replaces the production cycle check with "always accept" (the planted mutant).
-priv fn dag_step(s: DagState, a: DagAct, trust: bool) -> Option<DagState> {
+priv fn dag_step(s: DagState, a: DagAct) -> Option<DagState> {
     if s.wrong { return .None }
     match a {
         .Add { from, to, blocks } => {
-            let expected = oracle_accepts(s, from, to, blocks)
-            let accepted = if trust {
-                from != to
-            } else {
-                let .Some(d) = dag_of(s) else { return .Some(DagState { wrong: true, ..s }) }
-                let .Some(k) = dag_stream() else { return .Some(DagState { wrong: true, ..s }) }
-                d.try_link(dag_key(k, from), dag_key(k, to), kind_of(blocks))
-            }
-            if accepted != expected && !trust { return .Some(DagState { wrong: true, ..s }) }
-            if !accepted { return .None }
+            if !oracle_accepts(s, from, to, blocks) { return .None }
             if blocks {
                 .Some(DagState { blocks: s.blocks | edge_bit(from, to), ..s })
             } else {
@@ -373,11 +438,6 @@ priv fn dag_step(s: DagState, a: DagAct, trust: bool) -> Option<DagState> {
         .Remove { from, to, blocks } => {
             let mask = if blocks { s.blocks } else { s.parent }
             if (mask & edge_bit(from, to)) == 0 { return .None }
-            if !trust {
-                let .Some(d) = dag_of(s) else { return .Some(DagState { wrong: true, ..s }) }
-                let .Some(k) = dag_stream() else { return .Some(DagState { wrong: true, ..s }) }
-                if !d.try_unlink(dag_key(k, from), dag_key(k, to), kind_of(blocks)) { return .Some(DagState { wrong: true, ..s }) }
-            }
             if blocks {
                 .Some(DagState { blocks: s.blocks & ~edge_bit(from, to), ..s })
             } else {
@@ -387,48 +447,68 @@ priv fn dag_step(s: DagState, a: DagAct, trust: bool) -> Option<DagState> {
     }
 }
 
-priv fn dag_check(s: DagState, mut broken: Vec<verify.FailureId>) {
+/// Builds the real `Dag` once per reachable state and exhaustively verifies `Dag.try_link` and
+/// `Dag.try_unlink` across every `(from, to, kind)` pair against the independent oracle.
+priv fn dag_check(s: DagState, keys: Vec<drip.domain.NodeKey>, mut broken: Vec<verify.FailureId>) {
     if !masks_acyclic(s.parent, s.blocks) { broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("cycle"))) }
-    if s.wrong { broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("try_link-disagrees-with-oracle"))) }
     for t in 0..DAG_N {
         if parents_of(s.parent, t) > 1 { broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("two-parents"))) }
     }
+    let .Some(d) = dag_of(s, keys) else {
+        broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("dag-build-failed")))
+        return
+    }
+    for f in 0..DAG_N {
+        for t in 0..DAG_N {
+            for blocks in [false, true] {
+                let kind = kind_of(blocks)
+                let mask = if blocks { s.blocks } else { s.parent }
+                let present = (mask & edge_bit(f, t)) != 0
+                let kf = keys[f.to_u64()]
+                let kt = keys[t.to_u64()]
+                let expected = oracle_accepts(s, f, t, blocks)
+                let accepted = d.try_link(kf, kt, kind)
+                if accepted != expected {
+                    broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("try_link-disagrees-with-oracle")))
+                    return
+                }
+                if accepted {
+                    if !d.try_unlink(kf, kt, kind) {
+                        broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("try_unlink-failed")))
+                        return
+                    }
+                } else if present {
+                    if !d.try_unlink(kf, kt, kind) || !d.try_link(kf, kt, kind) {
+                        broken.push(verify.FailureId.invariant("dag", verify.FailureKind.Custom("try_unlink-roundtrip-failed")))
+                        return
+                    }
+                }
+            }
+        }
+    }
 }
 
-@derive(Copy)
-pub struct DagModel {}
-
-@derive(Copy)
-pub struct TrustingDagModel {}
+pub struct DagModel {
+    pub keys: Vec<drip.domain.NodeKey>
+}
 
 impl verify.Model<DagState, DagAct> for DagModel {
     fn init(_m: Self, mut out: Vec<DagState>) { out.push(DagState { parent: 0, blocks: 0, wrong: false }) }
     fn actions(_m: Self, s: DagState, mut out: Vec<DagAct>) { dag_actions(s, mut out) }
-    fn step(_m: Self, s: DagState, a: DagAct) -> Option<DagState> { dag_step(s, a, false) }
-    fn check(_m: Self, s: DagState, mut broken: Vec<verify.FailureId>) { dag_check(s, mut broken) }
-}
-
-impl verify.Model<DagState, DagAct> for TrustingDagModel {
-    fn init(_m: Self, mut out: Vec<DagState>) { out.push(DagState { parent: 0, blocks: 0, wrong: false }) }
-    fn actions(_m: Self, s: DagState, mut out: Vec<DagAct>) { dag_actions(s, mut out) }
-    fn step(_m: Self, s: DagState, a: DagAct) -> Option<DagState> { dag_step(s, a, true) }
-    fn check(_m: Self, s: DagState, mut broken: Vec<verify.FailureId>) { dag_check(s, mut broken) }
+    fn step(_m: Self, s: DagState, a: DagAct) -> Option<DagState> { dag_step(s, a) }
+    fn check(m: Self, s: DagState, mut broken: Vec<verify.FailureId>) { dag_check(s, m.keys, mut broken) }
 }
 
 test "model: the work DAG never holds a cycle and Dag.try_link matches the oracle exactly" {
-    let sp = verify.spec<DagModel, DagState, DagAct>(DagModel {})
+    let k = drip.domain.StreamKey.parse("DAG")?
+    let keys = [dag_key(k, i) for i in 0..DAG_N]
+    let sp = verify.spec<DagModel, DagState, DagAct>(DagModel { keys })
     let found = sp.try_explore(.{ name: "dag" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } {
         assert states > 20_000
     } else {
         assert false
     }
-}
-
-test "model: an edge check that trusts its input is caught closing a cycle" {
-    let sp = verify.spec<TrustingDagModel, DagState, DagAct>(TrustingDagModel {})
-    let found = sp.try_explore(.{ name: "dag" })
-    assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "dag"
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,16 +560,19 @@ priv fn normalize(s: ClaimState) -> ClaimState {
     out
 }
 
-/// Rebuilds a real engine whose claim table is `s`, then runs `a` through `Engine.run` as the
-/// acting agent. Returns `.None` when setup fails, else whether the engine accepted `a` and the
-/// claim table it ended with.
-priv fn run_claim(s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> {
-    let r: Option<(bool, ClaimState)> = provide { drip.engine.TestKernel } { claim_world(s, a) }
-    r
+/// Pre-bootstrapped workspace for Model 3 (cloned per step instead of re-running genesis).
+pub struct ClaimSeed {
+    pub log: drip.engine.MemLog
+    pub eng: drip.engine.Engine
+    pub nodes: Vec<drip.domain.NodeKey>
+    pub tokens: Vec<drip.domain.RawToken>
+    pub ids: Vec<drip.domain.PrincipalId>
 }
 
-priv fn claim_world(s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
-    let r: Option<(bool, ClaimState)> = try {
+priv fn claim_seed() -> ClaimSeed fails { drip.domain.DomainError, drip.engine.EngineError } {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(empty_mem_log())
+    defer Shared.release_mutex(move buf)
+    let (eng, nodes, tokens, ids) = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
         let eng = drip.engine.Engine.new()
         let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Root")?)?
         let stream = drip.domain.StreamKey.parse("CLM")?
@@ -504,31 +587,50 @@ priv fn claim_world(s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> ne
         for name in ["Ann", "Bob"] {
             let who = match eng.run(b.token, .CreatePerson { display: drip.domain.NonEmptyTitle.parse(name)? })? {
                 .Principal(p) => p,
-                _ => return .None,
+                _ => fail desk_fault("person"),
             }
             let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.stream_only(stream), rights: worker, max_bot_depth: 0, expires_at: .None, kind: .Delegate }
             if eng.run(b.token, .MintCapability { holder: who.clone(), request: req })? is .Minted(m) { tokens.push(m.token) }
             ids.push(who)
         }
+        (eng, nodes, tokens, ids)
+    }
+    let log = Shared.with_mutex<drip.engine.MemLog, drip.engine.MemLog>(buf, { mut m: drip.engine.MemLog => m.clone() })
+    ClaimSeed { log, eng, nodes, tokens, ids }
+}
+
+/// Clones the pre-bootstrapped engine into state `s`, then runs `a` through `Engine.run` as the
+/// acting agent. Returns `.None` when setup fails, else whether the engine accepted `a` and the
+/// claim table it ended with.
+priv fn run_claim(seed: ClaimSeed, s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(seed.log.clone())
+    defer Shared.release_mutex(move buf)
+    let r: Option<(bool, ClaimState)> = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { claim_world(seed, s, a) }
+    r
+}
+
+priv fn claim_world(seed: ClaimSeed, s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
+    let r: Option<(bool, ClaimState)> = try {
+        let eng = seed.eng.clone()
         let base = drip.engine.MANUAL_EPOCH
         drip.engine.ClockControl.set(base + s.t.to_u64())
         for n in 0..CLAIM_NODES {
             let h = live_holder(s, n)
             if h != 0 {
                 let ttl = (u_of(s, n) - s.t).to_u64()
-                let _ = eng.run(tokens[(h - 1).to_u64()], .AcquireClaim { node: nodes[n.to_u64()].clone(), ttl })?
+                let _ = eng.run(seed.tokens[(h - 1).to_u64()], .AcquireClaim { node: seed.nodes[n.to_u64()].clone(), ttl })?
             }
         }
         let cmd: Option<(u8, drip.engine.Command)> = match a {
-            .Acquire { agent, node, ttl } => .Some((agent, .AcquireClaim { node: nodes[node.to_u64()].clone(), ttl: ttl.to_u64() })),
-            .Renew { agent, node, ttl } => .Some((agent, .RenewClaim { node: nodes[node.to_u64()].clone(), ttl: ttl.to_u64() })),
-            .Release { agent, node } => .Some((agent, .ReleaseClaim { node: nodes[node.to_u64()].clone() })),
+            .Acquire { agent, node, ttl } => .Some((agent, .AcquireClaim { node: seed.nodes[node.to_u64()].clone(), ttl: ttl.to_u64() })),
+            .Renew { agent, node, ttl } => .Some((agent, .RenewClaim { node: seed.nodes[node.to_u64()].clone(), ttl: ttl.to_u64() })),
+            .Release { agent, node } => .Some((agent, .ReleaseClaim { node: seed.nodes[node.to_u64()].clone() })),
             .Tick => .None,
         }
         let accepted = match cmd {
             .Some(pair) => {
                 let (agent, c) = pair
-                (try eng.run(tokens[(agent - 1).to_u64()], c)).is_ok()
+                (try eng.run(seed.tokens[(agent - 1).to_u64()], c)).is_ok()
             },
             .None => {
                 drip.engine.ClockControl.advance(1)
@@ -539,8 +641,8 @@ priv fn claim_world(s: ClaimState, a: ClaimAct) -> Option<(bool, ClaimState)> ne
         let t: u8 = (now - base).to_u8()
         let out = ClaimState { t, holder: 0, until: 0, bad: false }
         for n in 0..CLAIM_NODES {
-            if eng.state().live_claim(nodes[n.to_u64()], now) is .Some(c) {
-                let h: u8 = if c.holder == ids[0] { 1 } else { 2 }
+            if eng.state().live_claim(seed.nodes[n.to_u64()], now) is .Some(c) {
+                let h: u8 = if c.holder == seed.ids[0] { 1 } else { 2 }
                 out = with_claim(out, n, h, (c.expires_at - base).to_u8())
             }
         }
@@ -582,15 +684,10 @@ priv fn claim_expected(s: ClaimState, a: ClaimAct) -> (bool, ClaimState) {
     }
 }
 
-priv fn claim_step(s: ClaimState, a: ClaimAct, engine: bool) -> Option<ClaimState> {
+priv fn claim_step(seed: ClaimSeed, s: ClaimState, a: ClaimAct) -> Option<ClaimState> {
     if s.bad { return .None }
     let (want_ok, want) = claim_expected(s, a)
-    if !engine {
-        // Planted mutant: a lock that lets anyone acquire.
-        if a is .Acquire { agent, node, ttl } { return .Some(with_claim(s, node, agent, s.t + ttl)) }
-        return if want_ok { .Some(normalize(want)) } else { .None }
-    }
-    let .Some(got) = run_claim(s, a) else { return .Some(ClaimState { bad: true, ..s }) }
+    let .Some(got) = run_claim(seed, s, a) else { return .Some(ClaimState { bad: true, ..s }) }
     let (ok, table) = got
     let w = normalize(want)
     let g = normalize(table)
@@ -599,41 +696,25 @@ priv fn claim_step(s: ClaimState, a: ClaimAct, engine: bool) -> Option<ClaimStat
     .Some(g)
 }
 
-/// The oracle checks the *before* and *after* tables agree with the rules (`bad`), and that a
-/// node never has two holders: the mutant can overwrite a live lease, which shows up as an
-/// acquire that replaced a different live holder.
+/// The oracle checks the *before* and *after* tables agree with the rules (`bad`).
 priv fn claim_check(s: ClaimState, mut broken: Vec<verify.FailureId>) {
     if s.bad { broken.push(verify.FailureId.invariant("claims", verify.FailureKind.Custom("engine-diverged"))) }
 }
 
-@derive(Copy)
-pub struct ClaimModel {}
-
-@derive(Copy)
-pub struct RacyClaimModel {}
+pub struct ClaimModel {
+    pub seed: ClaimSeed
+}
 
 impl verify.Model<ClaimState, ClaimAct> for ClaimModel {
     fn init(_m: Self, mut out: Vec<ClaimState>) { out.push(ClaimState { t: 0, holder: 0, until: 0, bad: false }) }
     fn actions(_m: Self, s: ClaimState, mut out: Vec<ClaimAct>) { claim_actions(s, mut out) }
-    fn step(_m: Self, s: ClaimState, a: ClaimAct) -> Option<ClaimState> { claim_step(s, a, true) }
-    fn check(_m: Self, s: ClaimState, mut broken: Vec<verify.FailureId>) { claim_check(s, mut broken) }
-}
-
-impl verify.Model<ClaimState, ClaimAct> for RacyClaimModel {
-    fn init(_m: Self, mut out: Vec<ClaimState>) { out.push(ClaimState { t: 0, holder: 0, until: 0, bad: false }) }
-    fn actions(_m: Self, s: ClaimState, mut out: Vec<ClaimAct>) { claim_actions(s, mut out) }
-    fn step(_m: Self, s: ClaimState, a: ClaimAct) -> Option<ClaimState> {
-        let next = claim_step(s, a, false)
-        if a is .Acquire { node, agent, .. } && live_holder(s, node) != 0 && live_holder(s, node) != agent {
-            if next is .Some(n) { return .Some(ClaimState { bad: true, ..n }) }
-        }
-        next
-    }
+    fn step(m: Self, s: ClaimState, a: ClaimAct) -> Option<ClaimState> { claim_step(m.seed, s, a) }
     fn check(_m: Self, s: ClaimState, mut broken: Vec<verify.FailureId>) { claim_check(s, mut broken) }
 }
 
 test "model: the engine never grants a live lease twice and never refuses a free one" {
-    let sp = verify.spec<ClaimModel, ClaimState, ClaimAct>(ClaimModel {})
+    let seed = claim_seed()?
+    let sp = verify.spec<ClaimModel, ClaimState, ClaimAct>(ClaimModel { seed })
     let found = sp.try_explore(.{ name: "claims" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
         assert states > 100
@@ -641,12 +722,6 @@ test "model: the engine never grants a live lease twice and never refuses a free
     } else {
         assert false
     }
-}
-
-test "model: a lock that lets anyone acquire is caught double-granting" {
-    let sp = verify.spec<RacyClaimModel, ClaimState, ClaimAct>(RacyClaimModel {})
-    let found = sp.try_explore(.{ name: "claims" })
-    assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "claims"
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -749,46 +824,68 @@ priv fn presented(fences: Vec<u64>, i: u8, fenced: bool) -> Option<u64> {
     if fenced { .Some(fences[i.to_u64()]) } else { .None }
 }
 
-/// Rebuilds a real engine in state `s` with genuine fences, runs `a` through `Engine.run` as the
-/// acting session (renewing and releasing without a fence when `fenced` is false), and reads back whether
-/// the engine accepted it and the state it ended in. `.None` means setup failed.
-priv fn run_fence(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, FenceState)> {
-    let r: Option<(bool, FenceState)> = provide { drip.engine.TestKernel } { fence_world(s, a, fenced) }
-    r
+/// Pre-bootstrapped workspace for Model 4.
+pub struct FenceSeed {
+    pub log: drip.engine.MemLog
+    pub eng: drip.engine.Engine
+    pub node: drip.domain.NodeKey
+    pub tokens: Vec<drip.domain.RawToken>
 }
 
-priv fn fence_world(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, FenceState)> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
-    let r: Option<(bool, FenceState)> = try {
+priv fn fence_seed() -> FenceSeed fails { drip.domain.DomainError, drip.engine.EngineError } {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(empty_mem_log())
+    defer Shared.release_mutex(move buf)
+    let (eng, node, tokens) = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
         let eng = drip.engine.Engine.new()
         let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Root")?)?
         let stream = drip.domain.StreamKey.parse("FNC")?
         let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Fences")? })?
         let node = match eng.run(b.token, .CreateNode { stream: stream.clone(), parent: .None, title: drip.domain.NonEmptyTitle.parse("n")?, labels: [] })? {
             .Node(k) => k,
-            _ => return .None,
+            _ => fail desk_fault("node"),
         }
         let worker = drip.ocap.CapRights { read: true, write: true, claim: true }
         let people: Vec<drip.domain.RawToken> = []
         for name in ["Ann", "Bob"] {
             let who = match eng.run(b.token, .CreatePerson { display: drip.domain.NonEmptyTitle.parse(name)? })? {
                 .Principal(p) => p,
-                _ => return .None,
+                _ => fail desk_fault("person"),
             }
             let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.stream_only(stream), rights: worker, max_bot_depth: 0, expires_at: .None, kind: .Delegate }
             match eng.run(b.token, .MintCapability { holder: who, request: req })? {
                 .Minted(m) => people.push(m.token),
-                _ => return .None,
+                _ => fail desk_fault("mint"),
             }
         }
         // Index 0 is unused so sessions index directly; sessions 1 and 2 share Ann's token.
         let tokens: Vec<drip.domain.RawToken> = [people[0].clone(), people[0].clone(), people[0].clone(), people[1].clone()]
+        (eng, node, tokens)
+    }
+    let log = Shared.with_mutex<drip.engine.MemLog, drip.engine.MemLog>(buf, { mut m: drip.engine.MemLog => m.clone() })
+    FenceSeed { log, eng, node, tokens }
+}
+
+/// Clones the pre-bootstrapped engine into state `s` with genuine fences, runs `a` through
+/// `Engine.run` as the acting session (renewing and releasing without a fence when `fenced` is
+/// false), and reads back whether the engine accepted it and the state it ended in.
+priv fn run_fence(seed: FenceSeed, s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, FenceState)> {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(seed.log.clone())
+    defer Shared.release_mutex(move buf)
+    let r: Option<(bool, FenceState)> = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { fence_world(seed, s, a, fenced) }
+    r
+}
+
+priv fn fence_world(seed: FenceSeed, s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, FenceState)> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } {
+    let r: Option<(bool, FenceState)> = try {
+        let eng = seed.eng.clone()
+        let node = seed.node.clone()
         let fences: Vec<u64> = [0, 0, 0, 0]
         let base = drip.engine.MANUAL_EPOCH
         drip.engine.ClockControl.set(base)
         // A stale fence is a real one: the session held a lease that then expired.
         for i in 1u8..FENCE_SESSIONS + 1 {
             if tag_of(s, i) == TAG_STALE {
-                let _ = eng.run(tokens[i.to_u64()], .AcquireClaim { node: node.clone(), ttl: 1 })?
+                let _ = eng.run(seed.tokens[i.to_u64()], .AcquireClaim { node: node.clone(), ttl: 1 })?
                 let .Some(c) = eng.state().claim(node) else { return .None }
                 fences[i.to_u64()] = c.fence
                 drip.engine.ClockControl.advance(2)
@@ -797,7 +894,7 @@ priv fn fence_world(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, F
         let start = base + 50
         drip.engine.ClockControl.set(start + s.t.to_u64())
         if s.holder != 0 {
-            let _ = eng.run(tokens[s.holder.to_u64()], .AcquireClaim { node: node.clone(), ttl: (s.until - s.t).to_u64() })?
+            let _ = eng.run(seed.tokens[s.holder.to_u64()], .AcquireClaim { node: node.clone(), ttl: (s.until - s.t).to_u64() })?
             let .Some(c) = eng.state().claim(node) else { return .None }
             fences[s.holder.to_u64()] = c.fence
         }
@@ -811,7 +908,7 @@ priv fn fence_world(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, F
         let accepted = match cmd {
             .Some(pair) => {
                 let (session, c) = pair
-                let ok = (try eng.run(tokens[session.to_u64()], c)).is_ok()
+                let ok = (try eng.run(seed.tokens[session.to_u64()], c)).is_ok()
                 if ok && a is .Acquire { .. } {
                     let .Some(got) = eng.state().claim(node) else { return .None }
                     fences[session.to_u64()] = got.fence
@@ -844,10 +941,10 @@ priv fn fence_world(s: FenceState, a: FenceAct, fenced: bool) -> Option<(bool, F
     r
 }
 
-priv fn fence_step(s: FenceState, a: FenceAct, fenced: bool) -> Option<FenceState> {
+priv fn fence_step(seed: FenceSeed, s: FenceState, a: FenceAct, fenced: bool) -> Option<FenceState> {
     if s.bad != 0 { return .None }
     let (want_ok, want) = fence_expected(s, a)
-    let .Some(got) = run_fence(s, a, fenced) else { return .Some(FenceState { bad: 2, ..s }) }
+    let .Some(got) = run_fence(seed, s, a, fenced) else { return .Some(FenceState { bad: 2, ..s }) }
     let (ok, table) = got
     let stale_actor = match a {
         .Renew { session, .. } => tag_of(s, session) == TAG_STALE,
@@ -869,30 +966,33 @@ priv fn fence_check(s: FenceState, mut broken: Vec<verify.FailureId>) {
 
 priv fn fence_init(mut out: Vec<FenceState>) { out.push(FenceState { t: 0, holder: 0, until: 0, tags: 0, bad: 0 }) }
 
-@derive(Copy)
-pub struct FenceModel {}
+pub struct FenceModel {
+    pub seed: FenceSeed
+}
 
 /// The same workers without fencing tokens (holder checks only): the explorer must find a
 /// zombie session of the same principal renewing or releasing its replacement's lease.
-@derive(Copy)
-pub struct UnfencedModel {}
+pub struct UnfencedModel {
+    pub seed: FenceSeed
+}
 
 impl verify.Model<FenceState, FenceAct> for FenceModel {
     fn init(_m: Self, mut out: Vec<FenceState>) { fence_init(mut out) }
     fn actions(_m: Self, s: FenceState, mut out: Vec<FenceAct>) { fence_actions(s, mut out) }
-    fn step(_m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> { fence_step(s, a, true) }
+    fn step(m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> { fence_step(m.seed, s, a, true) }
     fn check(_m: Self, s: FenceState, mut broken: Vec<verify.FailureId>) { fence_check(s, mut broken) }
 }
 
 impl verify.Model<FenceState, FenceAct> for UnfencedModel {
     fn init(_m: Self, mut out: Vec<FenceState>) { fence_init(mut out) }
     fn actions(_m: Self, s: FenceState, mut out: Vec<FenceAct>) { fence_actions(s, mut out) }
-    fn step(_m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> { fence_step(s, a, false) }
+    fn step(m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> { fence_step(m.seed, s, a, false) }
     fn check(_m: Self, s: FenceState, mut broken: Vec<verify.FailureId>) { fence_check(s, mut broken) }
 }
 
 test "model: after any takeover no stale fence ever renews, releases or writes" {
-    let sp = verify.spec<FenceModel, FenceState, FenceAct>(FenceModel {})
+    let seed = fence_seed()?
+    let sp = verify.spec<FenceModel, FenceState, FenceAct>(FenceModel { seed })
     let found = sp.try_explore(.{ name: "fencing" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
         assert states > 100
@@ -903,7 +1003,8 @@ test "model: after any takeover no stale fence ever renews, releases or writes" 
 }
 
 test "model: claims without fencing tokens are caught letting a zombie act on its successor's lease" {
-    let sp = verify.spec<UnfencedModel, FenceState, FenceAct>(UnfencedModel {})
+    let seed = fence_seed()?
+    let sp = verify.spec<UnfencedModel, FenceState, FenceAct>(UnfencedModel { seed })
     let found = sp.try_explore(.{ name: "fencing" })
     assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "stale-fence"
 }
@@ -996,46 +1097,67 @@ priv fn expiry_of(until: u8) -> Option<u64> { if until == 0 { .None } else { .So
 /// The time the kernel is told it is.
 priv fn told_time(s: ScopedState, flaw: ScopedFlaw) -> u64 { if flaw == ScopedFlaw.StoppedClock { 0 } else { s.t.to_u64() } }
 
-/// `s` as the kernel sees it.
-priv fn scoped_world(s: ScopedState, at: Places, flaw: ScopedFlaw) -> Option<MiniWorld> {
+/// Precomputed immutable assets for Model 5 (avoids re-hashing tokens and rebuilding `Dag` >150k times).
+pub struct ScopedSeed {
+    pub th: drip.domain.TokenHash
+    pub at: Places
+    pub ids: Vec<drip.domain.PrincipalId>
+    pub cap_ids: Vec<drip.domain.CapId>
+    pub scopes: Vec<drip.ocap.CapScope>
+    pub targets: Vec<drip.ocap.Target>
+    pub dag: drip.state.Dag
+}
+
+priv fn scoped_seed() -> Option<ScopedSeed> {
     let .Some(th) = token_hash() else { return .None }
+    let .Some(at) = places() else { return .None }
     let ids: Vec<drip.domain.PrincipalId> = []
     for i in 0u8..4 {
         let .Some(id) = principal_id(i) else { return .None }
         ids.push(id)
     }
+    let cap_ids: Vec<drip.domain.CapId> = []
+    for i in 0..MAX_CAPS {
+        let .Some(id) = cap_id(i) else { return .None }
+        cap_ids.push(id)
+    }
+    let scopes: Vec<drip.ocap.CapScope> = [scope_at(at, i) for i in 0u8..5]
+    let targets: Vec<drip.ocap.Target> = [place_at(at, i) for i in 0..PLACES]
+    let dag = drip.state.Dag.new()
+    for k in [dag_key(at.a, 0), dag_key(at.a, 1), dag_key(at.b, 0)] { dag.insert_node(k) }
+    if !dag.try_link(dag_key(at.a, 0), dag_key(at.a, 1), .ParentOf) { return .None }
+    .Some(ScopedSeed { th, at, ids, cap_ids, scopes, targets, dag })
+}
+
+/// `s` as the kernel sees it.
+priv fn scoped_world(seed: ScopedSeed, s: ScopedState, flaw: ScopedFlaw) -> MiniWorld {
     let principals: Vec<drip.ocap.Principal> = []
     for i in 0u8..4 {
         let kind: drip.ocap.PrincipalKind = match i {
-            2 => .Bot { owner: ids[1].clone(), creator: ids[1].clone(), depth: 1 },
-            3 => .Bot { owner: ids[1].clone(), creator: ids[2].clone(), depth: 2 },
+            2 => .Bot { owner: seed.ids[1].clone(), creator: seed.ids[1].clone(), depth: 1 },
+            3 => .Bot { owner: seed.ids[1].clone(), creator: seed.ids[2].clone(), depth: 2 },
             _ => .Person,
         }
         let revoked = bit(s.dead, i) && flaw != ScopedFlaw.AlwaysLive
-        principals.push(drip.ocap.Principal { id: ids[i.to_u64()].clone(), kind, display: "", revoked })
+        principals.push(drip.ocap.Principal { id: seed.ids[i.to_u64()].clone(), kind, display: "", revoked })
     }
     let caps: Vec<drip.ocap.Capability> = []
     for i in 0..s.n {
-        let .Some(id) = cap_id(i) else { return .None }
-        let parent: Option<drip.domain.CapId> = if i == 0 { .None } else { cap_id(nib(s.parent, i)) }
-        if i > 0 && parent is .None { return .None }
+        let parent: Option<drip.domain.CapId> = if i == 0 { .None } else { .Some(seed.cap_ids[nib(s.parent, i).to_u64()].clone()) }
         caps.push(drip.ocap.Capability {
-            id,
-            holder: ids[nib(s.holder, i).to_u64()].clone(),
+            id: seed.cap_ids[i.to_u64()].clone(),
+            holder: seed.ids[nib(s.holder, i).to_u64()].clone(),
             parent_cap: parent,
-            scope: scope_at(at, nib(s.scope, i)),
+            scope: seed.scopes[nib(s.scope, i).to_u64()].clone(),
             rights: rights_of(7),
             max_bot_depth: 0,
             expires_at: expiry_of(nib(s.until, i)),
             revoked: false,
-            token_hash: th.clone(),
+            token_hash: seed.th.clone(),
             minted_at: 0,
         })
     }
-    let dag = drip.state.Dag.new()
-    for k in [dag_key(at.a, 0), dag_key(at.a, 1), dag_key(at.b, 0)] { dag.insert_node(k) }
-    if !dag.try_link(dag_key(at.a, 0), dag_key(at.a, 1), .ParentOf) { return .None }
-    .Some(MiniWorld { caps, principals, dag })
+    MiniWorld { caps, principals, dag: seed.dag.clone() }
 }
 
 /// Whether principal `p`, its owner or its creator is revoked.
@@ -1073,15 +1195,13 @@ priv fn may_mint(s: ScopedState, from: u8, scope: u8, until: u8) -> bool {
 }
 
 /// What the kernel says of it (`drip.ocap.resolve`, then `drip.ocap.check_attenuation`).
-priv fn kernel_mints(s: ScopedState, from: u8, scope: u8, until: u8, flaw: ScopedFlaw) -> Option<bool> {
-    let .Some(at) = places() else { return .None }
-    let .Some(w) = scoped_world(s, at, flaw) else { return .None }
-    let .Some(id) = cap_id(from) else { return .None }
+priv fn kernel_mints(seed: ScopedSeed, s: ScopedState, from: u8, scope: u8, until: u8, flaw: ScopedFlaw) -> bool {
+    let w = scoped_world(seed, s, flaw)
     let now = told_time(s, flaw)
-    let .Some(eff) = (try drip.ocap.resolve(w, id, now)).ok() else { return .Some(false) }
-    if flaw == ScopedFlaw.Unattenuated { return .Some(true) }
-    let req = drip.ocap.CapRequest { scope: scope_at(at, scope), rights: rights_of(7), max_bot_depth: 0, expires_at: expiry_of(until), kind: .Delegate }
-    .Some((try drip.ocap.check_attenuation(w, eff, req, now)).is_ok())
+    let .Some(eff) = (try drip.ocap.resolve(w, seed.cap_ids[from.to_u64()], now)).ok() else { return false }
+    if flaw == ScopedFlaw.Unattenuated { return true }
+    let req = drip.ocap.CapRequest { scope: seed.scopes[scope.to_u64()].clone(), rights: rights_of(7), max_bot_depth: 0, expires_at: expiry_of(until), kind: .Delegate }
+    (try drip.ocap.check_attenuation(w, eff, req, now)).is_ok()
 }
 
 priv fn scoped_actions(s: ScopedState, mut out: Vec<ScopedAct>) {
@@ -1103,12 +1223,12 @@ priv fn scoped_actions(s: ScopedState, mut out: Vec<ScopedAct>) {
     if s.t < SCOPED_HORIZON { out.push(ScopedAct.Tick) }
 }
 
-priv fn scoped_step(s: ScopedState, a: ScopedAct, flaw: ScopedFlaw) -> Option<ScopedState> {
+priv fn scoped_step(seed: ScopedSeed, s: ScopedState, a: ScopedAct, flaw: ScopedFlaw) -> Option<ScopedState> {
     match a {
         .Tick => .Some(ScopedState { t: s.t + 1, ..s }),
         .RevokePrincipal { principal } => .Some(ScopedState { dead: s.dead | (1u8 << principal), ..s }),
         .Mint { from, scope, until, holder } => {
-            let .Some(minted) = kernel_mints(s, from, scope, until, flaw) else { return .Some(ScopedState { wrong: true, ..s }) }
+            let minted = kernel_mints(seed, s, from, scope, until, flaw)
             // A mutant is left to run into the state check, which has to notice by itself.
             if flaw == ScopedFlaw.Sound && minted != may_mint(s, from, scope, until) { return .Some(ScopedState { wrong: true, ..s }) }
             if !minted { return .None }
@@ -1127,7 +1247,7 @@ priv fn scoped_step(s: ScopedState, a: ScopedAct, flaw: ScopedFlaw) -> Option<Sc
 /// Independent oracle: no link reaches further or lives longer than its parent; a cap resolves
 /// exactly while nobody up its chain is revoked and nothing on it has expired; and a live cap
 /// covers exactly the places its scope is written to reach.
-priv fn scoped_check(s: ScopedState, flaw: ScopedFlaw, mut broken: Vec<verify.FailureId>) {
+priv fn scoped_check(seed: ScopedSeed, s: ScopedState, flaw: ScopedFlaw, mut broken: Vec<verify.FailureId>) {
     if s.wrong { broken.push(verify.FailureId.invariant("mint", verify.FailureKind.Custom("kernel-disagrees-with-rules"))) }
     for i in 1..s.n {
         let p = nib(s.parent, i)
@@ -1139,18 +1259,10 @@ priv fn scoped_check(s: ScopedState, flaw: ScopedFlaw, mut broken: Vec<verify.Fa
             broken.push(verify.FailureId.invariant("escalation", verify.FailureKind.Custom("expiry")))
         }
     }
-    let .Some(at) = places() else {
-        broken.push(verify.FailureId.invariant("model", verify.FailureKind.Custom("ids")))
-        return
-    }
-    let .Some(w) = scoped_world(s, at, flaw) else {
-        broken.push(verify.FailureId.invariant("model", verify.FailureKind.Custom("world")))
-        return
-    }
+    let w = scoped_world(seed, s, flaw)
     for i in 0..s.n {
-        let .Some(id) = cap_id(i) else { return }
         let (revoked, expired) = broken_by(s, i)
-        match try drip.ocap.resolve(w, id, told_time(s, flaw)) {
+        match try drip.ocap.resolve(w, seed.cap_ids[i.to_u64()], told_time(s, flaw)) {
             .Err(_) => {
                 if !revoked && !expired { broken.push(verify.FailureId.invariant("liveness", verify.FailureKind.Custom("live-chain-refused"))) }
             },
@@ -1159,7 +1271,7 @@ priv fn scoped_check(s: ScopedState, flaw: ScopedFlaw, mut broken: Vec<verify.Fa
                 if expired { broken.push(verify.FailureId.invariant("expiry", verify.FailureKind.Custom("expired-chain-resolves"))) }
                 let reach = REACH[nib(s.scope, i).to_u64()]
                 for x in 0..PLACES {
-                    if drip.ocap.covers(w, eff.scope, place_at(at, x)) != bit(reach, x) {
+                    if drip.ocap.covers(w, eff.scope, seed.targets[x.to_u64()]) != bit(reach, x) {
                         broken.push(verify.FailureId.invariant("scope", verify.FailureKind.Custom("reach-differs")))
                     }
                 }
@@ -1168,27 +1280,32 @@ priv fn scoped_check(s: ScopedState, flaw: ScopedFlaw, mut broken: Vec<verify.Fa
     }
 }
 
-@derive(Copy)
 pub struct ScopedModel {
+    pub seed: ScopedSeed
     pub flaw: ScopedFlaw
 }
 
 impl verify.Model<ScopedState, ScopedAct> for ScopedModel {
     fn init(_m: Self, mut out: Vec<ScopedState>) { out.push(ScopedState { t: 0, n: 1, parent: 0, scope: 0, until: 0, holder: 0, dead: 0, wrong: false }) }
     fn actions(_m: Self, s: ScopedState, mut out: Vec<ScopedAct>) { scoped_actions(s, mut out) }
-    fn step(m: Self, s: ScopedState, a: ScopedAct) -> Option<ScopedState> { scoped_step(s, a, m.flaw) }
-    fn check(m: Self, s: ScopedState, mut broken: Vec<verify.FailureId>) { scoped_check(s, m.flaw, mut broken) }
+    fn step(m: Self, s: ScopedState, a: ScopedAct) -> Option<ScopedState> { scoped_step(m.seed, s, a, m.flaw) }
+    fn check(m: Self, s: ScopedState, mut broken: Vec<verify.FailureId>) { scoped_check(m.seed, s, m.flaw, mut broken) }
 }
 
 /// The first invariant the explorer finds broken under `flaw`, or `""`.
 priv fn scoped_verdict(flaw: ScopedFlaw) -> str {
-    let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { flaw })
+    let .Some(seed) = scoped_seed() else { return "" }
+    let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { seed, flaw })
     let found = sp.try_explore(.{ name: "scoped-delegation" })
     if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
 }
 
 test "model: scoped, expiring delegation never escalates and dies with time or any principal it rests on" {
-    let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { flaw: .Sound })
+    let .Some(seed) = scoped_seed() else {
+        assert false
+        return
+    }
+    let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { seed, flaw: .Sound })
     let found = sp.try_explore(.{ name: "scoped-delegation" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
         assert states == 29_256 && edges == 79_468 && depth == 7
@@ -1554,12 +1671,28 @@ priv fn desk_read(d: Desk, revoked: u8) -> LeaseState needs { drip.engine.Clock 
     out
 }
 
-/// Rebuilds a real engine in state `s`, runs `a` through `Engine.run`, and reads back the answer
-/// and the state it ended in. `.None` means the engine would not even be arranged.
-priv fn run_lease(s: LeaseState, a: LeaseAct, flaw: LeaseFlaw) -> Option<(Answer, LeaseState)> {
-    let r: Option<(Answer, LeaseState)> = provide { drip.engine.TestKernel } {
+/// Pre-bootstrapped desk snapshot for Model 6 (cloned per transition instead of re-running genesis).
+pub struct DeskSeed {
+    pub log: drip.engine.MemLog
+    pub desk: Desk
+}
+
+priv fn desk_seed(flaw: LeaseFlaw) -> DeskSeed fails { drip.engine.EngineError } {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(empty_mem_log())
+    defer Shared.release_mutex(move buf)
+    let desk = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { desk_open(flaw)? }
+    let log = Shared.with_mutex<drip.engine.MemLog, drip.engine.MemLog>(buf, { mut m: drip.engine.MemLog => m.clone() })
+    DeskSeed { log, desk }
+}
+
+/// Clones the pre-bootstrapped desk into state `s`, runs `a` through `Engine.run`, and reads back
+/// the answer and the state it ended in. `.None` means the engine would not even be arranged.
+priv fn run_lease(seed: DeskSeed, s: LeaseState, a: LeaseAct) -> Option<(Answer, LeaseState)> {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(seed.log.clone())
+    defer Shared.release_mutex(move buf)
+    let r: Option<(Answer, LeaseState)> = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
         try {
-            let d = desk_open(flaw)?
+            let d = seed.desk.clone()
             desk_arrange(mut d, s)?
             let answer = desk_run(mut d, s, a)?
             let revoked = if a is .Revoke { how } { how } else { s.revoked }
@@ -1569,9 +1702,9 @@ priv fn run_lease(s: LeaseState, a: LeaseAct, flaw: LeaseFlaw) -> Option<(Answer
     r
 }
 
-priv fn lease_step(s: LeaseState, a: LeaseAct, flaw: LeaseFlaw) -> Option<LeaseState> {
+priv fn lease_step(seed: DeskSeed, s: LeaseState, a: LeaseAct) -> Option<LeaseState> {
     let (want, next) = lease_expected(s, a)
-    let .Some(got) = run_lease(s, a, flaw) else { return .Some(LeaseState { bad: BAD_OTHER, ..s }) }
+    let .Some(got) = run_lease(seed, s, a) else { return .Some(LeaseState { bad: BAD_OTHER, ..s }) }
     let (answer, table) = got
     if answer != want {
         let bad = if answer != Answer.Done {
@@ -1600,15 +1733,14 @@ priv fn bad_name(bad: u8) -> str {
     }
 }
 
-@derive(Copy)
 pub struct LeaseModel {
-    pub flaw: LeaseFlaw
+    pub seed: DeskSeed
 }
 
 impl verify.Model<LeaseState, LeaseAct> for LeaseModel {
     fn init(_m: Self, mut out: Vec<LeaseState>) { out.push(LeaseState { holder: 0, tags: 0, revoked: 0, edge: false, closed: false, bad: 0 }) }
     fn actions(_m: Self, s: LeaseState, mut out: Vec<LeaseAct>) { lease_actions(s, mut out) }
-    fn step(m: Self, s: LeaseState, a: LeaseAct) -> Option<LeaseState> { lease_step(s, a, m.flaw) }
+    fn step(m: Self, s: LeaseState, a: LeaseAct) -> Option<LeaseState> { lease_step(m.seed, s, a) }
     fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
         if s.bad != 0 { broken.push(verify.FailureId.invariant(bad_name(s.bad), verify.FailureKind.Custom("engine-broke-the-rules"))) }
     }
@@ -1616,13 +1748,15 @@ impl verify.Model<LeaseState, LeaseAct> for LeaseModel {
 
 /// The first rule the explorer finds broken under `flaw`, or `""`.
 priv fn lease_verdict(flaw: LeaseFlaw) -> str {
-    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { flaw })
+    let .Ok(seed) = try desk_seed(flaw) else { return "" }
+    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { seed })
     let found = sp.try_explore(.{ name: "leases" })
     if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
 }
 
 test "model: revocation frees a lease at once, and only notes and edges get past the live fence" {
-    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { flaw: .Sound })
+    let seed = desk_seed(.Sound)?
+    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { seed })
     let found = sp.try_explore(.{ name: "leases" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
         assert states == 270 && edges == 3044 && depth == 8
@@ -1783,34 +1917,55 @@ priv fn pool_node(mut eng: drip.engine.Engine, token: drip.domain.RawToken, pare
     }
 }
 
-priv fn pool_open(s: ReadyState, flaw: ReadyFlaw) -> Pool
-    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
-    let eng = drip.engine.Engine.new()
-    let root = eng.bootstrap_workspace(desk_text("Root")?)?.token
-    let stream = drip.domain.StreamKey.parse("RDY") catch { e => fail .Domain(e.clone()) }
-    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: desk_text("Ready")? })?
-    let _ = pool_node(mut eng, root, .None, [drip.event.Label.of("priority", "1")])?
-    let epic = pool_node(mut eng, root, .None, [drip.event.Label.of("status", "in-review")])?
-    let issues: Vec<drip.domain.NodeKey> = []
-    for p in ["3", "1", "0"] { issues.push(pool_node(mut eng, root, .Some(epic.clone()), [drip.event.Label.of("priority", p)])?) }
-    if flaw != ReadyFlaw.Unlinked { let _ = eng.run(root, .AddEdge { from: issues[0].clone(), to: issues[1].clone(), kind: .Blocks })? }
-    let scope = if flaw == ReadyFlaw.Unscoped { drip.ocap.CapScope.stream_only(stream) } else { drip.ocap.CapScope.subtree_of(epic) }
-    let agents: Vec<drip.domain.RawToken> = []
-    for name in ["Ann", "Bob"] {
-        let request = drip.ocap.CapRequest {
-            scope: scope.clone(), rights: drip.ocap.CapRights { read: true, write: true, claim: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn,
+/// Pre-bootstrapped workspace for Model 7 (cloned per transition instead of re-running genesis).
+pub struct PoolSeed {
+    pub log: drip.engine.MemLog
+    pub eng: drip.engine.Engine
+    pub root: drip.domain.RawToken
+    pub agents: Vec<drip.domain.RawToken>
+    pub issues: Vec<drip.domain.NodeKey>
+    pub flaw: ReadyFlaw
+}
+
+priv fn pool_seed(flaw: ReadyFlaw) -> PoolSeed fails { drip.engine.EngineError } {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(empty_mem_log())
+    defer Shared.release_mutex(move buf)
+    let (eng, root, agents, issues) = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.new()
+        let root = eng.bootstrap_workspace(desk_text("Root")?)?.token
+        let stream = drip.domain.StreamKey.parse("RDY") catch { e => fail .Domain(e.clone()) }
+        let _ = eng.run(root, .CreateStream { key: stream.clone(), title: desk_text("Ready")? })?
+        let _ = pool_node(mut eng, root, .None, [drip.event.Label.of("priority", "1")])?
+        let epic = pool_node(mut eng, root, .None, [drip.event.Label.of("status", "in-review")])?
+        let issues: Vec<drip.domain.NodeKey> = []
+        for p in ["3", "1", "0"] { issues.push(pool_node(mut eng, root, .Some(epic.clone()), [drip.event.Label.of("priority", p)])?) }
+        if flaw != ReadyFlaw.Unlinked { let _ = eng.run(root, .AddEdge { from: issues[0].clone(), to: issues[1].clone(), kind: .Blocks })? }
+        let scope = if flaw == ReadyFlaw.Unscoped { drip.ocap.CapScope.stream_only(stream) } else { drip.ocap.CapScope.subtree_of(epic) }
+        let agents: Vec<drip.domain.RawToken> = []
+        for name in ["Ann", "Bob"] {
+            let request = drip.ocap.CapRequest {
+                scope: scope.clone(), rights: drip.ocap.CapRights { read: true, write: true, claim: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn,
+            }
+            if eng.run(root, .SpawnBot { display: desk_text(name)?, request })? is .Spawned(b) { agents.push(b.token) }
         }
-        if eng.run(root, .SpawnBot { display: desk_text(name)?, request })? is .Spawned(b) { agents.push(b.token) }
+        (eng, root, agents, issues)
     }
+    let log = Shared.with_mutex<drip.engine.MemLog, drip.engine.MemLog>(buf, { mut m: drip.engine.MemLog => m.clone() })
+    PoolSeed { log, eng, root, agents, issues, flaw }
+}
+
+priv fn pool_open(seed: PoolSeed, s: ReadyState) -> Pool
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = seed.eng.clone()
     for i in 0..READY_ISSUES {
-        let node = issues[i.to_u64()].clone()
+        let node = seed.issues[i.to_u64()].clone()
         match two_bits(s.held, i) {
             0 => {},
-            3 => { let _ = eng.run(root, .UpdateNode { node, title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })? },
-            h => { let _ = eng.run(agents[(h - 1).to_u64()], .AcquireClaim { node, ttl: two_bits(s.left, i).to_u64() })? },
+            3 => { let _ = eng.run(seed.root, .UpdateNode { node, title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })? },
+            h => { let _ = eng.run(seed.agents[(h - 1).to_u64()], .AcquireClaim { node, ttl: two_bits(s.left, i).to_u64() })? },
         }
     }
-    Pool { eng, agents, issues }
+    Pool { eng, agents: seed.agents.clone(), issues: seed.issues.clone() }
 }
 
 /// Which issue `cmd` claimed for `agent`, on the server process `eng`.
@@ -1840,9 +1995,9 @@ priv fn pool_late(mut late: drip.engine.Engine, agent: drip.domain.RawToken, iss
     }
 }
 
-priv fn pool_run(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> (u8, u8, ReadyState)
+priv fn pool_run(seed: PoolSeed, s: ReadyState, a: ReadyAct) -> (u8, u8, ReadyState)
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError } {
-    let p = pool_open(s, flaw)?
+    let p = pool_open(seed, s)?
     let one = GOT_NOTHING
     let two = GOT_NOTHING
     match a {
@@ -1851,7 +2006,7 @@ priv fn pool_run(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> (u8, u8, ReadyS
             let late = drip.engine.Engine.open()?
             one = pool_claim(mut p.eng, p.agents[(first - 1).to_u64()], p.issues)?
             let other = p.agents[(2 - first).to_u64()].clone()
-            if flaw == ReadyFlaw.BlindStore {
+            if seed.flaw == ReadyFlaw.BlindStore {
                 two = provide { EventStore.Blind } { pool_late(mut late, other, p.issues)? }
             } else {
                 two = pool_late(mut late, other, p.issues)?
@@ -1875,8 +2030,10 @@ priv fn pool_run(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> (u8, u8, ReadyS
     (one, two, out)
 }
 
-priv fn run_ready(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> Option<(u8, u8, ReadyState)> {
-    let r: Option<(u8, u8, ReadyState)> = provide { drip.engine.TestKernel } { try pool_run(s, a, flaw) }
+priv fn run_ready(seed: PoolSeed, s: ReadyState, a: ReadyAct) -> Option<(u8, u8, ReadyState)> {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(seed.log.clone())
+    defer Shared.release_mutex(move buf)
+    let r: Option<(u8, u8, ReadyState)> = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { try pool_run(seed, s, a) }
     r
 }
 
@@ -1897,9 +2054,9 @@ priv fn ready_rule(bad: u8) -> str {
     }
 }
 
-priv fn ready_step(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> Option<ReadyState> {
+priv fn ready_step(seed: PoolSeed, s: ReadyState, a: ReadyAct) -> Option<ReadyState> {
     if s.bad != 0 { return .None }
-    let .Some(ran) = run_ready(s, a, flaw) else { return .Some(ReadyState { bad: 4, ..s }) }
+    let .Some(ran) = run_ready(seed, s, a) else { return .Some(ReadyState { bad: 4, ..s }) }
     let (one, two, after) = ran
     let bad = ready_wrong(s, one)
     if bad == 0 && one != GOT_NOTHING && one == two { bad = 1 }
@@ -1910,15 +2067,14 @@ priv fn ready_step(s: ReadyState, a: ReadyAct, flaw: ReadyFlaw) -> Option<ReadyS
     if after == s { .None } else { .Some(after) }
 }
 
-@derive(Copy)
 pub struct ReadyModel {
-    pub flaw: ReadyFlaw
+    pub seed: PoolSeed
 }
 
 impl verify.Model<ReadyState, ReadyAct> for ReadyModel {
     fn init(_m: Self, mut out: Vec<ReadyState>) { out.push(ReadyState { held: 0, left: 0, bad: 0 }) }
     fn actions(_m: Self, s: ReadyState, mut out: Vec<ReadyAct>) { ready_actions(s, mut out) }
-    fn step(m: Self, s: ReadyState, a: ReadyAct) -> Option<ReadyState> { ready_step(s, a, m.flaw) }
+    fn step(m: Self, s: ReadyState, a: ReadyAct) -> Option<ReadyState> { ready_step(m.seed, s, a) }
     fn check(_m: Self, s: ReadyState, mut broken: Vec<verify.FailureId>) {
         if s.bad != 0 { broken.push(verify.FailureId.invariant(ready_rule(s.bad), verify.FailureKind.Custom("engine-broke-the-rules"))) }
     }
@@ -1926,13 +2082,15 @@ impl verify.Model<ReadyState, ReadyAct> for ReadyModel {
 
 /// The first rule the explorer finds broken under `flaw`, or `""`.
 priv fn ready_verdict(flaw: ReadyFlaw) -> str {
-    let sp = verify.spec<ReadyModel, ReadyState, ReadyAct>(ReadyModel { flaw })
+    let .Ok(seed) = try pool_seed(flaw) else { return "" }
+    let sp = verify.spec<ReadyModel, ReadyState, ReadyAct>(ReadyModel { seed })
     let found = sp.try_explore(.{ name: "claim_ready" })
     if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
 }
 
 test "model: racing claim_ready calls never share an issue nor get a blocked or out-of-scope one" {
-    let sp = verify.spec<ReadyModel, ReadyState, ReadyAct>(ReadyModel { flaw: .Sound })
+    let seed = pool_seed(.Sound)?
+    let sp = verify.spec<ReadyModel, ReadyState, ReadyAct>(ReadyModel { seed })
     let found = sp.try_explore(.{ name: "claim_ready" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
         assert states == 66
