@@ -102,7 +102,7 @@ The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, s
 - **Baked-in views:**
   - `board`: dark instrument-panel Linear-style Kanban board
   - `list`: compact scannable issue table with filters & Ready Frontier indicator
-  - `dag`: deterministic Sugiyama-layered SVG DAG (`parent_of` hierarchy + `blocks` arrows + Ready Frontier glow)
+  - `dag`: deterministic Sugiyama-layered DAG of HTML cards over laned SVG edges (dashed `parent_of` hierarchy, solid `blocks` arrows, Ready Frontier glow), with an inspector that says why each issue is in its state
   - `agents`: live People & Bots delegation tree showing every capability's scope, depth, rights, and revocation status
   - `log`: live SSE tail of the hash-chained event log + Merkle root audit bar
 - **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view <slug>`.
