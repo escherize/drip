@@ -404,9 +404,65 @@ priv fn Engine.commit(mut eng: Engine, g: drip.proofs.AuthGrant, move kind: drip
     eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [Step { kind, text: text.clone() }], .None)?
 }
 
-/// Seals `steps` at time `at` and folds them into a copy of the state (re-running every check in
-/// `apply_event`), persists them as one batch, and swaps the new state in.
+/// Seals `steps` at time `at` and folds them into the state (re-running every check in
+/// `apply_event`), persists them as one batch, and rolls back in O(steps) if any check or the
+/// store write fails — avoiding O(N) deep-clones of `WorldState` and `BlobStore` on every write.
 priv fn Engine.commit_all(
+    mut eng: Engine,
+    at: u64,
+    actor: drip.domain.PrincipalId,
+    cap: Option<drip.domain.CapId>,
+    steps: Vec<Step>,
+    invite: Option<PendingInvite>,
+) needs { EventStore } fails { EngineError } {
+    // Redactions sweep titles across the state and are rare; keep the simple clone path for them.
+    if steps.any({ x => x.kind is .PayloadRedacted { .. } }) {
+        eng.commit_all_cloned(at, actor, cap, steps, invite)?
+        return
+    }
+    let hasher = eng.hasher.clone()
+    let undo = drip.state.UndoLog.new()
+    let added_blobs: Vec<merkle.Digest> = []
+    let entries: Vec<Entry> = []
+    for x in steps {
+        let seq = eng.state.seq()
+        let (digest, inserted) = eng.blobs.put_tracked(seq, x.text)
+        if inserted { added_blobs.push(digest) }
+        let draft = drip.event.Draft { at, actor: actor.clone(), cap: cap.clone(), kind: x.kind.clone(), payload_hash: digest }
+        let sealer = hasher.clone()
+        let event = drip.event.seal(seq, move draft, eng.state.head(), mut sealer)
+        match try drip.state.apply_event_recorded(mut eng.state, mut hasher, event, eng.blobs, mut undo) {
+            .Ok(_) => {},
+            .Err(e) => {
+                undo.rollback(mut eng.state)
+                rollback_blobs(mut eng.blobs, added_blobs)
+                fail apply_err(e)
+            },
+        }
+        entries.push(Entry { event, text: x.text.clone() })
+    }
+    let want = eng.state.head()
+    let batch = Batch { entries, idem: eng.idem.clone(), invite: invite.clone() }
+    if (try EventStore.commit(batch)) is .Err(e) {
+        undo.rollback(mut eng.state)
+        rollback_blobs(mut eng.blobs, added_blobs)
+        eng.recover(want, e)?
+        return
+    }
+    eng.hasher = hasher
+    eng.last_at = at
+    eng.trouble = .None
+}
+
+priv fn rollback_blobs(mut blobs: drip.event.BlobStore, added: Vec<merkle.Digest>) {
+    let i = added.len()
+    while i > 0 {
+        i -= 1
+        blobs.remove_uncommitted(added[i])
+    }
+}
+
+priv fn Engine.commit_all_cloned(
     mut eng: Engine,
     at: u64,
     actor: drip.domain.PrincipalId,

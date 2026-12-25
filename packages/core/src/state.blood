@@ -647,6 +647,417 @@ pub fn apply_event(mut s: WorldState, mut hasher: merkle.RootHasher, e: drip.eve
     s.root = e.root
 }
 
+/// Reversal record for in-place batch commits, avoiding O(N) `WorldState` clones on every write.
+pub struct UndoLog {
+    priv steps: Vec<UndoStep>
+}
+
+pub fn UndoLog.new() -> UndoLog { UndoLog { steps: [] } }
+
+priv enum UndoStep {
+    Header { seq: u64, head: merkle.Digest, root: merkle.Digest, next_lease: u64 }
+    RemoveStream { key: drip.domain.StreamKey }
+    RestoreStreamNext { key: drip.domain.StreamKey, next_number: u64 }
+    RemovePrincipal { id: drip.domain.PrincipalId }
+    RestorePrincipalRevoked { id: drip.domain.PrincipalId, revoked: bool }
+    RemoveCap { id: drip.domain.CapId, token_hash: drip.domain.TokenHash }
+    RestoreCapRevoked { id: drip.domain.CapId, revoked: bool }
+    RemoveNode { key: drip.domain.NodeKey, parent: Option<drip.domain.NodeKey> }
+    RestoreNode { key: drip.domain.NodeKey, prev: Node }
+    RestoreNodeUpdatedSeq { key: drip.domain.NodeKey, updated_seq: u64 }
+    UnlinkEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
+    RestoreEdges { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind, from_list: Vec<drip.domain.NodeKey>, to_list: Vec<drip.domain.NodeKey> }
+    PopBlock
+    RestoreClaim { node: drip.domain.NodeKey, prev: Option<Claim> }
+    ReinsertClaim { at: u64, claim: Claim }
+    RestoreView { slug: drip.domain.ViewSlug, prev: Option<SavedView> }
+    ReinsertView { at: u64, view: SavedView }
+    RemoveDeletedView { seq: u64 }
+    RemoveTrail { node: drip.domain.NodeKey }
+    TruncateTrailActors { node: drip.domain.NodeKey, len: u64 }
+    TruncateTrailCaps { node: drip.domain.NodeKey, len: u64 }
+    RestorePayloadNode { key: str, prev: Option<Option<drip.domain.NodeKey>> }
+}
+
+/// Like `apply_event`, recording O(1) undo steps into `undo` so a failed batch can be rolled back
+/// without cloning `WorldState`. Callers must handle `PayloadRedacted` separately.
+pub fn apply_event_recorded(
+    mut s: WorldState,
+    mut hasher: merkle.RootHasher,
+    e: drip.event.LogEvent,
+    blobs: drip.event.BlobStore,
+    mut undo: UndoLog,
+) fails { ApplyError } {
+    if e.seq != s.seq { fail ApplyError.Chain { seq: e.seq, why: "expected seq ${s.seq}" } }
+    if e.prev_hash != s.head { fail ApplyError.Chain { seq: e.seq, why: "prev_hash does not match head" } }
+    let h = drip.event.header_hash(e.seq, e.draft(), e.prev_hash)
+    if h != e.hash { fail ApplyError.Chain { seq: e.seq, why: "header hash mismatch" } }
+    if hasher.len() != s.seq { fail ApplyError.Chain { seq: e.seq, why: "merkle accumulator out of step" } }
+    let probe = hasher.clone()
+    probe.push_leaf(h.bytes)
+    if probe.root() != e.root { fail ApplyError.Chain { seq: e.seq, why: "merkle root mismatch" } }
+    let mark = undo.steps.len()
+    undo.steps.push(.Header { seq: s.seq, head: s.head, root: s.root, next_lease: s.next_lease })
+    match try record_fold_kind(mut s, e, blobs, mut undo) {
+        .Ok(_) => {},
+        .Err(err) => {
+            undo.rollback_to(mut s, mark)
+            fail err
+        },
+    }
+    leave_trail_recorded(mut s, e, mut undo)
+    own_payload_recorded(mut s, e.payload_hash, e.kind.node(), mut undo)
+    hasher.push_leaf(h.bytes)
+    s.seq = e.seq + 1
+    s.head = h
+    s.root = e.root
+}
+
+/// Reverts every mutation recorded in `undo` in reverse order, restoring `s` to its prior state.
+pub fn UndoLog.rollback(mut undo: UndoLog, mut s: WorldState) {
+    undo.rollback_to(mut s, 0)
+}
+
+priv fn UndoLog.rollback_to(mut undo: UndoLog, mut s: WorldState, target: u64) {
+    while undo.steps.len() > target {
+        let .Ok(step) = try undo.steps.pop() else { break }
+        match move step {
+            .Header { seq, head, root, next_lease } => {
+                s.seq = seq
+                s.head = head
+                s.root = root
+                s.next_lease = next_lease
+            },
+            .RemoveStream { key } => { let _ = s.streams.shift_remove(key) },
+            .RestoreStreamNext { key, next_number } => {
+                let _ = s.streams.modify(key) { mut st => st.next_number = next_number }
+            },
+            .RemovePrincipal { id } => {
+                let _ = s.principals.shift_remove(id)
+                let _ = s.principal_payloads.shift_remove(id)
+            },
+            .RestorePrincipalRevoked { id, revoked } => {
+                let _ = s.principals.modify(id) { mut p => p.revoked = revoked }
+            },
+            .RemoveCap { id, token_hash } => {
+                let _ = s.caps.shift_remove(id)
+                let _ = s.token_index.shift_remove(token_hash)
+            },
+            .RestoreCapRevoked { id, revoked } => {
+                let _ = s.caps.modify(id) { mut c => c.revoked = revoked }
+            },
+            .RemoveNode { key, parent } => {
+                if parent is .Some(p) { s.dag.unlink(p, key, .ParentOf) }
+                if !s.dag.order.is_empty() { s.dag.order.truncate(s.dag.order.len() - 1) }
+                let _ = s.dag.children.shift_remove(key)
+                let _ = s.dag.blocks_out.shift_remove(key)
+                let _ = s.dag.blocks_in.shift_remove(key)
+                let _ = s.nodes.shift_remove(key)
+            },
+            .RestoreNode { key, prev } => { s.nodes.insert(key, prev) },
+            .RestoreNodeUpdatedSeq { key, updated_seq } => {
+                let _ = s.nodes.modify(key) { mut n => n.updated_seq = updated_seq }
+            },
+            .UnlinkEdge { from, to, kind } => { s.dag.unlink(from, to, kind) },
+            .RestoreEdges { from, to, kind, from_list, to_list } => {
+                match kind {
+                    .ParentOf => {
+                        s.dag.parent.insert(to, from.clone())
+                        s.dag.children.insert(from, from_list)
+                    },
+                    .Blocks => {
+                        s.dag.blocks_out.insert(from, from_list)
+                        s.dag.blocks_in.insert(to, to_list)
+                    },
+                }
+            },
+            .PopBlock => {
+                if !s.blocks.is_empty() { s.blocks.truncate(s.blocks.len() - 1) }
+            },
+            .RestoreClaim { node, prev } => {
+                match move prev {
+                    .Some(c) => { s.claims.insert(node, c) },
+                    .None => { let _ = s.claims.shift_remove(node) },
+                }
+            },
+            .RestoreView { slug, prev } => {
+                match move prev {
+                    .Some(v) => { s.views.insert(slug, v) },
+                    .None => { let _ = s.views.shift_remove(slug) },
+                }
+            },
+            .ReinsertClaim { at, claim } => insert_at(mut s.claims, at, claim.node.clone(), claim),
+            .ReinsertView { at, view } => insert_at(mut s.views, at, view.slug.clone(), view),
+            .RemoveDeletedView { seq } => { let _ = s.deleted_views.shift_remove(seq) },
+            .RemoveTrail { node } => { let _ = s.trails.shift_remove(node) },
+            .TruncateTrailActors { node, len } => {
+                let _ = s.trails.modify(node) { mut t => t.actors.truncate(len) }
+            },
+            .TruncateTrailCaps { node, len } => {
+                let _ = s.trails.modify(node) { mut t => t.claim_caps.truncate(len) }
+            },
+            .RestorePayloadNode { key, prev } => {
+                match move prev {
+                    .Some(v) => { s.payload_nodes.insert(key, v) },
+                    .None => { let _ = s.payload_nodes.shift_remove(key) },
+                }
+            },
+        }
+    }
+}
+
+/// Puts a removed entry back in place `at`. Maps list their entries in order, so one put back last
+/// would show claims and views in another order than a replay does.
+priv fn insert_at<K: Eq + std.Hash + std.Storable, V: std.Storable>(mut m: Map<K, V>, at: u64, move k: K, move v: V) {
+    let tail: Vec<(K, V)> = []
+    let i: u64 = 0
+    let entries = std.mem.replace(mut m, Map.new()).into_entries()
+    for x in move entries {
+        if i < at {
+            let (a, b) = x
+            m.insert(a, b)
+        } else { tail.push(x) }
+        i += 1
+    }
+    m.insert(k, v)
+    for x in move tail {
+        let (a, b) = x
+        m.insert(a, b)
+    }
+}
+
+priv fn WorldState.acted_recorded(mut s: WorldState, k: drip.domain.NodeKey, who: drip.domain.PrincipalId, mut undo: UndoLog) {
+    if !s.trails.contains(k) {
+        s.trails.insert(k.clone(), Trail { actors: [who.clone()], claim_caps: [] })
+        undo.steps.push(.RemoveTrail { node: k.clone() })
+        return
+    }
+    let added = false
+    let prev_len: u64 = 0
+    let _ = s.trails.modify(k) { mut t =>
+        if !t.actors.contains(who) {
+            prev_len = t.actors.len()
+            t.actors.push(who.clone())
+            added = true
+        }
+    }
+    if added { undo.steps.push(.TruncateTrailActors { node: k.clone(), len: prev_len }) }
+}
+
+priv fn leave_trail_recorded(mut s: WorldState, e: drip.event.LogEvent, mut undo: UndoLog) {
+    if e.kind.node() is .Some(k) { s.acted_recorded(k, e.actor, mut undo) }
+    match e.kind {
+        .EdgeAdded { from, .. } => s.acted_recorded(from, e.actor, mut undo),
+        .EdgeRemoved { from, .. } => s.acted_recorded(from, e.actor, mut undo),
+        .ClaimAcquired { node, cap, .. } => {
+            let added = false
+            let prev_len: u64 = 0
+            let _ = s.trails.modify(node) { mut t =>
+                if !t.claim_caps.contains(cap) {
+                    prev_len = t.claim_caps.len()
+                    t.claim_caps.push(cap.clone())
+                    added = true
+                }
+            }
+            if added { undo.steps.push(.TruncateTrailCaps { node: node.clone(), len: prev_len }) }
+        },
+        _ => {},
+    }
+}
+
+priv fn own_payload_recorded(mut s: WorldState, d: merkle.Digest, owner: Option<drip.domain.NodeKey>, mut undo: UndoLog) {
+    if d == drip.event.empty_payload() { return }
+    let key = d.to_hex()
+    let prev = s.payload_nodes.get_cloned(key)
+    let shared = prev is .Some(prior) && prior != owner
+    undo.steps.push(.RestorePayloadNode { key: key.clone(), prev })
+    s.payload_nodes.insert(key, if shared { .None } else { owner.clone() })
+}
+
+priv fn record_fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.BlobStore, mut undo: UndoLog) fails { ApplyError } {
+    let seq = e.seq
+    match e.kind {
+        .StreamCreated { stream } => {
+            if s.streams.contains(stream) { fail invalid(seq, "stream ${stream.as_str()} exists") }
+            s.streams.insert(stream.clone(), StreamInfo {
+                key: stream.clone(),
+                title: text_of(blobs, e.payload_hash),
+                title_payload: e.payload_hash,
+                created_at: e.at,
+                created_by: e.actor.clone(),
+                next_number: 1,
+            })
+            undo.steps.push(.RemoveStream { key: stream.clone() })
+        },
+        .PrincipalCreated { principal, kind } => {
+            if s.principals.contains(principal) { fail invalid(seq, "principal ${principal.as_str()} exists") }
+            if kind is .Bot { owner, creator, depth } {
+                if !s.principals.contains(owner) || !s.principals.contains(creator) { fail invalid(seq, "bot owner or creator unknown") }
+                if depth == 0 { fail invalid(seq, "bot depth must be at least 1") }
+            }
+            s.principals.insert(principal.clone(), drip.ocap.Principal {
+                id: principal.clone(),
+                kind: kind.clone(),
+                display: text_of(blobs, e.payload_hash),
+                revoked: false,
+            })
+            s.principal_payloads.insert(principal.clone(), e.payload_hash)
+            undo.steps.push(.RemovePrincipal { id: principal.clone() })
+        },
+        .PrincipalRevoked { principal } => {
+            let .Some(prev) = s.principals.get_view(principal) else { fail invalid(seq, "unknown principal ${principal.as_str()}") }
+            let was = prev.revoked
+            let _ = s.principals.modify(principal) { mut p => p.revoked = true }
+            undo.steps.push(.RestorePrincipalRevoked { id: principal.clone(), revoked: was })
+        },
+        .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash } => {
+            if s.caps.contains(cap) { fail invalid(seq, "capability ${cap.as_str()} exists") }
+            if !s.principals.contains(holder) { fail invalid(seq, "unknown holder ${holder.as_str()}") }
+            if parent is .Some(p) && !s.caps.contains(p) { fail invalid(seq, "unknown parent capability") }
+            if s.token_index.contains(token_hash) { fail invalid(seq, "token reuse") }
+            s.caps.insert(cap.clone(), drip.ocap.Capability {
+                id: cap.clone(),
+                holder: holder.clone(),
+                parent_cap: parent.clone(),
+                scope: scope.clone(),
+                rights,
+                max_bot_depth,
+                expires_at,
+                revoked: false,
+                token_hash: token_hash.clone(),
+                minted_at: e.at,
+            })
+            s.token_index.insert(token_hash.clone(), cap.clone())
+            undo.steps.push(.RemoveCap { id: cap.clone(), token_hash: token_hash.clone() })
+        },
+        .CapabilityRevoked { cap } => {
+            let .Some(prev) = s.caps.get_view(cap) else { fail invalid(seq, "unknown capability ${cap.as_str()}") }
+            let was = prev.revoked
+            let _ = s.caps.modify(cap) { mut c => c.revoked = true }
+            undo.steps.push(.RestoreCapRevoked { id: cap.clone(), revoked: was })
+        },
+        .NodeCreated { node, parent, labels } => {
+            let stream = node.stream()
+            let .Some(info) = s.streams.get_view(stream) else { fail invalid(seq, "unknown stream ${stream.as_str()}") }
+            let prev_next = info.next_number
+            if node.number() != prev_next { fail invalid(seq, "node ${node.as_str()} is not the next number") }
+            if s.nodes.contains(node) { fail invalid(seq, "node ${node.as_str()} exists") }
+            if parent is .Some(p) && !s.nodes.contains(p) { fail invalid(seq, "unknown parent node") }
+            let _ = s.streams.modify(stream) { mut st => st.next_number = st.next_number + 1 }
+            undo.steps.push(.RestoreStreamNext { key: stream.clone(), next_number: prev_next })
+            s.nodes.insert(node.clone(), Node {
+                key: node.clone(),
+                title: text_of(blobs, e.payload_hash),
+                title_payload: e.payload_hash,
+                labels: merge_labels([], labels, []),
+                created_at: e.at,
+                updated_at: e.at,
+                created_by: e.actor.clone(),
+                updated_seq: seq,
+            })
+            s.dag.add_node(node)
+            if parent is .Some(p) {
+                if !s.dag.try_link(p, node, drip.event.EdgeKind.ParentOf) {
+                    undo.steps.push(.RemoveNode { key: node.clone(), parent: .None })
+                    fail invalid(seq, "parent edge refused")
+                }
+            }
+            undo.steps.push(.RemoveNode { key: node.clone(), parent: parent.clone() })
+        },
+        .NodeUpdated { node, set, clear, retitled } => {
+            let .Some(n) = s.nodes.get_cloned(node) else { fail invalid(seq, "unknown node ${node.as_str()}") }
+            let title: str = if retitled { text_of(blobs, e.payload_hash) } else { n.title.clone() }
+            let payload = if retitled { e.payload_hash } else { n.title_payload }
+            let labels = merge_labels(n.labels, set, clear)
+            let created_at = n.created_at
+            let created_by = n.created_by.clone()
+            undo.steps.push(.RestoreNode { key: node.clone(), prev: n })
+            s.nodes.insert(node.clone(), Node {
+                key: node.clone(),
+                title,
+                title_payload: payload,
+                labels,
+                created_at,
+                updated_at: e.at,
+                created_by,
+                updated_seq: seq,
+            })
+        },
+        .EdgeAdded { from, to, kind } => {
+            if !s.nodes.contains(from) || !s.nodes.contains(to) { fail invalid(seq, "edge endpoint unknown") }
+            if s.dag.has_edge(from, to, kind) { fail invalid(seq, "duplicate edge") }
+            if kind is .ParentOf && s.dag.parent_of(to) is .Some(_) { fail invalid(seq, "node already has a parent") }
+            if !s.dag.try_link(from, to, kind) { fail invalid(seq, "edge would close a cycle") }
+            undo.steps.push(.UnlinkEdge { from: from.clone(), to: to.clone(), kind })
+            if s.nodes.get_view(to) is .Some(n) {
+                undo.steps.push(.RestoreNodeUpdatedSeq { key: to.clone(), updated_seq: n.updated_seq })
+            }
+            let _ = s.nodes.modify(to) { mut n => n.updated_seq = seq }
+        },
+        .EdgeRemoved { from, to, kind } => {
+            if !s.dag.has_edge(from, to, kind) { fail invalid(seq, "no such edge") }
+            let from_list = match kind {
+                .ParentOf => list_of(s.dag.children, from),
+                .Blocks => list_of(s.dag.blocks_out, from),
+            }
+            let to_list = match kind {
+                .ParentOf => [],
+                .Blocks => list_of(s.dag.blocks_in, to),
+            }
+            s.dag.unlink(from, to, kind)
+            undo.steps.push(.RestoreEdges { from: from.clone(), to: to.clone(), kind, from_list, to_list })
+            if s.nodes.get_view(to) is .Some(n) {
+                undo.steps.push(.RestoreNodeUpdatedSeq { key: to.clone(), updated_seq: n.updated_seq })
+            }
+            let _ = s.nodes.modify(to) { mut n => n.updated_seq = seq }
+        },
+        .BlockAppended { node, schema } => {
+            let .Some(n) = s.nodes.get_view(node) else { fail invalid(seq, "unknown node ${node.as_str()}") }
+            let prev_seq = n.updated_seq
+            s.blocks.push(Block { seq, node: node.clone(), schema: schema.clone(), author: e.actor.clone(), at: e.at, payload: e.payload_hash })
+            undo.steps.push(.PopBlock)
+            undo.steps.push(.RestoreNodeUpdatedSeq { key: node.clone(), updated_seq: prev_seq })
+            let _ = s.nodes.modify(node) { mut x => x.updated_seq = seq }
+        },
+        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+            if !s.nodes.contains(node) { fail invalid(seq, "unknown node ${node.as_str()}") }
+            if s.live_claim(node, e.at) is .Some(_) { fail invalid(seq, "node ${node.as_str()} is already claimed") }
+            if lease < s.next_lease { fail invalid(seq, "lease number reused") }
+            if expires_at <= e.at { fail invalid(seq, "lease already expired") }
+            let prev = s.claims.get_cloned(node)
+            undo.steps.push(.RestoreClaim { node: node.clone(), prev })
+            s.claims.insert(node.clone(), Claim { node: node.clone(), holder: holder.clone(), cap: cap.clone(), lease, acquired_at: e.at, expires_at, fence: seq })
+            s.next_lease = lease + 1
+        },
+        .ClaimRenewed { node, holder, lease, expires_at } => {
+            let .Some(c) = s.leased(node, e.at) else { fail invalid(seq, "no live claim to renew") }
+            if c.holder != holder || c.lease != lease { fail invalid(seq, "renewal by a non-holder") }
+            if expires_at <= e.at { fail invalid(seq, "renewal already expired") }
+            undo.steps.push(.RestoreClaim { node: node.clone(), prev: .Some(c) })
+            let _ = s.claims.modify(node) { mut x => x.expires_at = expires_at }
+        },
+        .ClaimReleased { node, holder, lease } => {
+            let .Some(c) = s.leased(node, e.at) else { fail invalid(seq, "no live claim to release") }
+            if c.holder != holder || c.lease != lease { fail invalid(seq, "release by a non-holder") }
+            undo.steps.push(.ReinsertClaim { at: s.claims.index_of_opt(node) ?? s.claims.len(), claim: c })
+            let _ = s.claims.shift_remove(node)
+        },
+        .PayloadRedacted { .. } => fail invalid(seq, "redaction does not use recorded fold"),
+        .ViewSaved { slug } => {
+            undo.steps.push(.RestoreView { slug: slug.clone(), prev: s.views.get_cloned(slug) })
+            s.views.insert(slug.clone(), SavedView { slug: slug.clone(), spec_payload: e.payload_hash, saved_by: e.actor.clone(), at: e.at })
+        },
+        .ViewDeleted { slug } => {
+            let at = s.views.index_of_opt(slug) ?? s.views.len()
+            let .Some(gone) = s.views.shift_remove(slug) else { fail invalid(seq, "unknown view ${slug.as_str()}") }
+            let spec_payload = gone.spec_payload
+            undo.steps.push(.ReinsertView { at, view: gone })
+            s.deleted_views.insert(seq, spec_payload)
+            undo.steps.push(.RemoveDeletedView { seq })
+        },
+    }
+}
+
 priv fn WorldState.acted(mut s: WorldState, k: drip.domain.NodeKey, who: drip.domain.PrincipalId) {
     if !s.trails.contains(k) { s.trails.insert(k.clone(), Trail { actors: [], claim_caps: [] }) }
     let _ = s.trails.modify(k) { mut t =>
