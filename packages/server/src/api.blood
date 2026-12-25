@@ -540,11 +540,11 @@ priv fn claim_doc(c: drip.state.Claim) -> ClaimDoc {
     ClaimDoc { node: c.node.as_str(), holder: c.holder.as_str(), cap: c.cap.as_str(), lease: c.lease, fence: c.fence, expires_at: c.expires_at }
 }
 
-pub fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc {
-    let dag = w.st.dag()
+pub fn read_node_doc(st: drip.state.WorldState, now: u64, n: drip.state.Node) -> NodeDoc {
+    let dag = st.dag()
     let labels: Map<str, str> = Map.new()
     for l in n.labels { labels.insert(l.key.clone(), l.value.clone()) }
-    let claim: Option<ClaimDoc> = match w.st.live_claim(n.key, w.now) {
+    let claim: Option<ClaimDoc> = match st.live_claim(n.key, now) {
         .Some(c) => .Some(claim_doc(c)),
         .None => .None,
     }
@@ -557,7 +557,7 @@ pub fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc {
         children: keys_of(dag.children(n.key)),
         blocked_by: keys_of(dag.blockers(n.key)),
         blocks: keys_of(dag.blocking(n.key)),
-        ready: w.st.is_ready(n.key, w.now),
+        ready: st.is_ready(n.key, now),
         claim,
         updated_seq: n.updated_seq,
         created_by: n.created_by.as_str(),
@@ -565,6 +565,8 @@ pub fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc {
         updated_at: n.updated_at,
     }
 }
+
+pub fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc { read_node_doc(w.st, w.now, n) }
 
 priv fn stream_doc(s: drip.state.StreamInfo) -> StreamDoc { StreamDoc { key: s.key.as_str(), title: s.title.clone(), created_at: s.created_at } }
 
@@ -611,40 +613,44 @@ priv fn agent_doc(r: drip.views.AgentRow, all: bool, now: u64) -> AgentDoc {
     }
 }
 
-priv fn World.agent_docs(w: World, all: bool) -> Vec<AgentDoc> {
-    match drip.views.eval_agents(w.st, w.now) {
-        .Agents { rows } => [agent_doc(r, all, w.now) for r in rows],
+priv fn read_agent_docs(st: drip.state.WorldState, now: u64, all: bool) -> Vec<AgentDoc> {
+    match drip.views.eval_agents(st, now) {
+        .Agents { rows } => [agent_doc(r, all, now) for r in rows],
         _ => [],
     }
 }
 
-/// `spec`, narrowed to the caller's scope when it does not already name a place.
-pub fn World.narrow(w: World, move spec: drip.views.ViewSpec) -> drip.views.ViewSpec {
-    if spec.stream is .None { spec.stream = w.scope.stream.clone() }
-    if spec.under_node is .None { spec.under_node = w.scope.subtree.clone() }
+/// `spec`, narrowed to `scope` when it does not already name a place.
+pub fn read_narrow(scope: drip.ocap.CapScope, move spec: drip.views.ViewSpec) -> drip.views.ViewSpec {
+    if spec.stream is .None { spec.stream = scope.stream.clone() }
+    if spec.under_node is .None { spec.under_node = scope.subtree.clone() }
     spec
 }
 
-/// The view `slug` as the caller may run it.
-pub fn World.view(w: World, blobs: drip.event.BlobStore, slug: drip.domain.ViewSlug) -> drip.views.ViewSpec fails { ApiError } {
-    let spec = drip.views.find_view(w.st, blobs, slug) catch { e => fail from_view(e) }
-    w.narrow(move spec)
+/// The view `slug` as the caller under `scope` may run it.
+pub fn read_view(st: drip.state.WorldState, blobs: drip.event.BlobStore, scope: drip.ocap.CapScope, slug: drip.domain.ViewSlug) -> drip.views.ViewSpec fails { ApiError } {
+    let spec = drip.views.find_view(st, blobs, slug) catch { e => fail from_view(e) }
+    read_narrow(scope, move spec)
 }
 
 /// The nodes `spec` selects, as documents, group by group.
-priv fn World.run(w: World, spec: drip.views.ViewSpec) -> Vec<GroupDoc> {
+priv fn read_run(st: drip.state.WorldState, scope: drip.ocap.CapScope, now: u64, spec: drip.views.ViewSpec) -> Vec<GroupDoc> {
     let out: Vec<GroupDoc> = []
-    if drip.views.eval_nodes(w.st, spec, w.now) is .Nodes { groups, .. } {
+    if drip.views.eval_nodes(st, spec, now) is .Nodes { groups, .. } {
         for g in groups {
             let docs: Vec<NodeDoc> = []
             for r in g.rows {
-                if w.sees(r.key) && w.st.node(r.key) is .Some(n) { docs.push(w.node_doc(n)) }
+                if read_sees(st, scope, r.key) && st.node(r.key) is .Some(n) { docs.push(read_node_doc(st, now, n)) }
             }
             out.push(GroupDoc { key: g.key.clone(), nodes: docs })
         }
     }
     out
 }
+
+pub fn World.narrow(w: World, move spec: drip.views.ViewSpec) -> drip.views.ViewSpec { read_narrow(w.scope, move spec) }
+
+pub fn World.view(w: World, blobs: drip.event.BlobStore, slug: drip.domain.ViewSlug) -> drip.views.ViewSpec fails { ApiError } { read_view(w.st, blobs, w.scope, slug)? }
 
 // ---------------------------------------------------------------------------------------------
 // Running commands
@@ -786,15 +792,15 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
 
 /// Fills `doc` for a retry from the log as it stood when the first run ended, never from the
 /// current state (its last event is `last`): a version or a fence from later writes would let the retry overwrite them.
-priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc, last: u64) needs { drip.engine.EventStore } fails { ApiError } {
-    let events = all_events(s.engine)?
-    let .Some(first) = events.get_cloned(doc.seq) else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
+priv fn ServerState.recall(mut s: ServerState, mut doc: AppliedDoc, last: u64) needs { drip.engine.EventStore } fails { ApiError } {
+    s.sync_events()?
+    let .Some(first) = s.event_log.get_cloned(doc.seq) else { fail ApiError.of(500, "storage_error", "the idempotency record points past the log") }
     match first.kind {
         .NodeCreated { node, .. } | .ClaimAcquired { node, .. } => doc.node = .Some(node.as_str()),
         .PrincipalCreated { principal, .. } => {
             doc.principal = .Some(principal.as_str())
             // The same command minted their first capability right after.
-            if events.get_cloned(doc.seq + 1) is .Some(next) && next.kind is .CapabilityMinted { cap, holder, .. } && holder == principal { doc.cap = .Some(cap.as_str()) }
+            if s.event_log.get_cloned(doc.seq + 1) is .Some(next) && next.kind is .CapabilityMinted { cap, holder, .. } && holder == principal { doc.cap = .Some(cap.as_str()) }
         },
         .CapabilityMinted { cap, holder, .. } => {
             doc.cap = .Some(cap.as_str())
@@ -806,7 +812,7 @@ priv fn ServerState.recall(s: ServerState, mut doc: AppliedDoc, last: u64) needs
     let about = node_key(k)?
     let claim: Option<ClaimDoc> = .None
     for i in 0..last + 1 {
-        let e = events[i]
+        let e = s.event_log[i]
         if e.kind.node() is .Some(n) && n != about { continue }
         match e.kind {
             .NodeCreated { .. } | .NodeUpdated { .. } | .BlockAppended { .. } | .EdgeAdded { .. } | .EdgeRemoved { .. } => doc.updated_seq = .Some(e.seq),
@@ -1099,69 +1105,13 @@ priv fn lease_fence(req: http.Request) -> u64 fails { ApiError } {
     f
 }
 
-priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Caller) -> http.Response
+priv fn ServerState.api_read(mut s: ServerState, op: ApiOp, req: http.Request, c: Caller) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
     match op {
         .Whoami => {
             let doc = s.whoami_doc(c)
             doc.check = s.access_check(query_of(req)?, c)?
-            json<WhoamiDoc>(200, doc)
-        },
-        .Streams => {
-            let w = s.world(c, false)?
-            json<Vec<StreamDoc>>(200, [stream_doc(x) for x in w.st.streams() if w.sees_stream(x.key)])
-        },
-        .StreamNodes => {
-            let w = s.world(c, false)?
-            let info = w.stream(stream_key(segment(req, 0))?)?
-            let q = query_of(req)?
-            let .Some(spec) = drip.views.builtin("list") else { fail ApiError.not_found("view list") }
-            spec.stream = .Some(info.key.clone())
-            for f in values_of(q, "f") { spec.filter.push(drip.views.LabelFilter.parse(f) catch { e => fail from_view(e) }) }
-            if value_of(q, "under") is .Some(u) { spec.under_node = .Some(w.node(node_key(u)?)?.key.clone()) }
-            spec.ready_only = value_of(q, "ready") is .Some(_)
-            let out: Vec<NodeDoc> = []
-            for g in w.run(w.narrow(move spec)) {
-                for n in g.nodes { out.push(n.clone()) }
-            }
-            json<Vec<NodeDoc>>(200, out)
-        },
-        .StreamDag => {
-            let w = s.world(c, false)?
-            let info = w.stream(stream_key(segment(req, 0))?)?
-            json<DagDoc>(200, w.dag_doc(info.key)?)
-        },
-        .Node => {
-            let w = s.world(c, false)?
-            json<NodeDoc>(200, w.node_doc(w.node(node_key(segment(req, 0))?)?))
-        },
-        .Edges => {
-            let w = s.world(c, false)?
-            let n = w.node(node_key(segment(req, 0))?)?
-            let out: Vec<EdgeDoc> = []
-            for e in w.st.dag().edges() {
-                let (from, to, kind) = e
-                if from == n.key || to == n.key { out.push(EdgeDoc { from: from.as_str(), to: to.as_str(), kind: kind.name() }) }
-            }
-            json<Vec<EdgeDoc>>(200, out)
-        },
-        .Blocks => {
-            let w = s.world(c, false)?
-            let n = w.node(node_key(segment(req, 0))?)?
-            let after = after_of(query_of(req)?)?
-            json<Vec<BlockDoc>>(200, [BlockDoc {
-                seq: b.seq,
-                schema: b.schema.as_str(),
-                author: b.author.as_str(),
-                at: b.at,
-                payload: b.payload.to_hex(),
-                redacted: w.st.is_redacted(b.payload),
-                body: s.engine.payload_text(b.payload),
-            } for b in w.st.blocks_of(n.key) if !(after is .Some(a) && b.seq <= a)])
-        },
-        .Agents => {
-            let all = value_of(query_of(req)?, "all") is .Some(v) && (v == "1" || v == "true")
-            json<Vec<AgentDoc>>(200, s.world(c, false)?.agent_docs(all))
+            return json<WhoamiDoc>(200, doc)
         },
         .Inbox => {
             c.need(.Read)?
@@ -1171,37 +1121,115 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
                 .Some(v) => number("after", v)?,
                 .None => 0,
             }
-            let events = all_events(s.engine)?
-            let found = drip.inbox.eval_inbox(s.engine.state(), s.engine.blobs(), events, c.eff, drip.engine.Clock.now(), after, seen_at(q)?, stream, under)
-            json<InboxDoc>(200, InboxDoc { items: found.items.clone(), cursor: found.cursor, at: found.at, total: found.items.len() })
-        },
-        .Views => {
-            let w = s.world(c, false)?
-            let out: Vec<drip.views.ViewDoc> = []
-            for slug in drip.views.builtin_slugs() { out.push(w.view(s.engine.blobs(), view_slug(slug)?)?.to_doc()) }
-            for v in w.st.views() {
-                // A redacted or otherwise unreadable spec cannot run, so it is not listed.
-                if (try w.view(s.engine.blobs(), v.slug)).ok() is .Some(spec) { out.push(spec.to_doc()) }
-            }
-            json<Vec<drip.views.ViewDoc>>(200, out)
-        },
-        .RunView => {
-            let w = s.world(c, false)?
-            let spec = w.view(s.engine.blobs(), view_slug(segment(req, 0))?)?
-            let doc = ViewRunDoc { spec: spec.to_doc(), groups: [], agents: [], events: [] }
-            match spec.layout {
-                .Agents => doc.agents = w.agent_docs(true),
-                .Log => doc.events = [event_doc(e) for e in s.world(c, true)?.events],
-                _ => doc.groups = w.run(spec),
-            }
-            json<ViewRunDoc>(200, doc)
+            s.sync_events()?
+            let found = drip.inbox.eval_inbox(s.engine.state(), s.engine.blobs(), s.event_log, c.eff, drip.engine.Clock.now(), after, seen_at(q)?, stream, under)
+            return json<InboxDoc>(200, InboxDoc { items: found.items.clone(), cursor: found.cursor, at: found.at, total: found.items.len() })
         },
         .Events => {
             let after = cursor_of(req)?
             let page = s.events_since(c, after, EVENT_PAGE)?
-            json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in page.events], next_after: page.examined })
+            return json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in page.events], next_after: page.examined })
         },
-        .EventStream => s.event_stream(req, c)?,
+        .EventStream => return s.event_stream(req, c)?,
+        _ => {},
+    }
+    c.need(.Read)?
+    let now = drip.engine.Clock.now()
+    let scope = c.eff.scope.clone()
+    let unscoped = read_unscoped(scope)
+    let need_events = false
+    if op is .RunView {
+        if (try drip.views.find_view(s.engine.state(), s.engine.blobs(), view_slug(segment(req, 0))?)).ok() is .Some(spec) && spec.layout == drip.views.Layout.Log {
+            need_events = true
+            s.sync_events()?
+        }
+    }
+    if unscoped {
+        return api_read_on(s.engine.state(), s.engine.blobs(), s.event_log, scope, now, op, req)?
+    }
+    let reach = drip.state.Reach.of(s.engine.state(), c.eff)
+    let proj = s.engine.state().project(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE)
+    let events: Vec<drip.event.LogEvent> = if need_events {
+        [e.clone() for e in s.event_log if reach.sees_event(s.engine.state(), s.engine.blobs(), e)]
+    } else { [] }
+    api_read_on(proj, s.engine.blobs(), events, scope, now, op, req)?
+}
+
+priv fn api_read_on(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    scope: drip.ocap.CapScope,
+    now: u64,
+    op: ApiOp,
+    req: http.Request,
+) -> http.Response fails { ApiError } {
+    match op {
+        .Streams => json<Vec<StreamDoc>>(200, [stream_doc(x) for x in st.streams() if read_sees_stream(st, scope, x.key)]),
+        .StreamNodes => {
+            let info = read_stream(st, scope, stream_key(segment(req, 0))?)?
+            let q = query_of(req)?
+            let .Some(spec) = drip.views.builtin("list") else { fail ApiError.not_found("view list") }
+            spec.stream = .Some(info.key.clone())
+            for f in values_of(q, "f") { spec.filter.push(drip.views.LabelFilter.parse(f) catch { e => fail from_view(e) }) }
+            if value_of(q, "under") is .Some(u) { spec.under_node = .Some(read_node(st, scope, node_key(u)?)?.key.clone()) }
+            spec.ready_only = value_of(q, "ready") is .Some(_)
+            let out: Vec<NodeDoc> = []
+            for g in read_run(st, scope, now, read_narrow(scope, move spec)) {
+                for n in g.nodes { out.push(n.clone()) }
+            }
+            json<Vec<NodeDoc>>(200, out)
+        },
+        .StreamDag => {
+            let info = read_stream(st, scope, stream_key(segment(req, 0))?)?
+            json<DagDoc>(200, read_dag_doc(st, scope, now, info.key)?)
+        },
+        .Node => json<NodeDoc>(200, read_node_doc(st, now, read_node(st, scope, node_key(segment(req, 0))?)?)),
+        .Edges => {
+            let n = read_node(st, scope, node_key(segment(req, 0))?)?
+            let out: Vec<EdgeDoc> = []
+            for e in st.dag().edges() {
+                let (from, to, kind) = e
+                if from == n.key || to == n.key { out.push(EdgeDoc { from: from.as_str(), to: to.as_str(), kind: kind.name() }) }
+            }
+            json<Vec<EdgeDoc>>(200, out)
+        },
+        .Blocks => {
+            let n = read_node(st, scope, node_key(segment(req, 0))?)?
+            let after = after_of(query_of(req)?)?
+            json<Vec<BlockDoc>>(200, [BlockDoc {
+                seq: b.seq,
+                schema: b.schema.as_str(),
+                author: b.author.as_str(),
+                at: b.at,
+                payload: b.payload.to_hex(),
+                redacted: st.is_redacted(b.payload),
+                body: blobs.text(b.payload),
+            } for b in st.blocks_of(n.key) if !(after is .Some(a) && b.seq <= a)])
+        },
+        .Agents => {
+            let all = value_of(query_of(req)?, "all") is .Some(v) && (v == "1" || v == "true")
+            json<Vec<AgentDoc>>(200, read_agent_docs(st, now, all))
+        },
+        .Views => {
+            let out: Vec<drip.views.ViewDoc> = []
+            for slug in drip.views.builtin_slugs() { out.push(read_view(st, blobs, scope, view_slug(slug)?)?.to_doc()) }
+            for v in st.views() {
+                // A redacted or otherwise unreadable spec cannot run, so it is not listed.
+                if (try read_view(st, blobs, scope, v.slug)).ok() is .Some(spec) { out.push(spec.to_doc()) }
+            }
+            json<Vec<drip.views.ViewDoc>>(200, out)
+        },
+        .RunView => {
+            let spec = read_view(st, blobs, scope, view_slug(segment(req, 0))?)?
+            let doc = ViewRunDoc { spec: spec.to_doc(), groups: [], agents: [], events: [] }
+            match spec.layout {
+                .Agents => doc.agents = read_agent_docs(st, now, true),
+                .Log => doc.events = [event_doc(e) for e in events],
+                _ => doc.groups = read_run(st, scope, now, spec),
+            }
+            json<ViewRunDoc>(200, doc)
+        },
         _ => fail ApiError.of(405, "method_not_allowed", "this endpoint is write-only"),
     }
 }
@@ -1253,14 +1281,14 @@ priv fn ServerState.access_check(s: ServerState, q: [(str, str)], c: Caller) -> 
 }
 
 /// The visible work graph of one stream.
-priv fn World.dag_doc(w: World, stream: drip.domain.StreamKey) -> DagDoc fails { ApiError } {
-    let dag = w.st.dag()
+priv fn read_dag_doc(st: drip.state.WorldState, scope: drip.ocap.CapScope, now: u64, stream: drip.domain.StreamKey) -> DagDoc fails { ApiError } {
+    let dag = st.dag()
     let doc = DagDoc { nodes: [], edges: [], layers: [], ready: [] }
     let members: Set<drip.domain.NodeKey> = []
-    for n in w.st.stream_nodes(stream) {
-        if !w.sees(n.key) { continue }
+    for n in st.stream_nodes(stream) {
+        if !read_sees(st, scope, n.key) { continue }
         members.insert(n.key.clone())
-        let d = w.node_doc(n)
+        let d = read_node_doc(st, now, n)
         if d.ready { doc.ready.push(d.key.clone()) }
         doc.nodes.push(d)
     }

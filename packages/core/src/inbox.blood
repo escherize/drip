@@ -152,13 +152,24 @@ priv fn before(events: [drip.event.LogEvent], after_seq: u64) -> Before {
 }
 
 /// Whether an issue in reach is ready only because a lease ran out after the newest event.
-priv fn has_run_out(st: drip.state.WorldState, r: drip.state.Reach, events: [drip.event.LogEvent], now: u64) -> bool {
-    if st.live_claims(0).is_empty() { return false }
-    let last = before(events, st.seq())
-    for k in st.ready_frontier(now) {
-        if r.nodes.contains(k) && !last.is_ready(k) { return true }
+///
+/// The state right after the newest event matches `st` in every status, edge, claim and revocation,
+/// differing only in time (`last_at` vs `now`), so only a claim that was live at `last_at` and
+/// expired by `now` can change readiness.
+priv fn has_run_out(st: drip.state.WorldState, reach: Option<drip.state.Reach>, events: [drip.event.LogEvent], now: u64) -> bool {
+    let last_at: u64 = if events.is_empty() { 0 } else { events[events.len() - 1].at }
+    if now <= last_at { return false }
+    for c in st.live_claims(last_at) {
+        if c.expires_at <= now && in_reach(reach, c.node) && st.is_ready(c.node, now) { return true }
     }
     false
+}
+
+priv fn in_reach(reach: Option<drip.state.Reach>, k: drip.domain.NodeKey) -> bool {
+    match reach {
+        .Some(r) => r.nodes.contains(k),
+        .None => true,
+    }
 }
 
 priv fn Before.fold(mut b: Before, e: drip.event.LogEvent) {
@@ -240,11 +251,11 @@ priv struct Moment {
 /// The last thing in `events` that may have made each node in reach ready: an event on the node
 /// itself, or a status change of something it waits for. What happens to a node out of reach is
 /// left out, so the time a hidden blocker closed does not show.
-priv fn stirred(st: drip.state.WorldState, r: drip.state.Reach, events: [drip.event.LogEvent]) -> Map<drip.domain.NodeKey, Moment> {
+priv fn stirred(st: drip.state.WorldState, reach: Option<drip.state.Reach>, events: [drip.event.LogEvent]) -> Map<drip.domain.NodeKey, Moment> {
     let out: Map<drip.domain.NodeKey, Moment> = Map.new()
     for e in events {
         let .Some(k) = e.kind.node() else { continue }
-        if !r.nodes.contains(k) { continue }
+        if !in_reach(reach, k) { continue }
         let m = Moment { seq: e.seq, at: e.at }
         out.insert(k.clone(), m)
         let .NodeUpdated { set, clear, .. } = e.kind else { continue }
@@ -312,72 +323,112 @@ pub fn eval_inbox(
     let cursor = if st.seq() == 0 { 0 } else { st.seq() - 1 }
     let items: Vec<InboxItem> = []
     if !eff.rights.has(.Read) { return InboxView { items, cursor, at: .None } }
-    let r = drip.state.Reach.of(st, eff)
-    let found: Map<drip.domain.NodeKey, Found> = Map.new()
-    let names = names_of(st, eff.holder)
-    for b in st.blocks() {
-        if b.seq <= after_seq || b.author == eff.holder || !r.nodes.contains(b.node) { continue }
-        let body = std.text.ascii_lower_str(blobs.text(b.payload) ?? "")
-        let mention = names.any { w => has_word(body, w) }
-        let steering = drip.engine.is_note(b.schema) && is_own(st, b.node, eff.holder, now)
-        if !mention && !steering { continue }
-        let f = found.get_cloned(b.node) ?? Found {}
-        // Blocks come in log order, so the last one is the newest.
-        found.insert(b.node.clone(), Found {
-            mention: f.mention || mention,
-            steering: f.steering || steering,
-            review: false,
-            latest: Moment { seq: b.seq, at: b.at },
-            note: if f.mention && !mention { f.note } else { .Some(b.payload) },
-        })
+    // An unscoped capability reaches every node in `st`, so building `Reach` is unnecessary.
+    let reach: Option<drip.state.Reach> = if eff.scope.stream is .None && eff.scope.subtree is .None {
+        .None
+    } else {
+        .Some(drip.state.Reach.of(st, eff))
     }
-    for e in events {
+    let found: Map<drip.domain.NodeKey, Found> = Map.new()
+    let recent_blocks = st.blocks_after(after_seq)
+    if !recent_blocks.is_empty() {
+        let names = names_of(st, eff.holder)
+        for b in recent_blocks {
+            if b.author == eff.holder || !in_reach(reach, b.node) { continue }
+            let body = std.text.ascii_lower_str(blobs.text(b.payload) ?? "")
+            let mention = names.any { w => has_word(body, w) }
+            let steering = drip.engine.is_note(b.schema) && is_own(st, b.node, eff.holder, now)
+            if !mention && !steering { continue }
+            let f = found.get_cloned(b.node) ?? Found {}
+            // Blocks come in log order, so the last one is the newest.
+            found.insert(b.node.clone(), Found {
+                mention: f.mention || mention,
+                steering: f.steering || steering,
+                review: false,
+                latest: Moment { seq: b.seq, at: b.at },
+                note: if f.mention && !mention { f.note } else { .Some(b.payload) },
+            })
+        }
+    }
+    let start_ev: u64 = if after_seq + 1 < events.len() && events[after_seq + 1].seq == after_seq + 1 {
+        after_seq + 1
+    } else if !events.is_empty() && events[events.len() - 1].seq <= after_seq {
+        events.len()
+    } else {
+        0
+    }
+    for i in start_ev..events.len() {
+        let e = events[i]
         if e.seq <= after_seq || e.actor == eff.holder { continue }
         let .NodeUpdated { node, set, .. } = e.kind else { continue }
-        if !r.nodes.contains(node) || !set.any({ l => l.key == "status" && drip.state.is_review_status(l.value) }) { continue }
+        if !in_reach(reach, node) || !set.any({ l => l.key == "status" && drip.state.is_review_status(l.value) }) { continue }
         if !(st.node(node) is .Some(n) && n.created_by == eff.holder && drip.state.is_review_status(n.status())) { continue }
         let f = found.get_cloned(node) ?? Found {}
         f.review = true
         if e.seq > f.latest.seq { f.latest = Moment { seq: e.seq, at: e.at } }
         found.insert(node.clone(), f)
     }
-    let old = before(events, after_seq)
-    if seen_at is .Some(t) { old.at = std.num.max(old.at, t) }
-    let moments = stirred(st, r, events)
-    for k in st.ready_frontier(now) {
-        if !r.nodes.contains(k) || !drip.views.is_in_place(st, k, stream, under) || old.is_ready(k) { continue }
-        let f = found.get_cloned(k) ?? Found {}
-        f.ready = true
-        if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
-        found.insert(k.clone(), f)
+    let last_at: u64 = if events.is_empty() { 0 } else { events[events.len() - 1].at }
+    let at_tip = st.seq() == 0 || (after_seq > 0 && after_seq >= st.seq() - 1)
+    let newly_ready: Vec<drip.domain.NodeKey> = []
+    if at_tip {
+        let old_at = match seen_at {
+            .Some(t) => std.num.max(last_at, t),
+            .None => last_at,
+        }
+        if now > old_at {
+            for c in st.live_claims(old_at) {
+                if c.expires_at <= now && in_reach(reach, c.node) && drip.views.is_in_place(st, c.node, stream, under) && st.is_ready(c.node, now) {
+                    newly_ready.push(c.node.clone())
+                }
+            }
+        }
+    } else {
+        let old = before(events, after_seq)
+        if seen_at is .Some(t) { old.at = std.num.max(old.at, t) }
+        for k in st.ready_frontier(now) {
+            if !in_reach(reach, k) || !drip.views.is_in_place(st, k, stream, under) || old.is_ready(k) { continue }
+            newly_ready.push(k.clone())
+        }
     }
-    for n in st.nodes() {
-        let .Some(f) = found.get_view(n.key) else { continue }
-        let reasons: Vec<str> = []
-        if f.mention { reasons.push(MENTION.clone()) }
-        if f.steering { reasons.push(STEERING_NOTE.clone()) }
-        if f.review { reasons.push(REVIEW.clone()) }
-        if f.ready { reasons.push(READY.clone()) }
-        items.push(InboxItem {
-            node: n.key.as_str(),
-            title: n.title.clone(),
-            reasons,
-            latest_seq: f.latest.seq,
-            latest_at: f.latest.at,
-            snippet: match f.note {
-                .Some(d) => snippet_of(blobs.text(d) ?? ""),
-                .None => "",
-            },
-            status: n.status(),
-            ready: st.is_ready(n.key, now),
-            claimed_by: match st.live_claim(n.key, now) {
-                .Some(c) => .Some(c.holder.as_str()),
-                .None => .None,
-            },
-        })
+    if !newly_ready.is_empty() {
+        let moments = stirred(st, reach, events)
+        for k in newly_ready {
+            let f = found.get_cloned(k) ?? Found {}
+            f.ready = true
+            if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
+            found.insert(k.clone(), f)
+        }
     }
-    items.sort_by { a, b => compare_items(a, b) }
-    InboxView { items, cursor, at: if has_run_out(st, r, events, now) { .Some(now) } else { .None } }
+    if found.len() > 0 {
+        for n in st.nodes() {
+            let .Some(f) = found.get_view(n.key) else { continue }
+            let reasons: Vec<str> = []
+            if f.mention { reasons.push(MENTION.clone()) }
+            if f.steering { reasons.push(STEERING_NOTE.clone()) }
+            if f.review { reasons.push(REVIEW.clone()) }
+            if f.ready { reasons.push(READY.clone()) }
+            items.push(InboxItem {
+                node: n.key.as_str(),
+                title: n.title.clone(),
+                reasons,
+                latest_seq: f.latest.seq,
+                latest_at: f.latest.at,
+                snippet: match f.note {
+                    .Some(d) => snippet_of(blobs.text(d) ?? ""),
+                    .None => "",
+                },
+                status: n.status(),
+                ready: st.is_ready(n.key, now),
+                claimed_by: match st.live_claim(n.key, now) {
+                    .Some(c) => .Some(c.holder.as_str()),
+                    .None => .None,
+                },
+            })
+        }
+        items.sort_by { a, b => compare_items(a, b) }
+    }
+    InboxView { items, cursor, at: if has_run_out(st, reach, events, now) { .Some(now) } else { .None } }
 }
 
 /// Whether `k` is `who`'s to look after: claimed by them, or created by them and still open.

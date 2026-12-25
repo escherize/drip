@@ -57,7 +57,19 @@ pub fn Node.label(n: Node, key: str) -> Option<str> {
 
 pub fn Node.status(n: Node) -> str { n.label("status") ?? DEFAULT_STATUS }
 
-pub fn Node.is_closed(n: Node) -> bool { is_closed_status(n.status()) }
+pub fn Node.is_closed(n: Node) -> bool {
+    for l in n.labels {
+        if l.key == "status" { return is_closed_status(l.value) }
+    }
+    false
+}
+
+priv fn Node.is_closed_or_review(n: Node) -> bool {
+    for l in n.labels {
+        if l.key == "status" { return is_closed_status(l.value) || is_review_status(l.value) }
+    }
+    false
+}
 
 /// An exclusive lease on a node.
 @derive(Eq, Show)
@@ -410,6 +422,7 @@ pub struct WorldState {
     priv dag: Dag
     priv claims: Map<drip.domain.NodeKey, Claim>
     priv blocks: Vec<Block>
+    priv blocks_by_node: Map<drip.domain.NodeKey, Vec<u64>>
     priv views: Map<drip.domain.ViewSlug, SavedView>
     priv redacted: Set<str>
     priv next_lease: u64
@@ -434,6 +447,7 @@ pub fn WorldState.new() -> WorldState {
         dag: Dag.new(),
         claims: Map.new(),
         blocks: [],
+        blocks_by_node: Map.new(),
         views: Map.new(),
         redacted: [],
         next_lease: 1,
@@ -543,10 +557,24 @@ pub fn WorldState.next_lease(s: WorldState) -> u64 { s.next_lease }
 
 pub fn WorldState.blocks(s: WorldState) -> Vec<Block> { s.blocks.clone() }
 
+/// Every block with `seq > after_seq`, in log order, using binary search over `s.blocks`
+/// (which is strictly ordered by `seq`). Avoids cloning the full block log when polling near tip.
+pub fn WorldState.blocks_after(s: WorldState, after_seq: u64) -> Vec<Block> {
+    let lo: u64 = 0
+    let hi: u64 = s.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.blocks[mid].seq <= after_seq { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<Block> = []
+    for i in lo..s.blocks.len() { out.push(s.blocks[i].clone()) }
+    out
+}
+
 pub fn WorldState.blocks_of(s: WorldState, k: drip.domain.NodeKey) -> Vec<Block> {
     let out: Vec<Block> = []
-    for b in s.blocks {
-        if b.node == k { out.push(b.clone()) }
+    if s.blocks_by_node.get_view(k) is .Some(idxs) {
+        for i in 0..idxs.len() { out.push(s.blocks[idxs[i]].clone()) }
     }
     out
 }
@@ -580,13 +608,17 @@ pub fn WorldState.ready_frontier(s: WorldState, now: u64) -> Vec<drip.domain.Nod
 
 pub fn WorldState.is_ready(s: WorldState, k: drip.domain.NodeKey, now: u64) -> bool {
     let .Some(n) = s.nodes.get_view(k) else { return false }
-    if n.is_closed() || is_review_status(n.status()) { return false }
-    if s.live_claim(k, now) is .Some(_) { return false }
-    for b in s.dag.blockers(k) {
-        if !s.node_closed(b) { return false }
+    if n.is_closed_or_review() { return false }
+    if s.claims.get_view(k) is .Some(c) && s.is_claim_live(c, now) { return false }
+    if s.dag.blocks_in.get_view(k) is .Some(bs) {
+        for i in 0..bs.len() {
+            if !s.node_closed(bs[i]) { return false }
+        }
     }
-    for c in s.dag.children(k) {
-        if !s.node_closed(c) { return false }
+    if s.dag.children.get_view(k) is .Some(cs) {
+        for i in 0..cs.len() {
+            if !s.node_closed(cs[i]) { return false }
+        }
     }
     true
 }
@@ -790,7 +822,9 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
         },
         .BlockAppended { node, schema } => {
             if !s.nodes.contains(node) { fail invalid(seq, "unknown node ${node.as_str()}") }
+            let idx = s.blocks.len()
             s.blocks.push(Block { seq, node: node.clone(), schema: schema.clone(), author: e.actor.clone(), at: e.at, payload: e.payload_hash })
+            s.blocks_by_node.push_entry(node.clone(), idx)
             let _ = s.nodes.modify(node) { mut n => n.updated_seq = seq }
         },
         .ClaimAcquired { node, holder, cap, lease, expires_at } => {
