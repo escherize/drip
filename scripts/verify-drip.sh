@@ -367,10 +367,8 @@ finish "${racer_pids[$winner]}"
 [ "$status" -eq 0 ] || fail "the first claim to end: exit $status" "$(<"$work/racer$winner.err")"
 won=$(<"$work/racer$winner.out")
 same "a new ready issue wakes drip claim --ready --wait" "$(json "$won" claim.node)" "$raced"
-finish "${racer_pids[$loser]}"
-same "the second racer exits 5" "$status" 5
-run 0 "show the raced issue" drip show "$raced" --json
-same "the winner holds the only lease" "$(json "$out" node.claim.fence)" "$(json "$won" claim.fence)"
+# The loser waits out its 5 s, which writes nothing, while the next sections run. Section 12 looks
+# at how it ended.
 
 run 0 "note finding@1" drip note "$parser" finding@1 '{"module":"lexer","counts":{"errors":3}}' --json
 page "/n/$milestone" milestone
@@ -603,8 +601,13 @@ check 4 "the leaf cannot ask for a capability" as_bot "$leaf" whoami --check "$p
 check 2 "--cap without --check exits 2" drip whoami --cap "$leaf_cap"
 
 # ------------------------------------------------------------------------------------------------
-section "12. The long job's lease"
+section "12. The losing racer, and the long job's lease"
 # ------------------------------------------------------------------------------------------------
+
+finish "${racer_pids[$loser]}"
+same "the second racer exits 5" "$status" 5
+run 0 "show the raced issue" drip show "$raced" --json
+same "the winner holds the only lease" "$(json "$out" node.claim.fence)" "$(json "$won" claim.fence)"
 
 finish "$renewal"
 [ "$status" -eq 0 ] || fail "the lease on $job was not renewed: it ended at $lease_first" "$(<"$work/run.err")"
