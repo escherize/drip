@@ -25,7 +25,13 @@ pub struct ApiError {
     pub status: u16
     pub code: str
     pub message: str
+    /// What to run next, when there is something to suggest.
+    pub hint: Option<str> = .None
 }
+
+/// `e` with a suggestion of what to run next. Like the message, it must not tell the caller about
+/// anything they may not see.
+pub fn ApiError.hinted(e: ApiError, hint: str) -> ApiError { ApiError { hint: .Some(hint.clone()), ..e.clone() } }
 
 pub fn ApiError.of(status: u16, code: str, message: str) -> ApiError {
     ApiError { status, code: code.clone(), message: message.clone() }
@@ -39,10 +45,53 @@ pub fn ApiError.forbidden(message: str) -> ApiError { ApiError.of(403, "forbidde
 /// never something looked up from it: the answer repeats only what they already hold, so it is the
 /// same whether or not the thing exists.
 pub fn ApiError.outside(scope: drip.ocap.CapScope, asked: str) -> ApiError {
-    ApiError.of(403, "out_of_scope", "${drip.ocap.OUTSIDE_SCOPE} (your scope: ${scope.label()}, target: ${asked})")
+    ApiError.of(403, "out_of_scope", "${drip.ocap.OUTSIDE_SCOPE} (your scope: ${scope.label()}, target: ${asked})").hinted(SCOPE_HINT)
 }
 
 pub fn ApiError.not_found(what: str) -> ApiError { ApiError.of(404, "not_found", "${what} not found") }
+
+priv const SCOPE_HINT: str = "Inspect your allowed scope with: drip whoami"
+
+priv const RIGHTS_HINT: str = "Check your grant with: drip whoami"
+
+priv const CYCLE_HINT: str = "Inspect existing dependencies with: drip dag"
+
+/// The most edits between a mistyped stream key and the one suggested for it.
+priv const MAX_TYPO: u64 = 2
+
+/// What to do about a claim that stands in the way of a write to `node`.
+priv fn claim_hint(node: str) -> str { "Check live claim fence with: drip show ${node} (or post an unfenced comment@1 / decision@1)" }
+
+/// The key in `known` closest to `asked`, if one is within `MAX_TYPO` edits; the first of equals.
+priv fn closest_key(asked: str, known: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let limit = MAX_TYPO + 1
+    for k in known {
+        if std.text.damerau_levenshtein(asked, k, MAX_TYPO) is .Some(d) && d < limit {
+            best = .Some(k.clone())
+            limit = d
+        }
+    }
+    best
+}
+
+/// The refusal for a stream that does not exist. `known` holds the keys that may be suggested, so
+/// it must be empty unless the caller may list every stream.
+priv fn unknown_stream(k: drip.domain.StreamKey, known: Vec<str>) -> ApiError {
+    let list = "List streams with 'drip stream'"
+    let hint = match closest_key(k.as_str(), known) {
+        .Some(near) => "Did you mean stream '${near}'? ${list}",
+        .None => list,
+    }
+    ApiError.not_found("stream ${k.as_str()}").hinted(hint)
+}
+
+/// `unknown_stream` for `c`, suggesting a key only when `c` reads the whole workspace.
+pub fn ServerState.no_stream(s: ServerState, c: Caller, k: drip.domain.StreamKey) -> ApiError {
+    let whole = c.eff.scope.stream is .None && c.eff.scope.subtree is .None
+    let known: Vec<str> = if whole && c.eff.rights.read { [x.key.as_str() for x in s.engine.state().streams()] } else { [] }
+    unknown_stream(k, known)
+}
 
 priv fn from_auth(e: drip.ocap.AuthError) -> ApiError {
     match e {
@@ -53,8 +102,8 @@ priv fn from_auth(e: drip.ocap.AuthError) -> ApiError {
         .PrincipalRevoked { principal } => ApiError.of(401, "principal_revoked", "principal ${principal} is revoked"),
         .UnknownPrincipal { principal } => ApiError.of(401, "bad_token", "principal ${principal} is unknown"),
         .BrokenChain { why } => ApiError.of(401, "broken_chain", why),
-        .MissingRight { right } => ApiError.of(403, "missing_right", "capability lacks the ${right} right"),
-        .OutOfScope { why } => ApiError.of(403, "out_of_scope", why),
+        .MissingRight { right } => ApiError.of(403, "missing_right", "capability lacks the ${right} right").hinted(RIGHTS_HINT),
+        .OutOfScope { why } => ApiError.of(403, "out_of_scope", why).hinted(SCOPE_HINT),
         .Escalation { why } => ApiError.of(403, "escalation", why),
         .StaleProof { .. } => ApiError.of(409, "stale_state", "the workspace moved on; retry"),
         .Mismatch { why } => ApiError.of(403, "forbidden", why),
@@ -65,9 +114,9 @@ priv fn from_dag(e: drip.proofs.DagError) -> ApiError {
     match e {
         .UnknownNode { node } => ApiError.not_found("node ${node}"),
         .UnknownStream { stream } => ApiError.not_found("stream ${stream}"),
-        .SelfLoop { node } => ApiError.of(409, "dag_cycle", "${node} cannot link to itself"),
+        .SelfLoop { node } => ApiError.of(409, "dag_cycle", "${node} cannot link to itself").hinted(CYCLE_HINT),
         .Duplicate { from, to } => ApiError.of(409, "duplicate_edge", "${from} and ${to} are already linked that way"),
-        .Cycle { from, to } => ApiError.of(409, "dag_cycle", "an edge from ${from} to ${to} would close a cycle"),
+        .Cycle { from, to } => ApiError.of(409, "dag_cycle", "an edge from ${from} to ${to} would close a cycle").hinted(CYCLE_HINT),
         .SecondParent { node } => ApiError.of(409, "second_parent", "${node} already has a parent"),
         .CrossStreamParent { parent, stream } => ApiError.of(409, "cross_stream_parent", "${parent} is not in stream ${stream}"),
     }
@@ -75,9 +124,9 @@ priv fn from_dag(e: drip.proofs.DagError) -> ApiError {
 
 priv fn from_claim(e: drip.proofs.ClaimError) -> ApiError {
     match e {
-        .NotClaimed { node } => ApiError.of(409, "not_claimed", "${node} has no live claim"),
-        .NotHolder { node, holder } => ApiError.of(409, "not_holder", "${node} is claimed by ${holder}"),
-        .StaleFence { node, expected, actual } => ApiError.of(409, "stale_fence", "fence ${expected} on ${node} is stale; the live lease is ${actual}"),
+        .NotClaimed { node } => ApiError.of(409, "not_claimed", "${node} has no live claim").hinted(claim_hint(node)),
+        .NotHolder { node, holder } => ApiError.of(409, "not_holder", "${node} is claimed by ${holder}").hinted(claim_hint(node)),
+        .StaleFence { node, expected, actual } => ApiError.of(409, "stale_fence", "fence ${expected} on ${node} is stale; the live lease is ${actual}").hinted(claim_hint(node)),
     }
 }
 
@@ -218,7 +267,7 @@ pub fn World.node(w: World, k: drip.domain.NodeKey) -> drip.state.Node fails { A
 
 pub fn World.stream(w: World, k: drip.domain.StreamKey) -> drip.state.StreamInfo fails { ApiError } {
     if w.sees_stream(k) && w.st.stream(k) is .Some(s) { return s }
-    if w.unscoped() { fail ApiError.not_found("stream ${k.as_str()}") }
+    if w.unscoped() { fail unknown_stream(k, [x.key.as_str() for x in w.st.streams()]) }
     fail ApiError.outside(w.scope, k.as_str())
 }
 

@@ -2,7 +2,8 @@
 ///
 /// Every request body, path segment and query value is parsed once, here, into a `drip.domain`
 /// type or a `drip.engine.Command`; the kernel then authorizes and proves the command. Refusals
-/// are always `{"error":{"code":"...","message":"..."}}`.
+/// are always `{"error":{"code":"...","message":"..."},"hint":...}`, where `hint` says what to run
+/// next, or is null.
 ///
 /// Writes accept an `Idempotency-Key` header: repeating the same request with the same key
 /// answers from the first run's event and appends nothing, and any other request under that key
@@ -33,6 +34,8 @@ pub struct ErrorBody {
 @derive(std.Json)
 pub struct ErrorDoc {
     pub error: ErrorBody
+    /// What to run next, when there is something to suggest.
+    pub hint: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -53,6 +56,8 @@ pub struct WhoamiDoc {
     pub rights: Vec<str>
     pub max_bot_depth: u8
     pub expires_at: Option<u64>
+    /// The answer to `?check=`, when it was asked.
+    pub check: Option<drip.ocap.AccessReport> = .None
 }
 
 @derive(std.Json)
@@ -465,6 +470,15 @@ priv fn cursor_of(req: http.Request) -> Option<u64> fails { ApiError } {
     }
 }
 
+/// The `after` of a block read. Unlike `value_of`, an empty one is refused rather than ignored:
+/// a client that lost its cursor would otherwise read everything again.
+priv fn after_of(q: [(str, str)]) -> Option<u64> fails { ApiError } {
+    match http.Form.get_cloned(q, "after") {
+        .Some(v) => .Some(number("after", v)?),
+        .None => .None,
+    }
+}
+
 /// The `at` of an inbox query.
 priv fn seen_at(q: [(str, str)]) -> Option<u64> fails { ApiError } {
     match value_of(q, "at") {
@@ -497,8 +511,12 @@ priv fn json<T: std.Json>(status: u16, doc: T) -> http.Response {
     http.Response.text(status, std.json.encode<T>(doc)).with_content_type("application/json")
 }
 
+priv fn error_doc(e: ApiError) -> ErrorDoc {
+    ErrorDoc { error: ErrorBody { code: e.code.clone(), message: e.message.clone() }, hint: e.hint.clone() }
+}
+
 pub fn error_json(e: ApiError) -> http.Response {
-    let r = json<ErrorDoc>(e.status, ErrorDoc { error: ErrorBody { code: e.code.clone(), message: e.message.clone() } })
+    let r = json<ErrorDoc>(e.status, error_doc(e))
     if e.status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
 }
 
@@ -692,6 +710,19 @@ priv fn named(cmd: drip.engine.Command) -> str {
     }
 }
 
+/// The node whose live claim is why the kernel refused `cmd` with a conflict, if that is why. It
+/// looks at the claim before the version, and at whether a node is closed before its claim.
+priv fn ServerState.claim_in_way(s: ServerState, cmd: drip.engine.Command) -> Option<drip.domain.NodeKey> needs { drip.engine.Clock } {
+    let unfenced = match cmd {
+        .UpdateNode { fence, .. } => fence is .None,
+        .AppendBlock { schema, fence, .. } => fence is .None && !drip.engine.is_note(schema),
+        .AcquireClaim { node, .. } => s.engine.node(node) is .Some(n) && !n.is_closed(),
+        _ => false,
+    }
+    let .Some(k) = subject(cmd) else { return .None }
+    if unfenced && s.engine.state().live_claim(k, drip.engine.Clock.now()) is .Some(_) { .Some(k) } else { .None }
+}
+
 /// `apply`, filing the token of an invitation under `code` when there is one.
 priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>, cmd: drip.engine.Command, code: Option<str>) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
@@ -709,7 +740,10 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
         .Ok(d) => d,
         .Err(e) => {
             if e is .Auth(.OutOfScope { .. }) { fail ApiError.outside(c.eff.scope, named(cmd)) }
-            fail ApiError.from_engine(e)
+            let refusal = ApiError.from_engine(e)
+            if cmd is .CreateNode { stream, .. } && refusal.status == 404 && s.engine.state().stream(stream) is .None { fail s.no_stream(c, stream) }
+            if e is .Conflict { .. } && s.claim_in_way(cmd) is .Some(k) { refusal = refusal.hinted(claim_hint(k.as_str())) }
+            fail refusal
         },
     }
     let doc = AppliedDoc {
@@ -1005,7 +1039,7 @@ pub fn ServerState.place(s: ServerState, c: Caller, stream: Option<str>, under: 
     if stream is .Some(t) {
         let k = stream_key(t)?
         if c.eff.scope.stream is .Some(mine) && mine != k { fail ApiError.outside(c.eff.scope, k.as_str()) }
-        if s.engine.state().stream(k) is .None { fail ApiError.not_found("stream ${k.as_str()}") }
+        if s.engine.state().stream(k) is .None { fail s.no_stream(c, k) }
         out.stream = .Some(k)
     }
     if under is .Some(t) {
@@ -1068,7 +1102,11 @@ priv fn lease_fence(req: http.Request) -> u64 fails { ApiError } {
 priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Caller) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
     match op {
-        .Whoami => json<WhoamiDoc>(200, s.whoami_doc(c)),
+        .Whoami => {
+            let doc = s.whoami_doc(c)
+            doc.check = s.access_check(query_of(req)?, c)?
+            json<WhoamiDoc>(200, doc)
+        },
         .Streams => {
             let w = s.world(c, false)?
             json<Vec<StreamDoc>>(200, [stream_doc(x) for x in w.st.streams() if w.sees_stream(x.key)])
@@ -1110,6 +1148,7 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
         .Blocks => {
             let w = s.world(c, false)?
             let n = w.node(node_key(segment(req, 0))?)?
+            let after = after_of(query_of(req)?)?
             json<Vec<BlockDoc>>(200, [BlockDoc {
                 seq: b.seq,
                 schema: b.schema.as_str(),
@@ -1118,7 +1157,7 @@ priv fn ServerState.api_read(s: ServerState, op: ApiOp, req: http.Request, c: Ca
                 payload: b.payload.to_hex(),
                 redacted: w.st.is_redacted(b.payload),
                 body: s.engine.payload_text(b.payload),
-            } for b in w.st.blocks_of(n.key)])
+            } for b in w.st.blocks_of(n.key) if !(after is .Some(a) && b.seq <= a)])
         },
         .Agents => {
             let all = value_of(query_of(req)?, "all") is .Some(v) && (v == "1" || v == "true")
@@ -1188,6 +1227,29 @@ priv fn ServerState.whoami_doc(s: ServerState, c: Caller) -> WhoamiDoc {
         doc.depth = p.depth()
     }
     doc
+}
+
+/// Answers `?check=TARGET` of a whoami, for the capability `?cap=` names or else the caller's own.
+/// Naming one needs a right to hand capabilities out, and it must come from the caller's; any other
+/// gets the same refusal whether or not it exists.
+priv fn ServerState.access_check(s: ServerState, q: [(str, str)], c: Caller) -> Option<drip.ocap.AccessReport> needs { drip.engine.Clock } fails { ApiError } {
+    let named = http.Form.get_cloned(q, "cap")
+    let .Some(asked) = http.Form.get_cloned(q, "check") else {
+        if named is .Some(_) { fail ApiError.bad("'cap' needs 'check': name a node or a stream") }
+        return .None
+    }
+    let target = drip.ocap.AccessTarget.parse(asked) catch { e => fail from_domain(e) }
+    let now = drip.engine.Clock.now()
+    let st = s.engine.state()
+    let .Some(raw) = named else { return .Some(drip.ocap.explain_access(st, c.eff, target, now)) }
+    let cap = cap_id(raw)?
+    if !c.eff.rights.grant && !c.eff.rights.spawn_bot {
+        fail ApiError.of(403, "missing_right", "checking a named capability needs the grant or spawn_bot right").hinted(RIGHTS_HINT)
+    }
+    if !st.cap_descends_from(cap, c.eff.cap) { fail ApiError.forbidden("${cap.as_str()} is not a capability granted from yours") }
+    // The caller is signed in; it is the capability asked about that is dead, so this is no 401.
+    let eff = drip.ocap.resolve(st, cap, now) catch { e => fail ApiError { status: 403, ..from_auth(e) } }
+    .Some(drip.ocap.explain_access(st, eff, target, now))
 }
 
 /// The visible work graph of one stream.

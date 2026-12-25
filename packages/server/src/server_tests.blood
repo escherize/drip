@@ -1206,3 +1206,209 @@ test "only IPv4 hosts are accepted" {
     assert bind_addr("127.0.0.1")? == http.LOOPBACK && bind_addr("localhost")? == http.LOOPBACK && bind_addr("0.0.0.0")? == http.ANY_ADDR
     assert (try bind_addr("::1")) is .Err(_) && (try bind_addr("example.com")) is .Err(_)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Explaining access
+// ---------------------------------------------------------------------------------------------
+
+/// The `check` of `GET /whoami{query}`.
+priv fn checked(token: str, query: str) -> drip.ocap.AccessReport needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad, ApiError } {
+    let r = api(.Get, "/whoami${query}", token, "")?
+    assert r.status == 200
+    let .Some(report) = std.json.decode<WhoamiDoc>(r.text)?.check else { fail ApiError.not_found("access report") }
+    report
+}
+
+/// The `hint` of a refusal, or `""`.
+priv fn hint_of(r: Reply) -> str fails { std.json.Bad } { std.json.decode<ErrorDoc>(r.text)?.hint ?? "" }
+
+test "whoami explains what the caller may do to a node or a stream" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let a = bot(root, "a", "subtree:ENG-2", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let viewer = bot(root, "viewer", "stream:ENG", "\"read\"", 0)?.token ?? ""
+            assert std.json.decode<WhoamiDoc>(api(.Get, "/whoami", a, "")?.text)?.check is .None
+            let .Some(lease) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            let mine = checked(a, "?check=ENG-4")?
+            assert mine.in_scope && mine.summary == "allowed: read, write, claim (scope subtree:ENG-2 covers ENG-4)"
+            assert mine.claim_note == .Some("held by you (fence=${lease.fence})")
+            let theirs = checked(viewer, "?check=ENG-4")?
+            assert theirs.allowed_rights == ["read"] && theirs.denied_rights.contains("write") && theirs.denied_rights.contains("claim")
+            assert (theirs.claim_note ?? "").starts_with("held by another principal")
+            let stream = checked(viewer, "?check=ENG")?
+            assert stream.in_scope && stream.target == "ENG" && stream.claim_note is .None
+            for query in ["?check=", "?check=eng", "?check=ENG-x", "?check=ENG&cap=nope", "?cap=cap_x"] {
+                let r = api(.Get, "/whoami${query}", root, "")?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+        }
+    }
+}
+
+test "whoami answers alike for what exists outside the scope and what does not" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/claim", root, "{\"ttl\":60}")?.status == 200
+            let a = bot(root, "a", "subtree:ENG-2", "\"read\",\"write\"", 0)?.token ?? ""
+            for pair in [("ENG-3", "ENG-9"), ("OPS", "NIL")] {
+                let (real, ghost) = pair
+                let seen = api(.Get, "/whoami?check=${real}", a, "")?
+                let unseen = api(.Get, "/whoami?check=${ghost}", a, "")?
+                assert seen.status == 200 && unseen.status == 200
+                assert std.text.replace(seen.text, real, "?") == std.text.replace(unseen.text, ghost, "?")
+                assert checked(a, "?check=${real}")?.summary == "denied: target ${real} is outside scope subtree:ENG-2"
+            }
+        }
+    }
+}
+
+test "whoami explains a named capability only to those it was granted from" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let lead = bot(root, "lead", "stream:ENG", "\"read\",\"write\",\"spawn_bot\"", 2)?.token ?? ""
+            let rival = bot(root, "rival", "stream:ENG", "\"read\",\"spawn_bot\"", 2)?.token ?? ""
+            let plain = bot(root, "plain", "stream:ENG", "\"read\"", 0)?
+            let child = bot(lead, "child", "subtree:ENG-2", "\"read\"", 0)?.cap ?? ""
+            for asker in [root.clone(), lead.clone()] {
+                let r = checked(asker, "?check=ENG-4&cap=${child}")?
+                assert r.cap == child && r.scope == "subtree:ENG-2" && r.allowed_rights == ["read"]
+                assert !checked(asker, "?check=ENG-3&cap=${child}")?.in_scope
+            }
+            // Someone else's capability and one that never existed get the same refusal.
+            let theirs = api(.Get, "/whoami?check=ENG-4&cap=${child}", rival, "")?
+            let ghost = api(.Get, "/whoami?check=ENG-4&cap=cap_ghost", rival, "")?
+            assert theirs.status == 403 && ghost.status == 403
+            assert std.text.replace(theirs.text, child, "?") == std.text.replace(ghost.text, "cap_ghost", "?")
+            // Nor may a capability that can hand out none ask about any, or a child about its parent.
+            let weak = api(.Get, "/whoami?check=ENG-4&cap=${plain.cap ?? ""}", plain.token ?? "", "")?
+            assert weak.status == 403 && weak.code() == "missing_right"
+            let up = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", root, "")?.text)?.cap
+            assert api(.Get, "/whoami?check=ENG-4&cap=${up}", lead, "")?.status == 403
+            // A dead capability is refused as such, without telling the caller to sign in again.
+            assert api(.Post, "/caps/${child}/revoke", lead, "")?.status == 200
+            let dead = api(.Get, "/whoami?check=ENG-4&cap=${child}", lead, "")?
+            assert dead.status == 403 && dead.code() == "capability_revoked"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incremental block reads
+// ---------------------------------------------------------------------------------------------
+
+test "blocks after a cursor are only the newer ones, in order" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for text in ["one", "two", "three"] {
+                assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"${text}\"}")?.status == 201
+                assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"elsewhere\"}")?.status == 201
+            }
+            let every = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks", root, "")?.text)?
+            assert [b.body.clone() ?? "" for b in every] == ["one", "two", "three"]
+            let newer = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks?after=${every[0].seq}", root, "")?.text)?
+            assert [b.body.clone() ?? "" for b in newer] == ["two", "three"] && newer[0].seq == every[1].seq
+            assert std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks?after=0", root, "")?.text)?.len() == 3
+            assert api(.Get, "/nodes/ENG-4/blocks?after=${every[2].seq}", root, "")?.text == "[]"
+            for bad in ["x", "-1", "1.5", "", "99999999999999999999999"] {
+                let r = api(.Get, "/nodes/ENG-4/blocks?after=${bad}", root, "")?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+            let scoped = bot(root, "a", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            assert api(.Get, "/nodes/ENG-4/blocks?after=${every[1].seq}", scoped, "")?.text.contains("three")
+            for outside in ["ENG-3", "ENG-99"] {
+                let r = api(.Get, "/nodes/${outside}/blocks?after=0", scoped, "")?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            assert api(.Get, "/nodes/ENG-99/blocks?after=0", root, "")?.status == 404
+            let mute = bot(root, "mute", "*", "\"write\"", 0)?.token ?? ""
+            assert api(.Get, "/nodes/ENG-4/blocks?after=0", mute, "")?.code() == "missing_right"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hints
+// ---------------------------------------------------------------------------------------------
+
+/// What clients built before hints read a refusal as.
+@derive(std.Json)
+priv struct OldErrorDoc {
+    error: ErrorBody
+}
+
+test "refusals with and without a hint decode on either side" {
+    let new = std.json.encode<ErrorDoc>(error_doc(ApiError.bad("no").hinted("try this")))
+    assert std.json.decode<OldErrorDoc>(new)?.error.message == "no"
+    let old = std.json.encode<OldErrorDoc>(OldErrorDoc { error: ErrorBody { code: "c", message: "m" } })
+    assert std.json.decode<ErrorDoc>(old)?.hint is .None
+}
+
+test "an unknown stream is met with the closest one, for those who may read them all" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for key in ["DRIP", "OPERATIONS"] { assert api(.Post, "/streams", root, "{\"key\":\"${key}\",\"title\":\"x\"}")?.status == 201 }
+            let near = "Did you mean stream 'DRIP'? List streams with 'drip stream'"
+            for path in ["/streams/DRP/nodes", "/streams/DRP/dag", "/inbox?stream=DRP"] {
+                let r = api(.Get, path, root, "")?
+                assert r.status == 404 && r.code() == "not_found" && hint_of(r)? == near
+            }
+            let write = api(.Post, "/streams/DRP/nodes", root, "{\"title\":\"x\"}")?
+            assert write.status == 404 && hint_of(write)? == near
+            assert hint_of(api(.Get, "/streams/ZZZZZZ/nodes", root, "")?)? == "List streams with 'drip stream'"
+            // Whoever cannot list the streams is not told of one.
+            let mute = bot(root, "mute", "*", "\"spawn_issue\"", 0)?.token ?? ""
+            let blind = api(.Post, "/streams/DRP/nodes", mute, "{\"title\":\"x\"}")?
+            assert blind.status == 404 && hint_of(blind)? == "List streams with 'drip stream'"
+            let scoped = bot(root, "scoped", "stream:OPERATIONS", "\"read\",\"spawn_issue\"", 0)?.token ?? ""
+            for r in [api(.Get, "/streams/DRP/nodes", scoped, "")?, api(.Get, "/inbox?stream=DRP", scoped, "")?, api(.Post, "/streams/DRP/nodes", scoped, "{\"title\":\"x\"}")?] {
+                assert r.status == 403 && r.code() == "out_of_scope" && !r.text.contains("DRIP")
+                assert hint_of(r)? == "Inspect your allowed scope with: drip whoami"
+            }
+        }
+    }
+}
+
+test "refused rights, claims and cycles say what to run next" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let viewer = bot(root, "viewer", "*", "\"read\"", 0)?.token ?? ""
+            let lacking = api(.Post, "/nodes/ENG-4/claim", viewer, "{}")?
+            assert lacking.code() == "missing_right" && hint_of(lacking)? == "Check your grant with: drip whoami"
+            let a = bot(root, "a", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let .Some(lease) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            let held = "Check live claim fence with: drip show ENG-4 (or post an unfenced comment@1 / decision@1)"
+            let stale = api(.Post, "/nodes/ENG-4/release", a, "{\"fence\":${lease.fence - 1}}")?
+            assert stale.code() == "stale_fence" && hint_of(stale)? == held
+            for r in [
+                api(.Post, "/nodes/ENG-4/claim", root, "{}")?,
+                api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"x\"}")?,
+                api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"x\"}")?,
+            ] {
+                assert r.status == 409 && r.code() == "conflict" && hint_of(r)? == held
+            }
+            // A conflict over the version is not about the claim.
+            let version = api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"x\",\"expected_node_seq\":1}")?
+            assert version.status == 409 && hint_of(version)?.is_empty()
+            let cycle = api(.Post, "/nodes/ENG-1/edges", root, "{\"from\":\"ENG-4\",\"kind\":\"blocks\"}")?
+            assert cycle.code() == "dag_cycle" && hint_of(cycle)? == "Inspect existing dependencies with: drip dag"
+        }
+    }
+}

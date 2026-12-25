@@ -1107,3 +1107,73 @@ test "a widening link smuggled into the log is caught by the oracle and by live 
         assert refused
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Explaining access
+// ---------------------------------------------------------------------------------------------
+
+/// `explain_access` for the holder of `token`, asked about `target`.
+priv fn explained(eng: drip.engine.Engine, token: drip.domain.RawToken, target: str) -> drip.ocap.AccessReport
+    needs { drip.engine.Clock } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    drip.ocap.explain_access(eng.state(), eng.whoami(token)?, drip.ocap.AccessTarget.parse(target)?, drip.engine.Clock.now())
+}
+
+test "an access report says what a capability may do in its scope, and who holds the claim" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let epic = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+        let leaf = mk_node(mut fx.eng, fx.root, fx.stream, .Some(epic.clone()), "Leaf")?
+        let rights = drip.ocap.CapRights { read: true, write: true, claim: true }
+        let a = spawn(mut fx.eng, fx.root, "a", drip.ocap.CapScope.subtree_of(epic), rights, 0)?
+        let b = spawn(mut fx.eng, fx.root, "b", drip.ocap.CapScope.subtree_of(epic), rights, 0)?
+        let blind = spawn(mut fx.eng, fx.root, "blind", drip.ocap.CapScope.subtree_of(epic), drip.ocap.CapRights { write: true }, 0)?
+        let free = explained(fx.eng, a.token, "DRIP-2")?
+        assert free.in_scope && free.target == "DRIP-2" && free.scope == "subtree:DRIP-1" && free.cap == a.cap.as_str()
+        assert free.allowed_rights == ["read", "write", "claim"]
+        assert free.denied_rights == ["spawn_issue", "spawn_bot", "grant", "redact", "manage_views"]
+        assert free.summary == "allowed: read, write, claim (scope subtree:DRIP-1 covers DRIP-2)"
+        assert free.claim_note is .None
+        let .Claimed(lease) = fx.eng.run(a.token, .AcquireClaim { node: leaf.clone(), ttl: 60 })? else { fail drip.engine.EngineError.Invalid { why: "expected a claim" } }
+        assert explained(fx.eng, a.token, "DRIP-2")?.claim_note == .Some("held by you (fence=${lease.fence})")
+        assert explained(fx.eng, b.token, "DRIP-2")?.claim_note == .Some("held by another principal; only comment@1 and decision@1 need no fence")
+        // Claims are for readers.
+        let unread = explained(fx.eng, blind.token, "DRIP-2")?
+        assert unread.in_scope && unread.allowed_rights == ["write"] && unread.claim_note is .None
+        drip.engine.ClockControl.advance(61)
+        assert explained(fx.eng, b.token, "DRIP-2")?.claim_note is .None
+    }
+}
+
+test "an access report never tells whether something outside the scope exists" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: sk("OPS")?, title: title("Ops")? })?
+        let epic = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+        let other = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Other")?
+        let _ = mk_node(mut fx.eng, fx.root, sk("OPS")?, .None, "Far")?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: other, ttl: 60 })?
+        let bot = spawn(mut fx.eng, fx.root, "a", drip.ocap.CapScope.subtree_of(epic), worker_rights(), 0)?
+        // Every other one exists.
+        for asked in ["DRIP-2", "DRIP-99", "OPS-1", "OPS-99", "OPS", "NOPE"] {
+            let r = explained(fx.eng, bot.token, asked)?
+            assert !r.in_scope && r.allowed_rights.is_empty() && r.denied_rights.len() == drip.ocap.all_rights().len()
+            assert r.summary == "denied: target ${asked} is outside scope subtree:DRIP-1" && r.claim_note is .None
+        }
+        // A subtree does not reach its whole stream.
+        assert !explained(fx.eng, bot.token, "DRIP")?.in_scope
+    }
+}
+
+test "an access report covers streams, and tells a workspace-wide capability what is missing" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.stream_only(fx.stream), drip.ocap.CapRights { read: true }, 0)?
+        assert explained(fx.eng, ann.token, "DRIP")?.summary == "allowed: read (scope stream:DRIP covers DRIP)"
+        assert explained(fx.eng, fx.root, "DRIP")?.denied_rights.is_empty()
+        for ghost in ["OPS", "DRIP-7"] {
+            let r = explained(fx.eng, fx.root, ghost)?
+            assert !r.in_scope && r.summary == "denied: target ${ghost} does not exist"
+        }
+        for bad in ["", "drip", "DRIP-", "DRIP-0", "stream:DRIP"] { assert (try drip.ocap.AccessTarget.parse(bad)) is .Err(_) }
+    }
+}
