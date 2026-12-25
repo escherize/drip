@@ -1,0 +1,183 @@
+/// drip.cli — `drip run`: a command that runs under a lease, which is renewed for as long as it runs.
+///
+/// One loop does everything: it waits for the command in short slices, and between two of them
+/// passes on signals and renews the lease when half of it has gone.
+namespace drip.cli
+
+/// What `drip run --help` says after its first line.
+priv const RUN_HELP: str = """
+    It claims KEY, starts CMD with DRIP_NODE and DRIP_FENCE set, renews the lease while CMD runs, and
+    gives it back when CMD ends. All after '--' belongs to CMD, flags too. Stdin, stdout and stderr are
+    CMD's. The exit status is that of CMD, or 128 plus the number of the signal that ended it; the ones
+    below are drip's own, when CMD did not start or --done was refused.
+    """
+
+/// The lease `drip run` takes unless told otherwise, in seconds. Renewal makes a long one pointless,
+/// and a short one frees the issue sooner if this machine dies.
+priv const RUN_LEASE: u64 = 900
+
+/// Time stamps are whole seconds, so anything shorter could run out before its renewal counts.
+priv const SHORTEST_RUN_LEASE: u64 = 4
+
+/// How long to wait for the command before looking at signals and the lease again.
+priv const SLICE_NS: u64 = 200_000_000
+
+/// The lease a command runs under.
+priv struct HeldLease {
+    key: str
+    fence: u64
+    /// What to ask for when renewing. `.None` lets the server keep the lease from getting shorter.
+    ttl: Option<u64>
+    /// Whether this run took it, and so gives it back.
+    ours: bool
+}
+
+/// How long to let pass before renewing, in nanoseconds.
+priv fn HeldLease.half(l: HeldLease) -> u64 { (l.ttl ?? drip.server.DEFAULT_LEASE) * NANOS / 2 }
+
+/// How long to let pass before trying again when the server did not answer: often enough for several
+/// tries before the lease ends.
+priv fn HeldLease.retry(l: HeldLease) -> u64 { std.num.clamp(l.half() / 5, NANOS, 30 * NANOS) }
+
+/// Whether a lease was refused for good, rather than the server being out of reach for a moment.
+priv fn is_final(e: CliError) -> bool { !(e.exit is .Failed) }
+
+priv fn warn(n: Note, json_errors: bool) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(note_line(n, json_errors)) }
+
+/// Takes the lease on `key`, or with `fence` renews the one the caller holds, which proves it live.
+priv fn take_lease(s: Server, key: str, ttl: Option<u64>, fence: Option<u64>, json_errors: bool) -> HeldLease needs { http.Call, std.sys.Stdio } fails { CliError } {
+    if fence is .Some(f) {
+        let _ = renew(s, key, ttl, f)?
+        return HeldLease { key: key.clone(), fence: f, ttl, ours: false }
+    }
+    // Read first, because a claimed issue is never ready. Failing to read it does not stop the claim.
+    let before = (try node_doc_of(s, key)).ok()
+    let secs = ttl ?? RUN_LEASE
+    let doc = s.write(.Post, "/nodes/${key}/claim", lease_body(.Some(secs), .None), .None)?
+    let .Some(c) = doc.claim else { fail CliError.of(.Failed, "bad_response", "the server did not say which lease it granted on ${key}") }
+    if before is .Some(n) && blocked_note(s, n) is .Some(why) { warn(why, json_errors) }
+    HeldLease { key: key.clone(), fence: c.fence, ttl: .Some(secs), ours: true }
+}
+
+priv fn renew(s: Server, key: str, ttl: Option<u64>, fence: u64) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
+    s.write(.Post, "/nodes/${key}/renew", lease_body(ttl, .Some(fence)), .None)?
+}
+
+/// The environment of the command: this process's, and which lease it runs under.
+priv fn child_env(l: HeldLease) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "DRIP_NODE" && v.0 != "DRIP_FENCE"]
+    out.push("DRIP_NODE=${l.key}")
+    out.push("DRIP_FENCE=${l.fence}")
+    out
+}
+
+/// Starts `argv` with this process's streams. It shares the process group too, so that a terminal
+/// treats both as one job.
+priv fn start(argv: Vec<str>, l: HeldLease) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    cmd.env = .Some(child_env(l))
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, options) catch {
+        e => {
+            if e.kind is .NotFound { fail CliError.of(.NotFound, "command_not_found", "cannot run '${argv[0]}': no such command") }
+            fail CliError.of(.Failed, "cannot_run", "cannot run '${argv[0]}': ${e.kind}")
+        },
+    }
+}
+
+/// Waits for `child` to exit, renewing `l` all the while.
+priv fn attend(s: Server, l: HeldLease, mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, json_errors: bool) -> std.sys.Exit
+    needs { http.Call, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let due: Option<u64> = .Some(std.sys.Clock.now() + l.half())
+    loop {
+        if child.wait_within(SLICE_NS)? is .Some(exit) { return exit }
+        while std.sys.Signals.try_recv(signals)? is .Some(sig) {
+            // Keys such as Ctrl-C reach the command without help. The others are sent to one process.
+            if !(sig is .Term | .Hup) { continue }
+            if (try std.sys.Process.kill(child.pid().to_u64(), sig.number())) is .Err(e) {
+                warn(Note.of("signal_not_sent", "could not pass signal ${sig.number()} on to the command: ${e}"), json_errors)
+            }
+        }
+        if due is .Some(at) && std.sys.Clock.now() >= at {
+            due = match try renew(s, l.key, l.ttl, l.fence) {
+                .Ok(_) => .Some(std.sys.Clock.now() + l.half()),
+                .Err(e) => {
+                    let next = if is_final(e) { "the command keeps running without it" } else { "trying again" }
+                    warn(Note.of("lease_not_renewed", "the lease on ${l.key} (fence=${l.fence}) was not renewed: ${e.message}; ${next}"), json_errors)
+                    if is_final(e) { .None } else { .Some(std.sys.Clock.now() + l.retry()) }
+                },
+            }
+        }
+    }
+}
+
+/// Runs `argv` under `l` and returns how it ended.
+priv fn supervise(s: Server, l: HeldLease, argv: Vec<str>, json_errors: bool) -> std.sys.Exit
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    // Caught from before the command starts until it has ended, so none can end this process and
+    // leave the lease behind.
+    let signals = std.sys.Signals.open([.Int, .Quit, .Term, .Hup]) catch { e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}") }
+    defer signals.close() ?? ()
+    let child = start(argv, l)?
+    match try attend(s, l, mut child, signals, json_errors) {
+        .Ok(_) => child.close_exit() catch { e => fail CliError.of(.Failed, "io_error", "lost track of the command: ${e.kind}") },
+        .Err(e) => {
+            child.abort()
+            fail CliError.of(.Failed, "io_error", "lost track of the command: ${e.kind}")
+        },
+    }
+}
+
+/// The exit status for `e`, as a shell reports it.
+priv fn status_of(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => Exit.Failed.status(),
+    }
+}
+
+/// Gives back a lease that this run took. The command may have finished or released the issue itself,
+/// which leaves nothing to do.
+priv fn give_back(s: Server, l: HeldLease) -> Option<Note> needs { http.Call } {
+    if !l.ours { return .None }
+    match try s.write(.Post, "/nodes/${l.key}/release", lease_body(.None, .Some(l.fence)), .None) {
+        .Ok(_) => .None,
+        .Err(e) => if e.code == "not_claimed" { .None } else { .Some(Note.of("not_released", "the lease on ${l.key} (fence=${l.fence}) was not released: ${e.message}")) },
+    }
+}
+
+priv fn run_leased(inv: Invocation) -> Reply
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let key = node_key(inv.operands[0])?.as_str()
+    let ttl = duration_option(inv, "--ttl")?
+    if ttl is .Some(t) && t < SHORTEST_RUN_LEASE { fail CliError.usage("--ttl must be at least ${SHORTEST_RUN_LEASE}s, to leave time to renew the lease") }
+    let fence = number_option(inv, "--fence")?
+    if inv.has("--result") && !inv.has("--done") { fail CliError.usage("--result goes with --done") }
+    let s = connection(inv)?
+    // Before the command starts, which has stdin from then on.
+    let result = result_of(inv)?
+    let json_errors = inv.has("--json-errors")
+    let l = take_lease(s, key, ttl, fence, json_errors)?
+    let r = reply("")
+    match try supervise(s, l, inv.tail, json_errors) {
+        .Ok(exit) => r.status = status_of(exit),
+        .Err(e) => {
+            if give_back(s, l) is .Some(why) { warn(why, json_errors) }
+            fail e.clone()
+        },
+    }
+    if inv.has("--done") && r.status == 0 {
+        match try finish(s, key, l.fence, result, .None) {
+            .Ok(_) => return r,
+            .Err(e) => {
+                if give_back(s, l) is .Some(why) { warn(why, json_errors) }
+                // The command's own 0 would read as an issue that is done.
+                fail CliError.of(e.exit, e.code, "the command exited 0, but ${key} is not marked done: ${e.message}")
+            },
+        }
+    }
+    if give_back(s, l) is .Some(why) { r.notes.push(why.clone()) }
+    r
+}

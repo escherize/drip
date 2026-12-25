@@ -12,6 +12,8 @@ pub struct Reply {
     /// Exactly what goes to stdout.
     pub out: str
     pub notes: Vec<Note>
+    /// The exit status: 0, unless it is that of a program this command ran.
+    pub status: u8 = 0
 }
 
 priv fn reply(out: str) -> Reply { Reply { out: out.clone(), notes: [] } }
@@ -48,7 +50,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Health => health(s, as_json)?,
         .Whoami => whoami(s, as_json)?,
         .List => issue_list(s, inv, as_json)?,
-        .New => issue_create(s, inv, idem, as_json)?,
+        .New => if inv.has("--file") { plan_create(s, inv, idem, as_json)? } else { issue_create(s, inv, idem, as_json)? },
         .Show => issue_view(s, inv, as_json)?,
         .Edit => issue_update(s, inv, idem, as_json)?,
         .Link | .Unlink => edge(s, inv, idem, as_json)?,
@@ -62,7 +64,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Invite => invite_create(s, inv, idem, as_json)?,
         .Revoke => revoke(s, inv, idem, as_json)?,
         .Agents => agents(s, inv, as_json)?,
-        .Up | .Skill | .SiteExport | .Login | .Profile | .Stream | .View | .Log | .Backup => fail CliError.usage("this command does not talk to a server"),
+        .Up | .Run | .Skill | .SiteExport | .Login | .Profile | .Stream | .View | .Log | .Backup => fail CliError.usage("this command does not talk to a server"),
     }
 }
 
@@ -102,7 +104,7 @@ priv fn named_stream(raw: Option<str>, flag: str, key: Option<drip.domain.NodeKe
 }
 
 /// `named`, else the profile's default stream, else the only stream there is.
-priv fn Server.stream_or_default(s: Server, named: Option<drip.domain.StreamKey>) -> drip.domain.StreamKey needs { http.Call } fails { CliError } {
+priv fn stream_or_default(s: Server, named: Option<drip.domain.StreamKey>) -> drip.domain.StreamKey needs { http.Call } fails { CliError } {
     if named is .Some(k) { return k.clone() }
     if s.stream is .Some(k) { return k.clone() }
     only_stream([d.key.clone() for d in stream_docs(s)?], ", or save a default: drip stream --default <KEY>")?
@@ -142,22 +144,28 @@ priv fn duration_option(inv: Invocation, name: str) -> Option<u64> fails { CliEr
 
 /// The labels of `--label K=V`, `--status S` and `--milestone`.
 priv fn labels_of(inv: Invocation) -> Map<str, str> fails { CliError } {
-    let out: Map<str, str> = Map.new()
     let pairs = inv.values("--label")
     if inv.value("--status") is .Some(s) {
         if s.trim().is_empty() { fail CliError.usage("--status must not be empty") }
         pairs.push("status=${s}")
     }
+    label_map(pairs, inv.has("--milestone"), "--")?
+}
+
+/// The labels of `pairs`, each written `key=value`, and of a milestone if it is one. `dashes` leads
+/// the names `label` and `milestone` in a refusal.
+priv fn label_map(pairs: Vec<str>, milestone: bool, dashes: str) -> Map<str, str> fails { CliError } {
+    let out: Map<str, str> = Map.new()
     for p in pairs {
         let kv = std.text.splitn(p, "=", 2)
-        if kv.len() != 2 { fail CliError.usage("--label is written KEY=VALUE, not '${p}'") }
+        if kv.len() != 2 { fail CliError.usage("${dashes}label is written KEY=VALUE, not '${p}'") }
         let l = drip.server.label(kv[0], kv[1]) catch { e => fail bad_input(e) }
         if out.contains(l.key) { fail CliError.usage("label '${l.key}' is set twice") }
         out.insert(l.key.clone(), l.value.clone())
     }
-    if inv.has("--milestone") {
+    if milestone {
         if out.get_view(KIND_LABEL) is .Some(kind) && kind != MILESTONE {
-            fail CliError.usage("--milestone sets label ${KIND_LABEL}=${MILESTONE}, which conflicts with --label ${KIND_LABEL}=${kind}")
+            fail CliError.usage("${dashes}milestone sets label ${KIND_LABEL}=${MILESTONE}, which conflicts with ${dashes}label ${KIND_LABEL}=${kind}")
         }
         out.insert(KIND_LABEL.clone(), MILESTONE.clone())
     }
@@ -350,7 +358,7 @@ priv fn issue_list(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     let query: Vec<str> = []
     if inv.has("--ready") { query.push("ready=1") }
     if under is .Some(k) { query.push("under=${k.as_str()}") }
-    let path = "/streams/${s.stream_or_default(named)?.as_str()}/nodes"
+    let path = "/streams/${stream_or_default(s, named)?.as_str()}/nodes"
     if !query.is_empty() { path.push("?${std.text.join(query, "&")}") }
     let needle = std.text.lower(inv.value("--search") ?? "")
     let kept: Vec<drip.server.NodeDoc> = []
@@ -395,7 +403,24 @@ priv fn description_block(s: Server, node: str, text: str, idem: Option<str>) ->
     s.write(.Post, "/nodes/${node}/blocks", block_body(BODY, text, .None, .None), second_key(idem))?
 }
 
+/// Creates `node` in `stream`, its body included.
+priv fn create_node(s: Server, stream: drip.domain.StreamKey, node: drip.server.NodeBody, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
+    let doc = s.write(.Post, "/streams/${stream.as_str()}/nodes", std.json.encode<drip.server.NodeBody>(node), idem)?
+    // The body is an event of its own after the issue's. A server too old to know the field made none.
+    if node.body is .Some(text) && doc.updated_seq == .Some(doc.seq) {
+        let key = doc.node ?? ""
+        // The issue exists now, so a failure here must say so or a retry would duplicate it.
+        let block = description_block(s, key, text, idem) catch {
+            e => fail CliError.of(e.exit, e.code, "created ${key}, but its body was not added: ${e.message}"),
+        }
+        doc.updated_seq = block.updated_seq
+    }
+    doc
+}
+
 priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+    if inv.has("--dry-run") { fail CliError.usage("--dry-run goes with --file") }
+    if inv.operands.is_empty() { fail CliError.usage("missing TITLE; usage: drip new TITLE, or drip new --file PATH for a whole plan") }
     let within = node_option(inv, "--parent")?
     let named = named_stream(inv.value("--stream"), "--parent", within)?
     let parent: Option<str> = match within {
@@ -414,18 +439,9 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
         check_block(text)?
         if !text.is_empty() { node.body = .Some(text.clone()) }
     }
-    let stream = s.stream_or_default(named)?
-    let doc = s.write(.Post, "/streams/${stream.as_str()}/nodes", std.json.encode<drip.server.NodeBody>(node), idem)?
-    let key = doc.node ?? ""
-    // The body is an event of its own after the issue's. A server too old to know the field made none.
-    if node.body is .Some(text) && doc.updated_seq == .Some(doc.seq) {
-        // The issue exists now, so a failure here must say so or a retry would duplicate it.
-        let block = description_block(s, key, text, idem) catch {
-            e => fail CliError.of(e.exit, e.code, "created ${key}, but its body was not added: ${e.message}"),
-        }
-        doc.updated_seq = block.updated_seq
-    }
-    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", key))
+    let stream = stream_or_default(s, named)?
+    let doc = create_node(s, stream, node, idem)?
+    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", doc.node ?? ""))
     for n in label_notes(labels) { r.notes.push(n.clone()) }
     r
 }
@@ -491,6 +507,11 @@ priv fn issue_update(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
     r
 }
 
+/// The body that names the `kind` edge from the issue in the path to `to`.
+priv fn edge_body(kind: str, to: str) -> str {
+    std.json.encode<drip.server.EdgeBody>(drip.server.EdgeBody { kind: kind.clone(), from: .None, to: .Some(to.clone()) })
+}
+
 priv fn edge(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let from = node_key(inv.operands[0])?.as_str()
     let to = node_key(inv.operands[1])?.as_str()
@@ -500,8 +521,7 @@ priv fn edge(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Re
         k => fail CliError.usage("--kind must be parent or blocks, not '${k}'"),
     }
     let adding = inv.op == Op.Link
-    let body = std.json.encode<drip.server.EdgeBody>(drip.server.EdgeBody { kind: kind.clone(), from: .None, to: .Some(to.clone()) })
-    let doc = s.write(if adding { .Post } else { .Delete }, "/nodes/${from}/edges", body, idem)?
+    let doc = s.write(if adding { .Post } else { .Delete }, "/nodes/${from}/edges", edge_body(kind, to), idem)?
     either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, if adding { "added" } else { "removed" }, "${from} ${kind} ${to}"))
 }
 
@@ -609,16 +629,19 @@ priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> R
     let doc = s.write(.Post, "/nodes/${key}/${verb}", lease_body(ttl, fence), idem)?
     still_leased(s, doc)?
     let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, done, leased(key, doc)))
-    if before is .Some(n) && !n.ready {
-        let open = s.open_blockers(n)
-        if !open.is_empty() { r.notes.push(Note.of("blocked", "${key} is blocked by ${std.text.join(open, ", ")}")) }
-    }
+    if before is .Some(n) && blocked_note(s, n) is .Some(why) { r.notes.push(why.clone()) }
     r
 }
 
-priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
-    let key = node_key(inv.operands[0])?.as_str()
-    let fence = fence_of(inv)?
+/// What to say about claiming `n`, as it was before, if open issues block it.
+priv fn blocked_note(s: Server, n: drip.server.NodeDoc) -> Option<Note> needs { http.Call } {
+    if n.ready { return .None }
+    let open = s.open_blockers(n)
+    if open.is_empty() { .None } else { .Some(Note.of("blocked", "${n.key} is blocked by ${std.text.join(open, ", ")}")) }
+}
+
+/// The text of `--result`, read from stdin when it is `-`; empty when it was not given.
+priv fn result_of(inv: Invocation) -> str needs { std.sys.Stdio } fails { CliError } {
     let result = inv.value("--result") ?? ""
     if result == "-" {
         result = body_from_stdin()?
@@ -626,13 +649,24 @@ priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -
     }
     if inv.has("--result") && result.trim().is_empty() { fail CliError.usage("--result must not be empty; leave it out to record nothing") }
     check_block(result)?
+    result
+}
+
+/// Marks an issue done under `fence`, after recording `result` if there is one.
+priv fn finish(s: Server, key: str, fence: u64, result: str, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
     if !result.is_empty() {
         // Recorded atomically under the live fence, so a finished issue always has its result.
         let _ = comment(s, key, result, .Some(fence), idem)?
     }
-    let doc = s.write(.Post, "/nodes/${key}/complete", lease_body(.None, .Some(fence)), idem) catch {
+    s.write(.Post, "/nodes/${key}/complete", lease_body(.None, .Some(fence)), idem) catch {
         e => fail if result.is_empty() { e.clone() } else { CliError.of(e.exit, e.code, "the result was recorded, but ${key} was not completed: ${e.message}") },
     }
+}
+
+priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+    let key = node_key(inv.operands[0])?.as_str()
+    let fence = fence_of(inv)?
+    let doc = finish(s, key, fence, result_of(inv)?, idem)?
     either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "completed", key))
 }
 
@@ -683,7 +717,7 @@ priv fn dag_from_db(inv: Invocation, path: str, as_json: bool) -> Reply needs { 
 
 priv fn dag(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let ask = dag_ask(inv)?
-    let key = s.stream_or_default(ask.stream)?
+    let key = stream_or_default(s, ask.stream)?
     let g = Graph { doc: decoded<drip.server.DagDoc>(s.get("/streams/${key.as_str()}/dag")?)?, names: Map.new(), closed: [] }
     if !as_json { s.annotate(mut g)? }
     drawn(g, ask, as_json)?
@@ -907,17 +941,22 @@ priv fn view_run(s: Server, slug: drip.domain.ViewSlug, as_json: bool) -> Reply 
     either<drip.server.ViewRunDoc>(as_json, d, text)
 }
 
+/// The text of the file at `path`, which holds a `what`.
+priv fn text_file(what: str, path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail CliError.of(.NotFound, "not_found", "${what} file ${path} not found") }
+            fail CliError.of(.Failed, "io_error", "cannot read ${path}: ${kind}")
+        },
+        std.Malformed { .. } => fail CliError.usage("${path} is not UTF-8"),
+    }
+}
+
 priv fn view_save(s: Server, given: str, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Fs } fails { CliError } {
     let raw = if given.trim().starts_with("{") {
         given.clone()
     } else {
-        std.sys.Fs.read_text(given) catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .NotFound { fail CliError.of(.NotFound, "not_found", "view file ${given} not found") }
-                fail CliError.of(.Failed, "io_error", "cannot read ${given}: ${kind}")
-            },
-            std.Malformed { .. } => fail CliError.usage("${given} is not UTF-8"),
-        }
+        text_file("view", given)?
     }
     let spec = drip.views.ViewSpec.parse_json(raw) catch { e => fail CliError.usage("view: ${drip.server.from_view(e).message}") }
     let doc = s.write(.Post, "/views", std.json.encode<drip.views.ViewDoc>(spec.to_doc()), idem)?

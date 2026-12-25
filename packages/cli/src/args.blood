@@ -18,6 +18,7 @@ pub enum Op {
     Claim
     Release
     Done
+    Run
     Wait
     Inbox
     Login
@@ -61,7 +62,8 @@ pub struct Command {
     pub section: Section
     /// The words that select it, such as `claim` or `site export`.
     pub words: str
-    /// Its operands as shown in help, such as `FROM TO`. A bracketed one may be left out.
+    /// Its operands as shown in help, such as `FROM TO`. A bracketed one may be left out, and what
+    /// follows ` -- ` stands for a whole command line, taken as it is.
     pub operands: str
     /// One line, for the list of commands.
     pub help: str
@@ -92,6 +94,12 @@ priv fn command(op: Op, section: Section, words: str, operands: str, about: str,
         op, section, words: words.clone(), operands: operands.clone(), help: halves[0].clone(), details: halves.get_cloned(1) ?? "", flags: [flag(f) for f in flags],
     }
 }
+
+/// The operands of its own that `c` takes, each as shown in help.
+priv fn own_operands(c: Command) -> Vec<str> { [o.clone() for o in std.text.split(std.text.splitn(c.operands, " -- ", 2)[0], " ") if !o.is_empty()] }
+
+/// How help shows the command line that `c` takes after `--`, if it takes one.
+priv fn tail_shown(c: Command) -> Option<str> { std.text.splitn(c.operands, " -- ", 2).get_cloned(1) }
 
 priv fn global_flags() -> Vec<Flag> {
     let specs: Vec<str> = [
@@ -146,12 +154,14 @@ pub fn commands() -> Vec<Command> {
             "--under KEY  Only this issue and all below it",
             "--search Q  Only issues whose key or title contains this",
         ]),
-        command(.New, .Work, "new", "TITLE", "Create an issue\nWithout --stream: the stream of --parent, else the one saved on your profile, else the only\nstream there is.", [
+        command(.New, .Work, "new", "[TITLE]", "Create an issue, or a whole plan of them\nWithout --stream: the stream of --parent, else the one saved on your profile, else the only\nstream there is.\n\n${PLAN_HELP}", [
             "--stream S  Stream to create it in",
             "--parent KEY  Issue it is part of",
             "--body TEXT  Description of the issue (body@1 block), or - to read it from stdin",
             "--label K=V...  Label to set",
             "--milestone  Make it a milestone: sets label kind=milestone",
+            "--file PATH  Create every issue of this JSON plan instead, or - to read it from stdin",
+            "--dry-run  With --file: check the plan and print what it would create, writing nothing",
             IDEM_FLAG,
         ]),
         command(.Show, .Work, "show", "KEY", "Show an issue and its blocks", []),
@@ -179,6 +189,12 @@ pub fn commands() -> Vec<Command> {
             "--fence N  The fence your claim printed",
             "--result TEXT  Text to append first, as a comment@1 block, or - to read it from stdin",
             IDEM_FLAG,
+        ]),
+        command(.Run, .Leases, "run", "KEY -- CMD...", "Run a command while holding the lease on an issue\n${RUN_HELP}", [
+            "--ttl DURATION  Lease length (default ${RUN_LEASE / 60}m, from ${SHORTEST_RUN_LEASE}s to 24h), renewed each time half of it has passed",
+            "--fence N  Use the lease you hold, with this fence, and keep it afterwards; without --ttl it lasts at least 1h from each renewal",
+            "--done  Mark the issue done if the command exits 0",
+            "--result TEXT  With --done: text to append first, as a comment@1 block, or - to read it from stdin before the command starts",
         ]),
         command(.Wait, .Leases, "wait", "[KEY|STREAM]", "Wait until an issue changes or work arrives\nWith KEY it waits for a new title, status or label, a new block, or a link to that issue; a claim, a\nrelease or a blocker closing does not count: use --ready --under KEY for those. With --ready or --inbox it\nwaits for a [READY] issue or an inbox item, in STREAM if given. It exits 5 when the time runs out.", [
             "--ready  Wait for a ready issue: in STREAM, else your profile's stream, else all you may see; it is not claimed, as 'drip claim --ready --wait' does",
@@ -259,6 +275,8 @@ pub fn commands() -> Vec<Command> {
 pub struct Invocation {
     pub op: Op
     pub operands: Vec<str>
+    /// The command line after `--`, for a command that takes one.
+    pub tail: Vec<str> = []
     /// Flag name and value in the order given; a switch has the value `""`.
     pub given: Vec<(str, str)>
 }
@@ -326,6 +344,8 @@ priv fn likely_command(words: str) -> Option<str> {
     match words {
         "list" | "issues" => .Some("drip ls"),
         "create" | "add" => .Some("drip new"),
+        "import" | "plan" | "batch" => .Some("drip new --file PLAN"),
+        "exec" | "with" => .Some("drip run KEY -- CMD"),
         "close" | "complete" | "finish" => .Some("drip done"),
         "comment" | "block" => .Some("drip note"),
         "update" => .Some("drip edit"),
@@ -404,6 +424,7 @@ pub fn parse(args: Vec<str>) -> Parsed fails { CliError } {
     let found: Option<Command> = .None
     let operands: Vec<str> = []
     let given: Vec<(str, str)> = []
+    let tail: Vec<str> = []
     let (help, version, literal) = (false, false, false)
     let i: u64 = 0
     while i < args.len() {
@@ -424,6 +445,11 @@ pub fn parse(args: Vec<str>) -> Parsed fails { CliError } {
             continue
         }
         if arg == "--" {
+            if found is .Some(c) && tail_shown(c) is .Some(_) {
+                // Another program's command line, flags and all.
+                tail = args.slice(i, args.len())
+                break
+            }
             literal = true
             continue
         }
@@ -468,17 +494,21 @@ pub fn parse(args: Vec<str>) -> Parsed fails { CliError } {
         if words.is_empty() { fail CliError.usage("no command given; run 'drip --help' for the list") }
         fail CliError.usage("'drip ${words}' needs a subcommand; run 'drip ${words} --help' for the list")
     }
-    let shown = [o.clone() for o in std.text.split(c.operands, " ") if !o.is_empty()]
+    let shown = own_operands(c)
     let required = [o.clone() for o in shown if !o.starts_with("[")]
     if operands.len() < required.len() { fail CliError.usage("missing ${required[operands.len()]}; usage: ${usage_line(c)}") }
-    if operands.len() > shown.len() { fail CliError.usage("unexpected argument '${operands[shown.len()]}'; usage: ${usage_line(c)}") }
-    .Run(Invocation { op: c.op, operands, given })
+    if operands.len() > shown.len() {
+        let hint = if tail_shown(c) is .Some(_) { "; put '--' before the command to run" } else { "" }
+        fail CliError.usage("unexpected argument '${operands[shown.len()]}'${hint}; usage: ${usage_line(c)}")
+    }
+    if tail_shown(c) is .Some(what) && (tail.is_empty() || tail[0].is_empty()) { fail CliError.usage("missing ${what} after '--'; usage: ${usage_line(c)}") }
+    .Run(Invocation { op: c.op, operands, tail, given })
 }
 
 /// `drip release KEY --fence N [--idem KEY]`.
 priv fn usage_line(c: Command) -> str {
     let out = "drip ${c.words}"
-    if !c.operands.is_empty() { out.push(" ${c.operands}") }
+    for o in own_operands(c) { out.push(" $o") }
     for f in c.flags {
         if f.name == "--fence" && c.op is .Release | .Done {
             out.push(" ${flag_shown(f)}")
@@ -486,6 +516,7 @@ priv fn usage_line(c: Command) -> str {
             out.push(" [${flag_shown(f)}]${if f.repeats { "..." } else { "" }}")
         }
     }
+    if tail_shown(c) is .Some(what) { out.push(" -- $what") }
     out
 }
 
@@ -513,7 +544,7 @@ priv fn overview() -> str {
     }
     // One table, so that the columns line up across sections.
     let lines = std.text.lines(table(rows))
-    let out = "drip tracks work as a causal graph, with leases and scoped credentials.\n\nUsage: drip COMMAND [ARGUMENTS] [FLAGS]\n"
+    let out = "drip tracks work as a causal graph, with leases and scoped credentials.\nUsage: drip COMMAND [ARGUMENTS] [FLAGS]\n"
     let at: u64 = 0
     let last = Section.Hidden
     for c in all {

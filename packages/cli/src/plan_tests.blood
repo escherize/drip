@@ -1,0 +1,198 @@
+/// Tests for `drip new --file`.
+namespace drip.cli
+
+/// The refusal of a plan with these nodes, before any server is asked.
+priv fn plan_refusal(nodes: str) -> str {
+    match try { plan_of(plan_doc("{\"nodes\":[${nodes}]}")?.nodes, .None)? } {
+        .Ok(_) => "accepted",
+        .Err(e) => if e.exit == Exit.Usage { e.message } else { "not a usage error: ${e.message}" },
+    }
+}
+
+/// How many events the server has recorded.
+priv fn event_count(root: str) -> u64
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad } {
+    std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--json"])?.out)?.events.len()
+}
+
+/// Listed child first, with one link given from both ends and one given twice.
+priv const RELEASE_PLAN: str = """
+    {"stream": "ENG", "under": "ENG-1", "nodes": [
+      {"id": "t2", "title": "Test", "parent": "t1", "needs": ["t3", "t3"]},
+      {"id": "t1", "title": "Build", "parent": "m1", "labels": ["priority=1", "area=core"], "body": "how\\nand why"},
+      {"id": "m1", "title": "Ship v1", "milestone": true, "blocks": ["ENG-2"]},
+      {"id": "t3", "title": "Design", "parent": "m1", "blocks": ["t2"], "needs": ["ENG-3"]}
+    ]}
+    """
+
+test "a plan is refused for whatever is wrong with it" {
+    let cases: Vec<(str, str)> = [
+        ("", "has no nodes"),
+        ("{\"id\":\"\",\"title\":\"A\"}", "node 1 of the plan has an empty id"),
+        ("{\"id\":\" a\",\"title\":\"A\"}", "start or end with a space"),
+        ("{\"id\":\"ENG-1\",\"title\":\"A\"}", "look like an issue key"),
+        ("{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"a\",\"title\":\"B\"}", "two nodes with id 'a'"),
+        ("{\"id\":\"a\",\"title\":\" \"}", "plan node 'a': "),
+        ("{\"id\":\"a\",\"title\":\"A\",\"labels\":[\"area\"]}", "plan node 'a': label is written KEY=VALUE, not 'area'"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"labels\":[\"a b=c\"]}", "reserved character"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"labels\":[\"x=1\",\"x=2\"]}", "label 'x' is set twice"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"milestone\":true,\"labels\":[\"kind=bug\"]}", "conflicts with label kind=bug"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"body\":\"${"x".repeat(drip.engine.MAX_BLOCK_BYTES + 1)}\"}", "at most"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"parent\":\"z\"}", "parent names 'z', which is neither"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"blocks\":[\"z\"]}", "blocks names 'z'"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"needs\":[\"z\"]}", "needs names 'z'"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"needs\":[\"a\"]}", "needs names the node itself"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"parent\":\"a\"}", "parent names the node itself"),
+        ("{\"id\":\"a\",\"title\":\"A\",\"parent\":\"b\"},{\"id\":\"b\",\"title\":\"B\",\"parent\":\"a\"}", "has a cycle: "),
+        ("{\"id\":\"a\",\"title\":\"A\",\"blocks\":[\"b\"]},{\"id\":\"b\",\"title\":\"B\",\"blocks\":[\"a\"]}", "has a cycle: "),
+        // Neither the parents nor the links alone go round.
+        ("{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"b\",\"title\":\"B\",\"parent\":\"a\",\"blocks\":[\"a\"]}", "has a cycle: "),
+    ]
+    for c in cases { assert plan_refusal(c.0).contains(c.1) }
+    assert plan_refusal("{\"id\":\"a\",\"title\":\"A\"}") == "accepted"
+    // A field that is not one, and a value of the wrong type.
+    assert (try plan_doc("{\"nodes\":[{\"id\":\"a\",\"title\":\"A\",\"need\":[\"b\"]}]}")) is .Err(e) && e.exit == Exit.Usage && e.message.contains("need")
+    assert (try plan_doc("{\"nodes\":[{\"id\":1,\"title\":\"A\"}]}")) is .Err(e) && e.exit == Exit.Usage && e.message.contains("at 1:")
+}
+
+test "a cycle is told from its start back to it, without what only hangs off it" {
+    assert find_cycle([]) is .None
+    // A diamond is no cycle.
+    assert find_cycle([("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]) is .None
+    let .Some(round) = find_cycle([("in", "a"), ("a", "b"), ("b", "c"), ("c", "a"), ("c", "out"), ("out", "end")]) else { fail std.NotFound {} }
+    assert round.len() == 4 && round[0] == round[3]
+    let text = std.text.join(round, " ")
+    assert text == "a b c a" || text == "b c a b" || text == "c a b c"
+}
+
+test "a plan makes its issues, parents first, and each link once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["Top", "Later", "Before"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-plan")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "plan.json")
+                std.sys.write_text(path, RELEASE_PLAN)?
+
+                // A dry run says it all and writes nothing.
+                let before = event_count(root)?
+                let dry = cli_as(root, ["new", "--file", path.clone(), "--dry-run"])?
+                assert dry.status == 0 && dry.err == "" && dry.out.starts_with("would create 4 issues and 3 links in ENG; nothing was written\n")
+                assert dry.out.contains("Build  under m1  [priority=1, area=core]\n") && dry.out.contains("  t3 blocks t2\n")
+                let preview = std.json.decode<PlanPreview>(cli_as(root, ["new", "--file", path.clone(), "--dry-run", "--json"])?.out)?
+                assert preview.dry_run && [c.id.clone() for c in preview.create] == ["m1", "t1", "t2", "t3"] && preview.create[0].parent == .Some("ENG-1")
+                assert event_count(root)? == before
+
+                let ran = cli_as(root, ["new", "--file", path.clone(), "--idem", "p", "--json"])?
+                assert ran.status == 0 && ran.err == ""
+                let made = std.json.decode<PlanResult>(ran.out)?
+                assert made.stream == "ENG" && ["${c.id}=${c.key}" for c in made.created] == ["m1=ENG-4", "t1=ENG-5", "t2=ENG-6", "t3=ENG-7"]
+                assert made.created[0].title == "Ship v1"
+                let links = ["${e.from} ${e.kind} ${e.to}" for e in made.edges]
+                assert links.len() == 3
+                for want in ["ENG-7 blocks ENG-6", "ENG-4 blocks ENG-2", "ENG-3 blocks ENG-7"] { assert links.contains(want) }
+
+                let top = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-4", "--json"])?.out)?.node
+                assert top.parent == .Some("ENG-1") && top.labels.get_cloned("kind") == .Some("milestone") && top.children == ["ENG-5", "ENG-7"]
+                let build = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-5", "--json"])?.out)?
+                assert build.node.labels.get_cloned("area") == .Some("core") && build.node.children == ["ENG-6"]
+                assert build.blocks.len() == 1 && build.blocks[0].schema == "body@1" && build.blocks[0].body == .Some("how\nand why")
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-6", "--json"])?.out)?.node.blocked_by == ["ENG-7"]
+
+                // A retry with the same key makes nothing new.
+                let after = event_count(root)?
+                assert cli_as(root, ["new", "--file", path.clone(), "--idem", "p", "--json"])?.out == ran.out && event_count(root)? == after
+            }
+        }
+    }
+}
+
+test "a plan comes from stdin, and the command line names its stream and parent" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Top"])?.status == 0 && cli_as(root, ["new", "Other"])?.status == 0
+                std.sys.Stdio.Capture.feed_text("{\"under\":\"ENG-1\",\"nodes\":[{\"id\":\"a\",\"title\":\"A\",\"labels\":[\"status=wip\"]}]}")
+                let r = cli_as(root, ["new", "--file", "-", "--parent", "ENG-2"])?
+                assert r.status == 0 && r.out == "created 1 issue and 0 links in ENG\n  a  -> ENG-3  A\n"
+                assert r.err.contains("plan node 'a': status 'wip'")
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-3", "--json"])?.out)?.node.parent == .Some("ENG-2")
+                assert cli_as(root, ["stream", "OPS", "Ops"])?.status == 0
+                std.sys.Stdio.Capture.feed_text("{\"stream\":\"ENG\",\"nodes\":[{\"id\":\"a\",\"title\":\"A\"}]}")
+                assert cli_as(root, ["new", "--file", "-", "--stream", "OPS"])?.out.contains("-> OPS-1  A\n")
+            }
+        }
+    }
+}
+
+test "a plan that cannot be carried out writes nothing" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                for k in ["ENG", "OPS"] { assert cli_as(root, ["stream", k.clone(), k.clone()])?.status == 0 }
+                // ENG-1 contains ENG-2, which blocks OPS-1.
+                assert cli_as(root, ["new", "One", "--stream", "ENG"])?.status == 0 && cli_as(root, ["new", "Two", "--parent", "ENG-1"])?.status == 0
+                assert cli_as(root, ["new", "Ops", "--stream", "OPS"])?.status == 0 && cli_as(root, ["link", "ENG-2", "OPS-1"])?.status == 0
+                let before = event_count(root)?
+                let ok = "{\"id\":\"ok\",\"title\":\"Fine\"}"
+                let cases: Vec<(str, u8, str)> = [
+                    ("{\"stream\":\"ENG\",\"nodes\":[$ok,{\"id\":\"ok\",\"title\":\"B\"}]}", 2, "two nodes"),
+                    ("{\"stream\":\"ENG\",\"nodes\":[$ok,{\"id\":\"b\",\"title\":\"B\",\"needs\":[\"nope\"]}]}", 2, "'nope'"),
+                    ("{\"stream\":\"ENG\",\"nodes\":[$ok,{\"id\":\"b\",\"title\":\"B\",\"parent\":\"ok\",\"blocks\":[\"ok\"]}]}", 2, "cycle"),
+                    ("{\"stream\":\"ENG\",\"nodes\":[$ok,{\"id\":\"b\",\"title\":\"B\",\"needs\":[\"ENG-9\"]}]}", 3, "ENG-9"),
+                    ("{\"stream\":\"ENG\",\"nodes\":[$ok,{\"id\":\"b\",\"title\":\"B\",\"parent\":\"OPS-1\"}]}", 2, "not in stream ENG"),
+                    ("{\"stream\":\"OPS\",\"under\":\"ENG-1\",\"nodes\":[$ok]}", 2, "under ENG-1 is not in stream OPS"),
+                    ("{\"stream\":\"NONE\",\"nodes\":[$ok]}", 3, "stream NONE not found"),
+                    ("{\"nodes\":[$ok]}", 2, "stream"),
+                    // OPS-1 -> b -> ENG-1 closes a cycle through links that exist already, across streams.
+                    ("{\"stream\":\"ENG\",\"nodes\":[$ok,{\"id\":\"b\",\"title\":\"B\",\"needs\":[\"OPS-1\"],\"blocks\":[\"ENG-1\"]}]}", 2, "cycle"),
+                    ("not json", 2, "the plan is not valid"),
+                ]
+                for c in cases {
+                    for extra in ["--dry-run", "--json"] {
+                        std.sys.Stdio.Capture.feed_text(c.0)
+                        let e = refusal(cli_as(root, ["new", "--file", "-", "--json-errors", extra.clone()])?)?
+                        assert e.exit == c.1 && e.message.contains(c.2)
+                    }
+                }
+                let bad: Vec<(Vec<str>, u8, str)> = [
+                    (["new"], 2, "missing TITLE"), (["new", "One", "--dry-run"], 2, "--dry-run goes with --file"), (["new", "One", "--file", "p.json"], 2, "leave out TITLE 'One'"),
+                    (["new", "--file", "p.json", "--body", "x"], 2, "does not take --body"), (["new", "--file", ""], 2, "must not be empty"), (["new", "--file", "/no/such/plan.json"], 3, "not found"),
+                ]
+                for b in bad {
+                    let e = refusal(cli_as(root, plus(b.0, ["--json-errors"]))?)?
+                    assert e.exit == b.1 && e.message.contains(b.2)
+                }
+                assert event_count(root)? == before
+            }
+        }
+    }
+}
+
+test "a plan cut short says what it made, and the same --idem goes on from there" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            let made = "{\"seq\":5,\"replayed\":false,\"node\":\"ENG-1\",\"updated_seq\":6}"
+            http.ClientStubCtrl.on_get("/api/v1/streams", 200, "[{\"key\":\"ENG\",\"title\":\"E\",\"created_at\":1}]")
+            http.ClientStubCtrl.on_post("/api/v1/streams/ENG/nodes", 200, made)
+            http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/edges", 409, "{\"error\":{\"code\":\"conflict\",\"message\":\"no\"}}")
+            for more in ["--idem=k", "--json-errors"] {
+                std.sys.Stdio.Capture.feed_text("{\"nodes\":[{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"b\",\"title\":\"B\",\"needs\":[\"a\"]}]}")
+                let e = refusal(cli_as(STRANGER, ["new", "--file", "-", "--json-errors", more.clone()])?)?
+                assert e.exit == 4 && e.message.contains("cannot link") && e.message.contains("a=ENG-1, b=ENG-1 and 0 links")
+                assert e.message.contains("--idem k") == (more == "--idem=k")
+            }
+        }
+    }
+}
