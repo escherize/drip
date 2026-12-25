@@ -359,19 +359,41 @@ pub fn Engine.new() -> Engine {
     Engine { state: drip.state.WorldState.new(), hasher: drip.event.new_hasher(), blobs: drip.event.BlobStore.new(), last_at: 0 }
 }
 
+priv fn chain_as_apply(e: drip.event.ChainError) -> drip.state.ApplyError {
+    match e {
+        .SeqGap { expected, found } => .Chain { seq: found, why: "expected seq ${expected}" },
+        .PrevMismatch { seq } => .Chain { seq, why: "prev_hash does not match head" },
+        .HashMismatch { seq } => .Chain { seq, why: "header hash mismatch" },
+        .RootMismatch { seq } => .Chain { seq, why: "merkle root mismatch" },
+        .PayloadMissing { seq } => .Chain { seq, why: "payload missing" },
+        .PayloadCorrupt { seq } => .Chain { seq, why: "payload corrupt" },
+        .RedactedWithoutEvent { seq } => .Chain { seq, why: "payload redacted without event" },
+    }
+}
+
 /// Loads and replays the whole log from the `EventStore` (verifying every hash link and Merkle
 /// root on the way in).
 pub fn Engine.open() -> Engine needs { EventStore } fails { EngineError } {
     let events = EventStore.events() catch { e => fail store_err(e) }
     let blobs = EventStore.blobs() catch { e => fail store_err(e) }
-    let st = drip.state.WorldState.new()
-    let hasher = drip.event.new_hasher()
-    let last: u64 = 0
-    for e in events {
-        drip.state.apply_event(mut st, mut hasher, e, blobs) catch { x => fail apply_err(x) }
-        last = std.num.max(last, e.at)
+    let (st, hasher, _report, last) = drip.state.replay_checked(events, blobs) catch {
+        drip.state.ReplayError.Chain(c) => fail apply_err(chain_as_apply(c)),
+        drip.state.ReplayError.Apply(a) => fail apply_err(a),
     }
     Engine { state: st, hasher, blobs, last_at: last }
+}
+
+/// Loads, replays and verifies both the hash/Merkle chain and every payload in a single store
+/// read and single replay pass.
+pub fn Engine.open_verified() -> (Engine, drip.event.ChainReport) needs { EventStore } fails { EngineError } {
+    let events = EventStore.events() catch { e => fail store_err(e) }
+    let blobs = EventStore.blobs() catch { e => fail store_err(e) }
+    let (st, hasher, report, last) = drip.state.replay_checked(events, blobs) catch {
+        drip.state.ReplayError.Chain(c) => fail chain_err(c),
+        drip.state.ReplayError.Apply(a) => fail apply_err(a),
+    }
+    drip.event.verify_payloads(events, blobs) catch { e => fail chain_err(e) }
+    (Engine { state: st, hasher, blobs, last_at: last }, report)
 }
 
 /// The folded state.
@@ -1868,9 +1890,11 @@ pub fn Engine.event_at(_eng: Engine, seq: u64) -> Option<drip.event.LogEvent> ne
 pub fn Engine.verify_log(eng: Engine) -> drip.event.ChainReport needs { EventStore } fails { EngineError } {
     let events = EventStore.events() catch { e => fail store_err(e) }
     let blobs = EventStore.blobs() catch { e => fail store_err(e) }
-    let report = drip.event.verify_chain(events) catch { e => fail chain_err(e) }
+    let (replayed, _hasher, report, _last) = drip.state.replay_checked(events, blobs) catch {
+        drip.state.ReplayError.Chain(c) => fail chain_err(c),
+        drip.state.ReplayError.Apply(a) => fail apply_err(a),
+    }
     drip.event.verify_payloads(events, blobs) catch { e => fail chain_err(e) }
-    let replayed = drip.state.replay_all(events, blobs) catch { e => fail apply_err(e) }
     if replayed != eng.state { fail EngineError.Invalid { why: "replay diverged from the live state" } }
     if report.root != eng.state.root() || report.head != eng.state.head() {
         fail EngineError.Invalid { why: "log root does not match the live state" }
