@@ -43,7 +43,7 @@ pub enum FormOp {
 }
 
 /// What a matched route does.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Action {
     Landing
     SigninPage
@@ -153,20 +153,107 @@ pub fn routes_table() -> Vec<Route> {
     ]
 }
 
+/// The action of each route of `routes_table`, in the same order.
+priv const ROUTE_ACTIONS: [Action; 77] = [
+    .Landing,
+    .SigninPage,
+    .Signin,
+    .Signout,
+    .InvitePage,
+    .InvitePage,
+    .AcceptInvite,
+    .Demo,
+    .Demo,
+    .LogStream,
+    .AuthProviders,
+    .Tailscale,
+    .GithubStart,
+    .GithubCallback,
+    .Page(.Workspace),
+    .Page(.Stream),
+    .Page(.Board),
+    .Page(.List),
+    .Page(.Dag),
+    .Page(.DagFocus),
+    .Page(.Node),
+    .Page(.Agents),
+    .Page(.Views),
+    .Page(.View),
+    .Page(.Log),
+    .Form(.CreateStream),
+    .Form(.CreateNode),
+    .Form(.AddEdge),
+    .Form(.Status),
+    .Form(.Block),
+    .Form(.Child),
+    .Form(.Claim),
+    .Form(.Renew),
+    .Form(.Release),
+    .Form(.Complete),
+    .Form(.NodeBot),
+    .Form(.Invite),
+    .Form(.SpawnBot),
+    .Form(.RevokeCap),
+    .Form(.RevokePrincipal),
+    .Form(.SaveView),
+    .Api(.Health),
+    .Api(.Whoami),
+    .Api(.Streams),
+    .Api(.CreateStream),
+    .Api(.StreamNodes),
+    .Api(.CreateNode),
+    .Api(.StreamDag),
+    .Api(.Node),
+    .Api(.UpdateNode),
+    .Api(.UpdateNode),
+    .Api(.Edges),
+    .Api(.AddEdge),
+    .Api(.RemoveEdge),
+    .Api(.Blocks),
+    .Api(.AppendBlock),
+    .Api(.Claim),
+    .Api(.ClaimReady),
+    .Api(.Renew),
+    .Api(.Release),
+    .Api(.Complete),
+    .Api(.Agents),
+    .Api(.SpawnBot),
+    .Api(.Invite),
+    .Api(.RedeemInvite),
+    .Api(.RevokeCap),
+    .Api(.RevokePrincipal),
+    .Api(.Redact),
+    .Api(.Views),
+    .Api(.SaveView),
+    .Api(.RunView),
+    .Api(.DeleteView),
+    .Api(.Events),
+    .Api(.EventStream),
+    .Api(.Inbox),
+    .Api(.Wait),
+    .Api(.VerifyLog),
+]
+
+/// O(1), zero-allocation lookup of the action for a compiled `route_id`.
+pub fn route_action(route_id: u32) -> Option<Action> {
+    let idx = route_id.to_u64()
+    if idx < ROUTE_ACTIONS.len() { .Some(ROUTE_ACTIONS[idx]) } else { .None }
+}
+
 /// The whole server as an `http.App` over shared state `h`.
 pub layer DripApp(h: view ServerHandle): http.App needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let id: u32 = 0
         for r in routes_table() {
+            // A slip between the two lists would send requests to the wrong handler.
+            assert route_action(id) == .Some(r.action)
             b.add(r.method, r.path, id)?
             id += 1
         }
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(miss) { return guarded(unmatched(req, move miss)) }
-        let table = routes_table()
-        let .Some(r) = table.get_view(req.route_id.to_u64()) else { return guarded(http.Response.status(404)) }
-        let action = r.action
+        let .Some(action) = route_action(req.route_id) else { return guarded(http.Response.status(404)) }
         guarded(h.answer(action, req))
     }
 }
@@ -385,62 +472,100 @@ priv fn Caller.viewer(c: Caller) -> drip.web.Viewer {
     drip.web.Viewer { principal: c.eff.holder.clone(), cap: c.eff.cap.clone(), csrf: c.csrf.clone() ?? "" }
 }
 
-/// Built-in view `slug`, narrowed to the caller and to `stream` when there is one.
-priv fn World.builtin(w: World, slug: str, stream: Option<drip.domain.StreamKey>) -> drip.views.ViewSpec fails { ApiError } {
+/// Built-in view `slug`, narrowed to `scope` and to `stream` when there is one.
+priv fn builtin_scoped(scope: drip.ocap.CapScope, slug: str, stream: Option<drip.domain.StreamKey>) -> drip.views.ViewSpec fails { ApiError } {
     let .Some(spec) = drip.views.builtin(slug) else { fail ApiError.not_found("view ${slug}") }
     if stream is .Some(k) { spec.stream = .Some(k.clone()) }
-    w.narrow(move spec)
+    read_narrow(scope, move spec)
 }
 
-priv fn ServerState.show(s: ServerState, op: PageOp, req: http.Request) -> http.Response
+priv fn ServerState.show(mut s: ServerState, op: PageOp, req: http.Request) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
     let c = s.authenticate(req)?
+    c.need(.Read)?
     let v = c.viewer()
-    let w = s.world(c, op is .Node | .View | .Log)?
-    let whole = w.scope.subtree is .None
+    let now = drip.engine.Clock.now()
+    let scope = c.eff.scope.clone()
+    let unscoped = read_unscoped(scope)
+    let need_events = op is .Node | .Log
+    if op is .View {
+        if (try drip.views.find_view(s.engine.state(), s.engine.blobs(), view_slug(segment(req, 0))?)).ok() is .Some(spec) && spec.layout == drip.views.Layout.Log {
+            need_events = true
+        }
+    }
+    if need_events { s.sync_events()? }
+    if unscoped {
+        if op is .Log {
+            let body = match s.chain_report() {
+                .Ok(rep) => drip.web.render_event_log_view_verified(s.engine.state(), s.event_log, rep, v, now),
+                .Err(_) => drip.web.render_event_log_view(s.engine.state(), s.event_log, v, now),
+            }
+            return html(200, body)
+        }
+        return show_on(s.engine.state(), s.engine.blobs(), s.event_log, scope, now, v, op, req)?
+    }
+    let reach = drip.state.Reach.of(s.engine.state(), c.eff)
+    let proj = s.engine.state().project(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE)
+    let events: Vec<drip.event.LogEvent> = if need_events {
+        [e.clone() for e in s.event_log if reach.sees_event(s.engine.state(), s.engine.blobs(), e)]
+    } else { [] }
+    show_on(proj, s.engine.blobs(), events, scope, now, v, op, req)?
+}
+
+priv fn show_on(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    scope: drip.ocap.CapScope,
+    now: u64,
+    v: drip.web.Viewer,
+    op: PageOp,
+    req: http.Request,
+) -> http.Response fails { ApiError } {
+    let whole = scope.subtree is .None
     let body: drip.web.SafeHtml = match op {
-        .Workspace => drip.web.render_workspace_index(w.st, v, w.now),
-        .Stream => return redirect(drip.web.board_path(w.stream(stream_key(segment(req, 0))?)?.key)),
+        .Workspace => drip.web.render_workspace_index(st, v, now),
+        .Stream => return redirect(drip.web.board_path(read_stream(st, scope, stream_key(segment(req, 0))?)?.key)),
         .Board => {
-            let k = w.stream(stream_key(segment(req, 0))?)?.key
-            if whole { drip.web.render_board_view(w.st, v, k, w.now) } else { drip.web.render_custom_view(w.st, w.events, v, w.builtin("board", .Some(k))?, w.now) }
+            let k = read_stream(st, scope, stream_key(segment(req, 0))?)?.key
+            if whole { drip.web.render_board_view(st, v, k, now) } else { drip.web.render_custom_view(st, events, v, builtin_scoped(scope, "board", .Some(k))?, now) }
         },
         .List => {
-            let k = w.stream(stream_key(segment(req, 0))?)?.key
+            let k = read_stream(st, scope, stream_key(segment(req, 0))?)?.key
             let q = query_of(req)?
             let filters = values_of(q, "f")
             let ready = value_of(q, "ready") is .Some(_)
             if whole {
-                drip.web.render_list_view(w.st, v, k, filters, ready, w.now)
+                drip.web.render_list_view(st, v, k, filters, ready, now)
             } else {
-                let spec = w.builtin("list", .Some(k))?
+                let spec = builtin_scoped(scope, "list", .Some(k))?
                 for f in filters { spec.filter.push(drip.views.LabelFilter.parse(f) catch { e => fail ApiError.from_engine(.View(e.clone())) }) }
                 spec.ready_only = ready
-                drip.web.render_custom_view(w.st, w.events, v, spec, w.now)
+                drip.web.render_custom_view(st, events, v, spec, now)
             }
         },
         .Dag => {
-            let k = w.stream(stream_key(segment(req, 0))?)?.key
-            drip.web.render_dag_view(w.st, v, k, w.scope.subtree, w.now)
+            let k = read_stream(st, scope, stream_key(segment(req, 0))?)?.key
+            drip.web.render_dag_view(st, v, k, scope.subtree, now)
         },
         .DagFocus => {
-            let k = w.stream(stream_key(segment(req, 0))?)?.key
-            let n = w.node(node_key(segment(req, 1))?)?
+            let k = read_stream(st, scope, stream_key(segment(req, 0))?)?.key
+            let n = read_node(st, scope, node_key(segment(req, 1))?)?
             if n.key.stream() != k { fail ApiError.not_found("${n.key.as_str()} in stream ${k.as_str()}") }
-            drip.web.render_dag_view(w.st, v, k, .Some(n.key.clone()), w.now)
+            drip.web.render_dag_view(st, v, k, .Some(n.key.clone()), now)
         },
         .Node => {
-            let n = w.node(node_key(segment(req, 0))?)?
-            drip.web.render_node_detail(w.st, s.engine.blobs(), w.events, v, n.key, w.now)
+            let n = read_node(st, scope, node_key(segment(req, 0))?)?
+            drip.web.render_node_detail(st, blobs, events, v, n.key, now)
         },
-        .Agents => drip.web.render_agents_view(w.st, v, w.now),
-        .Views => drip.web.render_views_index(w.st, v),
-        .View => drip.web.render_custom_view(w.st, w.events, v, w.view(s.engine.blobs(), view_slug(segment(req, 0))?)?, w.now),
+        .Agents => drip.web.render_agents_view(st, v, now),
+        .Views => drip.web.render_views_index(st, v),
+        .View => drip.web.render_custom_view(st, events, v, read_view(st, blobs, scope, view_slug(segment(req, 0))?)?, now),
         // The full viewer re-verifies the hash chain, which a filtered log cannot satisfy.
-        .Log => if w.unscoped() {
-            drip.web.render_event_log_view(w.st, w.events, v, w.now)
+        .Log => if read_unscoped(scope) {
+            drip.web.render_event_log_view(st, events, v, now)
         } else {
-            drip.web.render_custom_view(w.st, w.events, v, w.builtin("log", .None)?, w.now)
+            drip.web.render_custom_view(st, events, v, builtin_scoped(scope, "log", .None)?, now)
         },
     }
     html(200, body)

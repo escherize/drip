@@ -66,6 +66,11 @@ pub struct ServerState {
     pub demo_cookie: str
     /// The last answer of `verify-log`, and the head of the log it is about.
     pub verified: Option<(merkle.Digest, VerifyDoc)>
+    /// Cached chain verification for the HTML log viewer, keyed by `(head, seq)`.
+    pub verified_chain: Option<(merkle.Digest, u64, drip.event.ChainReport)>
+    /// Incremental in-memory mirror of the event log, synced to `event_log_head`.
+    pub event_log: Vec<drip.event.LogEvent>
+    pub event_log_head: merkle.Digest
     /// How many events the newest checkpoint covers.
     pub kept: u64
     /// When to take up unfinished upkeep again.
@@ -78,7 +83,66 @@ pub struct ServerState {
 }
 
 pub fn ServerState.new(move engine: drip.engine.Engine) -> ServerState {
-    ServerState { engine, sessions: Map.new(), demo: .None, demo_cookie: "", verified: .None, kept: 0, tend_at: 0, auth: AuthBridge {}, waits: Map.new(), wait_log: [] }
+    ServerState {
+        engine,
+        sessions: Map.new(),
+        demo: .None,
+        demo_cookie: "",
+        verified: .None,
+        verified_chain: .None,
+        event_log: [],
+        event_log_head: drip.event.genesis_prev(),
+        kept: 0,
+        tend_at: 0,
+        auth: AuthBridge {},
+        waits: Map.new(),
+        wait_log: [],
+    }
+}
+
+/// Brings `s.event_log` up to date with `s.engine`, reading only newly appended events from the
+/// store (or reloading whole if the log was replaced).
+pub fn ServerState.sync_events(mut s: ServerState) needs { drip.engine.EventStore } fails { ApiError } {
+    let target_seq = s.engine.seq()
+    let target_head = s.engine.head()
+    if s.event_log.len() == target_seq && s.event_log_head == target_head { return }
+    if s.event_log.len() > target_seq {
+        s.event_log = []
+        s.event_log_head = drip.event.genesis_prev()
+    }
+    if s.event_log.len() < target_seq {
+        let more = s.engine.events_from(s.event_log.len(), target_seq - s.event_log.len()) catch { e => fail ApiError.from_engine(e) }
+        let contiguous = !more.is_empty() && more[0].seq == s.event_log.len() && more[0].prev_hash == s.event_log_head
+        if contiguous {
+            for e in move more {
+                s.event_log_head = e.hash
+                s.event_log.push(e)
+            }
+        }
+    }
+    if s.event_log.len() != target_seq || s.event_log_head != target_head {
+        let all = s.engine.events() catch { e => fail ApiError.from_engine(e) }
+        s.event_log_head = if all.is_empty() { drip.event.genesis_prev() } else { all[all.len() - 1].hash }
+        s.event_log = all
+    }
+}
+
+/// Verified chain report over `s.event_log`, cached per `(head, seq)` so `/log` does not re-hash
+/// the whole event log on every page load.
+pub fn ServerState.chain_report(mut s: ServerState) -> Result<drip.event.ChainReport, drip.event.ChainError> {
+    let head = s.engine.head()
+    let seq = s.engine.seq()
+    if s.verified_chain is .Some(was) {
+        let (h, n, rep) = was
+        if h == head && n == seq { return .Ok(rep) }
+    }
+    match try drip.event.verify_chain(s.event_log) {
+        .Ok(rep) => {
+            s.verified_chain = .Some((head, seq, rep.clone()))
+            .Ok(rep)
+        },
+        .Err(e) => .Err(e),
+    }
 }
 
 /// An unguessable browser secret (session id, CSRF token or invite code) with `prefix`.
