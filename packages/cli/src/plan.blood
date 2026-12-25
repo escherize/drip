@@ -1,0 +1,473 @@
+/// drip.cli — `drip new --file`: a whole plan of issues and links, checked before any is made.
+namespace drip.cli
+
+/// What `drip new --help` says about plans.
+priv const PLAN_HELP: str = """
+    --file takes a JSON plan and creates parents before children, then the links:
+      {"stream": "ENG", "under": "ENG-1", "nodes": [
+        {"id": "m1", "title": "Ship v1", "milestone": true, "body": "Why"},
+        {"id": "t1", "title": "Build it", "parent": "m1", "labels": ["priority=1"]},
+        {"id": "t2", "title": "Test it", "parent": "m1", "needs": ["t1"]}]}
+    Only id and title are required. parent, blocks and needs name an id of the plan or an existing
+    issue. A node without a parent goes below under, if given. --stream and --parent win over stream
+    and under. Nothing is written unless all of the plan is valid. With --idem, a retry picks up
+    where a failed run stopped.
+    """
+
+/// More than any plan written by hand or by an agent, in bytes.
+priv const MAX_PLAN_BYTES: u64 = 16_777_216
+
+// ---------------------------------------------------------------------------------------------
+// The document
+// ---------------------------------------------------------------------------------------------
+
+/// One issue to create. A misspelled field is refused rather than dropped.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PlanNode {
+    id: str
+    title: str
+    body: Option<str> = .None
+    milestone: bool = false
+    labels: Vec<str> = []
+    parent: Option<str> = .None
+    /// What waits for this issue.
+    blocks: Vec<str> = []
+    /// What this issue waits for.
+    needs: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PlanDoc {
+    stream: Option<str> = .None
+    under: Option<str> = .None
+    nodes: Vec<PlanNode>
+}
+
+/// A link, whose ends are issue keys, or ids of the plan where the issue does not exist yet.
+@derive(std.Json)
+priv struct PlanEdge {
+    from: str
+    to: str
+    kind: str
+}
+
+@derive(std.Json)
+priv struct CreatedDoc {
+    id: str
+    key: str
+    title: str
+}
+
+/// What importing a plan made.
+@derive(std.Json)
+priv struct PlanResult {
+    stream: str
+    created: Vec<CreatedDoc>
+    edges: Vec<PlanEdge>
+}
+
+@derive(std.Json)
+priv struct PlannedDoc {
+    id: str
+    title: str
+    parent: Option<str>
+    labels: Map<str, str>
+    body: Option<str>
+}
+
+/// What `--dry-run` says a plan would make, in order.
+@derive(std.Json)
+priv struct PlanPreview {
+    dry_run: bool
+    stream: str
+    create: Vec<PlannedDoc>
+    edges: Vec<PlanEdge>
+}
+
+// ---------------------------------------------------------------------------------------------
+// The plan
+// ---------------------------------------------------------------------------------------------
+
+/// An issue as a plan names it.
+@derive(Eq, Hash)
+priv enum Ref {
+    /// The node of the plan with this id.
+    Local(str)
+    Existing(drip.domain.NodeKey)
+}
+
+/// As typed. No id has the form of an issue key, so the two never collide.
+priv fn ref_text(r: Ref) -> str {
+    match r {
+        .Local(id) => id.clone(),
+        .Existing(k) => k.as_str(),
+    }
+}
+
+priv struct Planned {
+    id: str
+    title: drip.domain.NonEmptyTitle
+    body: Option<str>
+    labels: Map<str, str>
+    parent: Option<Ref>
+}
+
+/// `from` blocks `to`.
+@derive(Eq, Hash)
+priv struct Blocking {
+    from: Ref
+    to: Ref
+}
+
+/// A plan whose names all resolve and whose graph has no cycle of its own.
+priv struct Plan {
+    /// Parents before their children, otherwise as given.
+    nodes: Vec<Planned>
+    /// Each link once.
+    edges: Vec<Blocking>
+}
+
+priv fn plan_doc(text: str) -> PlanDoc fails { CliError } {
+    std.json.decode<PlanDoc>(text) catch { e => fail CliError.usage("the plan is not valid: ${e.format_in(std.bytes.of_str(text))}") }
+}
+
+/// `what`, such as a title, of the plan's node `id` is wrong.
+priv fn node_fault(id: str, why: str) -> CliError { CliError.usage("plan node '${id}': ${why}") }
+
+/// The ids of `nodes`, once each is known to be usable and unique.
+priv fn plan_ids(nodes: Vec<PlanNode>) -> Set<str> fails { CliError } {
+    if nodes.is_empty() { fail CliError.usage("the plan has no nodes") }
+    let ids: Set<str> = []
+    for i in 0..nodes.len() {
+        let id = nodes[i].id.clone()
+        if id.is_empty() { fail CliError.usage("node ${i + 1} of the plan has an empty id") }
+        if id != id.trim() { fail node_fault(id, "an id must not start or end with a space") }
+        if (try drip.domain.NodeKey.parse(id)).is_ok() { fail node_fault(id, "an id must not look like an issue key") }
+        if !ids.insert(id.clone()) { fail CliError.usage("the plan has two nodes with id '${id}'") }
+    }
+    ids
+}
+
+/// What `raw`, in `field` of node `id`, names.
+priv fn plan_ref(ids: Set<str>, id: str, field: str, raw: str) -> Ref fails { CliError } {
+    if raw == id { fail node_fault(id, "${field} names the node itself") }
+    if ids.contains(raw) { return .Local(raw.clone()) }
+    match try drip.domain.NodeKey.parse(raw) {
+        .Ok(k) => .Existing(k),
+        .Err(_) => fail node_fault(id, "${field} names '${raw}', which is neither an id of the plan nor an issue key"),
+    }
+}
+
+priv fn planned(n: PlanNode, ids: Set<str>, under: Option<drip.domain.NodeKey>) -> Planned fails { CliError } {
+    let title = drip.domain.NonEmptyTitle.parse(n.title) catch { e => fail node_fault(n.id, "${e.what}: ${e.why}") }
+    let labels = label_map(n.labels, n.milestone, "") catch { e => fail node_fault(n.id, e.message) }
+    if n.body is .Some(text) { check_block(text) catch { e => fail node_fault(n.id, e.message) } }
+    let parent: Option<Ref> = match n.parent {
+        .Some(raw) => .Some(plan_ref(ids, n.id, "parent", raw)?),
+        .None => match under {
+            .Some(k) => .Some(.Existing(k.clone())),
+            .None => .None,
+        },
+    }
+    let body: Option<str> = if n.body is .Some(text) && !text.is_empty() { .Some(text.clone()) } else { .None }
+    Planned { id: n.id.clone(), title, body, labels, parent }
+}
+
+/// Checks everything about `nodes` that needs no server. `under` is the parent of those without one.
+priv fn plan_of(nodes: Vec<PlanNode>, under: Option<drip.domain.NodeKey>) -> Plan fails { CliError } {
+    let ids = plan_ids(nodes)?
+    let all: Vec<Planned> = []
+    let edges: Set<Blocking> = []
+    for n in nodes {
+        all.push(planned(n, ids, under)?)
+        for raw in n.blocks { edges.insert(Blocking { from: .Local(n.id.clone()), to: plan_ref(ids, n.id, "blocks", raw)? }) }
+        for raw in n.needs { edges.insert(Blocking { from: plan_ref(ids, n.id, "needs", raw)?, to: .Local(n.id.clone()) }) }
+    }
+    let plan = Plan { nodes: all, edges: edges.items() }
+    refuse_cycle(plan, [])?
+    plan.nodes = parents_first(plan.nodes)
+    plan
+}
+
+/// `nodes` with each parent before its children, otherwise in order. They hold no cycle.
+priv fn parents_first(nodes: Vec<Planned>) -> Vec<Planned> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() { at.insert(nodes[i].id.clone(), i) }
+    let out: Vec<Planned> = []
+    let placed: Set<u64> = []
+    for i in 0..nodes.len() {
+        // From this node up to the first ancestor that is placed or not in the plan.
+        let line: Vec<u64> = []
+        let next: Option<u64> = .Some(i)
+        while next is .Some(k) && !placed.contains(k) {
+            placed.insert(k)
+            line.push(k)
+            next = if nodes[k].parent is .Some(p) && p is .Local(id) { at.get_cloned(id) } else { .None }
+        }
+        line.reverse()
+        for k in line { out.push(nodes[k].clone()) }
+    }
+    out
+}
+
+/// Refuses a cycle in the plan's parents and links together with `known`, pairs of existing issues
+/// of which the first already leads to the second.
+priv fn refuse_cycle(plan: Plan, known: Vec<(str, str)>) fails { CliError } {
+    let links = known.clone()
+    for n in plan.nodes {
+        if n.parent is .Some(p) { links.push((ref_text(p), n.id.clone())) }
+    }
+    for e in plan.edges { links.push((ref_text(e.from), ref_text(e.to))) }
+    if find_cycle(links) is .Some(round) {
+        fail CliError.usage("the plan has a cycle: ${std.text.join(round, " -> ")} (each contains or blocks the next)")
+    }
+}
+
+/// Some cycle of the graph with these edges, its first name repeated at the end.
+priv fn find_cycle(links: Vec<(str, str)>) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let at: Map<str, u64> = Map.new()
+    for l in links {
+        for name in [l.0.clone(), l.1.clone()] {
+            if at.contains(name) { continue }
+            at.insert(name.clone(), names.len())
+            names.push(name.clone())
+        }
+    }
+    let into: Vec<Vec<u64>> = [[] for _ in names]
+    let out: Vec<Vec<u64>> = [[] for _ in names]
+    for l in links {
+        let (from, to) = (at.get_cloned(l.0) ?? 0, at.get_cloned(l.1) ?? 0)
+        out[from].push(to)
+        into[to].push(from)
+    }
+    // Take away whatever nothing leads to, again and again. What stays is on a cycle or after one.
+    let waits: Vec<u64> = [v.len() for v in into]
+    let free: Vec<u64> = []
+    for i in 0..waits.len() {
+        if waits[i] == 0 { free.push(i) }
+    }
+    while (try free.pop()).ok() is .Some(i) {
+        for to in out[i] {
+            waits[to] -= 1
+            if waits[to] == 0 { free.push(to) }
+        }
+    }
+    let here: u64 = 0
+    while here < waits.len() && waits[here] == 0 { here += 1 }
+    if here == waits.len() { return .None }
+    // Each one that stayed has another before it, so walking back must come round.
+    let walk: Vec<u64> = []
+    while !walk.contains(here) {
+        walk.push(here)
+        for from in into[here] {
+            if waits[from] > 0 {
+                here = from
+                break
+            }
+        }
+    }
+    let round: Vec<str> = [names[here].clone()]
+    while (try walk.pop()).ok() is .Some(i) {
+        round.push(names[i].clone())
+        if i == here { break }
+    }
+    .Some(round)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Against the server
+// ---------------------------------------------------------------------------------------------
+
+/// Every existing issue that `plan` names, once.
+priv fn existing_keys(plan: Plan) -> Vec<drip.domain.NodeKey> {
+    let out: Set<drip.domain.NodeKey> = []
+    for n in plan.nodes {
+        if n.parent is .Some(p) && p is .Existing(k) { out.insert(k.clone()) }
+    }
+    for e in plan.edges {
+        for r in [e.from.clone(), e.to.clone()] {
+            if r is .Existing(k) { out.insert(k.clone()) }
+        }
+    }
+    out.items()
+}
+
+/// Refuses what only the server can tell: a stream or an issue that is not there, a parent in another
+/// stream, or a cycle that closes through links that already exist.
+priv fn check_against(s: Server, plan: Plan, stream: drip.domain.StreamKey) needs { http.Call } fails { CliError } {
+    let sources: Set<str> = []
+    for n in plan.nodes {
+        if n.parent is .Some(p) && p is .Existing(k) {
+            if k.stream() != stream { fail node_fault(n.id, "its parent ${k.as_str()} is not in stream ${stream.as_str()}") }
+            sources.insert(k.as_str())
+        }
+    }
+    let targets: Set<str> = []
+    for e in plan.edges {
+        if e.from is .Existing(k) { sources.insert(k.as_str()) }
+        if e.to is .Existing(k) { targets.insert(k.as_str()) }
+    }
+    let known: Vec<str> = [d.key.clone() for d in stream_docs(s)?]
+    if !known.contains(stream.as_str()) { fail CliError.of(.NotFound, "not_found", "stream ${stream.as_str()} not found") }
+    for k in existing_keys(plan) { let _ = node_doc_of(s, k.as_str())? }
+    if sources.is_empty() || targets.is_empty() { return }
+    refuse_cycle(plan, s.paths(targets.items(), sources)?)?
+}
+
+/// Which of `sources` each of `targets` already leads to through parents and links. An issue outside
+/// the caller's scope ends the search there; the server still refuses the link that closes a cycle.
+priv fn Server.paths(s: Server, targets: Vec<str>, sources: Set<str>) -> Vec<(str, str)> needs { http.Call } fails { CliError } {
+    let found: Vec<(str, str)> = []
+    let nodes: Map<str, drip.server.NodeDoc> = Map.new()
+    let loaded: Set<str> = []
+    for start in targets {
+        let seen: Set<str> = []
+        let stack: Vec<str> = [start.clone()]
+        while (try stack.pop()).ok() is .Some(key) {
+            if !seen.insert(key.clone()) { continue }
+            if key != start && sources.contains(key) { found.push((start.clone(), key.clone())) }
+            let stream = node_key(key)?.stream().as_str()
+            if loaded.insert(stream.clone()) {
+                match try s.get("/streams/${stream}/dag") {
+                    .Ok(text) => {
+                        for n in decoded<drip.server.DagDoc>(text)?.nodes { nodes.insert(n.key.clone(), n.clone()) }
+                    },
+                    .Err(e) => if !(e.exit is .Conflict | .NotFound) { fail e.clone() },
+                }
+            }
+            if nodes.get_view(key) is .Some(n) {
+                for k in n.children { stack.push(k.clone()) }
+                for k in n.blocks { stack.push(k.clone()) }
+            }
+        }
+    }
+    found
+}
+
+/// `k` with a suffix for one of the plan's writes, so that a retry finds those already made. Short
+/// enough, with the suffix `second_key` may add, for what `idem_key` leaves free.
+priv fn step_key(k: Option<str>, step: str) -> Option<str> {
+    match k {
+        .Some(x) => .Some("${x}#${step}"),
+        .None => .None,
+    }
+}
+
+/// `e`, from the write described as `step`, with what was made before it, which stays.
+priv fn cut_short(e: CliError, step: str, done: PlanResult, idem: Option<str>) -> CliError {
+    if done.created.is_empty() { return CliError.of(e.exit, e.code, "${step}: ${e.message}") }
+    let made = std.text.join(["${c.id}=${c.key}" for c in done.created], ", ")
+    let next = if idem is .Some(k) { "run it again with --idem ${k} to go on from there" } else { "these exist now, so running the plan again would create them twice" }
+    CliError.of(e.exit, e.code, "${step}: ${e.message}; before that it created ${made} and ${counted(done.edges.len(), "link")}; ${next}")
+}
+
+/// Creates the plan's issues, then its links.
+priv fn write_plan(s: Server, plan: Plan, stream: drip.domain.StreamKey, idem: Option<str>) -> PlanResult needs { http.Call } fails { CliError } {
+    let keys: Map<str, str> = Map.new()
+    let done = PlanResult { stream: stream.as_str(), created: [], edges: [] }
+    for i in 0..plan.nodes.len() {
+        let n = plan.nodes[i].clone()
+        let parent: Option<str> = match n.parent {
+            .Some(p) => .Some(key_of(keys, p)),
+            .None => .None,
+        }
+        let body = drip.server.NodeBody { title: n.title.as_str(), parent, labels: .Some(n.labels.clone()), body: n.body.clone() }
+        let doc = create_node(s, stream, body, step_key(idem, "n${i}")) catch { e => fail cut_short(e, "cannot create '${n.id}'", done, idem) }
+        let .Some(key) = doc.node else {
+            fail cut_short(CliError.of(.Failed, "bad_response", "the server did not name the issue it created"), "cannot create '${n.id}'", done, idem)
+        }
+        keys.insert(n.id.clone(), key.clone())
+        done.created.push(CreatedDoc { id: n.id.clone(), key: key.clone(), title: n.title.as_str() })
+    }
+    for i in 0..plan.edges.len() {
+        let (from, to) = (key_of(keys, plan.edges[i].from), key_of(keys, plan.edges[i].to))
+        let _ = s.write(.Post, "/nodes/${from}/edges", edge_body("blocks", to), step_key(idem, "e${i}")) catch {
+            e => fail cut_short(e, "cannot link ${from} to ${to}", done, idem),
+        }
+        done.edges.push(PlanEdge { from, to, kind: "blocks" })
+    }
+    done
+}
+
+/// The key of the issue `r` names, whose id is in `keys` if the plan creates it.
+priv fn key_of(keys: Map<str, str>, r: Ref) -> str { keys.get_cloned(ref_text(r)) ?? ref_text(r) }
+
+// ---------------------------------------------------------------------------------------------
+// drip new --file
+// ---------------------------------------------------------------------------------------------
+
+/// `1 link`, `2 links`.
+priv fn counted(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+/// The text of the plan at `path`, or on stdin for `-`.
+priv fn plan_text(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if path.is_empty() { fail CliError.usage("--file must not be empty") }
+    if path != "-" { return text_file("plan", path)? }
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_PLAN_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { fail CliError.usage("a plan may hold at most ${MAX_PLAN_BYTES} bytes") }
+            fail CliError.of(.Failed, "io_error", "cannot read the plan from stdin: ${kind}")
+        },
+    }
+    bytes.to_str() catch { _ => fail CliError.usage("the plan on stdin is not UTF-8 text") }
+}
+
+priv fn plan_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if inv.operands.get_view(0) is .Some(title) { fail CliError.usage("--file takes every title from the plan; leave out TITLE '${title}'") }
+    only(inv, "new --file", 0, ["--file", "--dry-run", "--stream", "--parent", "--idem"])?
+    let doc = plan_doc(plan_text(inv.value("--file") ?? "")?)?
+    let under = node_option(inv, "--parent")?
+    let flag = "--parent"
+    if under is .None && doc.under is .Some(raw) {
+        under = .Some(node_key(raw)?)
+        flag = "under"
+    }
+    let asked = inv.value("--stream")
+    if asked is .None { asked = doc.stream.clone() }
+    let named = named_stream(asked, flag, under)?
+    let plan = plan_of(doc.nodes, under)?
+    let stream = stream_or_default(s, named)?
+    check_against(s, plan, stream)?
+    let r = if inv.has("--dry-run") {
+        previewed(plan, stream, as_json)
+    } else {
+        let done = write_plan(s, plan, stream, idem)?
+        either<PlanResult>(as_json, done, result_text(done))
+    }
+    for n in plan.nodes {
+        for x in label_notes(n.labels) { r.notes.push(Note.of(x.code, "plan node '${n.id}': ${x.message}")) }
+    }
+    r
+}
+
+priv fn result_text(d: PlanResult) -> str {
+    let made = "created ${counted(d.created.len(), "issue")} and ${counted(d.edges.len(), "link")} in ${d.stream}\n"
+    "${made}${table([(terminal_text(c.id), "-> ${c.key}  ${terminal_text(c.title)}") for c in d.created])}"
+}
+
+priv fn previewed(plan: Plan, stream: drip.domain.StreamKey, as_json: bool) -> Reply {
+    let d = PlanPreview { dry_run: true, stream: stream.as_str(), create: [], edges: [] }
+    let text = "would create ${counted(plan.nodes.len(), "issue")} and ${counted(plan.edges.len(), "link")} in ${d.stream}; nothing was written\n"
+    let rows: Vec<(str, str)> = []
+    for n in plan.nodes {
+        let about = terminal_text(n.title.as_str())
+        let parent: Option<str> = .None
+        if n.parent is .Some(p) {
+            parent = .Some(ref_text(p))
+            about.push("  under ${terminal_text(ref_text(p))}")
+        }
+        let labels = std.text.join(["${k}=${n.labels.get_cloned(k) ?? ""}" for k in n.labels.keys()], ", ")
+        if !labels.is_empty() { about.push("  [${terminal_text(labels)}]") }
+        rows.push((terminal_text(n.id), about))
+        d.create.push(PlannedDoc { id: n.id.clone(), title: n.title.as_str(), parent, labels: n.labels.clone(), body: n.body.clone() })
+    }
+    text.push(table(rows))
+    for e in plan.edges {
+        text.push("  ${terminal_text(ref_text(e.from))} blocks ${terminal_text(ref_text(e.to))}\n")
+        d.edges.push(PlanEdge { from: ref_text(e.from), to: ref_text(e.to), kind: "blocks" })
+    }
+    either<PlanPreview>(as_json, d, text)
+}

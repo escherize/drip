@@ -1,0 +1,146 @@
+/// Tests for `drip run`, with real commands. `verify-run.sh` beside this package runs the compiled
+/// binary against a real server, where time passes too.
+namespace drip.cli
+
+/// What one issue's events are called, in order.
+priv fn event_names(root: str, key: str) -> Vec<str>
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad } {
+    [e.kind.clone() for e in std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--node", key.clone(), "--json"])?.out)?.events]
+}
+
+test "everything after -- belongs to the command, flags and all" {
+    let inv = invocation(["run", "ENG-1", "--ttl", "10m", "--done", "--json-errors", "--", "make", "-v", "--port", "1", "-m", "--", "--json", "-h"])?
+    assert inv.op == Op.Run && inv.operands == ["ENG-1"] && inv.value("--ttl") == .Some("10m") && inv.has("--done") && !inv.has("--json")
+    assert inv.tail == ["make", "-v", "--port", "1", "-m", "--", "--json", "-h"]
+    assert !switch_given(["run", "ENG-1", "--", "x", "--json"], "--json")
+    let bad: Vec<(Vec<str>, str)> = [
+        (["run"], "missing KEY"), (["run", "--", "make"], "missing KEY"), (["run", "ENG-1"], "missing CMD... after '--'"), (["run", "ENG-1", "--"], "missing CMD..."),
+        (["run", "ENG-1", "--", ""], "missing CMD..."), (["run", "ENG-1", "make"], "put '--' before the command"), (["run", "ENG-1", "-v", "--", "make"], "unknown option '-v'"),
+    ]
+    for b in bad { assert (try parse(b.0)) is .Err(e) && e.exit == Exit.Usage && e.message.contains(b.1) }
+    assert help_text("run").contains("Usage: drip run KEY [--ttl DURATION] [--fence N] [--done] [--result TEXT] -- CMD...\n")
+}
+
+test "a command runs under a lease that ends with it, and its exit status is drip's" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two", "Three"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-run")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let seen = std.path.join(std.r#test.TempDir.path(dir), "seen")
+
+                // The command knows its issue and fence, gets its arguments as they are, and leaves no lease.
+                let r = cli_as(root, ["run", "eng-1", "--", "/bin/sh", "-c", "echo \"$$DRIP_NODE $$DRIP_FENCE $$*\" > \"$$0\"", seen.clone(), "--json", "a  b"])?
+                assert r.status == 0 && r.out == "" && r.err == ""
+                let words = std.text.split(std.sys.Fs.read_text(seen)?.trim(), " ")
+                assert words[0] == "ENG-1" && std.num.parse_u64(words[1])? > 0 && std.sys.Fs.read_text(seen)?.ends_with(" --json a  b\n")
+                assert event_names(root, "ENG-1")? == ["NodeCreated", "ClaimAcquired", "ClaimReleased"]
+
+                // A failure is passed on, releases the issue, and never marks it done.
+                assert cli_as(root, ["run", "ENG-1", "--done", "--result", "no", "--", "/bin/sh", "-c", "exit 7"])?.status == 7
+                assert cli_as(root, ["run", "ENG-1", "--", "/bin/sh", "-c", "kill -9 $$$$"])?.status == 137
+                let after = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                assert after.node.status != "done" && after.node.claim is .None && after.blocks.is_empty()
+
+                // Nor does a command that cannot start keep the issue.
+                let none = refusal(cli_as(root, ["run", "ENG-1", "--json-errors", "--", "/no/such/program"])?)?
+                assert none.exit == 3 && none.code == "command_not_found"
+                assert event_names(root, "ENG-1")?.len() == 9
+
+                std.sys.Stdio.Capture.feed_text("all good\n")
+                assert cli_as(root, ["run", "ENG-1", "--done", "--result", "-", "--", "/bin/true"])?.status == 0
+                let done = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                assert done.node.status == "done" && done.node.claim is .None && [b.body.clone() ?? "" for b in done.blocks] == ["all good"]
+
+                // The caller's own lease is checked before the command starts, and stays.
+                let .Some(lease) = applied(cli_as(root, ["claim", "ENG-2", "--json"])?)?.claim else { fail std.NotFound {} }
+                assert cli_as(root, ["run", "ENG-2", "--", "/bin/true"])?.status == 4
+                assert cli_as(root, ["run", "ENG-2", "--fence", "1", "--", "/bin/sh", "-c", "echo ran > \"$$0\"", seen.clone()])?.status == 4
+                assert std.sys.Fs.read_text(seen)? != "ran\n"
+                assert cli_as(root, ["run", "ENG-2", "--fence", "${lease.fence}", "--", "/bin/sh", "-c", "echo \"$$DRIP_FENCE\" > \"$$0\"", seen.clone()])?.status == 0
+                assert std.sys.Fs.read_text(seen)? == "${lease.fence}\n"
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-2", "--json"])?.out)?.node.claim is .Some(c) && c.fence == lease.fence
+                assert cli_as(root, ["run", "ENG-2", "--fence", "${lease.fence}", "--done", "--", "/bin/true"])?.status == 0
+
+                let count = event_count(root)?
+                let bad: Vec<(Vec<str>, u8)> = [
+                    (["run", "ENG-3", "--ttl", "3s", "--", "/bin/true"], 2), (["run", "ENG-3", "--result", "x", "--", "/bin/true"], 2), (["run", "ENG-3", "--done", "--result", " ", "--", "/bin/true"], 2),
+                    (["run", "ENG-3", "--json", "--", "/bin/true"], 2), (["run", "ENG", "--", "/bin/true"], 2), (["run", "ENG-9", "--", "/bin/true"], 3),
+                ]
+                for b in bad { assert cli_as(root, b.0)?.status == b.1 }
+                assert event_count(root)? == count
+            }
+        }
+    }
+}
+
+test "the lease is renewed when half of it has passed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let r = cli_as(root, ["run", "ENG-1", "--ttl", "4s", "--", "/bin/sleep", "3"])?
+                assert r.status == 0 && r.err == ""
+                assert event_names(root, "ENG-1")? == ["NodeCreated", "ClaimAcquired", "ClaimRenewed", "ClaimReleased"]
+            }
+        }
+    }
+}
+
+/// Runs a command of three and a half seconds against a server that answers renewals with `status`
+/// and `code`, and all else well.
+priv fn cli_unrenewed(status: u16, code: str) -> Ran
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+        let claim = "{\"node\":\"ENG-1\",\"holder\":\"p_a\",\"cap\":\"cap_a\",\"lease\":1,\"fence\":9,\"expires_at\":99}"
+        http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/claim", 200, "{\"seq\":9,\"replayed\":false,\"node\":\"ENG-1\",\"claim\":${claim}}")
+        http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/renew", status, "{\"error\":{\"code\":\"${code}\",\"message\":\"why\"}}")
+        http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/release", 200, "{\"seq\":10,\"replayed\":false}")
+        cli_as(STRANGER, ["run", "ENG-1", "--ttl", "4s", "--", "/bin/sleep", "3.5"])?
+    }
+}
+
+test "a renewal that fails for now is tried again" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let r = cli_unrenewed(503, "storage_error")?
+            assert r.status == 0 && r.out == "" && std.text.lines(r.err).len() == 2
+            for l in std.text.lines(r.err) { assert l == "drip: warning: the lease on ENG-1 (fence=9) was not renewed: why; trying again" }
+        }
+    }
+}
+
+test "a lease that is lost is said once, and the command goes on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let r = cli_unrenewed(409, "stale_fence")?
+            assert r.status == 0 && r.err == "drip: warning: the lease on ENG-1 (fence=9) was not renewed: why; the command keeps running without it\n"
+        }
+    }
+}
+
+test "a command that exits 0 without its issue being marked done is a failure" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                // Reading and claiming, but not writing, which completing an issue takes.
+                let bot = applied(cli_as(root, ["spawn", "w", "--rights", "read,claim", "--json"])?)?.token ?? ""
+                let e = refusal(cli_as(bot, ["run", "ENG-1", "--done", "--json-errors", "--", "/bin/true"])?)?
+                assert e.exit == 4 && e.message.contains("ENG-1 is not marked done")
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.claim is .None
+            }
+        }
+    }
+}
