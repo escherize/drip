@@ -118,6 +118,9 @@ const seed = async root => {
   return [
     ['home', '/'], ['streams', '/s'], ['board', '/s/ENG/board'], ['list', '/s/ENG/list'], ['dag', '/s/ENG/dag'], ['dag-milestone', `/s/ENG/dag/${mile}`],
     ['dag-chosen', '/s/ENG/dag', async p => { await p.locator(`.dag-link[data-key="${main}"]`).dispatchEvent('click'); await p.waitForTimeout(150); }],
+    ['dag-menu', '/s/ENG/dag', p => p.locator('[data-dag-menu]').click()],
+    ['dag-hidden', '/s/ENG/dag', async p => { await p.locator('[data-dag-menu]').click(); await p.getByRole('menuitem', { name: 'Hide this node' }).click(); await p.locator('[data-dag-unhide]').waitFor(); }],
+    ['home-menu', '/', async p => { await p.locator('[data-dag-menu]').click(); await p.locator('.dag-menu').waitFor(); }],
     ['dag-replay', `/s/ENG/dag?at=${at}`], ['agents-replay', `/v/agents?at=${at}`],
     ['issue', `/n/${main}`, opened], ['milestone', `/n/${mile}`], ['subtree-tree', `/n/${mile}`, p => p.locator('.subtree input[value="tree"]').evaluate(e => { e.click(); })],
     ['gate', `/n/${gates[0]}`, opened], ['gate-word', `/n/${gates[1]}`], ['gate-shut', `/n/${shut}`],

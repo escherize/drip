@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+//
+// Works the graph in a real browser, against a compiled drip binary with a database of its own in a
+// temporary directory: what it opens on, how long edges run, folding, and hiding issues by hand, in
+// the app and on the landing page.
+//
+//   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/verify-graph.mjs --bin ./drip
+//
+//   --port N      the port of the scratch server (default 14804)
+//   --shots DIR   also save screenshots
+//   --page FILE   also check this exported landing page, such as docs/index.html
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const args = process.argv.slice(2);
+const option = (name, or) => { const at = args.indexOf(name); return at < 0 ? or : args[at + 1]; };
+const bin = option('--bin'), port = option('--port', '14804'), shots = option('--shots'), exported = option('--page');
+if (!bin) { console.error('verify-graph: --bin is needed'); process.exit(2); }
+if (shots) mkdirSync(shots, { recursive: true });
+const { chromium } = await import(process.env.PLAYWRIGHT ?? 'playwright');
+
+const work = mkdtempSync(join(tmpdir(), 'verify-graph.')), base = `http://127.0.0.1:${port}`;
+const server = spawn(resolve(bin), ['up', '--db', join(work, 'drip.db'), '--port', port], { env: { HOME: work, USER: 'founder', PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
+process.on('exit', () => server.kill());
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => process.exit(130));
+let said = '', browser, status = 0;
+for (const out of [server.stdout, server.stderr]) out.on('data', d => { said += d; });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ok = what => console.log(`ok  ${what}`);
+
+/// A release: a chain of steps that each block a gate, finished work, and a closed epic.
+const seed = async root => {
+  const api = async (path, body) => {
+    const r = await fetch(`${base}/api/v1${path}`, { method: 'POST', headers: { authorization: `Bearer ${root}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert(r.ok, `${path}: ${r.status} ${await r.clone().text()}`);
+    return r.json();
+  };
+  await api('/streams', { key: 'REL', title: 'Release' });
+  const make = async (title, labels = {}, parent) => (await api('/streams/REL/nodes', { title, labels, parent })).node;
+  const block = (from, key) => api(`/nodes/${key}/edges`, { kind: 'blocks', from });
+  const k = { top: await make('Ship v1', { kind: 'milestone' }) };
+  k.epic = await make('Web polish', {}, k.top);
+  k.done = []; for (let i = 0; i < 4; i++) k.done.push(await make(`Finished ${i}`, { status: 'done' }, k.epic));
+  k.steps = []; for (let i = 0; i < 5; i++) k.steps.push(await make(`Step ${i}`, {}, k.epic));
+  for (let i = 1; i < 5; i++) await block(k.steps[i - 1], k.steps[i]);
+  await block(k.done[0], k.steps[0]);
+  k.gate = await make('Release gate', { kind: 'milestone' }, k.top);
+  for (const s of [...k.steps, ...k.done]) await block(s, k.gate);
+  k.side = await make('CLI work', {}, k.top);
+  k.tasks = []; for (let i = 0; i < 3; i++) k.tasks.push(await make(`CLI task ${i}`, {}, k.side));
+  for (const t of k.tasks) await block(t, k.gate);
+  k.shut = await make('Closed epic', { status: 'done' }, k.top);
+  await make('Closed work', { status: 'done' }, k.shut);
+  await api(`/nodes/${k.tasks[0]}/claim`, { ttl: 3500 });
+  return k;
+};
+
+const card = (p, key) => p.locator(`.dag-link[data-key="${key}"]`);
+const at = async (p, key) => { const b = await card(p, key).boundingBox(); assert(b, `${key} is not drawn`); return b; };
+const drawn = p => p.evaluate(() => [...document.querySelectorAll('[data-dag] .dag-cell:not(.is-hidden) .dag-link')].map(e => e.dataset.key).sort());
+const zoomOf = p => p.evaluate(() => Number(document.querySelector('.dag-stage').style.transform.match(/scale\((.*)\)/)[1]));
+const pill = p => p.locator('[data-dag-unhide]');
+const menu = async (p, key, item) => {
+  await card(p, key).click({ button: 'right' });
+  await p.getByRole('menuitem', { name: item }).click();
+};
+/// The dependencies on show that change their x between two cards more than once or twice: at the ends.
+const swaying = p => p.evaluate(() => [...document.querySelectorAll('.dag-edge--dep:not(.is-hidden)')].filter(e => {
+  const V = [...e.getAttribute('d').matchAll(/([MVC])([\d. -]+)/g)], xs = [];
+  let x = null;
+  for (const [, op, n] of V) { const v = n.trim().split(/\s+/).map(Number); if (op === 'M') x = v[0]; if (op === 'C') x = v[4]; if (op === 'V') xs.push(x); }
+  return new Set(xs.slice(0, -1)).size > 2 || e.getAttribute('d').split('C').length > 3;
+}).map(e => `${e.dataset.from} ${e.dataset.to} ${e.getAttribute('d')}`));
+const longest = p => p.evaluate(() => Math.max(...[...document.querySelectorAll('.dag-edge--dep:not(.is-hidden)')].map(e => e.getBBox().height)));
+/// Runs `act`, and holds the card of `key` to its place on the screen and the graph to its zoom.
+const pinned = async (p, key, what, act) => {
+  const a = await at(p, key), zoom = await zoomOf(p);
+  await act(); await p.waitForTimeout(60);
+  const b = await at(p, key), by = Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+  assert(by <= 2, `${what}: ${key} moved by ${by}px`);
+  assert.equal(await zoomOf(p), zoom, `${what}: the zoom changed`);
+};
+const inView = async (p, key) => { const b = await at(p, key), v = await p.locator('.dag-wrap').boundingBox(); return b.x >= v.x - 1 && b.y >= v.y - 1 && b.x + b.width <= v.x + v.width + 1 && b.y + b.height <= v.y + v.height + 1; };
+const snap = (p, name) => shots && p.locator('.dag-frame').screenshot({ path: join(shots, `${name}.png`) });
+
+/// Everything that must hold wherever the graph is shown. `k` names the cards to use.
+const handle = async (p, where, k) => {
+  const all = await drawn(p);
+  assert.deepEqual(await swaying(p), []);
+  assert(await longest(p) > 300, 'no long edge to look at');
+  await snap(p, `${where}-open`);
+
+  // Folding.
+  const toggle = p.locator(`[data-toggle="${k.parent}"]`);
+  await toggle.scrollIntoViewIfNeeded();
+  await pinned(p, k.parent, `${where}: fold`, () => toggle.click());
+  assert.match(await toggle.textContent(), /^\+\d+ hidden/);
+  assert.deepEqual(await swaying(p), []);
+  await pinned(p, k.parent, `${where}: unfold`, () => toggle.click());
+  assert.deepEqual(await drawn(p), all);
+  ok(`${where}: long edges are straight, and folding keeps ${k.parent} in place`);
+
+  // One issue; its children move up to its parent.
+  await pinned(p, k.above, `${where}: hide a node`, () => menu(p, k.parent, 'Hide this node'));
+  assert.deepEqual(await drawn(p), all.filter(x => x !== k.parent));
+  assert.equal(await pill(p).textContent(), '1 hidden · Show all');
+  const hung = await p.evaluate(([a, b]) => [...document.querySelectorAll('.dag-edge--contain.is-rolled:not(.is-hidden) title')].some(t => t.textContent.startsWith(`${a} parent_of ${b}`)), [k.above, k.child]);
+  assert(hung, `${k.child} does not hang from ${k.above}`);
+  assert.deepEqual(await swaying(p), []);
+  await pill(p).click();
+  assert(await pill(p).isHidden());
+  assert.deepEqual(await drawn(p), all);
+
+  // A subtree; Escape brings it back, but not while the menu is open: that closes first.
+  await pinned(p, k.above, `${where}: hide a subtree`, () => menu(p, k.parent, 'Hide subtree'));
+  const left = await drawn(p);
+  assert(!left.includes(k.parent) && !left.includes(k.child) && left.includes(k.above));
+  await snap(p, `${where}-hidden`);
+  await card(p, k.above).click({ button: 'right' });
+  await p.keyboard.press('Escape');
+  assert.equal(await p.locator('.dag-menu').count(), 0);
+  assert.deepEqual(await drawn(p), left);
+  await p.keyboard.press('Escape');
+  assert.deepEqual(await drawn(p), all);
+  assert(await inView(p, k.above), 'Show all did not fit the graph');
+  ok(`${where}: hide a node or a subtree, and bring it back with the pill or Escape`);
+
+  // The chain of one issue.
+  await menu(p, k.link, 'Isolate chain');
+  const chain = await drawn(p);
+  for (const x of k.inChain) assert(chain.includes(x), `${x} is not in the chain of ${k.link}`);
+  for (const x of k.offChain) assert(!chain.includes(x), `${x} is in the chain of ${k.link}`);
+  for (const x of chain) assert(await inView(p, x), `${x} is out of view`);
+  assert.equal(await pill(p).textContent(), `${await p.locator('.dag-cell').count() - chain.length - k.filtered} hidden · Show all`);
+  await snap(p, `${where}-isolated`);
+  await pill(p).click();
+  ok(`${where}: isolate a chain`);
+
+  // By keyboard alone.
+  await card(p, k.link).focus();
+  await p.keyboard.press('Shift+F10');
+  const focus = () => p.evaluate(() => document.activeElement.firstChild?.textContent);
+  assert.equal(await focus(), 'Hide this node');
+  assert.equal(await p.getByRole('menu').getAttribute('aria-label'), `Hide or isolate ${k.link}`);
+  await p.keyboard.press('ArrowUp'); assert.equal(await focus(), 'Isolate chain');
+  await p.keyboard.press('ArrowDown'); assert.equal(await focus(), 'Hide this node');
+  await p.keyboard.press('Escape');
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.key), k.link);
+  await p.keyboard.press('Shift+F10'); await p.keyboard.press('Enter');
+  assert(!(await drawn(p)).includes(k.link));
+  assert.match(await focus(), /^1 hidden/);
+  await p.keyboard.press('Enter');
+  assert.deepEqual(await drawn(p), all);
+  // The button in the inspector, for touch; a click elsewhere closes the menu, and Shift leaves the browser's own.
+  await card(p, k.link).click();
+  await p.locator('[data-dag-menu]').click();
+  assert.equal(await p.locator('.dag-menu-key').textContent(), k.link);
+  await p.mouse.click(3, 3);
+  assert.equal(await p.locator('.dag-menu').count(), 0);
+  await card(p, k.link).click({ button: 'right', modifiers: ['Shift'] });
+  assert.equal(await p.locator('.dag-menu').count(), 0);
+  await p.keyboard.press('Escape');
+  ok(`${where}: the menu works from the keyboard and from the inspector`);
+};
+
+try {
+  let root;
+  for (let i = 0; i < 200 && !root; i++) { await sleep(50); root = said.match(/keep it safe\): (\S+)/)?.[1]; }
+  assert(root, `the server did not start: ${said}`);
+  const k = await seed(root);
+  browser = await chromium.launch({ channel: 'chromium' });
+  const c = await browser.newContext({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' });
+  c.setDefaultTimeout(5000);
+  const p = await c.newPage(), errors = [];
+  c.on('page', q => q.on('pageerror', e => errors.push(e.message)));
+  p.on('pageerror', e => errors.push(e.message));
+  await p.goto(`${base}/signin`); await p.fill('#signin-token', root); await p.click('button[type=submit]');
+  await p.waitForURL(u => !u.pathname.startsWith('/signin'));
+
+  // What each page opens on.
+  const state = () => p.locator('[data-dag-state][aria-pressed="true"]').getAttribute('data-dag-state');
+  for (const [path, want] of [['/v/dag', 'active'], ['/s/REL/dag', 'active'], [`/s/REL/dag/${k.top}`, 'active'], [`/s/REL/dag/${k.epic}`, 'active'], [`/s/REL/dag/${k.gate}`, 'active'], [`/s/REL/dag/${k.shut}`, 'all']]) {
+    await p.goto(base + path);
+    assert.equal(await state(), want, path);
+    if (want === 'active') assert(!(await drawn(p)).includes(k.done[1]), `${path} shows finished work`);
+  }
+  ok('a graph and a subtree open on Active, and on All once all in it is closed');
+
+  const cards = { above: k.top, parent: k.epic, child: k.steps[0], link: k.steps[2], inChain: [k.top, k.epic, ...k.steps, k.gate], offChain: [k.side, ...k.tasks] }; // `filtered`: finished issues of the chain, which Active leaves out
+  await p.goto(`${base}/s/REL/dag/${k.top}`);
+  assert.equal(await p.locator('.dr-who').textContent(), '@founder');
+  await handle(p, 'subtree', { ...cards, filtered: 1 });
+
+  // With finished work on show.
+  await p.locator('[data-dag-state="all"]').click();
+  const all = await drawn(p);
+  await menu(p, k.steps[1], 'Hide done ancestors');
+  assert.deepEqual(await drawn(p), all.filter(x => x !== k.done[0]));
+  await menu(p, k.steps[1], 'Hide all done');
+  const open = await drawn(p);
+  assert(![...k.done, k.shut].some(x => open.includes(x)));
+  assert.equal(await pill(p).textContent(), '6 hidden · Show all');
+  await p.locator('[data-dag-clear]').click();
+  assert.equal(await state(), 'active');
+  assert(await pill(p).isHidden());
+  // The rest of the toolbar still fits the graph.
+  const toggle = p.locator(`[data-toggle="${k.epic}"]`);
+  await toggle.click();
+  await p.locator('[data-dag-level="all"]').click();
+  for (const x of await drawn(p)) assert(await inView(p, x), `${x} is out of view`);
+  // In full view Escape restores first, then leaves.
+  await p.getByRole('button', { name: 'Full view' }).click();
+  await p.waitForTimeout(150); // The graph fits itself once more when the frame has its new size.
+  await pinned(p, k.top, 'full view: hide', () => menu(p, k.side, 'Hide subtree'));
+  await p.keyboard.press('Escape'); assert(await pill(p).isHidden() && await p.locator('.dag-frame.is-full').count());
+  await p.keyboard.press('Escape'); assert.equal(await p.locator('.dag-frame.is-full').count(), 0);
+  ok('hide done work; Reset filters, the level presets and Escape');
+
+  // The milestone over a deep issue.
+  await p.goto(`${base}/n/${k.steps[0]}`);
+  assert.equal(await p.locator('.milestone-line').innerText(), `Milestone: ${k.top}`);
+  await p.locator('.milestone-line a').click();
+  assert.equal(new URL(p.url()).pathname, `/n/${k.top}`);
+  await p.goto(`${base}/n/${k.epic}`);
+  assert.equal(await p.locator('.milestone-line').count(), 0);
+  // The small graph on that page folds in place too.
+  const small = p.locator(`.dag-frame--mini [data-toggle="${k.epic}"]`);
+  if (await small.count()) { await small.scrollIntoViewIfNeeded(); await pinned(p, k.epic, 'small graph: fold', () => small.click()); }
+  ok('a deep issue links to its milestone');
+
+  const demo = { above: 'DEMO-1', parent: 'DEMO-2', child: 'DEMO-9', link: 'DEMO-14', inChain: ['DEMO-1', 'DEMO-4', 'DEMO-13', 'DEMO-14', 'DEMO-16'], offChain: ['DEMO-5', 'DEMO-8', 'DEMO-12', 'DEMO-15'], filtered: 0 };
+  for (const [where, url] of [['landing', `${base}/`], ...(exported ? [['exported', pathToFileURL(resolve(exported)).href]] : [])]) {
+    const q = await c.newPage();
+    await q.goto(url);
+    await q.locator('[data-dag-demo].is-live').scrollIntoViewIfNeeded();
+    await handle(q, where, demo);
+    await menu(q, 'DEMO-16', 'Hide all done');
+    assert.equal(await pill(q).textContent(), '3 hidden · Show all');
+    await q.locator('[data-dag-reset]').click();
+    assert(await pill(q).isHidden() && (await drawn(q)).length === 16);
+    // Finishing an issue still works.
+    await card(q, 'DEMO-13').click(); await q.locator('[data-di="do"]').click();
+    assert.match(await q.locator('[data-dag-said]').textContent(), /^DEMO-13 is done\. Now ready: DEMO-14/);
+    ok(`${where}: hide all done, reset, and finish an issue`);
+    await q.close();
+  }
+  assert.deepEqual(errors, []);
+} catch (e) {
+  console.error(e); status = 1;
+} finally {
+  await browser?.close();
+  const gone = new Promise(r => server.once('exit', r));
+  if (server.exitCode === null) { server.kill('SIGTERM'); await gone; }
+  rmSync(work, { recursive: true, force: true });
+}
+process.exit(status);
