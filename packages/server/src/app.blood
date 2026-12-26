@@ -309,11 +309,14 @@ pub fn ServerState.answer(mut s: ServerState, action: Action, req: http.Request)
             .Some(p) => html(200, p),
             .None => error_page(ApiError.not_found("page")),
         },
-        .SigninPage => html(200, s.auth.signin_page(.None)),
+        .SigninPage => html(200, s.auth.signin_page(.None, next_asked(req))),
         .Api(op) => s.api(op, req),
         .LogStream => s.api(.EventStream, req),
         .AuthProviders => json<ProvidersDoc>(200, s.auth.providers()),
-        .Tailscale => page_or_error(try s.tailscale_signin(req)),
+        .Tailscale => match move (try s.tailscale_signin(req)) {
+            .Ok(r) => r,
+            .Err(e) => error_page_from(e, next_asked(req)),
+        },
         .GithubStart => page_or_error(try s.github_start(req)),
         // Only `DripApp.Github` can ask GitHub anything.
         .GithubCallback => error_page(ApiError.not_found("page")),
@@ -325,7 +328,7 @@ pub fn ServerState.answer(mut s: ServerState, action: Action, req: http.Request)
         .Page(op) => match move (try s.show(op, req)) {
             .Ok(r) => r,
             // Not signed in, or the session's capability has died: sign in again.
-            .Err(e) => if e.status == 401 { redirect(drip.web.SIGNIN_PATH) } else { error_page(e) },
+            .Err(e) => if e.status == 401 { redirect(drip.web.with_next(drip.web.SIGNIN_PATH, target_of(req))) } else { error_page(e) },
         },
         .Form(op) => page_or_error(try s.submit(op, req)),
         // Each v0.5 operation authenticates its caller itself.
@@ -341,7 +344,8 @@ pub fn ServerState.answer(mut s: ServerState, action: Action, req: http.Request)
                 .Control => s.control_page(req)?,
             }
         } catch {
-            e => if op is .GateForm | .Control { error_page(e) } else { error_json(e) },
+            // The control page's script stops asking on a 401, so that is no redirect.
+            e => if op is .Control { error_page_from(e, target_of(req)) } else if op is .GateForm { error_page(e) } else { error_json(e) },
         },
     }
 }
@@ -386,7 +390,10 @@ priv fn link(mut b: drip.web.HtmlBuf, href: str, text: str) {
     b.close("p")
 }
 
-priv fn error_page(e: ApiError) -> http.Response {
+priv fn error_page(e: ApiError) -> http.Response { error_page_from(e, .None) }
+
+/// `error_page`, whose sign-in link leads on to `next`.
+priv fn error_page_from(e: ApiError, next: Option<drip.web.NextPath>) -> http.Response {
     let title = match e.status {
         401 => "Sign in required",
         403 => "Not allowed",
@@ -399,7 +406,7 @@ priv fn error_page(e: ApiError) -> http.Response {
     }
     let b = drip.web.HtmlBuf.new()
     b.elem("div", "callout callout--bad", e.message)
-    if e.status == 401 { link(mut b, drip.web.SIGNIN_PATH, "Sign in") } else { link(mut b, drip.web.WORKSPACE_PATH, "Back to the workspace") }
+    if e.status == 401 { link(mut b, drip.web.with_next(drip.web.SIGNIN_PATH, next), "Sign in") } else { link(mut b, drip.web.WORKSPACE_PATH, "Back to the workspace") }
     html(e.status, card(title, b.finish()))
 }
 
@@ -444,15 +451,50 @@ priv fn form_of(req: http.Request) -> Vec<(str, str)> fails { ApiError } {
     http.Form.parse(raw)
 }
 
+/// The `next` field of a decoded query or form, when it is safe to go to.
+priv fn next_in(pairs: [(str, str)]) -> Option<drip.web.NextPath> {
+    // Not `value_of`, which trims: a value that needs trimming is not one this server wrote.
+    let .Some(raw) = http.Form.get_cloned(pairs, "next") else { return .None }
+    drip.web.safe_next_path(raw)
+}
+
+/// The `?next=` of `req`. One that cannot be read or is not safe counts as none.
+priv fn next_asked(req: http.Request) -> Option<drip.web.NextPath> {
+    let .Some(q) = (try query_of(req)).ok() else { return .None }
+    next_in(q)
+}
+
+/// The path and query `req` asks for, to come back to after signing in.
+priv fn target_of(req: http.Request) -> Option<drip.web.NextPath> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(req.path())
+    if !req.query().is_empty() {
+        b.push_byte('?')
+        b.push_bytes(req.query())
+    }
+    let .Some(raw) = (try b.to_str()).ok() else { return .None }
+    drip.web.safe_next_path(raw)
+}
+
+/// Opens the page a sign-in was for: `next`, or the workspace.
+priv fn enter(next: Option<drip.web.NextPath>) -> http.Response {
+    redirect(match next {
+        .Some(n) => n.as_str(),
+        .None => drip.web.WORKSPACE_PATH.clone(),
+    })
+}
+
 priv fn ServerState.signin(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     same_origin(req)?
-    let raw = value_of(form_of(req)?, "token") ?? ""
+    let fields = form_of(req)?
+    let next = next_in(fields)
+    let raw = value_of(fields, "token") ?? ""
     let .Some(token) = (try drip.domain.RawToken.parse(raw)).ok() else {
-        return html(401, s.auth.signin_page(.Some("That is not a capability token.")))
+        return html(401, s.auth.signin_page(.Some("That is not a capability token."), next))
     }
-    if (try s.grant(token)).is_err() { return html(401, s.auth.signin_page(.Some("That token is unknown, expired or revoked."))) }
+    if (try s.grant(token)).is_err() { return html(401, s.auth.signin_page(.Some("That token is unknown, expired or revoked."), next)) }
     let id = s.open_session(token)?
-    with_session(redirect(drip.web.WORKSPACE_PATH), req, .Some(id))
+    with_session(enter(next), req, .Some(id))
 }
 
 priv fn ServerState.signout(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {

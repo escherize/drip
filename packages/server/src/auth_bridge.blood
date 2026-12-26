@@ -290,8 +290,8 @@ priv fn basis_for(st: drip.state.WorldState, who: drip.domain.PrincipalId, bridg
 /// neither who is in the workspace nor who was removed from it.
 priv fn not_admitted() -> ApiError { ApiError.of(403, "no_such_person", "This account does not belong to an active person in this workspace. Ask for an invite.") }
 
-/// Signs in the person called `handle` with a freshly minted session capability.
-priv fn ServerState.sign_in_person(mut s: ServerState, handle: Option<str>, req: http.Request) -> http.Response
+/// Signs in the person called `handle` with a freshly minted session capability, and opens `next`.
+priv fn ServerState.sign_in_person(mut s: ServerState, handle: Option<str>, req: http.Request, next: Option<drip.web.NextPath>) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let .Some(name) = handle else { fail not_admitted() }
     let .Some(who) = person_called(s.engine.state(), name) else { fail not_admitted() }
@@ -304,7 +304,7 @@ priv fn ServerState.sign_in_person(mut s: ServerState, handle: Option<str>, req:
     }
     let .Minted(m) = made else { fail ApiError.of(500, "sign_in", "could not mint a session capability") }
     let id = s.open_session_from(m.token, .Some(basis.cap.clone()))?
-    with_session(redirect(drip.web.WORKSPACE_PATH), req, .Some(id))
+    with_session(enter(next), req, .Some(id))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -320,15 +320,15 @@ pub struct ProvidersDoc {
 
 pub fn AuthBridge.providers(a: AuthBridge) -> ProvidersDoc { ProvidersDoc { tailscale: a.tailscale_on(), github: a.github_on(), token: true } }
 
-/// The sign-in page, with a button per provider above the token form.
-pub fn AuthBridge.signin_page(a: AuthBridge, error: Option<str>) -> drip.web.SafeHtml {
-    let page = drip.web.render_signin_page(error)
+/// The sign-in page, with a button per provider above the token form. Each way in leads to `next`.
+pub fn AuthBridge.signin_page(a: AuthBridge, error: Option<str>, next: Option<drip.web.NextPath>) -> drip.web.SafeHtml {
+    let page = drip.web.render_signin_page(error, next)
     if !a.tailscale_on() && !a.github_on() { return page }
     let b = drip.web.HtmlBuf.new()
     b.open("div")
     b.attr("class", "form")
-    if a.tailscale_on() { provider_button(mut b, TAILSCALE_PATH, "Sign in with Tailscale") }
-    if a.github_on() { provider_button(mut b, GITHUB_PATH, "Sign in with GitHub") }
+    if a.tailscale_on() { provider_button(mut b, drip.web.with_next(TAILSCALE_PATH, next), "Sign in with Tailscale") }
+    if a.github_on() { provider_button(mut b, drip.web.with_next(GITHUB_PATH, next), "Sign in with GitHub") }
     b.close("div")
     let heading = "<h1>Sign in</h1>"
     let parts = std.text.splitn(page.as_str(), heading, 2)
@@ -375,10 +375,10 @@ pub fn ServerState.tailscale_signin(mut s: ServerState, req: http.Request) -> ht
     // `tailscale serve` never sends one.
     if req.head().authority.len != 0 { fail ApiError.of(403, "untrusted_host", "Open this server through its Tailscale name to sign in with Tailscale.") }
     // Another site embedding this address must not fill the log with sessions.
-    if req.header("sec-fetch-site") is .Some(from) && from == "cross-site" { return redirect(drip.web.SIGNIN_PATH) }
+    if req.header("sec-fetch-site") is .Some(from) && from == "cross-site" { return redirect(drip.web.with_next(drip.web.SIGNIN_PATH, next_asked(req))) }
     let login = (req.header(TAILSCALE_LOGIN_HEADER) ?? "").trim()
     if login.is_empty() { fail ApiError.of(401, "no_identity", "Tailscale did not say who you are. Open this server through tailscale serve, from a device signed in as a person.") }
-    s.sign_in_person(s.auth.tailscale_handle(login), req)?
+    s.sign_in_person(s.auth.tailscale_handle(login), req, next_asked(req))?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -400,29 +400,40 @@ priv fn ServerState.github_app(s: ServerState) -> GithubApp fails { ApiError } {
     fail ApiError.of(404, "not_found", "GitHub sign-in is not enabled on this server.")
 }
 
-/// Sends the browser to GitHub with a fresh state it must bring back.
+/// Sends the browser to GitHub with a fresh state it must bring back. `?next=` waits in the state
+/// cookie, after a dot, so GitHub never learns it and two sign-ins cannot mix theirs up.
 pub fn ServerState.github_start(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.IdGen } fails { ApiError } {
     let app = s.github_app()?
     let state = fresh_secret("o_")?
     let to = "https://github.com/login/oauth/authorize?client_id=${drip.web.url_encode(app.client_id)}&state=${state}&allow_signup=false"
     if app.redirect_uri is .Some(u) { to.push("&redirect_uri=${drip.web.url_encode(u)}") }
-    with_state(http.Response.status(302).with_header("Location", to), req, .Some(state))
+    let kept = match next_asked(req) {
+        .Some(n) => "${state}.${drip.web.url_encode(n.as_str())}",
+        .None => state,
+    }
+    with_state(http.Response.status(302).with_header("Location", to), req, .Some(kept))
 }
 
-/// The authorization code of a callback whose state matches the browser's cookie.
-priv fn callback_code(req: http.Request) -> str fails { ApiError } {
+/// The state this browser was given, and where its sign-in leads.
+priv fn kept_state(req: http.Request) -> (str, Option<drip.web.NextPath>) {
+    let .Some(jar) = req.header("cookie") else { return ("", .None) }
+    let parts = std.text.splitn(http.Cookie.get(jar, STATE_COOKIE) ?? "", ".", 2)
+    // Checked again: a cookie is only what the browser says it is.
+    (parts[0].clone(), if parts.len() == 2 { next_in(http.Form.parse("next=${parts[1]}")) } else { .None })
+}
+
+/// The authorization code of a callback whose state matches the browser's cookie, and where the
+/// sign-in leads.
+priv fn callback_code(req: http.Request) -> (str, Option<drip.web.NextPath>) fails { ApiError } {
     let query = query_of(req)?
-    let kept = match req.header("cookie") {
-        .Some(jar) => http.Cookie.get(jar, STATE_COOKIE) ?? "",
-        .None => "",
-    }
+    let (kept, next) = kept_state(req)
     let given = value_of(query, "state") ?? ""
     // Two absent states are equal too.
     if kept.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(kept)) {
         fail ApiError.of(403, "bad_state", "This sign-in was not started in this browser, or it took too long. Try again.")
     }
     let .Some(code) = value_of(query, "code") else { fail ApiError.of(403, "github_refused", "GitHub did not approve this sign-in.") }
-    code
+    (code, next)
 }
 
 priv fn github_failed() -> ApiError { ApiError.of(502, "github_error", "GitHub did not confirm who you are. Try again.") }
@@ -458,14 +469,15 @@ pub fn github_login(app: GithubApp, code: str) -> str needs { http.Client } fail
 priv fn finish_github(h: view ServerHandle, req: http.Request) -> http.Response
     needs { http.Client, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let app = h.github_app()?
-    let login = github_login(app, callback_code(req)?)?
-    h.github_signin(login, req)
+    let (code, next) = callback_code(req)?
+    let login = github_login(app, code)?
+    h.github_signin(login, req, next)
 }
 
 /// Signs in the person a verified GitHub login stands for.
-pub fn ServerState.github_signin(mut s: ServerState, login: str, req: http.Request) -> http.Response
+pub fn ServerState.github_signin(mut s: ServerState, login: str, req: http.Request, next: Option<drip.web.NextPath>) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
-    s.sign_in_person(s.auth.github_handle(login), req)?
+    s.sign_in_person(s.auth.github_handle(login), req, next)?
 }
 
 priv fn ServerHandle.github_app(h: view ServerHandle) -> GithubApp from {} fails { ApiError } {
@@ -475,9 +487,9 @@ priv fn ServerHandle.github_app(h: view ServerHandle) -> GithubApp from {} fails
     }
 }
 
-priv fn ServerHandle.github_signin(h: view ServerHandle, login: str, req: http.Request) -> http.Response from {}
+priv fn ServerHandle.github_signin(h: view ServerHandle, login: str, req: http.Request, next: Option<drip.web.NextPath>) -> http.Response from {}
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
-    Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => page_or_error(try s.github_signin(login, req)) })
+    Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => page_or_error(try s.github_signin(login, req, next)) })
 }
 
 /// `DripApp`, plus the one route that calls out: GitHub's callback. Everything else passes

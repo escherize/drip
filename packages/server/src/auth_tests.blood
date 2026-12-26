@@ -29,7 +29,10 @@ priv fn tailscale(login: str) -> Reply needs { http.Call } fails { http.ClientEr
 /// Whether `r` turned the visitor away without opening a session.
 priv fn refused(r: Reply, status: u16) -> bool { r.status == status && !r.set_cookie.contains(SESSION_COOKIE) }
 
-priv fn admitted(r: Reply) -> bool { r.status == 303 && r.location == "/s" && r.set_cookie.starts_with("${SESSION_COOKIE}=s_") && r.set_cookie.contains("HttpOnly") }
+priv fn admitted(r: Reply) -> bool { admitted_to(r, "/s") }
+
+/// Whether `r` opened a session and leads to `target`.
+priv fn admitted_to(r: Reply, target: str) -> bool { r.status == 303 && r.location == target && r.set_cookie.starts_with("${SESSION_COOKIE}=s_") && r.set_cookie.contains("HttpOnly") }
 
 /// Who a session cookie stands for.
 priv fn session_of(cookie: str) -> WhoamiDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
@@ -55,7 +58,7 @@ test "without configuration the identity header is ignored and nothing is offere
             assert page("/auth/github", "")?.status == 404
             assert page("/auth/github/callback?code=c&state=", "")?.status == 404
             assert page("/api/v1/auth/providers", "")?.text == "{\"tailscale\":false,\"github\":false,\"token\":true}"
-            assert page("/signin", "")?.text == drip.web.render_signin_page(.None).as_str()
+            assert page("/signin", "")?.text == drip.web.render_signin_page(.None, .None).as_str()
         }
     }
 }
@@ -316,11 +319,18 @@ priv fn github_as(login: str) -> http.ClientStubConfig {
 
 /// Begins a sign-in; returns the state cookie and the state sent to GitHub.
 priv fn github_begin() -> (str, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
-    let r = page("/auth/github", "")?
+    let (cookie, state) = github_begin_at("/auth/github")?
+    assert cookie == "${STATE_COOKIE}=${state}"
+    (cookie, state)
+}
+
+/// `github_begin` from the address of a sign-in button.
+priv fn github_begin_at(path: str) -> (str, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let r = page(path, "")?
     assert r.status == 302 && r.location.starts_with("https://github.com/login/oauth/authorize?client_id=app-1&")
     assert r.set_cookie.contains("HttpOnly") && r.set_cookie.contains("Path=/auth/github") && r.set_cookie.contains("SameSite=Lax") && r.set_cookie.contains("Max-Age=600")
     let state = between(r.location, "&state=", "&")
-    assert state.len() > 20 && cookie_of(r) == "${STATE_COOKIE}=${state}"
+    assert state.len() > 20 && cookie_of(r).starts_with("${STATE_COOKIE}=${state}") && !r.location.contains("next")
     (cookie_of(r), state)
 }
 
@@ -435,6 +445,115 @@ test "providers and the sign-in page show what is configured" {
                 assert form("/session", "", "token=nope")?.text.contains("href=\"/auth/")
                 assert page("/s", signed_in(root)?)?.status == 200
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where a sign-in leads
+// ---------------------------------------------------------------------------------------------
+
+/// Addresses worth keeping across a sign-in.
+priv fn deep_links() -> Vec<str> { ["/s/ENG/dag/ENG-2?at=5", "/s/ENG/list?f=status%3Dtodo&updated=1h", "/n/ENG-4", "/log"] }
+
+/// `?next=` values, as sent, that must not be followed.
+priv fn hostile_nexts() -> Vec<str> {
+    [
+        "%2F%2Fevil.com",
+        "//evil.com",
+        "https%3A%2F%2Fevil.com",
+        "https://evil.com",
+        "%2F%5Cevil.com",
+        "%2F%09%2Fevil.com",
+        "%2Fs%0D%0ASet-Cookie%3A%20a%3Db",
+        "%2Fs%0D%0A",
+        "%2Fs%00",
+        "%2Fsignin",
+        "%2Fsignin%3Fnext%3D%252Fs",
+        "%2Fsignout",
+        "%2Fauth%2Fgithub",
+        "%FF",
+        "",
+    ]
+}
+
+/// The value the sign-in form of `r` posts as `next`, or `""`.
+priv fn next_in_form(r: Reply) -> str { std.text.replace(between(between(r.text, "name=\"next\"", ">"), "value=\"", "\""), "&amp;", "&") }
+
+test "every way to sign in leads back to the page that was asked for" {
+    provide { drip.engine.TestKernel, http.Client.Stub(github_as("ada")) } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), DripApp.Github(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for target in deep_links() {
+                let asked = page(target, "")?
+                let query = "?next=${drip.web.url_encode(target)}"
+                assert asked.status == 303 && asked.location == "/signin${query}"
+                let shown = page(asked.location, "")?
+                assert next_in_form(shown) == target
+                assert shown.text.contains("href=\"/auth/tailscale${query}\"") && shown.text.contains("href=\"/auth/github${query}\"")
+                // Mistyped tokens lose nothing: neither the form's own field nor the buttons'.
+                for wrong in ["nope", "drip_000000000000000000000000"] {
+                    let again = form("/session", "", "next=${drip.web.url_encode(next_in_form(shown))}&token=${wrong}")?
+                    assert refused(again, 401) && next_in_form(again) == target && again.text.contains("href=\"/auth/github${query}\"")
+                }
+                let by_token = form("/session", "", "next=${drip.web.url_encode(target)}&token=${root}")?
+                assert admitted_to(by_token, target) && page(by_token.location, cookie_of(by_token))?.status == 200
+                assert admitted_to(tailscale_from("http://local/auth/tailscale${query}", "ada@example.com")?, target)
+                let (cookie, state) = github_begin_at("/auth/github${query}")?
+                assert cookie == "${STATE_COOKIE}=${state}.${drip.web.url_encode(target)}"
+                assert admitted_to(page("/auth/github/callback?code=c&state=${state}", cookie)?, target)
+                // What follows the state in the cookie does not stand in for it.
+                assert refused(page("/auth/github/callback?code=c&state=${state}.${drip.web.url_encode(target)}", cookie)?, 403)
+            }
+        }
+    }
+}
+
+test "a sign-in never leads to another site" {
+    provide { drip.engine.TestKernel, http.Client.Stub(github_as("ada")) } {
+        let (h, root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), DripApp.Github(h), http.Call.Loopback } {
+            let plain = page("/signin", "")?.text
+            for bad in hostile_nexts() {
+                // As if it had not been there at all.
+                assert page("/signin?next=${bad}", "")?.text == plain
+                let wrong = form("/session", "", "token=nope&next=${bad}")?
+                assert refused(wrong, 401) && !wrong.text.contains("name=\"next\"") && !wrong.text.contains("evil")
+                assert admitted(form("/session", "", "token=${root}&next=${bad}")?)
+                assert admitted(tailscale_from("http://local/auth/tailscale?next=${bad}", "ada@example.com")?)
+                let (cookie, state) = github_begin_at("/auth/github?next=${bad}")?
+                assert cookie == "${STATE_COOKIE}=${state}"
+                assert admitted(page("/auth/github/callback?code=c&state=${state}", cookie)?)
+                // Nor when the cookie itself was tampered with, or the callback is given one.
+                assert admitted(page("/auth/github/callback?code=c&state=${state}&next=${bad}", "${cookie}.${bad}")?)
+            }
+            // The test client sends no address with a bare backslash in it; a form and a cookie can.
+            let bare = "/\\evil.com"
+            assert admitted(form("/session", "", "token=${root}&next=${bare}")?)
+            assert admitted(page("/auth/github/callback?code=c&state=x", "${STATE_COOKIE}=x.${bare}")?)
+            assert admitted(page("/auth/github/callback?code=c&state=x&next=%2Flog", "${STATE_COOKIE}=x")?)
+        }
+    }
+}
+
+test "refusals on the way in keep the page that was asked for" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = bridged({ _ => () })?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            // The control page answers 401 itself, for its script, and links to the sign-in page.
+            let control = page("/control?stream=ENG", "")?
+            assert control.status == 401 && control.text.contains("href=\"/signin?next=%2Fcontrol%3Fstream%3DENG\"")
+            let nobody = page("/auth/tailscale?next=%2Flog", "")?
+            assert nobody.status == 401 && nobody.text.contains("href=\"/signin?next=%2Flog\"")
+            let embedded = http.ClientRequest.get("http://local/auth/tailscale?next=%2Flog").with_header("Tailscale-User-Login", "ada@example.com")?.with_header("Sec-Fetch-Site", "cross-site")?
+            let r = Reply.of(http.Call.execute(embedded)?)?
+            assert r.location == "/signin?next=%2Flog" && r.set_cookie.is_empty()
+            // Too long to keep: the visitor still gets to sign in.
+            assert page("/s?x=${"a".repeat(drip.web.MAX_NEXT_LEN)}", "")?.location == "/signin"
         }
     }
 }
