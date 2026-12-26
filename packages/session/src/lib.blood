@@ -1,0 +1,200 @@
+/// drip.session — Shared domain contract for attachable PTY task sessions.
+///
+/// Every task launched with `drip run --pty` exposes a loopback HTTP/WebSocket endpoint
+/// compatible with `ui.terminal.WsSession` (`WsFraming.PersistentPty`) and writes an atomic
+/// `0600` `SessionRecord` into `$DRIP_SESSION_DIR` (never into the Merkle event log).
+namespace drip.session
+
+/// Errors raised while parsing session identifiers, managing the local registry, or running a PTY host.
+@derive(Eq, Show)
+pub enum SessionError {
+    InvalidDir { reason: str }
+    InvalidToken { reason: str }
+    InvalidRecord { reason: str }
+    NotFound { node: str }
+    Unauthorized { reason: str }
+    Io { message: str }
+    SpawnFailed { message: str }
+    BindFailed { message: str }
+    Protocol { message: str }
+}
+
+/// Lifecycle state of a locally supervised PTY session.
+@derive(Copy, Eq, Hash, Show)
+pub enum SessionState {
+    Running
+    Exited
+}
+
+pub fn SessionState.name(s: SessionState) -> str {
+    match s {
+        .Running => "running",
+        .Exited => "exited",
+    }
+}
+
+pub fn SessionState.parse(raw: str) -> SessionState fails { SessionError } {
+    match raw {
+        "running" => .Running,
+        "exited" => .Exited,
+        _ => fail .InvalidRecord { reason: "unknown session state: ${raw}" },
+    }
+}
+
+/// High-entropy per-session Bearer secret protecting loopback attach/resize/signal endpoints.
+@derive(Eq)
+pub struct SessionToken {
+    priv raw: str
+}
+
+pub fn SessionToken.parse(raw: str) -> SessionToken fails { SessionError } {
+    if raw.len() < 16 || raw.len() > 256 {
+        fail .InvalidToken { reason: "session token must be 16..=256 ASCII bytes" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            fail .InvalidToken { reason: "session token contains disallowed character" }
+        }
+    }
+    SessionToken { raw: raw.clone() }
+}
+
+pub fn SessionToken.as_str(t: SessionToken) -> str { t.raw.clone() }
+
+/// Constant-time comparison of two session tokens to avoid timing side channels.
+pub fn SessionToken.equals_ct(a: SessionToken, b: SessionToken) -> bool {
+    constant_time_eq_str(a.raw, b.raw)
+}
+
+/// Constant-time byte-slice comparison for Bearer header checks.
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+/// Generates a fresh 32-byte (64-hex-char) random session bearer token.
+pub fn SessionToken.generate() -> SessionToken needs { std.sys.Random } fails { SessionError } {
+    let bytes = std.sys.Random.bytes(32) catch { e => fail .Io { message: "random bytes failed: ${e}" } }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..bytes.len() {
+        let v = bytes[i].to_u64()
+        out.push_byte(hex.byte(v >> 4))
+        out.push_byte(hex.byte(v & 15))
+    }
+    let raw = out.to_str() catch { _ => "" }
+    SessionToken { raw }
+}
+
+/// Validated directory holding per-node session JSON descriptors (`<NODE_KEY>.json`).
+@derive(Eq, Show)
+pub struct SessionDir {
+    priv path: str
+}
+
+pub fn SessionDir.parse(raw: str) -> SessionDir fails { SessionError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidDir { reason: "session directory path cannot be empty" }
+    }
+    SessionDir { path: std.path.normalize(trimmed) }
+}
+
+/// Resolves the default session directory: `$DRIP_SESSION_DIR`, else `$XDG_RUNTIME_DIR/drip/sessions`,
+/// else `$HOME/.cache/drip/sessions`, else `.drip/sessions`.
+pub fn SessionDir.resolve() -> SessionDir needs { std.sys.Env } fails { SessionError } {
+    if std.sys.Env.var("DRIP_SESSION_DIR") is .Some(v) && !v.trim().is_empty() {
+        return SessionDir.parse(v)?
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) && !v.trim().is_empty() {
+        return SessionDir.parse(std.path.join(v, "drip/sessions"))?
+    }
+    if std.sys.Env.var("HOME") is .Some(v) && !v.trim().is_empty() {
+        return SessionDir.parse(std.path.join(v, ".cache/drip/sessions"))?
+    }
+    SessionDir.parse(".drip/sessions")?
+}
+
+pub fn SessionDir.as_str(d: SessionDir) -> str { d.path.clone() }
+
+pub fn SessionDir.record_path(d: SessionDir, node: drip.domain.NodeKey) -> str {
+    std.path.join(d.path, "${node.as_str()}.json")
+}
+
+/// On-disk `0600` JSON descriptor for a running (or recently exited) local PTY task session.
+/// Kept strictly on local disk; never appended to the drip Merkle event log.
+@derive(Eq, Show, std.Json)
+pub struct SessionRecord {
+    pub node: str
+    pub pid: u64
+    pub fence: u64
+    pub ws_url: str
+    pub resize_url: str
+    pub signal_url: str
+    pub status_url: str
+    pub token: str
+    pub command: Vec<str>
+    pub cwd: str
+    pub started_at: u64
+    pub rows: u16
+    pub cols: u16
+    pub state: str
+    pub exit_code: Option<u32> = .None
+}
+
+/// Redacted summary of a `SessionRecord` with `token` stripped for CLI/UI display.
+@derive(Eq, Show, std.Json)
+pub struct SessionSummary {
+    pub node: str
+    pub pid: u64
+    pub fence: u64
+    pub ws_url: str
+    pub command: Vec<str>
+    pub cwd: str
+    pub started_at: u64
+    pub rows: u16
+    pub cols: u16
+    pub state: str
+    pub exit_code: Option<u32> = .None
+}
+
+pub fn SessionRecord.to_summary(r: SessionRecord) -> SessionSummary {
+    SessionSummary {
+        node: r.node.clone(),
+        pid: r.pid,
+        fence: r.fence,
+        ws_url: r.ws_url.clone(),
+        command: r.command.clone(),
+        cwd: r.cwd.clone(),
+        started_at: r.started_at,
+        rows: r.rows,
+        cols: r.cols,
+        state: r.state.clone(),
+        exit_code: r.exit_code,
+    }
+}
+
+/// Live status payload returned by `GET /api/pty/:node/status`.
+@derive(Eq, Show, std.Json)
+pub struct SessionStatusDoc {
+    pub node: str
+    pub running: bool
+    pub exit_code: Option<u32> = .None
+    pub rows: u16
+    pub cols: u16
+    pub end_offset: u64
+    pub idle_ms: u64
+    pub clients: u64
+}
+
+/// Signal request body accepted by `POST /api/pty/:node/signal`.
+@derive(Eq, Show, std.Json)
+pub struct SessionSignalReq {
+    pub signal: str
+}
