@@ -1,0 +1,472 @@
+/// Gates over HTTP: who may list, check and decide them, and that a refused decision writes nothing.
+/// The harness is in `server_tests.blood`.
+namespace drip.server
+
+priv const DECIDER: str = "\"read\",\"write\""
+
+/// Plants the tree with a gate, `ENG-5`, below `ENG-2`, that blocks `ENG-4`.
+priv fn plant_gate(root: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    plant_tree(root)?
+    assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Ship it?\",\"parent\":\"ENG-2\",\"labels\":{\"kind\":\"gate\"}}")?.status == 201
+    assert api(.Post, "/nodes/ENG-5/edges", root, "{\"kind\":\"blocks\",\"to\":\"ENG-4\"}")?.status == 201
+}
+
+/// Invites a person and returns their token and principal.
+priv fn invited(root: str, name: str, scope: str, rights: str) -> (str, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let made = api(.Post, "/invites", root, "{\"display\":\"${name}\",\"scope\":\"${scope}\",\"rights\":[${rights}]}")?.applied()?
+    let got = api(.Post, "/invites/redeem", "", "{\"code\":\"${made.invite ?? ""}\"}")?
+    (std.json.decode<RedeemedDoc>(got.text)?.token.clone(), made.principal ?? "")
+}
+
+priv fn gates_in(token: str, query: str) -> Vec<GateDoc> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/gates${query}", token, "")?
+    assert r.status == 200
+    std.json.decode<Vec<GateDoc>>(r.text)?
+}
+
+priv fn gate_keys(token: str, query: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.text.join([g.key.clone() for g in gates_in(token, query)?], " ")
+}
+
+/// `ENG-5` as `token` sees it.
+priv fn the_gate(token: str) -> GateDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad, ApiError } {
+    for g in gates_in(token, "?state=all")? { if g.key == "ENG-5" { return g.clone() } }
+    fail ApiError.not_found("gate ENG-5")
+}
+
+priv fn verdict_body(approve: bool, seen: u64) -> str { "{\"approve\":${approve},\"subject_seq\":${seen},\"comment\":\"read it\"}" }
+
+priv fn decided(token: str, approve: bool, seen: u64) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/gates/ENG-5/decide", token, verdict_body(approve, seen))?
+}
+
+priv fn check_code(token: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let r = api(.Get, "/gates/ENG-5/check", token, "")?
+    if r.status == 200 { "ok" } else {
+        assert r.status == 409
+        r.code()
+    }
+}
+
+priv fn ready_keys(token: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.text.join(std.json.decode<DagDoc>(api(.Get, "/streams/ENG/dag", token, "")?.text)?.ready, " ")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deciding over the API
+// ---------------------------------------------------------------------------------------------
+
+test "an approval stands, says whose it is, and frees what the gate blocks" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let (ann, ann_id) = invited(root, "Ann", "*", DECIDER)?
+            let g = the_gate(ann)?
+            assert g.title == "Ship it?" && g.standing == "pending" && g.awaiting && g.blocks == ["ENG-4"]
+            assert check_code(ann)? == "gate_pending" && !ready_keys(ann)?.contains("ENG-4")
+            drip.engine.ClockControl.advance(7)
+            let r = decided(ann, true, g.subject_seq)?
+            assert r.status == 200
+            let d = std.json.decode<GateDecidedDoc>(r.text)?
+            assert d.gate == "ENG-5" && d.approved && !d.replayed && d.subject_seq == g.subject_seq
+            let ok = std.json.decode<GateCheckDoc>(api(.Get, "/gates/ENG-5/check", ann, "")?.text)?
+            assert ok.ok && ok.by == ann_id && ok.seq == d.seq && ok.at == g.asked_at + 7
+            assert ready_keys(ann)?.contains("ENG-4")
+            assert node_of("ENG-5", ann)?.status == "done"
+            // It is closed now: nothing is left to decide.
+            let again = decided(ann, false, g.subject_seq)?
+            assert again.status == 409 && again.code() == "gate" && check_code(ann)? == "ok"
+        }
+    }
+}
+
+test "a rejected gate goes on blocking and can still be approved" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let seen = the_gate(root)?.subject_seq
+            assert decided(root, false, seen)?.status == 200
+            assert check_code(root)? == "gate_rejected" && !ready_keys(root)?.contains("ENG-4")
+            let g = the_gate(root)?
+            assert g.standing == "rejected" && g.awaiting && g.subject_seq == seen
+            assert gate_keys(root, "")?.is_empty()
+            assert decided(root, true, seen)?.status == 200
+            assert check_code(root)? == "ok" && ready_keys(root)?.contains("ENG-4")
+        }
+    }
+}
+
+test "a decision without a version, an answer or a readable body is refused, not guessed" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let seen = the_gate(root)?.subject_seq
+            let before = log_len(root)?
+            for body in ["{\"approve\":true}", "{\"approve\":true,\"subject_seq\":null}", "{\"subject_seq\":${seen}}", "{\"approve\":\"yes\",\"subject_seq\":${seen}}", ""] {
+                assert api(.Post, "/gates/ENG-5/decide", root, body)?.status == 400
+            }
+            assert api(.Post, "/gates/ENG-5/decide", root, "{\"approve\":true}")?.text.contains("subject_seq")
+            let plain = api(.Post, "/gates/ENG-4/decide", root, verdict_body(true, seen))?
+            assert plain.status == 409 && plain.text.contains("ENG-4 is not a gate")
+            assert api(.Post, "/gates/ENG-99/decide", root, verdict_body(true, seen))?.status == 404
+            assert log_len(root)? == before && check_code(root)? == "gate_pending"
+        }
+    }
+}
+
+test "an approval stops standing when its subject moves, its approver goes or it is used" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let (ann, ann_id) = invited(root, "Ann", "*", DECIDER)?
+            let seen = the_gate(ann)?.subject_seq
+            assert decided(ann, true, seen)?.status == 200 && check_code(root)? == "ok"
+            // Talk about a gate does not change it; evidence does.
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"nice\"}")?.status == 201
+            assert check_code(root)? == "ok"
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"wait\"}")?.status == 201
+            assert check_code(root)? == "gate_changed"
+            assert api(.Patch, "/nodes/ENG-5", root, "{\"labels\":{\"status\":\"todo\"}}")?.status == 200
+            assert decided(ann, true, the_gate(ann)?.subject_seq)?.status == 200 && check_code(root)? == "ok"
+            assert api(.Post, "/principals/${ann_id}/revoke", root, "")?.status == 200
+            assert check_code(root)? == "approver_revoked"
+            // A dead approver's token decides nothing either.
+            assert decided(ann, true, seen)?.status == 401
+            assert api(.Patch, "/nodes/ENG-5", root, "{\"labels\":{\"status\":\"todo\"}}")?.status == 200
+            assert decided(root, true, the_gate(root)?.subject_seq)?.status == 200 && check_code(root)? == "ok"
+            let act: drip.engine.Command = .UseGate { gate: node_key("ENG-5")?, digest: drip.event.payload_digest(0, "deploy") }
+            let holder = drip.domain.RawToken.parse(root)?
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => (try s.engine.run(holder, act)).is_ok() })
+            assert check_code(root)? == "gate_used"
+        }
+    }
+}
+
+test "a decision on what has changed since is refused, whatever changed" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            // The last one leaves the gate waiting for ENG-3 as well.
+            for change in [
+                ("/nodes/ENG-5/blocks", "{\"schema\":\"finding@1\",\"body\":\"wait\"}"),
+                ("/nodes/ENG-5", "{\"title\":\"Ship half of it?\"}"),
+                ("/nodes/ENG-5/edges", "{\"kind\":\"blocks\",\"from\":\"ENG-3\"}"),
+            ] {
+                let (path, body) = change
+                let seen = the_gate(root)?.subject_seq
+                assert api(.Post, path, root, body)?.status < 300
+                let before = log_len(root)?
+                let r = decided(root, true, seen)?
+                assert r.status == 409 && r.code() == "gate_changed"
+                assert hint_of(r)? == "See what is new with: drip show ENG-5 --after ${seen}"
+                assert log_len(root)? == before
+            }
+            // Current now, but blocked.
+            let blocked = decided(root, true, the_gate(root)?.subject_seq)?
+            assert blocked.status == 409 && blocked.code() == "gate"
+            assert gate_keys(root, "")?.is_empty() && gate_keys(root, "?state=all")? == "ENG-5"
+        }
+    }
+}
+
+test "a bot decides nothing, whatever its rights, and is told to ask a person" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let strong = bot(root, "strong", "*", "\"read\",\"write\",\"claim\",\"spawn_issue\"", 0)?.token ?? ""
+            let weak = bot(root, "weak", "*", "\"read\"", 0)?.token ?? ""
+            let seen = the_gate(strong)?.subject_seq
+            let before = log_len(root)?
+            for token in [strong, weak] {
+                for version in [seen, 0] {
+                    let r = decided(token, true, version)?
+                    assert r.status == 403 && hint_of(r)?.starts_with("Ask a person")
+                }
+                assert check_code(token)? == "gate_pending"
+            }
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "a person decides only gates in their scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let (outside, _o) = invited(root, "Out", "subtree:ENG-3", DECIDER)?
+            let (inside, _i) = invited(root, "In", "subtree:ENG-2", DECIDER)?
+            let (reader, _r) = invited(root, "Reader", "*", "\"read\"")?
+            let seen = the_gate(root)?.subject_seq
+            let before = log_len(root)?
+            // The same answer for a gate out of reach as for one that does not exist.
+            for key in ["ENG-5", "ENG-99"] {
+                for r in [api(.Post, "/gates/${key}/decide", outside, verdict_body(true, seen))?, api(.Get, "/gates/${key}/check", outside, "")?] {
+                    assert r.status == 403 && r.code() == "out_of_scope" && r.text.contains("target: ${key}")
+                }
+            }
+            let form_out = signed_in(outside)?
+            let csrf = csrf_in(page("/views", form_out)?)
+            assert form("/n/ENG-5/gate", form_out, "_csrf=${csrf}&approve=true&subject_seq=${seen}")?.status == 403
+            assert gate_keys(outside, "?state=all")?.is_empty()
+            let r = decided(reader, true, seen)?
+            assert r.status == 403 && r.code() == "missing_right"
+            assert log_len(root)? == before
+            assert decided(inside, true, seen)?.status == 200
+            // The approver is outside this bot's sight; their approval still stands for it.
+            let worker = bot(root, "worker", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            assert check_code(worker)? == "ok"
+        }
+    }
+}
+
+test "a double submit with one Idempotency-Key decides once" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let seen = the_gate(root)?.subject_seq
+            let first = std.json.decode<GateDecidedDoc>(keyed(.Post, "/gates/ENG-5/decide", root, verdict_body(true, seen), "k1")?.text)?
+            let before = log_len(root)?
+            let second = keyed(.Post, "/gates/ENG-5/decide", root, verdict_body(true, seen), "k1")?
+            assert second.status == 200
+            let d = std.json.decode<GateDecidedDoc>(second.text)?
+            assert d.replayed && !first.replayed && d.seq == first.seq && d.approved
+            let other = keyed(.Post, "/gates/ENG-5/decide", root, verdict_body(false, seen), "k1")?
+            assert other.status == 409 && other.code() == "idempotency_key_reused"
+            assert log_len(root)? == before
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Listing
+// ---------------------------------------------------------------------------------------------
+
+test "the list narrows by place and state, and says who asked and when" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let asker = bot(root, "asker", "*", "\"read\",\"write\"", 0)?
+            let token = asker.token ?? ""
+            drip.engine.ClockControl.advance(30)
+            // An issue that was there before becomes a gate by its label.
+            assert api(.Patch, "/nodes/ENG-3", token, "{\"labels\":{\"kind\":\"gate\"}}")?.status == 200
+            drip.engine.ClockControl.advance(30)
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"labels\":{\"kind\":\"gate\",\"area\":\"ops\"}}")?.status == 200
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Ops\"}")?.status == 201
+            assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"Pay?\",\"labels\":{\"kind\":\"gate\"}}")?.status == 201
+            assert gate_keys(root, "")? == "ENG-3 ENG-5 OPS-1" && gate_keys(root, "?state=awaiting")? == "ENG-3 ENG-5 OPS-1"
+            assert gate_keys(root, "?stream=OPS")? == "OPS-1" && gate_keys(root, "?under=ENG-2")? == "ENG-5"
+            let g = gates_in(root, "?under=ENG-3")?
+            assert g.len() == 1 && g[0].asked_by == (asker.principal ?? "") && g[0].asked_at == node_of("ENG-3", root)?.created_at + 30
+            assert decided(root, true, the_gate(root)?.subject_seq)?.status == 200
+            assert gate_keys(root, "?stream=ENG")? == "ENG-3" && gate_keys(root, "?stream=ENG&state=all")? == "ENG-3 ENG-5"
+            assert api(.Get, "/gates?state=closed", root, "")?.status == 400
+            assert api(.Get, "/gates?stream=NOPE", root, "")?.status == 404
+            let near = bot(root, "near", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            assert gate_keys(near, "?state=all")? == "ENG-5"
+            assert api(.Get, "/gates?under=ENG-3", near, "")?.status == 403
+            let blind = bot(root, "blind", "*", "\"write\"", 0)?.token ?? ""
+            for path in ["/gates", "/gates/ENG-5/check"] { assert api(.Get, path, blind, "")?.code() == "missing_right" }
+        }
+    }
+}
+
+test "a check is never cached and is made anew each time" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let seen = the_gate(root)?.subject_seq
+            for status in [409u16, 200u16] {
+                let r = http.Call.execute(http.ClientRequest.get("http://local/api/v1/gates/ENG-5/check").with_bearer(root)?)?
+                assert r.status == status && r.header("cache-control") == .Some("no-store")
+                if status == 409 { assert decided(root, true, seen)?.status == 200 }
+            }
+            let plain = api(.Get, "/gates/ENG-4/check", root, "")?
+            assert plain.status == 409 && plain.code() == "gate"
+            assert api(.Get, "/gates/ENG-99/check", root, "")?.status == 404
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The form
+// ---------------------------------------------------------------------------------------------
+
+test "the form decides for a signed-in person and returns to the issue" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/n/ENG-5", cookie)?)
+            let seen = the_gate(root)?.subject_seq
+            for fields in ["approve=true", "approve=true&subject_seq=", "approve=true&subject_seq=x", "subject_seq=${seen}", "approve=maybe&subject_seq=${seen}"] {
+                assert form("/n/ENG-5/gate", cookie, "_csrf=${csrf}&${fields}")?.status == 400
+            }
+            assert check_code(root)? == "gate_pending"
+            let no = form("/n/ENG-5/gate", cookie, "_csrf=${csrf}&approve=false&subject_seq=${seen}&comment=not+yet")?
+            assert no.status == 303 && no.location == "/n/ENG-5" && check_code(root)? == "gate_rejected"
+            assert page("/n/ENG-5", cookie)?.text.contains("not yet")
+            let yes = form("/n/ENG-5/gate", cookie, "_csrf=${csrf}&approve=true&subject_seq=${seen}")?
+            assert yes.status == 303 && yes.location == "/n/ENG-5" && check_code(root)? == "ok"
+        }
+    }
+}
+
+test "a cookie decides nothing without the anti-forgery token or from another site" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/views", cookie)?)
+            let seen = the_gate(root)?.subject_seq
+            let before = log_len(root)?
+            let fields = "approve=true&subject_seq=${seen}"
+            for body in ["${fields}", "_csrf=&${fields}", "_csrf=wrong&${fields}"] { assert form("/n/ENG-5/gate", cookie, body)?.status == 403 }
+            // The right token does not help a page of another site.
+            for from in [("Origin", "https://evil.example"), ("Origin", "null"), ("Sec-Fetch-Site", "cross-site")] {
+                let (name, value) = from
+                assert posted(cookie, "_csrf=${csrf}&${fields}", name, value)?.status == 403
+            }
+            let bare = http.ClientRequest.post("http://local/api/v1/gates/ENG-5/decide").with_header("Cookie", cookie)?.with_json_body(verdict_body(true, seen))
+            assert Reply.of(http.Call.execute(bare)?)?.code() == "csrf"
+            assert log_len(root)? == before && check_code(root)? == "gate_pending"
+            assert posted(cookie, "_csrf=${csrf}&${fields}", "Origin", "http://local")?.status == 303
+            assert check_code(root)? == "ok"
+        }
+    }
+}
+
+/// The gate form, sent with one more header.
+priv fn posted(cookie: str, body: str, name: str, value: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("http://local/n/ENG-5/gate").with_text_body(body).with_header("Content-Type", "application/x-www-form-urlencoded")?
+    Reply.of(http.Call.execute(req.with_header("Cookie", cookie)?.with_header(name, value)?)?)?
+}
+
+test "a form drawn before the evidence changed decides nothing and shows what is new" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"all green\"}")?.status == 201
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/n/ENG-5", cookie)?)
+            let seen = the_gate(root)?.subject_seq
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"<b>two tests fail</b>\"}")?.status == 201
+            let before = log_len(root)?
+            let fields = "_csrf=${csrf}&approve=true&subject_seq=${seen}&comment=looks+good"
+            let r = form("/n/ENG-5/gate", cookie, fields)?
+            assert r.status == 409 && r.kind.starts_with("text/html")
+            assert r.text.contains("&lt;b&gt;two tests fail") && !r.text.contains("<b>two tests") && !r.text.contains("all green")
+            assert r.text.contains("looks good") && r.text.contains("href=\"/n/ENG-5\"")
+            assert log_len(root)? == before && check_code(root)? == "gate_pending"
+            // Whoever may write but not read learns only that it changed.
+            let (writer, _w) = invited(root, "Writer", "*", "\"write\"")?
+            let theirs = http.ClientRequest.post("http://local/n/ENG-5/gate").with_text_body(fields).with_bearer(writer)?
+            let told = Reply.of(http.Call.execute(theirs)?)?
+            assert told.status == 409 && !told.text.contains("two tests fail")
+        }
+    }
+}
+
+test "a demo visitor cannot decide a gate" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let opened = open_workspace(test_config(true), .None)?
+        let .Some(root_token) = opened.root_token else { fail ApiError.not_found("no root token") }
+        let .Some(public) = opened.state.demo.clone() else { fail ApiError.not_found("no demo token") }
+        let root = root_token.reveal()
+        let h = ServerHandle.new(move opened.state)
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let key = api(.Post, "/streams/DEMO/nodes", root, "{\"title\":\"Launch?\",\"labels\":{\"kind\":\"gate\"}}")?.applied()?.node ?? ""
+            let cookie = cookie_of(page("/demo", "")?)
+            let csrf = csrf_in(page("/s/DEMO/board", cookie)?)
+            let seen = gates_in(public.reveal(), "")?[0].subject_seq
+            let before = log_len(root)?
+            assert !csrf.is_empty() && form("/n/${key}/gate", cookie, "_csrf=${csrf}&approve=true&subject_seq=${seen}")?.status == 403
+            assert api(.Post, "/gates/${key}/decide", public.reveal(), verdict_body(true, seen))?.status == 403
+            assert log_len(root)? == before
+            assert api(.Post, "/gates/${key}/decide", root, verdict_body(true, seen))?.status == 200
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Over a socket
+// ---------------------------------------------------------------------------------------------
+
+/// Sends one request on a connection of its own, and reads the answer as far as `until`.
+priv fn told(port: u16, request: str, until: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let c = dial(port, request)?
+    defer std.sys.Net.close_quiet(move c)
+    let got = std.bytes.Bytes.new()
+    read_to(c, mut got, until)?
+}
+
+test "over a real socket a gate is checked, decided and checked again" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h) } {
+            let seen: u64 = provide { http.Call.Loopback } {
+                plant_gate(root)?
+                the_gate(root)?.subject_seq
+            }
+            // Port 0 takes a free one, so this never meets a running server.
+            let (bound, running) = http.BoundServer.bind(http.ServerConfig { port: 0, tick_ms: .Some(1000) })?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let (served, said) = scope {
+                let client = fork {
+                    let r: Option<Vec<str>> = try {
+                        [
+                            told(port, wire("GET /api/v1/gates/ENG-5/check", root, ""), "gate_pending")?,
+                            told(port, wire("POST /api/v1/gates/ENG-5/decide", root, verdict_body(true, seen)), "\"replayed\"")?,
+                            told(port, wire("GET /api/v1/gates/ENG-5/check", root, ""), "\"ok\"")?,
+                        ]
+                    }
+                    theirs.shutdown()
+                    r ?? []
+                }
+                let ok = provide { DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let ran: Option<()> = try bound.run()
+                    ran is .Some(_)
+                }
+                let heard: Vec<str> = match std.tasks.Task.join(move client) {
+                    .Ok(v) => v,
+                    .Err(_) => [],
+                }
+                (ok, heard)
+            }
+            assert served && said.len() == 3
+            assert said[0].contains("409 Conflict") && said[1].contains("200 OK") && said[2].contains("200 OK")
+            for x in said { assert x.contains("Cache-Control: no-store") || x.contains("cache-control: no-store") }
+        }
+    }
+}
