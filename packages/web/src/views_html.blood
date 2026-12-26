@@ -132,8 +132,11 @@ priv struct AppNav {
 }
 
 /// What the viewer's capability grants. The server has already refused an expired one, so the
-/// chain is resolved without a clock.
-priv fn grant_of(st: drip.state.WorldState, v: Viewer) -> Option<drip.ocap.Effective> { (try drip.ocap.resolve(st, v.cap, 0)).ok() }
+/// chain is resolved without a clock. A replayed page grants nothing: the past cannot be changed.
+priv fn grant_of(st: drip.state.WorldState, v: Viewer) -> Option<drip.ocap.Effective> {
+    if v.replay is .Some(_) { return .None }
+    (try drip.ocap.resolve(st, v.cap, 0)).ok()
+}
 
 /// Whether `grant` carries `right`. Forms the kernel would refuse are not offered.
 priv fn allows(grant: Option<drip.ocap.Effective>, right: drip.ocap.Right) -> bool {
@@ -177,8 +180,9 @@ priv fn app_page(st: drip.state.WorldState, v: Viewer, nav: AppNav, title: str, 
         b.attr("data-stream", s.as_str())
         b.attr("data-create", create_href(grant, s))
     }
-    // The event log tails itself; every other page follows the log from the last event it shows.
-    let follows: bool = nav.active != "log"
+    // The event log tails itself and a replayed page stays at its moment; every other page follows
+    // the log from the last event it shows.
+    let follows: bool = nav.active != "log" && v.replay is .None
     if follows { b.attr("data-live-seq", if st.seq() == 0 { "" } else { "${st.seq() - 1}" }) }
     app_rail(mut b, st, v, nav)
     b.open("div")
@@ -204,8 +208,9 @@ priv fn app_page(st: drip.state.WorldState, v: Viewer, nav: AppNav, title: str, 
     shortcuts_dialog(mut b)
     b.open("script")
     b.raw_trusted(app_script())
+    b.raw_trusted(pulse_script())
     b.close("script")
-    page("${title} | drip", trusted_static("${app_css()}${subtree_css()}"), b.finish())
+    page("${title} | drip", trusted_static("${app_css()}${subtree_css()}${slots_css()}"), b.finish())
 }
 
 /// The command palette, filled by `app_script` from the links on the page.
@@ -279,7 +284,9 @@ priv fn shortcuts_dialog(mut b: HtmlBuf) {
     b.close("kbd")
     b.close("dt")
     b.elem("dd", "", "Open the command palette")
-    for x in shortcuts() {
+    let all = shortcuts()
+    all.append_move(move scrubber_shortcuts())
+    for x in all {
         let (keys, what) = x
         b.open("dt")
         for k in keys.split(" ") { b.elem("kbd", "", k) }
@@ -369,6 +376,13 @@ priv fn app_rail(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, nav: AppN
     b.open("div")
     b.attr("class", "rail-user")
     principal_pill(mut b, st, v.principal)
+    // A replayed page carries no form at all.
+    if v.replay is .None { signout_form(mut b, v) }
+    b.close("div")
+    b.close("nav")
+}
+
+priv fn signout_form(mut b: HtmlBuf, v: Viewer) {
     form_open(mut b, SIGNOUT_ACTION, v, "")
     b.open("button")
     b.attr("class", "btn btn--ghost btn--sm signout")
@@ -379,8 +393,6 @@ priv fn app_rail(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, nav: AppN
     b.elem("span", "label-text", "Sign out")
     b.close("button")
     b.close("form")
-    b.close("div")
-    b.close("nav")
 }
 
 priv fn app_topbar(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, nav: AppNav, follows: bool) {
@@ -700,6 +712,7 @@ priv fn bot_limits(mut b: HtmlBuf, id: str, e: drip.ocap.Effective) {
     b.attr("class", "form-inline")
     number_field(mut b, "${id}-depth", "max_bot_depth", "Child-bot depth", 0, 0, std.num.min(8, e.max_bot_depth.to_u64().saturating_sub(1)))
     number_field(mut b, "${id}-ttl", "ttl_hours", "Expires in (hours)", 24, 1, 720)
+    budget_fields(mut b, id, e)
     b.close("div")
 }
 
@@ -1040,7 +1053,7 @@ priv fn filter_chip(mut b: HtmlBuf, href: str, label: str, on: bool) {
     b.close("a")
 }
 
-priv fn issue_row(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.Row) {
+priv fn issue_row(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.Row, now: u64) {
     b.open("a")
     b.attr("class", if r.ready { "issue-row issue-row--list is-ready" } else { "issue-row issue-row--list" })
     b.attr("href", node_path(r.key))
@@ -1054,6 +1067,7 @@ priv fn issue_row(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.Row) 
     if r.ready { ready_pill(mut b) }
     let blockers: u64 = open_blockers(st, r.key)
     if blockers > 0 { blocked_pill(mut b, blockers) }
+    lane_badge(mut b, st, r.key, now)
     b.close("span")
     b.open("span")
     match r.claimed_by {
@@ -1064,7 +1078,7 @@ priv fn issue_row(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.Row) 
     b.close("a")
 }
 
-priv fn list_groups_html(mut b: HtmlBuf, st: drip.state.WorldState, groups: Vec<drip.views.Group>, grouped: bool) {
+priv fn list_groups_html(mut b: HtmlBuf, st: drip.state.WorldState, groups: Vec<drip.views.Group>, grouped: bool, now: u64) {
     let total: u64 = 0
     for g in groups { total += g.rows.len() }
     b.open("div")
@@ -1079,7 +1093,7 @@ priv fn list_groups_html(mut b: HtmlBuf, st: drip.state.WorldState, groups: Vec<
             b.elem("span", "count", "${g.rows.len()}")
             b.close("div")
         }
-        for r in g.rows { issue_row(mut b, st, r) }
+        for r in g.rows { issue_row(mut b, st, r, now) }
     }
     b.close("div")
 }
@@ -1152,7 +1166,7 @@ pub fn render_list_view_with(st: drip.state.WorldState, v: Viewer, stream: drip.
     b.close("form")
     b.elem("p", "hint filter-hint", "One filter at a time: area=web, area!=web, owner? (has the label) or !estimate (lacks it).")
     match res {
-        .Nodes { groups, .. } => list_groups_html(mut b, st, groups, false),
+        .Nodes { groups, .. } => list_groups_html(mut b, st, groups, false, now),
         _ => {},
     }
     split_close(mut b, v, stream, creates)
@@ -1271,6 +1285,7 @@ pub fn render_dag_view_with(st: drip.state.WorldState, v: Viewer, stream: drip.d
     }
     scope.window = lens.window
     let b: HtmlBuf = HtmlBuf.new()
+    scrubber_bar(mut b, v)
     let crumb: str = "Graph"
     match focus {
         .Some(f) => {
@@ -1423,7 +1438,7 @@ priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: dri
             b.elem("dt", "", "Expires")
             b.elem("dd", "", "${fmt_rel(c.expires_at, now)} (${fmt_time(c.expires_at)})")
             b.close("dl")
-            if mine {
+            if mine && v.replay is .None {
                 b.elem("p", "hint", "The forms on this page send the fence for you. On the command line, pass --fence ${c.fence}.")
                 form_open(mut b, node_action(k, "renew"), v, "form-inline")
                 fence_field(mut b, c)
@@ -1637,6 +1652,7 @@ pub fn render_node_detail(
     let blockers: u64 = open_blockers(st, key)
     if blockers > 0 { blocked_pill(mut b, blockers) }
     label_chips(mut b, n.labels)
+    lane_badge(mut b, st, key, now)
     b.close("div")
     b.open("p")
     b.attr("class", "hint")
@@ -1681,6 +1697,7 @@ pub fn render_node_detail(
     b.open("aside")
     b.attr("class", "side")
     claim_panel(mut b, st, v, n, allows(grant, .Claim), now)
+    gate_panel(mut b, st, blobs, v, n, now)
     b.open("section")
     b.attr("class", "panel panel-pad")
     b.attr("id", "status")
@@ -1726,360 +1743,7 @@ pub fn render_node_detail(
     app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "", crumbs: stream_crumbs(st, stream, key.as_str()) }, "${key.as_str()} ${n.title}", b.finish())
 }
 
-// ---------------------------------------------------------------- (f) agents
-
-priv fn right_pills(mut b: HtmlBuf, r: drip.ocap.CapRights) {
-    for x in drip.ocap.all_rights() {
-        if r.has(x) { b.elem("span", "badge", x.name()) }
-    }
-}
-
-/// Whether `c` simply ran out, as every browser sign-in does. A revoked one did not: somebody ended it.
-priv fn cap_expired(c: drip.views.CapRow, now: u64) -> bool { !c.revoked && c.expires_at is .Some(t) && t <= now }
-
-/// Every capability of one principal. Expired ones pile up with each sign-in, so they fold away.
-priv fn cap_lines(mut b: HtmlBuf, st: drip.state.WorldState, caps: Vec<drip.views.CapRow>, now: u64) {
-    let expired: u64 = 0
-    for c in caps {
-        if cap_expired(c, now) { expired += 1 } else { cap_line(mut b, st, c, now) }
-    }
-    if expired == 0 { return }
-    b.open("details")
-    b.attr("class", "expired-caps")
-    b.elem("summary", "", "${expired} expired")
-    for c in caps {
-        if cap_expired(c, now) { cap_line(mut b, st, c, now) }
-    }
-    b.close("details")
-}
-
-priv fn cap_line(mut b: HtmlBuf, st: drip.state.WorldState, c: drip.views.CapRow, now: u64) {
-    let eff: Option<drip.ocap.Effective> = (try drip.ocap.resolve(st, c.cap, now)).ok()
-    b.open("div")
-    b.attr("class", "cap-line")
-    b.attr("data-cap", c.cap.as_str())
-    b.open("span")
-    b.attr("class", if c.live { "cap-chip" } else { "cap-chip is-dead" })
-    b.elem("b", "", c.cap.as_str())
-    match eff {
-        .Some(e) => b.text(e.scope.label()),
-        .None => b.text(c.scope),
-    }
-    b.close("span")
-    match eff {
-        .Some(e) => {
-            right_pills(mut b, e.rights)
-            b.elem("span", "badge badge--violet", "bot depth ${e.max_bot_depth} left")
-            match e.expires_at {
-                .Some(t) => b.elem("span", "badge", "expires ${fmt_rel(t, now)}"),
-                .None => b.elem("span", "badge", "no expiry"),
-            }
-            b.elem("span", "badge badge--green", "live")
-        },
-        .None => {
-            b.elem("span", "badge", c.rights)
-            b.elem("span", "badge", "bot depth ${c.max_bot_depth}")
-            if c.revoked {
-                b.elem("span", "badge badge--red", "revoked")
-            } else if cap_expired(c, now) {
-                b.elem("span", "badge", "expired ${fmt_rel(c.expires_at ?? now, now)}")
-            } else {
-                b.elem("span", "badge badge--red", "dead chain")
-            }
-        },
-    }
-    match c.parent {
-        .Some(p) => b.elem("span", "hash", "from ${p.as_str()}"),
-        .None => b.elem("span", "badge badge--amber", "root grant"),
-    }
-    b.close("div")
-}
-
-priv fn agent_card(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.AgentRow, now: u64) {
-    let kind: str = if !r.is_bot { "human" } else if r.depth <= 1 { "bot" } else { "child" }
-    let cls: str = "deleg-card deleg-card--${kind}"
-    if r.revoked { cls.push(" is-revoked") }
-    b.open("div")
-    b.attr("class", cls)
-    b.attr("data-principal", r.id.as_str())
-    b.elem("span", if r.is_bot { "avatar avatar--bot" } else { "avatar" }, initials(r.display))
-    b.open("div")
-    b.elem("div", "deleg-name", r.display)
-    let sub: str = r.id.as_str()
-    if r.is_bot {
-        sub.push(" · bot depth ${r.depth} · owner ${principal_name(st, r.owner)}")
-        if r.creator is .Some(c) { sub.push(" · created by ${principal_name(st, c)}") }
-    } else {
-        sub.push(" · person")
-    }
-    b.elem("div", "deleg-sub", sub)
-    b.open("div")
-    b.attr("class", "deleg-caps")
-    if r.caps.is_empty() { b.elem("span", "deleg-sub", "No capabilities.") }
-    cap_lines(mut b, st, r.caps, now)
-    b.close("div")
-    if !r.claims.is_empty() {
-        b.open("div")
-        b.attr("class", "deleg-meta")
-        for k in r.claims {
-            b.open("a")
-            b.attr("class", "chip")
-            b.attr("href", node_path(k))
-            b.text("holds ${k.as_str()}")
-            b.close("a")
-        }
-        b.close("div")
-    }
-    b.close("div")
-    if r.revoked {
-        b.elem("span", "badge badge--red", "revoked")
-    } else {
-        b.elem("span", if r.is_bot { "badge badge--cyan" } else { "badge badge--violet" }, if r.is_bot { "bot" } else { "person" })
-    }
-    b.close("div")
-}
-
-/// The delegation tree: people at the root, each bot under the principal that created it.
-priv fn delegation_tree(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<drip.views.AgentRow>, now: u64) {
-    b.open("div")
-    b.attr("class", "deleg")
-    let open: u64 = 0
-    for r in rows {
-        while open > r.indent {
-            b.close("div")
-            open -= 1
-        }
-        while open < r.indent {
-            b.open("div")
-            b.attr("class", "deleg-children")
-            open += 1
-        }
-        agent_card(mut b, st, r, now)
-    }
-    while open > 0 {
-        b.close("div")
-        open -= 1
-    }
-    b.close("div")
-}
-
-/// Whether the principal can still act: not revoked itself, and holding a capability whose whole
-/// chain is live. Everyone else is what the page calls revoked.
-priv fn row_live(r: drip.views.AgentRow) -> bool { !r.revoked && r.caps.any { c => c.live } }
-
-/// `rows` without the principals that are not live. A live one below a hidden one moves up to its
-/// nearest visible ancestor; its card still names who created it.
-priv fn live_rows(rows: Vec<drip.views.AgentRow>) -> Vec<drip.views.AgentRow> {
-    let out: Vec<drip.views.AgentRow> = []
-    // Whether each ancestor of the current row is shown, outermost first.
-    let above: Vec<bool> = []
-    for r in rows {
-        while above.len() > r.indent { let _ = above.pop() ?? false }
-        let live: bool = row_live(r)
-        if live {
-            let shown: u64 = 0
-            for a in above {
-                if a { shown += 1 }
-            }
-            let kept = r.clone()
-            kept.indent = shown
-            out.push(kept)
-        }
-        above.push(live)
-    }
-    out
-}
-
-/// The count of principals, the toggle for revoked ones, and the delegation tree. Revoked ones are
-/// left out unless `show_revoked`. `path` is the page's own address, which the toggle links to.
-priv fn people_section(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<drip.views.AgentRow>, path: str, show_revoked: bool, now: u64) {
-    let live = live_rows(rows)
-    let gone: u64 = rows.len() - live.len()
-    b.open("div")
-    b.attr("class", "chips")
-    b.elem("span", "muted", if gone == 0 {
-        "${live.len()} live"
-    } else if show_revoked {
-        "${live.len()} live · ${gone} revoked"
-    } else {
-        "${live.len()} live · ${gone} revoked hidden"
-    })
-    if gone > 0 {
-        b.open("a")
-        b.attr("class", "btn btn--ghost btn--sm")
-        b.attr("href", if show_revoked { path } else { "${path}?show_revoked=1" })
-        b.text(if show_revoked { "Hide revoked" } else { "Show revoked (${gone})" })
-        b.close("a")
-    }
-    b.close("div")
-    if rows.is_empty() {
-        b.elem("div", "empty panel", "No principals yet.")
-    } else if show_revoked {
-        delegation_tree(mut b, st, rows, now)
-    } else if live.is_empty() {
-        b.elem("div", "empty panel", "Nobody here is live.")
-    } else {
-        delegation_tree(mut b, st, live, now)
-    }
-}
-
-/// Whether the holder of `e` may revoke `p`: a bot they created or own, or, with the grant right
-/// (or for any bot), a principal whose every capability came through theirs.
-priv fn may_revoke(st: drip.state.WorldState, e: drip.ocap.Effective, p: drip.ocap.Principal) -> bool {
-    if p.kind is .Bot { owner, creator, .. } && (owner == e.holder || creator == e.holder) { return true }
-    if !p.is_bot() && !e.rights.has(.Grant) { return false }
-    let held = st.caps_held_by(p.id)
-    for c in held {
-        if c.id == e.cap || !st.cap_descends_from(c.id, e.cap) { return false }
-    }
-    !held.is_empty()
-}
-
-/// The invite, spawn and revoke forms the holder of `e` can use. Every preset is one the kernel
-/// accepts: scope, rights and depth start inside the viewer's own. Only the live among `rows` are
-/// offered for revocation.
-priv fn delegation_forms(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, e: drip.ocap.Effective, rows: Vec<drip.views.AgentRow>) {
-    let scope: str = e.scope.label()
-    let person: bool = st.principal(v.principal) is .Some(me) && !me.is_bot()
-    let depth: u64 = e.max_bot_depth.to_u64()
-    if person && e.rights.has(.Grant) {
-        form_open(mut b, INVITE_PERSON_ACTION, v, "form panel panel-pad")
-        b.elem("div", "panel-head", "Invite a person")
-        b.open("div")
-        b.attr("class", "form-inline")
-        input_field(mut b, fld("invite-handle", "handle", "Handle"), "", "grace", true)
-        input_field(mut b, fld("invite-name", "display", "Name (optional)"), "", "Grace Hopper", false)
-        b.close("div")
-        input_field(mut b, fld("invite-scope", "scope", "Scope"), scope, "*, stream:KEY or subtree:KEY-1", true)
-        rights_checks(mut b, "invite-rights", e.rights)
-        b.open("div")
-        b.attr("class", "form-inline")
-        number_field(mut b, "invite-depth", "max_bot_depth", "Bot depth", std.num.min(1, depth), 0, std.num.min(8, depth))
-        number_field(mut b, "invite-ttl", "ttl_hours", "Expires in (hours)", 168, 1, 8760)
-        b.close("div")
-        b.elem("p", "hint", "You get a link to send them. It works once and is shown once.")
-        submit_button(mut b, "Create invite", "btn--primary")
-        b.close("form")
-    }
-    if e.rights.has(.SpawnBot) {
-        if depth == 0 {
-            b.open("section")
-            b.attr("class", "panel panel-pad")
-            b.elem("div", "panel-head", "Spawn a child bot")
-            b.elem("p", "muted", "Your capability has no bot depth left, so it cannot spawn bots.")
-            b.close("section")
-        } else {
-            form_open(mut b, SPAWN_BOT_ACTION, v, "form panel panel-pad")
-            b.elem("div", "panel-head", "Spawn a child bot")
-            input_field(mut b, fld("spawn-name", "display", "Bot name"), "", "planner", true)
-            input_field(mut b, fld("spawn-scope", "scope", "Scope"), scope, "subtree:KEY-1", true)
-            rights_checks(mut b, "spawn-rights", e.rights)
-            bot_limits(mut b, "spawn", e)
-            b.elem("p", "hint", "Scope, rights and expiry can only narrow yours. The bot's token is shown once.")
-            submit_button(mut b, "Spawn bot", "btn--primary")
-            b.close("form")
-        }
-    }
-    if !e.rights.has(.Grant) && !e.rights.has(.SpawnBot) { return }
-    let caps: Vec<(str, str)> = [("", "Choose a capability")]
-    for c in st.capabilities() {
-        if c.revoked || c.id == v.cap || !st.cap_descends_from(c.id, v.cap) { continue }
-        caps.push((c.id.as_str(), "${principal_name(st, c.holder)}: ${c.scope.label()} (${c.id.as_str()})"))
-    }
-    let people: Vec<(str, str)> = [("", "Choose a person or bot")]
-    for r in rows {
-        if !row_live(r) || r.id == v.principal { continue }
-        let .Some(p) = st.principal(r.id) else { continue }
-        if !may_revoke(st, e, p) { continue }
-        people.push((p.id.as_str(), "${p.display} (${p.id.as_str()})"))
-    }
-    revoke_form(mut b, v, REVOKE_CAP_ACTION, "Revoke a capability", fld("revoke-cap", "cap", "Capability"), caps, "You have granted no live capabilities.", "Every capability minted below it dies too. This cannot be undone.", "Revoke capability")
-    revoke_form(mut b, v, REVOKE_PRINCIPAL_ACTION, "Revoke a person or bot", fld("revoke-principal", "principal", "Person or bot"), people, "There is nobody you can revoke.", "Kills every bot it created and every capability below its own. This cannot be undone.", "Revoke person or bot")
-}
-
-/// A revoke form over `options`, whose first entry is only a prompt. With nothing else to choose,
-/// a disabled select says `none` and there is no form to send.
-priv fn revoke_form(mut b: HtmlBuf, v: Viewer, action: str, heading: str, f: Field, options: Vec<(str, str)>, none: str, warning: str, button: str) {
-    if options.len() < 2 {
-        b.open("section")
-        b.attr("class", "panel panel-pad")
-        b.elem("div", "panel-head", heading)
-        b.open("div")
-        b.attr("class", "field")
-        field_label(mut b, f.id, f.label)
-        b.open("select")
-        b.attr("class", "select")
-        b.attr("id", f.id)
-        b.flag("disabled")
-        b.open("option")
-        b.attr("value", "")
-        b.flag("disabled")
-        b.flag("selected")
-        b.text(none)
-        b.close("option")
-        b.close("select")
-        b.close("div")
-        b.close("section")
-        return
-    }
-    form_open(mut b, action, v, "form panel panel-pad")
-    b.elem("div", "panel-head", heading)
-    select_field(mut b, f.id, f.name, f.label, options, "")
-    b.elem("p", "hint", warning)
-    submit_button(mut b, button, "btn--danger")
-    b.close("form")
-}
-
-/// People & Bots: the Human, Bot, Child-Bot delegation tree with each capability's live
-/// effective scope, rights, remaining bot depth, expiry and revocation, plus the invite,
-/// spawn and revoke forms. Principals that are not live are left out unless `show_revoked`.
-pub fn render_agents_view(st: drip.state.WorldState, v: Viewer, show_revoked: bool, now: u64) -> SafeHtml {
-    let rows: Vec<drip.views.AgentRow> = match drip.views.eval_agents(st, now) {
-        .Agents { rows } => rows.clone(),
-        _ => [],
-    }
-    let b: HtmlBuf = HtmlBuf.new()
-    page_head(mut b, "Workspace / People and bots", "Delegation tree", "Every capability chains to a root grant and narrows at each hop. Revoking a link kills everything below it.")
-    match (try drip.ocap.resolve(st, v.cap, now)).ok() {
-        .Some(e) => {
-            b.open("div")
-            b.attr("class", "audit")
-            b.open("div")
-            b.attr("class", "kv")
-            b.elem("span", "k", "Your capability")
-            b.elem("span", "hash", e.cap.as_str())
-            b.close("div")
-            b.open("div")
-            b.attr("class", "kv")
-            b.elem("span", "k", "Effective scope")
-            b.elem("span", "mono", e.scope.label())
-            b.close("div")
-            b.open("div")
-            b.attr("class", "kv")
-            b.elem("span", "k", "Rights")
-            b.open("span")
-            b.attr("class", "chips")
-            right_pills(mut b, e.rights)
-            b.close("span")
-            b.close("div")
-            b.open("div")
-            b.attr("class", "kv")
-            b.elem("span", "k", "Bot depth left")
-            b.elem("span", "mono", "${e.max_bot_depth}")
-            b.close("div")
-            b.close("div")
-        },
-        .None => b.elem("div", "callout callout--bad", "Your capability chain is not live. Sign in again."),
-    }
-    people_section(mut b, st, rows, AGENTS_PATH, show_revoked, now)
-    b.open("div")
-    b.attr("class", "forms-grid")
-    if (try drip.ocap.resolve(st, v.cap, now)).ok() is .Some(e) { delegation_forms(mut b, st, v, e, rows) }
-    b.close("div")
-    app_page(st, v, AppNav { stream: .None, active: "agents", crumbs: ["People and bots"] }, "People and bots", b.finish())
-}
-
-// ---------------------------------------------------------------- (g) user-written views
+// ---------------------------------------------------------------- (f) user-written views
 
 priv fn opt_str(o: Option<str>) -> str {
     match o {
@@ -2323,6 +1987,8 @@ priv fn view_page(st: drip.state.WorldState, events: [drip.event.LogEvent], v: V
     let sorted: bool = drawn.layout is .Board | .List
     let res = if sorted { eval_lens(st, drawn, ask.lens, now) } else { drip.views.evaluate(st, events, drawn, now) }
     let b: HtmlBuf = HtmlBuf.new()
+    // A slice stands in for a board or list, which has no scrubber.
+    if ask.page is .None { scrubber_bar(mut b, v) }
     page_head(mut b, "View / ${spec.slug.as_str()}", spec.title.as_str(), if res is .Agents { .. } { "" } else if res.row_count() == 1 { "1 row." } else { "${res.row_count()} rows." })
     spec_chips(mut b, spec, ask.switch_to, ask.lens)
     if sorted {
@@ -2347,7 +2013,7 @@ priv fn view_page(st: drip.state.WorldState, events: [drip.event.LogEvent], v: V
                     }
                     dag_figure(mut b, st, DagScope { keys: ordered, context: [], focus: spec.under_node.clone(), window: ask.lens.window }, now)
                 },
-                _ => list_groups_html(mut b, st, groups, spec.group_by is .Some(_)),
+                _ => list_groups_html(mut b, st, groups, spec.group_by is .Some(_), now),
             }
         },
         .Agents { rows } => people_section(mut b, st, rows, view_path(spec.slug), ask.show_revoked, now),
@@ -2402,7 +2068,7 @@ pub fn render_views_index(st: drip.state.WorldState, v: Viewer) -> SafeHtml {
     app_page(st, v, AppNav { stream: .None, active: "views", crumbs: ["Views"] }, "Views", b.finish())
 }
 
-// ---------------------------------------------------------------- (h) event log
+// ---------------------------------------------------------------- (g) event log
 
 /// The hash-chained event log with its verification status, Merkle root and head, and a live
 /// Server-Sent Events tail. The tail resumes with `Last-Event-ID` (sent by the browser on
@@ -2477,48 +2143,7 @@ priv fn audit_kv(mut b: HtmlBuf, k: str, value: str) {
     b.close("div")
 }
 
-/// The live tail: an `EventSource` on `[data-sse]` that prepends one row per `drip-event`
-/// (newest first; JSON: seq, at, actor, cap, kind, node, hash, root). Rows are built with
-/// `textContent` only, so event fields can never become markup. The server ends each response after
-/// a moment and the browser reconnects, so the dot turns grey only when that takes over 5 seconds,
-/// as in `app_script`. A refused stream is opened again after 15, from the newest row on the page.
-pub fn log_script() -> str {
-    r##"(function(){
-var body=document.querySelector('[data-sse]');if(!body||!window.EventSource)return;
-var dot=document.querySelector('[data-sse-status]');
-var src=null,lost=0;
-function say(live,label){if(dot){dot.classList.toggle('is-live',live);dot.title=label;}}
-function cell(tr,text,cls){var td=document.createElement('td');if(cls){td.className=cls;}td.textContent=(text===undefined||text===null)?'':String(text);tr.appendChild(td);return td;}
-function when(t){var x=new Date(Number(t)*1000);return isNaN(x)?t:x.toISOString().slice(0,16).replace('T',' ')+' UTC';}
-function add(ev){var d;try{d=JSON.parse(ev.data);}catch(x){return;}
-if(document.getElementById('ev-'+d.seq))return;
-var tr=document.createElement('tr');tr.className='is-new';tr.id='ev-'+d.seq;
-cell(tr,d.seq,'mono');cell(tr,when(d.at),'mono');cell(tr,d.actor,'');cell(tr,d.cap||'genesis','hash');cell(tr,d.kind,'kind');
-var td=cell(tr,'','');if(d.node){var a=document.createElement('a');a.href='/n/'+encodeURIComponent(d.node);a.textContent=String(d.node);td.appendChild(a);}
-cell(tr,String(d.hash||'').slice(0,12),'hash').title=String(d.hash||'');
-cell(tr,String(d.root||'').slice(0,12),'hash').title=String(d.root||'');
-body.insertBefore(tr,body.firstChild);body.setAttribute('data-last-id',String(d.seq));}
-function connect(){
-  clearTimeout(lost);lost=0;
-  if(src){src.close();}
-  var last=body.getAttribute('data-last-id');
-  var url=body.getAttribute('data-sse')+(last?('?after='+encodeURIComponent(last)):'');
-  src=new EventSource(url);
-  src.addEventListener('drip-event',add);src.onmessage=add;
-  src.onopen=function(){clearTimeout(lost);lost=0;say(true,'Live');};
-  src.onerror=function(){
-    if(src.readyState===2){say(false,'Offline');clearTimeout(lost);lost=setTimeout(connect,15000);}
-    else if(!lost){lost=setTimeout(function(){lost=0;say(false,'Reconnecting');},5000);}
-  };
-}
-window.addEventListener('pagehide',function(){clearTimeout(lost);if(src){src.close();}});
-window.addEventListener('pageshow',function(e){if(e.persisted){connect();}});
-connect();
-})();
-"##
-}
-
-// ---------------------------------------------------------------- (i) sign-in and invites
+// ---------------------------------------------------------------- (h) sign-in and invites
 
 priv fn auth_page(title: str, body: SafeHtml) -> SafeHtml {
     let b: HtmlBuf = HtmlBuf.new()
@@ -2646,279 +2271,4 @@ pub fn render_invite_page(st: drip.state.WorldState, code: str, now: u64) -> Saf
         },
     }
     auth_page("Accept invite", b.finish())
-}
-
-// ---------------------------------------------------------------- (j) keyboard layer
-
-/// The live connection of every app page but the event log (it follows the log from
-/// `data-live-seq` and reloads the page shortly after something new, or offers a button when that
-/// would lose the reader's typing, focus, selection or drawing), the Milestone checkbox of the
-/// create form (it edits the labels field, which is what the server reads), and the keyboard layer of every app page: `g` chords, list and board cursor, quick actions, the
-/// command palette and the shortcut list. Static, authored here. It reads links and `data-*`
-/// attributes off the page and writes only through `textContent` and `classList`, so a title can
-/// never become markup.
-pub fn app_script() -> str {
-    r##"(function(){
-var app=document.querySelector('.app'),state=document.querySelector('[data-live-state]'),pill=document.querySelector('[data-live-refresh]');
-if(!app||!state||!pill||!window.EventSource)return;
-var SETTLE=600,PATIENCE=3000,MIN_AGE=4000;
-var seq=Number(app.getAttribute('data-live-seq')||-1),src=null,timer=0,since=0,lost=0,behind=false,touched=false,leaving=false;
-function say(name,label){state.hidden=false;state.className='live-state is-'+name;state.lastChild.textContent=label;}
-function edited(el){
-  if(el.type==='hidden'||el.closest('dialog'))return false;
-  if(el.matches('select')){
-    var first=Array.prototype.findIndex.call(el.options,function(o){return o.defaultSelected;});
-    return el.selectedIndex!==Math.max(first,0);
-  }
-  return el.type==='checkbox'||el.type==='radio'?el.checked!==el.defaultChecked:el.value!==el.defaultValue;
-}
-function busy(){
-  var on=document.activeElement;
-  return touched||(!!on&&on!==document.body)||!!document.querySelector('dialog[open],.is-panning')||
-    String(window.getSelection())!==''||Array.prototype.some.call(document.querySelectorAll('input,textarea,select'),edited);
-}
-function refresh(){
-  leaving=true;
-  if(window.location.hash){window.history.replaceState(null,'',window.location.pathname+window.location.search);}
-  window.location.reload();
-}
-function settle(){
-  timer=0;since=0;
-  if(!behind||leaving||document.hidden)return;
-  if(busy()){pill.hidden=false;}else{refresh();}
-}
-function hear(ev){
-  var n=Number(ev.lastEventId),now=Date.now();
-  if(!(n>seq))return;
-  seq=n;behind=true;since=since||now;
-  clearTimeout(timer);
-  timer=setTimeout(settle,Math.max(0,Math.min(SETTLE,since+PATIENCE-now),MIN_AGE-window.performance.now()));
-}
-function connect(){
-  clearTimeout(lost);lost=0;
-  if(src){src.close();}
-  src=new EventSource('/log/stream'+(seq>=0?'?after='+seq:''));
-  src.addEventListener('drip-event',hear);
-  src.onopen=function(){clearTimeout(lost);lost=0;say('live','Live');};
-  src.onerror=function(){
-    if(src.readyState===2){say('off','Offline');clearTimeout(lost);lost=setTimeout(connect,15000);}
-    else if(!lost){lost=setTimeout(function(){lost=0;say('wait','Reconnecting');},5000);}
-  };
-}
-function handle(e){if(e.type==='wheel'&&!e.ctrlKey&&!e.metaKey)return;if(e.target.closest&&e.target.closest('[data-dag]')){touched=true;}}
-['pointerdown','wheel','keydown'].forEach(function(name){document.addEventListener(name,handle,{capture:true,passive:true});});
-document.addEventListener('click',function(e){if(e.target.closest&&e.target.closest('summary')){touched=true;}});
-document.addEventListener('visibilitychange',function(){if(!timer){settle();}});
-window.addEventListener('beforeunload',function(){leaving=true;});
-window.addEventListener('pagehide',function(){clearTimeout(lost);if(src){src.close();}});
-window.addEventListener('pageshow',function(e){if(e.persisted){leaving=false;connect();}});
-pill.addEventListener('click',refresh);
-connect();
-})();
-(function(){
-document.querySelectorAll('[data-milestone-for]').forEach(function(box){
-  var field=document.getElementById(box.getAttribute('data-milestone-for'));if(!field)return;
-  function labels(){return field.value.split(',').map(function(x){return x.trim();}).filter(Boolean);}
-  function isKind(x){return /^kind\s*=/.test(x);}
-  function isMilestone(x){return /^kind\s*=\s*milestone$/.test(x);}
-  function sync(){box.checked=labels().some(isMilestone);}
-  box.addEventListener('change',function(){
-    var rest=labels().filter(function(x){return box.checked?!isKind(x):!isMilestone(x);});
-    if(box.checked){rest.push('kind=milestone');}
-    field.value=rest.join(', ');
-  });
-  field.addEventListener('input',sync);window.addEventListener('pageshow',sync);
-  sync();box.closest('label').hidden=false;
-});
-})();
-(function(){
-var app=document.querySelector('.app'),palette=document.getElementById('palette'),sheet=document.getElementById('shortcuts');
-if(!app||!palette||!palette.showModal)return;
-var input=document.getElementById('palette-input'),results=document.getElementById('palette-results'),none=document.getElementById('palette-empty');
-var stream=app.getAttribute('data-stream')||'',create=app.getAttribute('data-create')||'';
-var still=window.matchMedia('(prefers-reduced-motion: reduce)');
-var mod=/Mac|iPhone|iPad/.test(navigator.platform||'')?'\u2318K':'Ctrl K';
-document.querySelectorAll('[data-mod]').forEach(function(k){k.textContent=mod;});
-
-function go(href){window.location.assign(href);}
-function streamPage(view){return stream?'/s/'+stream+'/'+view:'/s';}
-function railed(path){var a=document.querySelector('.rail a[data-lens][href^="'+path+'?"]');return a?a.getAttribute('href'):path;}
-function typing(el){return !!el&&(el.isContentEditable||!!(el.closest&&el.closest('input,textarea,select')));}
-function textOf(el,sel){var x=el.querySelector(sel);return x?x.textContent.trim():'';}
-
-var current=null;
-function linkOf(row){return row.matches('a')?row:row.querySelector('.card-title a');}
-function rows(){return Array.prototype.filter.call(document.querySelectorAll('.issue-row,.card,.stream-card'),function(r){return r.offsetParent!==null&&linkOf(r);});}
-function mark(row){
-  if(current){current.classList.remove('is-kbd-focus');}
-  current=row;
-  if(row){row.classList.add('is-kbd-focus');}
-}
-function move(step,quick){
-  var all=rows();if(!all.length)return false;
-  var at=all.indexOf(current);
-  mark(all[at<0?0:Math.max(0,Math.min(all.length-1,at+step))]);
-  linkOf(current).focus({preventScroll:true});
-  current.scrollIntoView({block:'nearest',inline:'nearest',behavior:quick||still.matches?'auto':'smooth'});
-  return true;
-}
-
-function stepStatus(){
-  var home=current&&current.matches('.card')?current:document.getElementById('status');
-  var buttons=home?home.querySelectorAll('.status-form button'):[];
-  if(buttons.length){
-    buttons[(Array.prototype.indexOf.call(buttons,document.activeElement)+1)%buttons.length].focus();
-    return;
-  }
-  var href=current?linkOf(current).getAttribute('href'):'';
-  if(href.indexOf('/n/')===0){go(href+'#status');}
-}
-function titleField(){return document.querySelector('form[action$="/nodes"] input[name="title"]');}
-function newIssue(){
-  var field=titleField();
-  if(field){field.focus({preventScroll:true});field.scrollIntoView({block:'center',behavior:still.matches?'auto':'smooth'});}
-  else if(create){go(create);}
-}
-function filter(){
-  var field=document.querySelector('#list-filter,[data-dag-filter]');
-  if(field){field.focus();field.select();}else{openPalette();}
-}
-function toggleSheet(){if(sheet.open){sheet.close();}else{sheet.showModal();}}
-
-var entries=[],shown=[],active=0;
-function labelOf(a,href){
-  var label;
-  if(a.matches('.dag-link')){label=textOf(a,'.k')+' '+textOf(a,'.t');}
-  else if(a.matches('.ms-card')){label='Focus '+a.getAttribute('data-milestone-key')+' '+textOf(a,'.ms-title');}
-  else if(a.matches('.issue-row')){label=textOf(a,'.issue-key')+' '+textOf(a,'.issue-title');}
-  else if(a.matches('.rail-item')){label=textOf(a,'.label-text');}
-  else if(a.closest('.card')){label=a.closest('.card').getAttribute('data-key')+' '+a.textContent;}
-  else{label=a.children.length?Array.prototype.map.call(a.children,function(c){return c.textContent;}).join(' '):a.textContent;}
-  label=label.replace(/\s+/g,' ').trim();
-  var key=href.indexOf('/n/')===0?href.slice(3):'';
-  return key&&label.indexOf(key)!==0?key:label;
-}
-function collect(){
-  var seen=new Map(),out=[];
-  function put(href,label,kind,run){
-    var old=seen.get(href);
-    if(old){if(kind==='Issue'&&label.length>old.label.length){old.label=label;}return;}
-    var item={href:href,label:label,kind:kind,run:run};seen.set(href,item);out.push(item);
-  }
-  if(stream){
-    put(streamPage('board'),stream+' Board','Page');put(streamPage('list'),stream+' List','Page');put(streamPage('dag'),stream+' Graph','Page');
-  }
-  put('/s','Streams','Page');put('/agents','People and bots','Page');put('/log','Event log','Page');put('/views','Views','Page');
-  document.querySelectorAll('#nav-streams option').forEach(function(o){put('/s/'+o.value,o.value+' '+o.label,'Stream');});
-  app.querySelectorAll('a[href]').forEach(function(a){
-    var href=a.getAttribute('href');
-    if(a.matches('.stream-card')||!/^\/(s|n|v|agents|log|views)(\/[^?#]*)?$/.test(href))return;
-    var kind=href.indexOf('/n/')===0?'Issue':href.indexOf('/v/')===0?'View':'Page';
-    put(href,labelOf(a,href),kind);
-  });
-  document.querySelectorAll('#stream-keys option').forEach(function(o){put('/n/'+o.value,o.value,'Issue');});
-  if(titleField()||create){put('#new','New issue','Action',newIssue);}
-  put('#keys','Keyboard shortcuts','Action',toggleSheet);
-  return out;
-}
-function score(label,q){
-  var t=label.toLowerCase(),at=t.indexOf(q);
-  if(at>=0){return (at===0?0:/[\s\-]/.test(t.charAt(at-1))?100:200)+Math.min(at,99);}
-  var i=0,last=-1,gaps=0;
-  for(var j=0;j<t.length&&i<q.length;j++){
-    if(t.charAt(j)===q.charAt(i)){if(last>=0){gaps+=j-last-1;}last=j;i++;}
-  }
-  return i===q.length?1000+gaps:-1;
-}
-function search(){
-  var q=input.value.trim().toLowerCase();
-  var hits=entries.map(function(item,i){return {item:item,score:score(item.label,q),at:i};}).filter(function(h){return h.score>=0;});
-  hits.sort(function(a,b){return a.score-b.score||a.at-b.at;});
-  shown=hits.map(function(h){return h.item;});
-  var key=q.toUpperCase();
-  if(/^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]*$/.test(key)&&!entries.some(function(item){return item.href==='/n/'+key;})){
-    shown.unshift({href:'/n/'+key,label:'Open '+key,kind:'Issue'});
-  }
-  shown=shown.slice(0,100);
-  results.textContent='';
-  shown.forEach(function(item,i){
-    var li=document.createElement('li'),label=document.createElement('span'),kind=document.createElement('span');
-    li.className='palette-item';li.id='palette-item-'+i;li.setAttribute('role','option');
-    label.className='palette-text';label.textContent=item.label;
-    kind.className='palette-kind';kind.textContent=item.kind;
-    li.appendChild(label);li.appendChild(kind);
-    li.addEventListener('mousedown',function(e){e.preventDefault();});
-    li.addEventListener('mousemove',function(){if(active!==i){activate(i,true);}});
-    li.addEventListener('click',function(){run(item);});
-    results.appendChild(li);
-  });
-  none.hidden=shown.length>0;
-  results.scrollTop=0;
-  activate(0,true);
-}
-function activate(i,keepScroll){
-  active=i;
-  Array.prototype.forEach.call(results.children,function(li,n){
-    li.classList.toggle('is-active',n===i);li.setAttribute('aria-selected',n===i?'true':'false');
-  });
-  var li=results.children[i];
-  if(!li){input.removeAttribute('aria-activedescendant');return;}
-  input.setAttribute('aria-activedescendant',li.id);
-  if(!keepScroll){li.scrollIntoView({block:'nearest'});}
-}
-function run(item){palette.close();if(item.run){item.run();}else{go(item.href);}}
-function openPalette(){
-  if(palette.open)return;
-  if(sheet.open){sheet.close();}
-  entries=collect();input.value='';palette.showModal();input.focus();search();
-}
-input.addEventListener('input',search);
-input.addEventListener('keydown',function(e){
-  if(e.isComposing)return;
-  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-    e.preventDefault();
-    if(shown.length){activate((active+(e.key==='ArrowDown'?1:-1)+shown.length)%shown.length);}
-  }else if(e.key==='Enter'){
-    e.preventDefault();
-    if(shown[active]){run(shown[active]);}
-  }
-});
-[palette,sheet].forEach(function(d){d.addEventListener('click',function(e){if(e.target===d||e.target.closest('[data-close]')){d.close();}});});
-document.querySelectorAll('[data-palette-open]').forEach(function(btn){btn.addEventListener('click',openPalette);});
-
-var places={b:streamPage('board'),l:streamPage('list'),d:streamPage('dag'),a:'/agents',e:'/log',v:'/views',s:'/s'};
-var chord=0;
-document.addEventListener('keydown',function(e){
-  if(!e.key||e.isComposing||e.defaultPrevented)return;
-  if((e.metaKey||e.ctrlKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='k'){
-    e.preventDefault();
-    if(palette.open){palette.close();}else{openPalette();}
-    return;
-  }
-  if(e.metaKey||e.ctrlKey||e.altKey||palette.open)return;
-  if(sheet.open){if(e.key==='?'){e.preventDefault();sheet.close();}return;}
-  if(typing(e.target)){if(e.key==='Escape'){e.target.blur();}return;}
-  if(chord){
-    clearTimeout(chord);chord=0;
-    if(Object.prototype.hasOwnProperty.call(places,e.key)){e.preventDefault();go(railed(places[e.key]));return;}
-  }
-  var on=document.activeElement;
-  switch(e.key){
-    case 'g':chord=setTimeout(function(){chord=0;},1500);break;
-    case 'j':case 'ArrowDown':if(move(1,e.repeat)){e.preventDefault();}break;
-    case 'k':case 'ArrowUp':if(move(-1,e.repeat)){e.preventDefault();}break;
-    case 'Enter':if(current&&!(on&&on.closest('a,button,summary'))){e.preventDefault();go(linkOf(current).getAttribute('href'));}break;
-    case 'o':if(current){e.preventDefault();go(linkOf(current).getAttribute('href'));}break;
-    case 'c':e.preventDefault();newIssue();break;
-    case 's':e.preventDefault();stepStatus();break;
-    case '/':e.preventDefault();filter();break;
-    case '?':e.preventDefault();toggleSheet();break;
-    case 'Escape':mark(null);if(on&&on!==document.body&&on.blur){on.blur();}break;
-  }
-});
-
-if(window.location.hash==='#status'){stepStatus();}
-else if(/^#(quick|dag-child)-title$/.test(window.location.hash)){newIssue();}
-})();
-"##
 }
