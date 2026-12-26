@@ -1,0 +1,279 @@
+/// drip.desktop — Live `ui.terminal.WsSession` (`WsFraming.PersistentPty`) bridge.
+///
+/// Manages the currently attached task's loopback WebSocket connection so teleporting between
+/// tasks or closing the desktop window cleanly detaches the WebSocket without killing or
+/// signaling the supervised `drip run --pty` process.
+namespace drip.desktop
+
+/// Errors raised while connecting, resizing, or signaling a local PTY session.
+@derive(Eq, Show)
+pub enum TransportError {
+    InvalidUrl { reason: str }
+    InvalidToken { reason: str }
+    NotAttached
+    ConnectFailed { message: str }
+    SendFailed { message: str }
+    HttpFailed { message: str }
+}
+
+/// Default non-blocking WebSocket poll timeout in milliseconds (snappy UI loop).
+priv const PTY_POLL_TIMEOUT_MS: u64 = 2u64
+
+/// Timeout in milliseconds for loopback HTTP resize and signal calls.
+priv const PTY_HTTP_TIMEOUT_MS: u64 = 1_000u64
+
+/// Loopback-safe WebSocket dial policy for local `drip.session` PTY endpoints.
+pub fn loopback_ws_dial_config() -> http.WsDialConfig {
+    http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 2_000u64,
+    }
+}
+
+/// Loopback-safe HTTP client fetch policy for local `drip.session` resize/signal endpoints.
+pub fn loopback_http_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "127.0.0.1" || h == "::1" || h == "[::1]" || h == "localhost"
+}
+
+priv fn validate_loopback_ws_url(url: str) fails { TransportError } {
+    let u = http.ws_parse_url(url) catch {
+        e => fail .InvalidUrl { reason: "invalid ws url '${url}': ${e}" },
+    }
+    if !is_loopback_host(u.host) {
+        fail .InvalidUrl { reason: "refusing non-loopback PTY websocket host '${u.host}'" }
+    }
+}
+
+priv fn validate_loopback_http_url(url: str) fails { TransportError } {
+    let u = http.parse_url(url) catch {
+        _ => fail .InvalidUrl { reason: "invalid http url '${url}'" },
+    }
+    if !is_loopback_host(u.host) {
+        fail .InvalidUrl { reason: "refusing non-loopback PTY http host '${u.host}'" }
+    }
+}
+
+priv fn close_opt_ws(move opt: Option<ui.terminal.WsSession>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move opt {
+        .Some(ws) => ws.close(),
+        .None => (),
+    }
+}
+
+priv fn validate_bearer(token: str) -> str fails { TransportError } {
+    let parsed = drip.session.SessionToken.parse(token) catch {
+        e => fail .InvalidToken { reason: "invalid session token: ${e}" },
+    }
+    "Bearer ${parsed.as_str()}"
+}
+
+/// Owning linear bridge holding at most one live `ui.terminal.WsSession` attached to a local
+/// `drip.session` PTY host. Must be released with `PtyBridge.close` before dropping.
+pub struct PtyBridge {
+    priv active_node: Option<str>
+    priv active_record: Option<drip.session.SessionRecord>
+    priv session: Option<ui.terminal.WsSession>
+}
+
+/// Constructs a detached `PtyBridge`.
+pub fn PtyBridge.new() -> PtyBridge {
+    PtyBridge {
+        active_node: .None,
+        active_record: .None,
+        session: .None,
+    }
+}
+
+/// Node key currently attached over WebSocket, if any.
+pub fn PtyBridge.attached_node(b: PtyBridge) -> Option<str> {
+    b.active_node.clone()
+}
+
+/// True when a live WebSocket session is currently attached.
+pub fn PtyBridge.is_attached(b: PtyBridge) -> bool {
+    b.session is .Some(_)
+}
+
+/// Attaches to `record`'s loopback PTY WebSocket using `WsFraming.PersistentPty` and
+/// `Authorization: Bearer <record.token>`. Cleanly detaches any previously attached task
+/// without signaling its PTY.
+pub fn PtyBridge.attach(mut b: PtyBridge, record: drip.session.SessionRecord)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { TransportError } {
+    if b.active_record is .Some(cur) && cur.node == record.node && cur.ws_url == record.ws_url && b.session is .Some(_) {
+        return
+    }
+    b.detach()
+    validate_loopback_ws_url(record.ws_url)?
+    let auth = validate_bearer(record.token)?
+    let ws = ui.terminal.WsSession.connect_with_framing(
+        record.ws_url,
+        loopback_ws_dial_config(),
+        .Some(auth),
+        ui.terminal.WsFraming.PersistentPty,
+    ) catch {
+        http.WsConnError.Transport(e) => fail .ConnectFailed { message: "ws transport error: ${e}" },
+        http.WsConnError.Protocol(e) => fail .ConnectFailed { message: "ws protocol error: ${e}" },
+        std.sys.IoError { kind, path } => fail .ConnectFailed { message: "ws io error (${path}): ${kind}" },
+    }
+    b.active_node = .Some(record.node.clone())
+    b.active_record = .Some(record.clone())
+    close_opt_ws(std.mem.replace<Option<ui.terminal.WsSession>>(mut b.session, .Some(move ws)))
+}
+
+/// Cleanly closes the active WebSocket without signaling or killing the remote PTY process.
+pub fn PtyBridge.detach(mut b: PtyBridge)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let prev = std.mem.replace<Option<ui.terminal.WsSession>>(mut b.session, .None)
+    match move prev {
+        .Some(ws) => ws.close(),
+        .None => (),
+    }
+    b.active_node = .None
+    b.active_record = .None
+}
+
+/// Consumes `b`, detaching any active WebSocket cleanly without killing the PTY.
+pub fn PtyBridge.close(move b: PtyBridge)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let PtyBridge { session, .. } = move b
+    match move session {
+        .Some(ws) => ws.close(),
+        .None => (),
+    }
+}
+
+/// Drains up to `max_reads` incoming `WsIncoming.Output` chunks using a short non-blocking poll
+/// deadline so the UI frame loop stays responsive. Ignores `Cursor` and `ControlIgnored`, and
+/// cleans up automatically when the peer closes the WebSocket.
+pub fn PtyBridge.poll_output(mut b: PtyBridge, max_reads: u64) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let chunks: Vec<Vec<u8>> = []
+    let limit: u64 = if max_reads == 0u64 { 1u64 } else { max_reads }
+    let taken = std.mem.replace<Option<ui.terminal.WsSession>>(mut b.session, .None)
+    let .Some(ws) = move taken else { return chunks }
+    let alive = !ws.is_closed()
+    let reads: u64 = 0u64
+    while alive && reads < limit {
+        reads += 1u64
+        let polled = try ws.poll_event(PTY_POLL_TIMEOUT_MS)
+        match move polled {
+            .Ok(.Some(ev)) => match move ev {
+                .Output(bytes) => chunks.push(std.bytes.Bytes.into_vec(move bytes)),
+                .Cursor(_) | .ControlIgnored | .Ignored => (),
+                .Closed(_) => {
+                    alive = false
+                    break
+                },
+            },
+            .Ok(.None) => break,
+            .Err(_) => {
+                alive = false
+                break
+            },
+        }
+    }
+    if alive && !ws.is_closed() {
+        close_opt_ws(std.mem.replace<Option<ui.terminal.WsSession>>(mut b.session, .Some(move ws)))
+    } else {
+        ws.close()
+        b.active_node = .None
+        b.active_record = .None
+    }
+    chunks
+}
+
+/// Forwards raw PTY stdin bytes to the currently attached WebSocket session.
+pub fn PtyBridge.send_bytes(mut b: PtyBridge, bytes: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { TransportError } {
+    if bytes.len == 0u64 { return }
+    let taken = std.mem.replace<Option<ui.terminal.WsSession>>(mut b.session, .None)
+    let .Some(ws) = move taken else { fail .NotAttached }
+    let res = try ws.send_input(bytes)
+    match res {
+        .Ok(_) => {
+            if ws.is_closed() {
+                ws.close()
+                b.active_node = .None
+                b.active_record = .None
+            } else {
+                close_opt_ws(std.mem.replace<Option<ui.terminal.WsSession>>(mut b.session, .Some(move ws)))
+            }
+        },
+        .Err(err) => {
+            ws.abort()
+            b.active_node = .None
+            b.active_record = .None
+            fail .SendFailed { message: "ws send failed: ${err}" }
+        },
+    }
+}
+
+/// Resizes the currently attached PTY via HTTP `PUT <record.resize_url>` with Bearer auth.
+pub fn PtyBridge.resize(mut b: PtyBridge, rows: u16, cols: u16)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { TransportError } {
+    let .Some(rec) = b.active_record.clone() else { fail .NotAttached }
+    validate_loopback_http_url(rec.resize_url)?
+    let auth = validate_bearer(rec.token)?
+    let size = vt.GridSize {
+        rows: if rows == 0u16 { 1u64 } else { rows.to_u64() },
+        cols: if cols == 0u16 { 1u64 } else { cols.to_u64() },
+    }
+    let status = ui.terminal.send_pty_resize_http(
+        rec.resize_url,
+        size,
+        loopback_http_config(),
+        PTY_HTTP_TIMEOUT_MS,
+        .Some(auth),
+    ) catch {
+        http.ClientError.Request { kind, .. } => fail .HttpFailed { message: "resize request failed: ${kind}" },
+        http.ClientError.Response { kind, .. } => fail .HttpFailed { message: "resize response failed: ${kind}" },
+        std.sys.IoError { kind, path } => fail .HttpFailed { message: "resize io error (${path}): ${kind}" },
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail .HttpFailed { message: "resize returned HTTP ${status}" }
+    }
+}
+
+/// Sends a POSIX/ConPTY signal to `record` via `POST <record.signal_url>` with Bearer auth.
+pub fn PtyBridge.send_signal(record: drip.session.SessionRecord, signal: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { TransportError } {
+    validate_loopback_http_url(record.signal_url)?
+    let auth = validate_bearer(record.token)?
+    let body = std.json.encode<drip.session.SessionSignalReq>(drip.session.SessionSignalReq {
+        signal: signal.clone(),
+    })
+    let timeout = http.ClientTimeout {
+        connect_ms: PTY_HTTP_TIMEOUT_MS,
+        headers_ms: PTY_HTTP_TIMEOUT_MS,
+        total_ms: PTY_HTTP_TIMEOUT_MS,
+        idle_ms: PTY_HTTP_TIMEOUT_MS,
+    }
+    let req = http.ClientRequest.post(record.signal_url)
+        .with_json_body(body)
+        .with_timeout(timeout)
+        .with_header("Authorization", auth) catch {
+            e => fail .InvalidToken { reason: "invalid Authorization header: ${e}" },
+        }
+    let resp = provide { http.ClientFetch(loopback_http_config()) } {
+        http.Client.execute(req) catch {
+            e => fail .HttpFailed { message: "signal request failed: ${e}" },
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .HttpFailed { message: "signal returned HTTP ${resp.status}" }
+    }
+}

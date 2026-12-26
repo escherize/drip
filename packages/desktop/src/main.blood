@@ -1,0 +1,561 @@
+/// drip.desktop — CLI entry point, `--headless-check`, and live native `ui.Window` event loop.
+namespace drip.desktop
+
+/// Periodic live snapshot refresh cadence in nanoseconds (2 seconds).
+priv const REFRESH_INTERVAL_NS: u64 = 2_000_000_000u64
+
+/// Maximum WebSocket output frames drained per UI tick.
+priv const MAX_PTY_READS_PER_FRAME: u64 = 32u64
+
+/// Parsed top-level CLI intent for `drip-desktop`.
+@derive(Eq, Show)
+pub enum CliAction {
+    Help
+    Run(DesktopConfig)
+}
+
+/// CLI help banner for `drip-desktop`.
+pub fn usage_text() -> str {
+    let out = std.text.with_capacity(512u64)
+    out.push("drip-desktop ${VERSION} — Native Blood Control Room & Live Terminal Teleport\n\n")
+    out.push("Usage:\n")
+    out.push("  drip-desktop [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  --url URL          drip server base URL (overrides DRIP_URL / profile)\n")
+    out.push("  --token TOKEN      capability bearer token (overrides DRIP_TOKEN / profile)\n")
+    out.push("  --profile NAME     saved drip profile name\n")
+    out.push("  --session-dir DIR  local PTY session registry directory\n")
+    out.push("  --drip-bin PATH    drip CLI binary path for Dispatch (default: drip)\n")
+    out.push("  --task KEY         initial task key to focus and teleport into\n")
+    out.push("  --demo             launch offline 5-task interactive Control Room demo\n")
+    out.push("  --headless-check   render & verify demo + teleport headlessly, then exit 0\n")
+    out.push("  -h, --help         show this help message\n")
+    out
+}
+
+/// CLI argument parsing error.
+@derive(Eq, Show)
+pub struct ArgError {
+    pub message: str
+}
+
+/// Parses CLI arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_args(args: [str]) -> CliAction fails { ArgError } {
+    let cfg = DesktopConfig {}
+    let i: u64 = 0u64
+    let n = args.len
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--demo" {
+            cfg.demo = true
+            i += 1u64
+        } else if arg == "--headless-check" {
+            cfg.headless_check = true
+            i += 1u64
+        } else if arg == "--url" {
+            if i + 1u64 >= n { fail ArgError { message: "missing value for --url" } }
+            cfg.url = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--token" {
+            if i + 1u64 >= n { fail ArgError { message: "missing value for --token" } }
+            cfg.token = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--profile" {
+            if i + 1u64 >= n { fail ArgError { message: "missing value for --profile" } }
+            cfg.profile = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--session-dir" {
+            if i + 1u64 >= n { fail ArgError { message: "missing value for --session-dir" } }
+            cfg.session_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--drip-bin" {
+            if i + 1u64 >= n { fail ArgError { message: "missing value for --drip-bin" } }
+            let bin = args[i + 1u64].trim()
+            if bin.is_empty() { fail ArgError { message: "--drip-bin cannot be empty" } }
+            cfg.drip_bin = bin
+            i += 2u64
+        } else if arg == "--task" {
+            if i + 1u64 >= n { fail ArgError { message: "missing value for --task" } }
+            let key = drip.domain.NodeKey.parse(args[i + 1u64]) catch {
+                e => fail ArgError { message: "invalid --task key '${args[i + 1u64]}': ${e.why}" },
+            }
+            cfg.initial_task = .Some(key.as_str())
+            i += 2u64
+        } else {
+            fail ArgError { message: "unknown argument: ${arg} (run with --help)" }
+        }
+    }
+    .Run(cfg)
+}
+
+/// Runs the self-contained headless smoke check: boots the 5-task demo state, renders frames into
+/// both `ui.Window.headless(.Dark)` and `ui.FakeShell` with `ui.OutlineText`, runs an end-to-end
+/// `Ctrl+K` Teleport sequence (`DRIP-101` -> `DRIP-102`), verifies state & geometry, and prints
+/// a concise confirmation line to stdout.
+pub fn run_headless_check() -> u8 needs { std.sys.Stdio } {
+    let state = build_demo_state()
+    let scene = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let fake = ui.FakeShell {}
+    let text = ui.OutlineText { advance: 8.4 }
+
+    let k0 = scene.step_with(state, mut sh, text, draw_control_room)
+    if k0 is ui.engine.FrameKind.Idle || sh.core.fb.quads.len() == 0u64 || sh.core.fb.runs.len() == 0u64 {
+        std.sys.Stdio.eprintln("drip-desktop headless check failed: initial headless window frame empty")
+        return 1u8
+    }
+
+    let scene_fake = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+    defer scene_fake.close()
+    scene_fake.prefer(.Instant)
+    let kf = scene_fake.step_with(state, mut fake, text, draw_control_room)
+    if kf is ui.engine.FrameKind.Idle || fake.quads == 0u64 || fake.runs == 0u64 {
+        std.sys.Stdio.eprintln("drip-desktop headless check failed: FakeShell frame empty")
+        return 1u8
+    }
+
+    // Drive Teleport: OpenPalette -> query "102" -> PaletteConfirm.
+    let _ = state.reduce(.OpenPalette)
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh, text, draw_control_room)
+
+    let _ = state.reduce(.PaletteQueryChanged("102"))
+    scene.invalidate()
+    let _ = scene.step_with(state, mut sh, text, draw_control_room)
+
+    let effects = state.reduce(.PaletteConfirm)
+    scene.invalidate()
+    let k_after = scene.step_with(state, mut sh, text, draw_control_room)
+
+    let ok_state = state.tasks.len() == 5u64
+        && state.selected == .Some("DRIP-102")
+        && !state.palette.open
+        && effects.contains(Effect.AttachSession { node: "DRIP-102" })
+        && !(k_after is ui.engine.FrameKind.Idle)
+        && sh.core.fb.quads.len() > 0u64
+        && !state.pane_text_snapshot("DRIP-102").is_empty()
+    if !ok_state {
+        std.sys.Stdio.eprintln("drip-desktop headless check failed: teleport state mismatch")
+        return 1u8
+    }
+
+    let msg = "drip-desktop headless check: ok (demo=5 tasks, teleport=DRIP-101->DRIP-102)\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg)) ?? ()
+    0u8
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live native Control Room event loop
+// ---------------------------------------------------------------------------------------------
+
+priv struct LoopEnv {
+    cfg: DesktopConfig
+    session_dir: drip.session.SessionDir
+    records: Map<str, drip.session.SessionRecord>
+    last_refresh_ns: u64
+    needs_refresh: bool
+}
+
+priv fn sync_live_snapshot(mut state: DesktopState, mut env: LoopEnv)
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let snap = fetch_snapshot(env.cfg, env.session_dir, state.selected)
+    env.records = move snap.records
+    env.last_refresh_ns = std.sys.Clock.now()
+    env.needs_refresh = false
+    let _ = state.reduce(.SyncSnapshot {
+        tasks: move snap.tasks,
+        active_blocks: move snap.active_blocks,
+        whoami: move snap.whoami,
+        connected: snap.connected,
+    })
+}
+
+priv fn execute_effects(
+    move effects: Vec<Effect>,
+    mut state: DesktopState,
+    mut bridge: PtyBridge,
+    mut env: LoopEnv,
+) needs {
+    http.Call, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots,
+} {
+    for eff in move effects {
+        match move eff {
+            .AttachSession { node } => {
+                if env.cfg.demo { continue }
+                if env.records.get_view(node) is .Some(rec) {
+                    let res = try bridge.attach(rec)
+                    if res is .Err(e) {
+                        let _ = state.reduce(.SetBanner(.Some("Attach ${node}: ${e}")))
+                    } else {
+                        let _ = state.reduce(.SetBanner(.None))
+                    }
+                }
+            },
+            .DetachSession { .. } => {
+                if bridge.is_attached() {
+                    bridge.detach()
+                    let _ = state.reduce(.SetBanner(.Some("Detached (PTY still running)")))
+                }
+            },
+            .SendPtyBytes { node, bytes } => {
+                if env.cfg.demo { continue }
+                if bridge.attached_node() == .Some(node) {
+                    let res = try bridge.send_bytes(bytes.view_of())
+                    if res is .Err(e) {
+                        let _ = state.reduce(.SetBanner(.Some("PTY write failed: ${e}")))
+                    }
+                }
+            },
+            .ResizePty { node, rows, cols } => {
+                if env.cfg.demo { continue }
+                if bridge.attached_node() == .Some(node.clone()) {
+                    let res = try bridge.resize(rows, cols)
+                    if res is .Err(e) {
+                        let _ = state.reduce(.SetBanner(.Some("Resize ${node}: ${e}")))
+                    }
+                }
+            },
+            .SignalPty { node, signal } => {
+                if env.cfg.demo { continue }
+                if env.records.get_view(node) is .Some(rec) {
+                    let res = try PtyBridge.send_signal(rec, signal)
+                    if res is .Err(e) {
+                        let _ = state.reduce(.SetBanner(.Some("Signal ${node}: ${e}")))
+                    } else {
+                        let _ = state.reduce(.SetBanner(.Some("Sent ${signal} to ${node}")))
+                    }
+                }
+            },
+            .DispatchTask { node, command } => {
+                if env.cfg.demo {
+                    let _ = state.reduce(.SetBanner(.Some("Demo: dispatched ${node}")))
+                    continue
+                }
+                let res = try dispatch_task(env.cfg, env.session_dir, node, command.view_of())
+                match res {
+                    .Ok(pid) => {
+                        let _ = state.reduce(.SetBanner(.Some("Dispatched ${node} (pid ${pid})")))
+                        env.needs_refresh = true
+                    },
+                    .Err(e) => {
+                        let _ = state.reduce(.SetBanner(.Some("Dispatch ${node}: ${e}")))
+                    },
+                }
+            },
+            .CompleteTask { node, fence } => {
+                if env.cfg.demo {
+                    let _ = state.reduce(.SetBanner(.Some("Demo: marked ${node} done")))
+                    continue
+                }
+                if resolve_api_target(env.cfg) is .Some(target) {
+                    let res = try complete_task(target, node, fence)
+                    match res {
+                        .Ok(_) => {
+                            let _ = state.reduce(.SetBanner(.Some("Completed ${node}")))
+                            env.needs_refresh = true
+                        },
+                        .Err(e) => { let _ = state.reduce(.SetBanner(.Some("Complete ${node}: ${e}"))) },
+                    }
+                } else {
+                    let _ = state.reduce(.SetBanner(.Some("Not connected to drip server")))
+                }
+            },
+            .ReleaseTask { node, fence } => {
+                if env.cfg.demo {
+                    let _ = state.reduce(.SetBanner(.Some("Demo: released ${node}")))
+                    continue
+                }
+                if resolve_api_target(env.cfg) is .Some(target) {
+                    let res = try release_task(target, node, fence)
+                    match res {
+                        .Ok(_) => {
+                            let _ = state.reduce(.SetBanner(.Some("Released ${node}")))
+                            env.needs_refresh = true
+                        },
+                        .Err(e) => { let _ = state.reduce(.SetBanner(.Some("Release ${node}: ${e}"))) },
+                    }
+                }
+            },
+            .RevokeAndStop { node, cap } => {
+                if env.cfg.demo {
+                    let _ = state.reduce(.SetBanner(.Some("Demo: revoked & stopped ${node}")))
+                    continue
+                }
+                let target = resolve_api_target(env.cfg)
+                let res = try revoke_and_stop(target, env.records, node, cap)
+                match res {
+                    .Ok(_) => {
+                        let _ = state.reduce(.SetBanner(.Some("Revoked & stopped ${node}")))
+                        env.needs_refresh = true
+                    },
+                    .Err(e) => { let _ = state.reduce(.SetBanner(.Some("Revoke & Stop ${node}: ${e}"))) },
+                }
+            },
+            .AppendNote { node, schema, body } => {
+                if env.cfg.demo {
+                    let _ = state.reduce(.SetBanner(.Some("Demo: appended note to ${node}")))
+                    continue
+                }
+                if resolve_api_target(env.cfg) is .Some(target) {
+                    let res = try append_note(target, node, schema, body)
+                    match res {
+                        .Ok(_) => {
+                            let _ = state.reduce(.SetBanner(.Some("Note posted to ${node}")))
+                            env.needs_refresh = true
+                        },
+                        .Err(e) => { let _ = state.reduce(.SetBanner(.Some("Post note ${node}: ${e}"))) },
+                    }
+                }
+            },
+            .RefreshNow => {
+                if !env.cfg.demo {
+                    env.needs_refresh = true
+                }
+            },
+        }
+    }
+}
+
+/// Checks for global Control Room shortcuts (`Ctrl+K`/`Cmd+K`, `Escape` when palette is open,
+/// `Alt+Up`/`Alt+Down` task cycling).
+priv fn intercept_global_shortcut(ev: ui.engine.HostEvent, palette_open: bool) -> Option<Msg> {
+    if ev.kind != ui.engine.EV_KEY { return .None }
+    let has_cmd_or_ctrl = (ev.mods & (1u32 | 8u32)) != 0u32
+    let has_alt = (ev.mods & 4u32) != 0u32
+    if has_cmd_or_ctrl && (ev.a == 107i32 || ev.a == 75i32) {
+        return .Some(.OpenPalette)
+    }
+    if palette_open && ev.a == ui.engine.HOST_KEY_ESCAPE {
+        return .Some(.ClosePalette)
+    }
+    if has_alt && ev.a == ui.engine.HOST_KEY_UP {
+        return .Some(.CycleTask(-1i64))
+    }
+    if has_alt && ev.a == ui.engine.HOST_KEY_DOWN {
+        return .Some(.CycleTask(1i64))
+    }
+    .None
+}
+
+priv fn should_forward_to_pane(ev: ui.engine.HostEvent, state: DesktopState, key_handled: bool) -> bool {
+    if state.palette.open { return false }
+    let .Some(sel) = state.selected else { return false }
+    if !state.panes.contains(sel) { return false }
+    if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_TICK {
+        return true
+    }
+    if key_handled { return false }
+    ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_KEY_UP
+}
+
+priv fn release_all_gpu_media(mut state: DesktopState, mut sh: ui.Window) needs { ui.WindowHost } {
+    for key in state.panes.keys() {
+        let _ = state.panes.modify(key) { mut p => p.release_gpu_media(mut sh) }
+    }
+}
+
+priv fn sync_active_gpu_media(mut state: DesktopState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(sel) = state.selected.clone() else { return }
+    let _ = state.panes.modify(sel) { mut p =>
+        if p.has_pending_media_sync() {
+            p.sync_gpu_media(mut sh)
+        }
+    }
+}
+
+priv fn print_window_open_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("drip-desktop: unable to open native GPU window.")
+    std.sys.Stdio.eprintln("  This build or session has no active native windowing backend (e.g. headless Linux")
+    std.sys.Stdio.eprintln("  or missing Wayland + wgpu-native development headers).")
+    std.sys.Stdio.eprintln("  Try:")
+    std.sys.Stdio.eprintln("    drip-desktop --headless-check   Verify rendering & teleport headlessly")
+    std.sys.Stdio.eprintln("    drip attach <TASK_KEY>          Attach to a live PTY directly in your terminal")
+    std.sys.Stdio.eprintln("  For the native GUI window, run on macOS/Windows or build on Linux with Wayland + wgpu headers.")
+}
+
+priv struct WindowApp {
+    state: DesktopState
+    pending_effects: Vec<Effect>
+}
+
+priv fn draw_window_app(app: WindowApp, mut v: ui.View<Msg>) {
+    draw_control_room(app.state, mut v)
+}
+
+priv fn on_window_app(mut app: WindowApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let produced = app.state.reduce(move msg)
+    for e in move produced {
+        app.pending_effects.push(move e)
+    }
+    move cmds
+}
+
+priv fn run_window(cfg: DesktopConfig) -> u8
+    needs {
+        http.Call, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Stdio, std.sys.TlsRoots, ui.WindowHost,
+    } {
+    let session_dir = resolve_session_dir(cfg) catch {
+        e => {
+            std.sys.Stdio.eprintln("drip-desktop: invalid session dir: ${e}")
+            return 2u8
+        },
+    }
+    let mode = ui.SurfaceMode.Standard { min_w_pt: 960.0, min_h_pt: 600.0 }
+    let sh = ui.Window.open(1280.0, 800.0, "drip — Control Room", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() {
+        print_window_open_help()
+        return 2u8
+    }
+
+    let scene = ui.Scene.open<Msg>(1024u64, 1280.0, 800.0)
+    let bridge = PtyBridge.new()
+    let env = LoopEnv {
+        cfg: cfg.clone(),
+        session_dir: move session_dir,
+        records: Map.new(),
+        last_refresh_ns: 0u64,
+        needs_refresh: false,
+    }
+    let app = WindowApp {
+        state: if cfg.demo { build_demo_state() } else { DesktopState.new() },
+        pending_effects: [],
+    }
+
+    if !cfg.demo {
+        sync_live_snapshot(mut app.state, mut env)
+    }
+    let initial_target: Option<str> = match cfg.initial_task {
+        .Some(k) => .Some(k.clone()),
+        .None => app.state.selected.clone(),
+    }
+    if initial_target is .Some(key) {
+        let init_effs = app.state.reduce(.SelectTask(key))
+        execute_effects(move init_effs, mut app.state, mut bridge, mut env)
+    }
+
+    let outline = ui.OutlineText { advance: 8.4 }
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+    let quit = false
+
+    while sh.is_open() && !quit {
+        sync_active_gpu_media(mut app.state, mut sh)
+        let kind = scene.step_host_with(app, mut sh, draw_window_app)
+        if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            sh.poll_window(16u64, mut into, mut scene, outline)
+        }
+
+        for i in 0u64..n {
+            let ev = ev_buf.get(i)
+            if ev.kind == ui.engine.EV_QUIT {
+                quit = true
+                break
+            }
+            if intercept_global_shortcut(ev, app.state.palette.open) is .Some(sc_msg) {
+                let effs = app.state.reduce(move sc_msg)
+                execute_effects(move effs, mut app.state, mut bridge, mut env)
+                scene.invalidate()
+                continue
+            }
+
+            let alive = sh.route_event_with(
+                ev,
+                mut scene,
+                mut app,
+                draw_window_app,
+                on_window_app,
+            )
+            let pending_effs = std.mem.take<Vec<Effect>>(mut app.pending_effects)
+            if !pending_effs.is_empty() {
+                execute_effects(move pending_effs, mut app.state, mut bridge, mut env)
+                scene.invalidate()
+            }
+            if !alive {
+                quit = true
+                break
+            }
+
+            if should_forward_to_pane(ev, app.state, scene.key_handled) {
+                let pane_effs = app.state.reduce(.PaneEvent(ev))
+                if !pane_effs.is_empty() {
+                    execute_effects(move pane_effs, mut app.state, mut bridge, mut env)
+                }
+                scene.invalidate()
+            }
+        }
+
+        if quit { break }
+
+        // Drain live WebSocket PTY output chunks without blocking the UI thread.
+        if bridge.attached_node() is .Some(att_node) {
+            let chunks = bridge.poll_output(MAX_PTY_READS_PER_FRAME)
+            if !chunks.is_empty() {
+                for chunk in move chunks {
+                    let effs = app.state.reduce(.PtyOutput { node: att_node.clone(), bytes: move chunk })
+                    if !effs.is_empty() {
+                        execute_effects(move effs, mut app.state, mut bridge, mut env)
+                    }
+                }
+                scene.invalidate()
+            }
+        }
+
+        // Periodic live snapshot refresh (every 2 seconds, or immediately after mutations).
+        if !env.cfg.demo {
+            let now = std.sys.Clock.now()
+            if env.needs_refresh || now >= env.last_refresh_ns + REFRESH_INTERVAL_NS {
+                sync_live_snapshot(mut app.state, mut env)
+                scene.invalidate()
+            }
+        }
+    }
+
+    // Release GPU media and cleanly detach WebSockets without killing running PTYs.
+    release_all_gpu_media(mut app.state, mut sh)
+    bridge.close()
+    scene.close()
+    sh.close()
+    0u8
+}
+
+/// Top-level `drip-desktop` runner invoked by `main()`.
+pub fn run_main() -> u8
+    needs {
+        http.Call, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs,
+        std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Stdio, std.sys.TlsRoots, ui.WindowHost,
+    } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let action = parse_args(args.view_of()) catch {
+        ArgError { message } => {
+            std.sys.Stdio.eprintln("drip-desktop: ${message}")
+            return 2u8
+        },
+    }
+    match action {
+        .Help => {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage_text())) ?? ()
+            0u8
+        },
+        .Run(cfg) => {
+            if cfg.headless_check {
+                run_headless_check()
+            } else {
+                run_window(cfg)
+            }
+        },
+    }
+}

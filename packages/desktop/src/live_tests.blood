@@ -1,0 +1,295 @@
+/// drip.desktop — CLI parsing, headless smoke check, and real loopback PTY + WsSession teleport tests.
+namespace drip.desktop
+
+priv fn drain_until_contains(
+    mut state: DesktopState,
+    mut bridge: PtyBridge,
+    node: str,
+    needle: str,
+    max_iters: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for _ in 0u64..max_iters {
+        let chunks = bridge.poll_output(16u64)
+        for chunk in move chunks {
+            let _ = state.reduce(.PtyOutput { node: node.clone(), bytes: move chunk })
+        }
+        if state.pane_text_snapshot(node).contains(needle) {
+            return true
+        }
+    }
+    state.pane_text_snapshot(node).contains(needle)
+}
+
+test "parse_args handles all Control Room CLI flags, help, and rejects invalid flags" {
+    let help = parse_args(["--help"])?
+    assert help == CliAction.Help
+    let help_short = parse_args(["-h"])?
+    assert help_short == CliAction.Help
+
+    let full = parse_args([
+        "--demo",
+        "--headless-check",
+        "--task", "DRIP-42",
+        "--url", "http://127.0.0.1:4747",
+        "--token", "drip_tok_example",
+        "--profile", "work",
+        "--session-dir", "/tmp/drip-sess",
+        "--drip-bin", "/usr/local/bin/drip",
+    ])?
+    let expected = DesktopConfig {
+        url: .Some("http://127.0.0.1:4747"),
+        token: .Some("drip_tok_example"),
+        profile: .Some("work"),
+        session_dir: .Some("/tmp/drip-sess"),
+        drip_bin: "/usr/local/bin/drip",
+        initial_task: .Some("DRIP-42"),
+        demo: true,
+        headless_check: true,
+    }
+    assert full == CliAction.Run(expected)
+
+    assert (try parse_args(["--unknown-flag"])).is_err()
+    assert (try parse_args(["--url"])).is_err()
+    assert (try parse_args(["--task", "not a key!"])).is_err()
+    assert usage_text().contains(VERSION)
+}
+
+test "run_headless_check renders demo Control Room and verifies DRIP-101->DRIP-102 teleport" {
+    provide { std.sys.Host } {
+        let code = run_headless_check()
+        assert code == 0u8
+    }
+}
+
+test "end-to-end live loopback PTY teleport between DRIP-201 and DRIP-202 preserves both panes" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        http.LiteralLookup,
+        http.ClientFetch(api_fetch_config()),
+        http.Call.FromClient,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-desktop-live-")?
+        defer { let _ = try tmp.close() }
+        let dir = drip.session.SessionDir.parse(std.path.join(tmp.path(), "sessions"))?
+
+        let k201 = drip.domain.NodeKey.parse("DRIP-201")?
+        let k202 = drip.domain.NodeKey.parse("DRIP-202")?
+
+        let cfg_201 = drip.session.HostConfig {
+            node: k201.clone(),
+            fence: 21u64,
+            command: ["/bin/sh", "-c", "printf 'chat-201-ready\\n'; IFS= read -r line; printf 'bot201:%s\\n' \"$$line\"; sleep 2"],
+            cwd: .Some(tmp.path()),
+            env: .None,
+            rows: 30u16,
+            cols: 110u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+        }
+        let cfg_202 = drip.session.HostConfig {
+            node: k202.clone(),
+            fence: 22u64,
+            command: ["/bin/sh", "-c", "printf 'chat-202-ready\\n'; IFS= read -r line; printf 'bot202:%s\\n' \"$$line\"; sleep 2"],
+            cwd: .Some(tmp.path()),
+            env: .None,
+            rows: 30u16,
+            cols: 110u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+        }
+
+        let (host_201, handle_201) = drip.session.start_session(cfg_201)?
+        defer { let _ = host_201.close() }
+        let (host_202, handle_202) = drip.session.start_session(cfg_202) catch {
+            e => {
+                handle_201.release()
+                fail e
+            },
+        }
+        defer { let _ = host_202.close() }
+
+        let test_err: str = scope {
+            let r201 = fork {
+                let h = host_201.share()
+                let st = h.run()
+                let _ = h.close()
+                st
+            }
+            let r202 = fork {
+                let h = host_202.share()
+                let st = h.run()
+                let _ = h.close()
+                st
+            }
+
+            let err_msg: str = {
+                let bridge = PtyBridge.new()
+                defer bridge.close()
+
+                // Local-only config (no remote drip server configured): both live PTYs must still load.
+                let desk_cfg = DesktopConfig {
+                    url: .Some("http://127.0.0.1:1"),
+                    token: .None,
+                    profile: .None,
+                    session_dir: .Some(dir.as_str()),
+                    drip_bin: "drip",
+                    initial_task: .None,
+                    demo: false,
+                    headless_check: false,
+                }
+                let snap = fetch_snapshot(desk_cfg, dir, .None)
+                let state = DesktopState.new()
+                let _ = state.reduce(.SyncSnapshot {
+                    tasks: move snap.tasks,
+                    active_blocks: move snap.active_blocks,
+                    whoami: move snap.whoami,
+                    connected: snap.connected,
+                })
+
+                let outcome: Result<(), ArgError> = try {
+                    if !snap.records.contains("DRIP-201") || !snap.records.contains("DRIP-202") {
+                        fail ArgError { message: "missing local session records in snapshot" }
+                    }
+                    if state.tasks.len() < 2u64 {
+                        fail ArgError { message: "expected at least 2 local task cards" }
+                    }
+
+                    // 1. Teleport to DRIP-201, wait for chat-201-ready, send hello-201, verify bot201:hello-201.
+                    let eff_201 = state.reduce(.SelectTask("DRIP-201"))
+                    if !eff_201.contains(Effect.AttachSession { node: "DRIP-201" }) {
+                        fail ArgError { message: "SelectTask(DRIP-201) did not emit AttachSession" }
+                    }
+                    let .Some(rec_201) = snap.records.get_cloned("DRIP-201") else { fail ArgError { message: "missing rec_201" } }
+                    bridge.attach(rec_201) catch { e => fail ArgError { message: "attach DRIP-201 failed: ${e}" } }
+                    if !bridge.is_attached() || bridge.attached_node() != .Some("DRIP-201") {
+                        fail ArgError { message: "bridge not attached to DRIP-201" }
+                    }
+                    if !drain_until_contains(mut state, mut bridge, "DRIP-201", "chat-201-ready", 500u64) {
+                        fail ArgError { message: "did not receive chat-201-ready" }
+                    }
+                    bridge.send_bytes(b"hello-201\n") catch { e => fail ArgError { message: "send DRIP-201 failed: ${e}" } }
+                    if !drain_until_contains(mut state, mut bridge, "DRIP-201", "bot201:hello-201", 500u64) {
+                        fail ArgError { message: "did not receive bot201:hello-201" }
+                    }
+                    // Verify HTTP resize works cleanly on attached session.
+                    bridge.resize(36u16, 120u16) catch { e => fail ArgError { message: "resize DRIP-201 failed: ${e}" } }
+
+                    // 2. Teleport to DRIP-202 (cleanly detaching DRIP-201 without killing it!),
+                    //    wait for chat-202-ready, send hello-202, verify bot202:hello-202.
+                    let eff_202 = state.reduce(.SelectTask("DRIP-202"))
+                    if !eff_202.contains(Effect.AttachSession { node: "DRIP-202" }) {
+                        fail ArgError { message: "SelectTask(DRIP-202) did not emit AttachSession" }
+                    }
+                    let .Some(rec_202) = snap.records.get_cloned("DRIP-202") else { fail ArgError { message: "missing rec_202" } }
+                    bridge.attach(rec_202) catch { e => fail ArgError { message: "attach DRIP-202 failed: ${e}" } }
+                    if bridge.attached_node() != .Some("DRIP-202") {
+                        fail ArgError { message: "bridge not attached to DRIP-202" }
+                    }
+                    if !drain_until_contains(mut state, mut bridge, "DRIP-202", "chat-202-ready", 500u64) {
+                        fail ArgError { message: "did not receive chat-202-ready" }
+                    }
+                    bridge.send_bytes(b"hello-202\n") catch { e => fail ArgError { message: "send DRIP-202 failed: ${e}" } }
+                    if !drain_until_contains(mut state, mut bridge, "DRIP-202", "bot202:hello-202", 500u64) {
+                        fail ArgError { message: "did not receive bot202:hello-202" }
+                    }
+
+                    // 3. Verify DRIP-201's pane STILL holds bot201:hello-201 AND DRIP-202 holds bot202:hello-202!
+                    let snap_201 = state.pane_text_snapshot("DRIP-201")
+                    let snap_202 = state.pane_text_snapshot("DRIP-202")
+                    if !snap_201.contains("bot201:hello-201") || snap_201.contains("bot202:hello-202") {
+                        fail ArgError { message: "DRIP-201 pane corrupted: ${snap_201}" }
+                    }
+                    if !snap_202.contains("bot202:hello-202") || snap_202.contains("bot201:hello-201") {
+                        fail ArgError { message: "DRIP-202 pane corrupted: ${snap_202}" }
+                    }
+
+                    // 4. Clean detach leaves PTY alive until signaled.
+                    bridge.detach()
+                    if bridge.is_attached() {
+                        fail ArgError { message: "bridge still attached after detach" }
+                    }
+                    ()
+                }
+                match outcome {
+                    .Ok(_) => "",
+                    .Err(ArgError { message }) => message,
+                }
+            }
+
+            handle_201.stop()
+            handle_202.stop()
+            let _ = std.tasks.Task.join_ok(move r201)
+            let _ = std.tasks.Task.join_ok(move r202)
+            err_msg
+        }
+
+        let _ = handle_201.wait_exit()
+        let _ = handle_202.wait_exit()
+        assert test_err == ""
+    }
+}
+
+test "PtyBridge enforces loopback-only URLs and PtyBridge.send_signal terminates a live PTY" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-desktop-sec-")?
+        defer { let _ = try tmp.close() }
+        let dir = drip.session.SessionDir.parse(std.path.join(tmp.path(), "sessions"))?
+
+        // Non-loopback WebSocket URL MUST be refused before dialing.
+        let bridge = PtyBridge.new()
+        defer bridge.close()
+        let remote_rec = drip.session.SessionRecord {
+            node: "DRIP-299",
+            pid: 1u64,
+            fence: 1u64,
+            ws_url: "ws://example.com:8080/api/pty/DRIP-299/connect",
+            resize_url: "http://example.com:8080/api/pty/DRIP-299",
+            signal_url: "http://example.com:8080/api/pty/DRIP-299/signal",
+            status_url: "http://example.com:8080/api/pty/DRIP-299/status",
+            token: "0123456789abcdef0123456789abcdef",
+            command: ["sh"],
+            cwd: tmp.path(),
+            started_at: 1u64,
+            rows: 24u16,
+            cols: 80u16,
+            state: "running",
+            exit_code: .None,
+        }
+        let rejected = match try bridge.attach(remote_rec) {
+            .Ok(_) => false,
+            .Err(TransportError.InvalidUrl { .. }) => true,
+            .Err(_) => false,
+        }
+        assert rejected
+
+        // Real session signal delivery via PtyBridge.send_signal stops a sleeping PTY cleanly.
+        let k203 = drip.domain.NodeKey.parse("DRIP-203")?
+        let cfg_203 = drip.session.HostConfig {
+            node: k203.clone(),
+            fence: 23u64,
+            command: ["/bin/sh", "-c", "printf 'sig-ready\\n'; sleep 30"],
+            cwd: .Some(tmp.path()),
+            env: .None,
+            rows: 24u16,
+            cols: 80u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+        }
+        let (sig_ok, exit_st) = drip.session.with_session<bool>(cfg_203, |handle: drip.session.HostHandle| -> bool {
+            let rec = handle.record()
+            let res = try PtyBridge.send_signal(rec, "term")
+            res.is_ok()
+        })?
+        assert sig_ok
+        assert !exit_st.is_success()
+    }
+}
