@@ -1,0 +1,366 @@
+/// Tests for `drip run --pty`, `drip sessions`, `drip attach`, and `drip app`.
+namespace drip.cli
+
+priv fn bytes_to_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Argument parsing & detach byte scanning
+// ---------------------------------------------------------------------------------------------
+
+test "teleport commands parse flags and operands" {
+    let r1 = invocation(["run", "--pty", "DRIP-42", "--", "/bin/sh", "-c", "echo hi"])?
+    assert r1.op == Op.Run && r1.operands == ["DRIP-42"] && r1.has("--pty") && !r1.has("--detach") && !r1.has("--headless")
+    assert r1.tail == ["/bin/sh", "-c", "echo hi"]
+
+    let r2 = invocation(["run", "--pty", "--detach", "--headless", "--session-dir", "/tmp/sess", "DRIP-42", "--ttl", "10m", "--done", "--json", "--", "make", "test"])?
+    assert r2.op == Op.Run && r2.has("--pty") && r2.has("--detach") && r2.has("--headless") && r2.has("--done") && r2.has("--json")
+    assert r2.value("--session-dir") == .Some("/tmp/sess") && r2.value("--ttl") == .Some("10m")
+    assert r2.tail == ["make", "test"]
+
+    let s1 = invocation(["sessions"])?
+    assert s1.op == Op.Sessions && s1.operands.is_empty() && !s1.has("--json")
+
+    let s2 = invocation(["sessions", "--json", "--session-dir", "/var/run/drip"])?
+    assert s2.op == Op.Sessions && s2.has("--json") && s2.value("--session-dir") == .Some("/var/run/drip")
+
+    let a1 = invocation(["attach", "DRIP-42"])?
+    assert a1.op == Op.Attach && a1.operands == ["DRIP-42"] && a1.value("--session-dir") is .None
+
+    let a2 = invocation(["attach", "--session-dir", "/tmp/s", "drip-9"])?
+    assert a2.op == Op.Attach && a2.operands == ["drip-9"] && a2.value("--session-dir") == .Some("/tmp/s")
+    assert parse_status(["attach"]) == 2
+
+    let app1 = invocation(["app", "--demo", "--task", "DRIP-42", "--url", "http://127.0.0.1:4747", "--session-dir", "/tmp/s", "--headless-check"])?
+    assert app1.op == Op.App && app1.has("--demo") && app1.has("--headless-check")
+    assert app1.value("--task") == .Some("DRIP-42") && app1.value("--url") == .Some("http://127.0.0.1:4747")
+    assert desktop_forward_args(app1)? == ["--task", "DRIP-42", "--demo", "--url", "http://127.0.0.1:4747", "--session-dir", "/tmp/s", "--headless-check"]
+
+    let app_lower = invocation(["app", "--task", "drip-7"])?
+    assert desktop_forward_args(app_lower)? == ["--task", "DRIP-7"]
+
+    let app_bad_task = invocation(["app", "--task", "not-a-key"])?
+    assert (try desktop_forward_args(app_bad_task)) is .Err(e) && e.exit == Exit.Usage
+
+    let app_bad_url = invocation(["app", "--url", "ftp://bad"])?
+    assert (try desktop_forward_args(app_bad_url)) is .Err(e) && e.exit == Exit.Usage
+}
+
+test "scan_detach splits prefix before 0x1d and strips detach byte and suffix" {
+    let (p1, d1) = scan_detach(b"hello\n")
+    assert !d1 && bytes_to_lossy(p1.view_of()) == "hello\n"
+
+    let (p2, d2) = scan_detach([DETACH_BYTE])
+    assert d2 && p2.is_empty()
+
+    let (p3, d3) = scan_detach([97u8, 98u8, DETACH_BYTE, 99u8, 100u8])
+    assert d3 && bytes_to_lossy(p3.view_of()) == "ab"
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip sessions` and `drip sessions --json` (redaction + pruning)
+// ---------------------------------------------------------------------------------------------
+
+test "drip sessions renders table and JSON without ever leaking session tokens" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let tmp = std.r#test.TempDir.with_prefix("drip-cli-sessions-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir_path = std.path.join(std.r#test.TempDir.path(tmp), "sessions")
+            let dir = drip.session.SessionDir.parse(dir_path)?
+
+            // Empty directory prints clean empty notice and empty JSON array.
+            let empty_human = cli(["sessions", "--session-dir", dir_path.clone()])?
+            assert empty_human.status == 0 && empty_human.out == "no active local sessions\n" && empty_human.err == ""
+            let empty_json = cli(["sessions", "--session-dir", dir_path.clone(), "--json"])?
+            assert empty_json.status == 0 && empty_json.out == "[]\n" && empty_json.err == ""
+
+            let secret_live = "super-secret-live-token-0123456789abcdef"
+            let secret_dead = "super-secret-dead-token-fedcba9876543210"
+            let self_pid = std.sys.Process.pid().to_u64()
+
+            let live_rec = drip.session.SessionRecord {
+                node: "DRIP-42",
+                pid: self_pid,
+                fence: 7u64,
+                ws_url: "ws://127.0.0.1:41234/api/pty/DRIP-42/connect",
+                resize_url: "http://127.0.0.1:41234/api/pty/DRIP-42",
+                signal_url: "http://127.0.0.1:41234/api/pty/DRIP-42/signal",
+                status_url: "http://127.0.0.1:41234/api/pty/DRIP-42/status",
+                token: secret_live.clone(),
+                command: ["/bin/sh", "-c", "sleep 60"],
+                cwd: "/workspace",
+                started_at: 1_700_000_000u64,
+                rows: 30u16,
+                cols: 120u16,
+                state: "running",
+                exit_code: .None,
+            }
+            let dead_rec = drip.session.SessionRecord {
+                node: "DRIP-99",
+                pid: 999_999_999u64,
+                fence: 2u64,
+                ws_url: "ws://127.0.0.1:41235/api/pty/DRIP-99/connect",
+                resize_url: "http://127.0.0.1:41235/api/pty/DRIP-99",
+                signal_url: "http://127.0.0.1:41235/api/pty/DRIP-99/signal",
+                status_url: "http://127.0.0.1:41235/api/pty/DRIP-99/status",
+                token: secret_dead.clone(),
+                command: ["/bin/sleep", "1"],
+                cwd: "/workspace",
+                started_at: 1_700_000_000u64,
+                rows: 24u16,
+                cols: 80u16,
+                state: "running",
+                exit_code: .None,
+            }
+            drip.session.write_record(dir, live_rec)?
+            drip.session.write_record(dir, dead_rec)?
+
+            // Table output prunes dead PID, shows live session columns, and NEVER leaks tokens.
+            let human = cli(["sessions", "--session-dir", dir_path.clone()])?
+            assert human.status == 0 && human.err == ""
+            assert human.out.contains("NODE") && human.out.contains("STATE") && human.out.contains("PID") && human.out.contains("SIZE") && human.out.contains("COMMAND")
+            assert human.out.contains("DRIP-42") && human.out.contains("running") && human.out.contains("${self_pid}") && human.out.contains("120x30") && human.out.contains("/bin/sh -c sleep 60")
+            assert !human.out.contains("DRIP-99")
+            assert !human.out.contains(secret_live) && !human.out.contains(secret_dead) && !human.out.contains("\"token\"")
+
+            // JSON output parses as Vec<SessionSummary> and NEVER contains the secret token.
+            let as_json = cli(["sessions", "--session-dir", dir_path.clone(), "--json"])?
+            assert as_json.status == 0 && as_json.err == ""
+            assert !as_json.out.contains(secret_live) && !as_json.out.contains(secret_dead) && !as_json.out.contains("\"token\"")
+            let decoded = std.json.decode<Vec<drip.session.SessionSummary>>(as_json.out)?
+            assert decoded.len() == 1u64
+            assert decoded[0].node == "DRIP-42" && decoded[0].pid == self_pid && decoded[0].rows == 30u16 && decoded[0].cols == 120u16
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip attach` errors + real loopback PTY attach & Ctrl-] detach test
+// ---------------------------------------------------------------------------------------------
+
+test "drip attach reports NotFound with start hint for missing or stale sessions" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let tmp = std.r#test.TempDir.with_prefix("drip-cli-attach-miss-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir_path = std.path.join(std.r#test.TempDir.path(tmp), "sessions")
+            let dir = drip.session.SessionDir.parse(dir_path)?
+
+            let miss = cli(["attach", "--session-dir", dir_path.clone(), "drip-42"])?
+            assert miss.status == 3 && miss.out == ""
+            assert miss.err.contains("DRIP-42") && miss.err.contains("start one with: drip run --pty DRIP-42 -- <cmd>")
+
+            // Stale PID record also yields NotFound with hint and prunes the stale descriptor.
+            let stale_rec = drip.session.SessionRecord {
+                node: "DRIP-43",
+                pid: 999_999_999u64,
+                fence: 1u64,
+                ws_url: "ws://127.0.0.1:41236/api/pty/DRIP-43/connect",
+                resize_url: "http://127.0.0.1:41236/api/pty/DRIP-43",
+                signal_url: "http://127.0.0.1:41236/api/pty/DRIP-43/signal",
+                status_url: "http://127.0.0.1:41236/api/pty/DRIP-43/status",
+                token: "stale-secret-token-0123456789abcdef",
+                command: ["/bin/sleep", "1"],
+                cwd: "/tmp",
+                started_at: 1_700_000_000u64,
+                rows: 30u16,
+                cols: 120u16,
+                state: "running",
+                exit_code: .None,
+            }
+            drip.session.write_record(dir, stale_rec)?
+            let stale = cli(["attach", "--session-dir", dir_path.clone(), "DRIP-43"])?
+            assert stale.status == 3 && stale.err.contains("start one with: drip run --pty DRIP-43 -- <cmd>")
+            assert (try drip.session.read_record(dir, drip.domain.NodeKey.parse("DRIP-43")?)).is_err()
+
+            // Attach refuses --json.
+            let bad_json = cli(["attach", "--session-dir", dir_path.clone(), "DRIP-42", "--json"])?
+            assert bad_json.status == 2
+        }
+    }
+}
+
+priv fn verify_attach_and_detach(
+    rec: drip.session.SessionRecord,
+    dir: drip.session.SessionDir,
+    node: drip.domain.NodeKey,
+) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ws_cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 5_000u64,
+    }
+    let captured = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    let cap_in = std.sync.Shared.share<std.sync.Mutex<std.bytes.Bytes>>(captured)
+    let cap_out = std.sync.Shared.share<std.sync.Mutex<std.bytes.Bytes>>(captured)
+    let err: str = try {
+        let conn = http.WsConn.connect(
+            rec.ws_url,
+            [("Authorization", "Bearer ${rec.token}")],
+            .None,
+            ws_cfg,
+        )?
+        let stage: u8 = 0u8
+        let outcome = attach_ws_loop(
+            move conn,
+            || -> AttachInput {
+                let text = std.sync.Shared.with_mutex<std.bytes.Bytes, str>(cap_in, { mut b => bytes_to_lossy(b.view_of()) })
+                if stage == 0u8 && text.contains("ready-97") {
+                    stage = 1u8
+                    return .Data(std.bytes.of_str("teleport-ping\n"))
+                }
+                if stage == 1u8 && text.contains("got:teleport-ping") {
+                    stage = 2u8
+                    return .Data([DETACH_BYTE])
+                }
+                .Empty
+            },
+            |chunk: [u8]| -> bool {
+                std.sync.Shared.with_mutex<std.bytes.Bytes, ()>(cap_out, { mut b => b.push_bytes(chunk) })
+                true
+            },
+        )?
+        let final_out = std.sync.Shared.with_mutex<std.bytes.Bytes, str>(captured, { mut b => bytes_to_lossy(b.view_of()) })
+        if outcome != AttachOutcome.Detached {
+            "expected Detached outcome"
+        } else if !final_out.contains("ready-97") {
+            "missing ready-97 banner"
+        } else if !final_out.contains("got:teleport-ping") {
+            "missing echoed input reply"
+        } else if final_out.contains("replay_complete") {
+            // Text control frames (replay_complete) must never leak into PTY stdout stream.
+            "replay_complete leaked to stdout"
+        } else if !drip.session.is_pid_alive(rec.pid) {
+            "pty pid died after detach"
+        } else if (try drip.session.read_record(dir, node)).is_err() {
+            "session record vanished after detach"
+        } else {
+            ""
+        }
+    } catch {
+        http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => "ws error",
+    }
+    std.sync.Shared.release_mutex<std.bytes.Bytes>(move cap_in)
+    std.sync.Shared.release_mutex<std.bytes.Bytes>(move cap_out)
+    std.sync.Shared.release_mutex<std.bytes.Bytes>(move captured)
+    err
+}
+
+test "loopback attach_ws_loop streams PTY output, forwards input, and detaches on 0x1d leaving session alive" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-cli-attach-live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = drip.session.SessionDir.parse(std.path.join(std.r#test.TempDir.path(tmp), "sessions"))?
+        let node = drip.domain.NodeKey.parse("DRIP-97")?
+
+        let cfg = drip.session.HostConfig {
+            node: node.clone(),
+            fence: 5u64,
+            command: ["/bin/sh", "-c", "printf 'ready-97\\n'; IFS= read -r line; printf 'got:%s\\n' \"$$line\"; sleep 30"],
+            cwd: .Some(std.r#test.TempDir.path(tmp)),
+            env: .None,
+            rows: 30u16,
+            cols: 120u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+            replay_cap_bytes: drip.session.DEFAULT_REPLAY_CAP,
+        }
+
+        let (result_err, _exit_st) = drip.session.with_session<str>(cfg, |handle: drip.session.HostHandle| -> str {
+            let rec = handle.record()
+            let err = verify_attach_and_detach(rec, dir, node)
+            if !err.is_empty() { return err }
+            // Detaching on Ctrl-] MUST leave the PTY session running until stopped.
+            if handle.try_exit() is .Some(_) { return "session exited after Ctrl-] detach" }
+            ""
+        })?
+
+        assert result_err == ""
+        assert (try drip.session.read_record(dir, node)).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip run --pty` lease integration + `drip app` launcher tests
+// ---------------------------------------------------------------------------------------------
+
+test "drip run --pty runs command under lease, cleans up session record, and honors --done" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Pty Task"])?.status == 0
+                let tmp = std.r#test.TempDir.with_prefix("drip-cli-run-pty-")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let dir_path = std.path.join(std.r#test.TempDir.path(tmp), "sessions")
+                let seen = std.path.join(std.r#test.TempDir.path(tmp), "seen")
+
+                // --detach / --headless / --session-dir without --pty are usage errors.
+                assert cli_as(root, ["run", "ENG-1", "--detach", "--", "/bin/true"])?.status == 2
+                assert cli_as(root, ["run", "ENG-1", "--headless", "--", "/bin/true"])?.status == 2
+                assert cli_as(root, ["run", "ENG-1", "--session-dir", dir_path.clone(), "--", "/bin/true"])?.status == 2
+
+                // Run under --pty --headless with --done --result.
+                let r = cli_as(root, [
+                    "run", "ENG-1", "--pty", "--headless", "--session-dir", dir_path.clone(),
+                    "--done", "--result", "pty-finished",
+                    "--", "/bin/sh", "-c", "printf '%s %s\\n' \"$$DRIP_NODE\" \"$$DRIP_FENCE\" > \"$$0\"", seen.clone(),
+                ])?
+                assert r.status == 0 && r.err == ""
+                let words = std.text.split(std.sys.Fs.read_text(seen)?.trim(), " ")
+                assert words[0] == "ENG-1" && std.num.parse_u64(words[1])? > 0
+
+                let done = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                assert done.node.status == "done" && done.node.claim is .None
+                assert [b.body.clone() ?? "" for b in done.blocks] == ["pty-finished"]
+
+                // Session descriptor was removed when the PTY child exited.
+                let dir = drip.session.SessionDir.parse(dir_path)?
+                assert (try drip.session.read_record(dir, drip.domain.NodeKey.parse("ENG-1")?)).is_err()
+            }
+        }
+    }
+}
+
+test "drip app returns desktop_not_found with build hint when missing, and forwards flags to DRIP_DESKTOP_BIN" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, NoServer, http.Call.Loopback } {
+            let tmp = std.r#test.TempDir.with_prefix("drip-cli-app-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let missing_bin = std.path.join(std.r#test.TempDir.path(tmp), "no-such-desktop")
+
+            let miss = cli_env([("DRIP_DESKTOP_BIN", missing_bin.clone())], ["app", "--demo", "--json-errors"])?
+            assert miss.status == 3
+            let err_doc = std.json.decode<ErrorLine>(miss.err)?
+            assert err_doc.error.code == "desktop_not_found"
+            assert (err_doc.hint ?? "").contains("blood build drip.desktop.main -o")
+
+            // Point DRIP_DESKTOP_BIN at a mock executable script and verify forwarded flags.
+            let fake_bin = std.path.join(std.r#test.TempDir.path(tmp), "drip-desktop")
+            let args_out = std.path.join(std.r#test.TempDir.path(tmp), "args.txt")
+            let script = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${args_out}'\nexit 0\n"
+            std.sys.write_text(fake_bin, script)?
+            let chmod = std.sys.command("/bin/chmod")
+            chmod.args = ["+x", fake_bin.clone()]
+            let _ = std.sys.Process.run(chmod)?
+
+            let ok = cli_env([("DRIP_DESKTOP_BIN", fake_bin.clone())], ["app", "--demo", "--task", "drip-42", "--url", "http://127.0.0.1:4747", "--headless-check"])?
+            assert ok.status == 0 && ok.err == ""
+            let recorded = std.text.lines(std.sys.Fs.read_text(args_out)?)
+            assert recorded == ["--task", "DRIP-42", "--demo", "--url", "http://127.0.0.1:4747", "--headless-check"]
+        }
+    }
+}

@@ -1,0 +1,412 @@
+/// drip.cli — Local PTY session commands: `drip sessions`, `drip attach`, and `drip app`.
+namespace drip.cli
+
+/// ASCII `GS` (`Ctrl-]`), the local detach key sequence for `drip attach`.
+pub const DETACH_BYTE: u8 = 0x1du8
+
+/// Short WebSocket poll slice for responsive full-duplex `drip attach` I/O.
+priv const ATTACH_POLL_MS: u64 = 25u64
+priv const ATTACH_SEND_TIMEOUT_MS: u64 = 5_000u64
+priv const ATTACH_CONNECT_TIMEOUT_MS: u64 = 5_000u64
+priv const ATTACH_STDIN_TOKEN: u64 = 1u64
+
+/// Maps a `drip.session.SessionError` to a CLI error with a deterministic exit code.
+priv fn session_error(e: drip.session.SessionError) -> CliError {
+    match e {
+        .InvalidDir { reason } | .InvalidToken { reason } | .InvalidRecord { reason } => CliError.usage(reason),
+        .NotFound { node } => {
+            CliError.of(.NotFound, "session_not_found", "no active local session for ${node}")
+                .hinted(.Some("start one with: drip run --pty ${node} -- <cmd>"))
+        },
+        .Unauthorized { reason } => CliError.of(.Unauthenticated, "unauthorized", reason),
+        .SpawnFailed { message } => {
+            if message.contains("NotFound") || message.contains("No such file") {
+                CliError.of(.NotFound, "command_not_found", message)
+            } else {
+                CliError.of(.Failed, "cannot_run", message)
+            }
+        },
+        .BindFailed { message } | .Io { message } | .Protocol { message } => CliError.of(.Failed, "session_error", message),
+    }
+}
+
+/// Resolves `--session-dir DIR` if provided, else `SessionDir.resolve()`.
+priv fn resolve_session_dir(flag_val: Option<str>) -> drip.session.SessionDir needs { std.sys.Env } fails { CliError } {
+    match flag_val {
+        .Some(raw) => drip.session.SessionDir.parse(raw) catch { e => fail session_error(e) },
+        .None => drip.session.SessionDir.resolve() catch { e => fail session_error(e) },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip sessions`
+// ---------------------------------------------------------------------------------------------
+
+/// Renders an aligned table (`NODE`, `STATE`, `PID`, `SIZE`, `COMMAND`) from redacted summaries.
+priv fn sessions_table(summaries: Vec<drip.session.SessionSummary>) -> str {
+    if summaries.is_empty() { return "no active local sessions\n" }
+    let rows: Vec<(str, str, str, str, str)> = []
+    let w_node: u64 = 4
+    let w_state: u64 = 5
+    let w_pid: u64 = 3
+    let w_size: u64 = 4
+    for s in summaries {
+        let node = terminal_text(s.node)
+        let state = terminal_text(s.state)
+        let pid = "${s.pid}"
+        let size = "${s.cols}x${s.rows}"
+        let cmd = terminal_text(std.text.join(s.command, " "))
+        w_node = std.num.max(w_node, node.len())
+        w_state = std.num.max(w_state, state.len())
+        w_pid = std.num.max(w_pid, pid.len())
+        w_size = std.num.max(w_size, size.len())
+        rows.push((node, state, pid, size, cmd))
+    }
+    let out = ""
+    std.text.push_pad_end(mut out, "NODE", w_node + 2, std.text.Char(' '))
+    std.text.push_pad_end(mut out, "STATE", w_state + 2, std.text.Char(' '))
+    std.text.push_pad_end(mut out, "PID", w_pid + 2, std.text.Char(' '))
+    std.text.push_pad_end(mut out, "SIZE", w_size + 2, std.text.Char(' '))
+    out.push("COMMAND\n")
+    for r in rows {
+        std.text.push_pad_end(mut out, r.0, w_node + 2, std.text.Char(' '))
+        std.text.push_pad_end(mut out, r.1, w_state + 2, std.text.Char(' '))
+        std.text.push_pad_end(mut out, r.2, w_pid + 2, std.text.Char(' '))
+        std.text.push_pad_end(mut out, r.3, w_size + 2, std.text.Char(' '))
+        out.push("${r.4}\n")
+    }
+    out
+}
+
+/// Lists active local PTY task sessions without ever revealing bearer tokens.
+priv fn sessions_command(inv: Invocation, as_json: bool) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let dir = resolve_session_dir(inv.value("--session-dir"))?
+    let _ = drip.session.prune_stale(dir) ?? 0u64
+    let records = drip.session.list_records(dir) catch { e => fail session_error(e) }
+    // Convert every SessionRecord to SessionSummary so `token` is structurally absent from all output.
+    let summaries: Vec<drip.session.SessionSummary> = [r.to_summary() for r in records]
+    either<Vec<drip.session.SessionSummary>>(as_json, summaries, sessions_table(summaries))
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip attach`
+// ---------------------------------------------------------------------------------------------
+
+/// How an attach WebSocket loop ended.
+@derive(Copy, Eq, Show)
+pub enum AttachOutcome {
+    Detached
+    RemoteClosed
+}
+
+/// Result of one non-blocking poll of local attach input.
+pub enum AttachInput {
+    Data(Vec<u8>)
+    Empty
+    Eof
+}
+
+/// Scans `chunk` for `DETACH_BYTE` (`0x1d` / `Ctrl-]`).
+/// Returns `(prefix_to_forward, detached)`.
+pub fn scan_detach(chunk: [u8]) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    for i in 0u64..chunk.len() {
+        if chunk[i] == DETACH_BYTE {
+            return (out, true)
+        }
+        out.push(chunk[i])
+    }
+    (out, false)
+}
+
+/// Formats a `http.WsConnError` concisely without leaking secrets.
+priv fn ws_error_text(e: http.WsConnError) -> str {
+    match e {
+        .Protocol(_) => "websocket protocol error",
+        .Transport(fe) => match fe {
+            .Timeout {} => "connection timed out",
+            .Network { err } => "network error (${err.kind})",
+            .BadUrl { .. } => "invalid websocket url",
+            .Reply { .. } => "handshake rejected by session host",
+            _ => "transport error",
+        },
+    }
+}
+
+/// Drives an already-connected `http.WsConn` for `drip attach`:
+/// - Calls `poll_input` each tick while input is open, scanning for `0x1d` (`Ctrl-]`).
+/// - Forwards bytes before `0x1d` via `WsConn.send_binary`; upon `0x1d`, closes cleanly without killing the PTY.
+/// - Streams incoming binary frames to `on_output` (return `false` to stop on broken output) and ignores text control frames (`replay_complete`).
+@inline
+pub fn attach_ws_loop(
+    move conn: http.WsConn,
+    poll_input: || -> AttachInput from { poll_input },
+    on_output: |[u8]| -> bool from { on_output },
+) -> AttachOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.WsConnError } {
+    let input_eof = false
+    loop {
+        // 1. Poll WebSocket briefly so replay & live output stream promptly.
+        let dl = http.read_deadline(std.sys.Clock.now(), ATTACH_POLL_MS)
+        match try conn.next_event(dl) {
+            .Ok(.Some(http.WsEvent.Message(http.WsMessage.Binary(chunk)))) => {
+                if !chunk.is_empty() && !on_output(chunk.view_of()) {
+                    conn.close(http.WsClose.normal(), 1_000u64)
+                    return .Detached
+                }
+            },
+            .Ok(.Some(http.WsEvent.Message(http.WsMessage.Text(_)))) => {
+                // Control frames (such as {"type":"replay_complete",...}) are ignored on stdout.
+                ()
+            },
+            .Ok(.Some(http.WsEvent.Closed(_))) | .Ok(.None) => {
+                conn.close(http.WsClose.normal(), 1_000u64)
+                return .RemoteClosed
+            },
+            .Ok(_) => (),
+            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
+            .Err(err) => {
+                conn.abort()
+                fail err
+            },
+        }
+
+        // 2. Poll local input and forward bytes (or detach on Ctrl-]).
+        if !input_eof {
+            match poll_input() {
+                .Data(bytes) => {
+                    let (to_send, detached) = scan_detach(bytes.view_of())
+                    if !to_send.is_empty() {
+                        let send_dl = http.read_deadline(std.sys.Clock.now(), ATTACH_SEND_TIMEOUT_MS)
+                        let sent: Result<(), http.WsConnError> = try conn.send_binary(to_send.view_of(), send_dl)
+                        if sent is .Err(err) {
+                            conn.abort()
+                            fail err
+                        }
+                    }
+                    if detached {
+                        conn.close(http.WsClose.normal(), 2_000u64)
+                        return .Detached
+                    }
+                },
+                .Eof => input_eof = true,
+                .Empty => (),
+            }
+        }
+    }
+}
+
+/// Best-effort HTTP `PUT` resize on attach when local stdin is a TTY.
+priv fn send_initial_resize(rec: drip.session.SessionRecord, rows: u16, cols: u16)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if rows == 0u16 || cols == 0u16 { return }
+    let body = "{\"size\":{\"rows\":${rows},\"cols\":${cols}}}"
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let req_opt: Option<http.ClientRequest> = (try http.ClientRequest.put(rec.resize_url).with_json_body(body).with_bearer(rec.token)).ok()
+    let .Some(req) = req_opt else { return }
+    provide { http.ClientFetch(cfg) } {
+        let _ = http.Client.execute(req) catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => return,
+        }
+    }
+}
+
+/// Connects to an active local PTY task session via loopback WebSocket and bridges stdio.
+priv fn attach_command(inv: Invocation) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty }
+    fails { CliError } {
+    let key = node_key(inv.operands[0])?
+    let dir = resolve_session_dir(inv.value("--session-dir"))?
+    let rec = drip.session.read_record(dir, key) catch { e => fail session_error(e) }
+    if !drip.session.is_pid_alive(rec.pid) {
+        drip.session.remove_record(dir, key)
+        fail CliError.of(.NotFound, "session_stale", "session for ${key.as_str()} is no longer running (stale pid ${rec.pid})")
+            .hinted(.Some("start one with: drip run --pty ${key.as_str()} -- <cmd>"))
+    }
+
+    let ws_cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: ATTACH_CONNECT_TIMEOUT_MS,
+    }
+
+    let signals = std.sys.Signals.open([.Term, .Hup]) catch { e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}") }
+    defer signals.close() ?? ()
+
+    provide { http.LiteralLookup, std.sys.TlsRoots.Empty } {
+        let conn = http.WsConn.connect(
+            rec.ws_url,
+            [("Authorization", "Bearer ${rec.token}")],
+            .None,
+            ws_cfg,
+        ) catch {
+            e => fail CliError.of(.Failed, "attach_failed", "cannot connect to session ${key.as_str()}: ${ws_error_text(e)}"),
+        }
+
+        let stdin_is_tty = std.sys.Stdio.is_tty(0i32)
+        if stdin_is_tty || std.sys.Stdio.is_tty(2i32) {
+            std.sys.Stdio.eprintln("attached to ${key.as_str()} (pid ${rec.pid}); press Ctrl-] to detach")
+        }
+
+        let saved_tty: Option<std.sys.TtyMode> = if stdin_is_tty {
+            let fd = std.os.from_raw(0i32)
+            defer { let _ = std.os.into_raw(move fd) }
+            if (try std.sys.Tty.winsize(fd)).ok() is .Some(ws) {
+                send_initial_resize(rec, ws.rows, ws.cols)
+            }
+            (try std.sys.Tty.raw_mode(fd)).ok()
+        } else {
+            .None
+        }
+        defer {
+            if saved_tty is .Some(mode) {
+                let fd = std.os.from_raw(0i32)
+                defer { let _ = std.os.into_raw(move fd) }
+                std.sys.Tty.restore(fd, mode) ?? ()
+            }
+        }
+
+        // On POSIX, watch fd 0 with a non-blocking Poller so interactive attach never blocks on exit.
+        // If Poller registration fails (e.g., regular file or /dev/null on Linux epoll), fd 0 never blocks.
+        let stdin_poller: Vec<std.sys.Poller> = []
+        if std.os.target_os() < 2u8 {
+            match try std.sys.Poll.open() {
+                .Ok(p) => {
+                    match try std.sys.Poll.register(mut p, 0i32, std.sys.Token { raw: ATTACH_STDIN_TOKEN }, std.sys.Interest.of(.Readable)) {
+                        .Ok(_) => stdin_poller.push(move p),
+                        .Err(_) => {
+                            std.sys.Poll.close(mut p) ?? ()
+                        },
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        defer {
+            if !stdin_poller.is_empty() {
+                std.sys.Poll.deregister(mut stdin_poller[0], 0i32) ?? ()
+                std.sys.Poll.close(mut stdin_poller[0]) ?? ()
+            }
+        }
+
+        let poll_events: Vec<std.sys.PollEvent> = []
+        let in_buf = std.bytes.Bytes.new()
+
+        let outcome = attach_ws_loop(
+            move conn,
+            || -> AttachInput {
+                if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+                    return .Data([DETACH_BYTE])
+                }
+                let ready = true
+                if !stdin_poller.is_empty() {
+                    let count = std.sys.Poll.wait(mut stdin_poller[0], mut poll_events, .Some(0u64)) catch { std.sys.IoError { .. } => 0u64 }
+                    ready = count > 0u64
+                }
+                if !ready { return .Empty }
+                in_buf.clear()
+                match try std.sys.Stdio.read_in(mut in_buf) {
+                    .Ok(0u64) => .Eof,
+                    .Ok(_) => {
+                        let chunk: Vec<u8> = []
+                        let view = in_buf.view_of()
+                        for i in 0u64..view.len() { chunk.push(view[i]) }
+                        .Data(chunk)
+                    },
+                    .Err(_) => .Eof,
+                }
+            },
+            |chunk: [u8]| -> bool {
+                match try std.sys.Stdio.write_out_or_broken_pipe(chunk) {
+                    .Ok(true) => true,
+                    .Ok(false) | .Err(_) => false,
+                }
+            },
+        ) catch {
+            e => fail CliError.of(.Failed, "attach_failed", "session ${key.as_str()} disconnected: ${ws_error_text(e)}"),
+        }
+
+        if outcome is .Detached && (stdin_is_tty || std.sys.Stdio.is_tty(2i32)) {
+            std.sys.Stdio.eprintln("\ndetached from ${key.as_str()}")
+        }
+        reply("")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip app`
+// ---------------------------------------------------------------------------------------------
+
+priv const DESKTOP_BUILD_HINT: str = "build it with: blood build drip.desktop.main -o drip-desktop"
+
+/// Finds the `drip-desktop` binary in `$DRIP_DESKTOP_BIN`, alongside this `drip` binary, or on `PATH`.
+pub fn locate_desktop_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    if std.sys.Env.var_non_empty("DRIP_DESKTOP_BIN") is .Some(explicit) {
+        if std.sys.Fs.exists(explicit) ?? false { return explicit }
+        fail CliError.of(.NotFound, "desktop_not_found", "DRIP_DESKTOP_BIN points to '${explicit}', which does not exist")
+            .hinted(.Some(DESKTOP_BUILD_HINT))
+    }
+    if (try std.sys.Process.self_path()).ok() is .Some(self_exe) {
+        if (try std.path.parent(self_exe)).ok() is .Some(dir) {
+            let sibling = std.path.join(dir, "drip-desktop")
+            if std.sys.Fs.exists(sibling) ?? false { return sibling }
+        }
+    }
+    let path_sep = if std.os.target() is .Windows { ";" } else { ":" }
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for dir in std.text.split(path_env, path_sep) {
+            if dir.is_empty() { continue }
+            let cand = std.path.join(dir, "drip-desktop")
+            if std.sys.Fs.exists(cand) ?? false { return cand }
+        }
+    }
+    fail CliError.of(.NotFound, "desktop_not_found", "cannot find 'drip-desktop' binary (checked DRIP_DESKTOP_BIN, beside drip, and PATH)")
+        .hinted(.Some(DESKTOP_BUILD_HINT))
+}
+
+/// Validates and builds the argument list forwarded from `drip app` to `drip-desktop`.
+pub fn desktop_forward_args(inv: Invocation) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    if inv.value("--task") is .Some(raw) {
+        let key = node_key(raw)?
+        out.push("--task")
+        out.push(key.as_str())
+    }
+    if inv.has("--demo") { out.push("--demo") }
+    if inv.value("--url") is .Some(raw) {
+        let srv = Server.at(raw, .None)?
+        out.push("--url")
+        out.push(srv.url)
+    }
+    if inv.value("--session-dir") is .Some(raw) {
+        let dir = drip.session.SessionDir.parse(raw) catch { e => fail session_error(e) }
+        out.push("--session-dir")
+        out.push(dir.as_str())
+    }
+    if inv.has("--headless-check") { out.push("--headless-check") }
+    out
+}
+
+/// Locates and launches the native `drip-desktop` Control Room binary.
+priv fn app_command(inv: Invocation) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let args = desktop_forward_args(inv)?
+    let bin = locate_desktop_bin()?
+    let cmd = std.sys.command(bin)
+    cmd.args = args
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail CliError.of(.NotFound, "desktop_not_found", "cannot launch '${bin}': file not found")
+                    .hinted(.Some(DESKTOP_BUILD_HINT))
+            }
+            fail CliError.of(.Failed, "cannot_run", "cannot launch '${bin}': ${e.kind}")
+        },
+    }
+    let exit = child.close_exit() catch { e => fail CliError.of(.Failed, "io_error", "lost track of drip-desktop: ${e.kind}") }
+    let r = reply("")
+    r.status = status_of(exit)
+    r
+}
