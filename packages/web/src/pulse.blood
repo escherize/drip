@@ -2,8 +2,312 @@ namespace drip.web
 
 // The pulse: draws new events onto an open page as they happen.
 
-/// Appended to `app_script` on every app page. A replayed page has no `data-live-seq`, and there
-/// the script must do nothing.
-priv fn pulse_script() -> str { "" }
+/// Appended to `app_script` on every app page. It holds the tab's one connection to
+/// `/pulse/stream`, from `data-live-seq` on, and passes each server-sent event to the rest of the
+/// page as a `drip:pulse` event on `window`, whose `detail` is:
+///
+/// - `type`: `snapshot`, `pulse` or `refused`, the three the server sends;
+/// - `data`: its JSON, a `PulseDoc` or a `PulseFrame` of `drip.server`;
+/// - `id`: the `seq` of the event, or null;
+/// - `gap`, on a snapshot: whether events were lost, so that the page must be loaded again;
+/// - `refresh` and `handled`, which a listener may set for `app_script` to read.
+///
+/// How the connection fares goes out as `drip:pulse-link`. A replayed page has no `data-live-seq`,
+/// and there the script does nothing, nor does it on the event log, which has a tail of its own.
+///
+/// It is the first listener itself. On a page with a graph it keeps the cards, the roster, the
+/// milestone strip and the Ready Frontier list current through `dripGraph` of `dag_script`: states,
+/// leases, progress, a countdown per lease, a beat for a renewal and a ripple for an unlock. On the
+/// graph pages that is all there is to keep, so they get `data-live-patch` and are not reloaded.
+/// New issues and edges change the layout, so for those it asks for the refresh button.
+///
+/// A stream that resumes sends the state as it is now, then the frames it missed. What those say of
+/// leases and of the frontier is older than the snapshot, so it is skipped.
+///
+/// One timer drives every countdown, on the server's clock, and stops while the tab is hidden. It
+/// writes only through `textContent` and `setAttribute`: titles and handles are other agents' words.
+priv fn pulse_script() -> str {
+    r##"(function(){
+var app=document.querySelector('.app');
+if(!app||!app.hasAttribute('data-live-seq')||!window.EventSource)return;
+window.__dripPulseOwned=true;
 
-pub fn pulse_css() -> str { "" }
+// ---- the connection
+
+var seq=Number(app.getAttribute('data-live-seq')||-1),src=null,lost=0;
+function link(name,label){window.dispatchEvent(new CustomEvent('drip:pulse-link',{detail:{name:name,label:label}}));}
+function hear(ev){
+  var d={type:ev.type,data:null,id:ev.lastEventId||null,gap:false,refresh:false,handled:false};
+  try{d.data=JSON.parse(ev.data);}catch(x){return;}
+  // The browser repeats the last id on an event that has none of its own.
+  if(ev.type!=='pulse'||d.data.seq===null){d.id=null;}
+  if(ev.type==='snapshot'){d.gap=seq>=0&&d.data.cursor!==seq;seq=d.data.cursor;}
+  else if(d.id){seq=Number(d.id);}
+  window.dispatchEvent(new CustomEvent('drip:pulse',{detail:d}));
+  if(ev.type==='refused'){offline();}
+}
+function offline(){
+  if(src){src.close();}
+  link('off','Offline');clearTimeout(lost);lost=setTimeout(connect,15000);
+}
+function connect(){
+  clearTimeout(lost);lost=0;
+  if(src){src.close();}
+  src=new EventSource('/pulse/stream'+(seq>=0?'?after='+seq:''));
+  ['snapshot','pulse','refused'].forEach(function(name){src.addEventListener(name,hear);});
+  src.onopen=function(){clearTimeout(lost);lost=0;link('live','Live');};
+  src.onerror=function(){
+    if(src.readyState===2){offline();}
+    else if(!lost){lost=setTimeout(function(){lost=0;link('wait','Reconnecting');},5000);}
+  };
+}
+window.addEventListener('pagehide',function(){clearTimeout(lost);lost=0;if(src){src.close();}rest();});
+window.addEventListener('pageshow',function(e){if(e.persisted){connect();wake();}});
+// A refused stream may be welcome again once the reader has signed in on another tab.
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&src.readyState===2){connect();}});
+
+// ---- the graphs of the page
+
+var graphs=Array.prototype.map.call(document.querySelectorAll('[data-dag]'),function(root){return root.dripGraph;}).filter(Boolean);
+var page=window.location.pathname,view=page.indexOf('/v/')===0,home=app.getAttribute('data-stream');
+if(graphs.length){
+  if(view||/^\/s\/[^\/]+\/dag(\/|$)/.test(page)){app.setAttribute('data-live-patch','graph');}
+  graphs.forEach(function(g){g.root.classList.add('is-pulsing');});
+  window.addEventListener('drip:pulse',function(ev){
+    var d=ev.detail;
+    if(d.type==='snapshot'){whole(d.data);}else if(d.type==='pulse'){d.refresh=frame(d.data)||d.refresh;}
+  });
+}
+var base=0,skew=Number((document.querySelector('.dag-stage')||app).getAttribute('data-now')||0)-Date.now()/1000;
+var names=new Map(),held=new Set(),due=0;
+function now(){return Date.now()/1000+skew;}
+function all(f){graphs.forEach(f);}
+function known(key){return graphs.some(function(g){return g.has(key);});}
+function lease(g,l){
+  var old=(g.get(l.node)||{}).lease;
+  return {holder:names.get(l.holder)||(old&&old.fence===l.fence?old.holder:l.holder),fence:l.fence,acquired:l.acquired_at,expires:l.expires_at};
+}
+function give(g,l){var x=lease(g,l);g.set(l.node,{lease:x,holder:x.holder});}
+function take(g,key){g.set(key,{lease:null,holder:''});}
+function flush(){
+  clearTimeout(due);due=0;
+  all(function(g){g.settle(held);around(g);});
+  clocks();
+}
+function whole(s){
+  base=s.now;skew=s.now-Date.now()/1000;
+  s.caps.forEach(function(c){names.set(c.holder,c.display);});
+  var ready=new Set(s.ready),leases=new Map();
+  s.leases.forEach(function(l){leases.set(l.node,l);});
+  all(function(g){g.each(function(m){
+    if(leases.has(m.key)){give(g,leases.get(m.key));}else{take(g,m.key);}
+    g.set(m.key,{free:ready.has(m.key)});
+  });});
+  // The frames it missed follow at once, and only they say which issues closed.
+  soon();
+}
+function soon(){clearTimeout(due);due=setTimeout(flush,60);}
+// Notes what one frame says; whether only a new page could show it.
+function frame(f){
+  var past=f.at<base,n=f.node,l=f.lease,shape=false;
+  if(f.kind==='EdgeAdded'||f.kind==='EdgeRemoved'){shape=view||known(f.about)||ours(f.about);}
+  if(f.kind==='PayloadRedacted'||(view&&/^View/.test(f.kind||''))){shape=true;}
+  if(n&&n.created){shape=shape||view||ours(n.node);}
+  else if(n){
+    var facts={updated:f.at};
+    if(n.status!==null){facts.status=n.status;facts.shut=n.status==='done'||n.status==='cancelled';}
+    if(n.title!==null){facts.title=n.title;}
+    all(function(g){g.set(n.node,facts);});
+    // A label may move an issue in or out of a view, or make it a milestone.
+    shape=shape||view||(known(n.node)&&('kind' in n.set||n.clear.indexOf('kind')>=0));
+  }
+  if(f.cap&&f.cap.minted){names.set(f.cap.minted.holder,f.cap.minted.display);}
+  if(past){soon();return shape;}
+  if(l){all(function(g){
+    if(l.state==='acquired'||l.state==='renewed'){give(g,l.lease);}else{take(g,l.lease.node);}
+  });}
+  if(f.cap){f.cap.freed.forEach(function(key){all(function(g){take(g,key);});});}
+  var open=f.frontier?f.frontier.unlocked:[],shutOff=f.frontier?f.frontier.locked:[];
+  all(function(g){
+    shutOff.forEach(function(key){g.set(key,{free:false});});
+    open.forEach(function(key){g.set(key,{free:true});});
+  });
+  open.forEach(function(key){held.add(key);});
+  flush();
+  if(l&&l.state==='renewed'){all(function(g){g.beat(l.lease.node);});}
+  if(open.length){
+    // Each graph plays its own ripple; the cards say so as it arrives.
+    all(function(g){g.ripple(f.frontier.cause,open,function(){
+      open.forEach(function(key){held.delete(key);});g.show(open);clocks();
+    });});
+    announce(open.filter(known));
+  }
+  return shape;
+}
+function ours(key){return !!key&&key.slice(0,key.lastIndexOf('-'))===home;}
+
+// ---- what stands around a graph
+
+function make(name,cls,text){var el=document.createElement(name);if(cls){el.className=cls;}if(text!==undefined){el.textContent=text;}return el;}
+function around(g){
+  var box=g.root.querySelector('[data-dag-roster]');
+  if(box){roster(g,box);}
+  if(app.getAttribute('data-live-patch')!=='graph'||view)return;
+  document.querySelectorAll('.ms-card').forEach(function(card){
+    var n=g.get(card.getAttribute('data-milestone-key'));
+    if(n){milestone(card,n);}
+  });
+  var head=document.querySelector('.forms-grid .panel-head .frontier');
+  if(head){frontier(g,head.parentNode);}
+}
+function roster(g,box){
+  var list=box.querySelector('ul'),on=document.activeElement,key=list.contains(on)?on.getAttribute('data-roster'):'';
+  var rows=g.nodes.filter(function(n){return n.lease;}).sort(function(a,b){return a.lease.fence-b.lease.fence;});
+  var says=rows.map(function(n){return n.key+' '+n.lease.fence+' '+n.holder;}).join('\n');
+  if(box.dripSays===says)return;
+  box.dripSays=says;
+  box.querySelector('.dr-head b').textContent=rows.length;
+  list.textContent='';
+  rows.forEach(function(n){
+    var li=make('li'),a=make('a');
+    a.setAttribute('href','/n/'+n.key);a.setAttribute('data-roster',n.key);
+    a.appendChild(make('span','dr-who','@'+n.holder));a.appendChild(make('span','dr-key',n.key));
+    a.appendChild(make('span','dr-held'));a.appendChild(make('span','dr-left'));
+    li.appendChild(a);list.appendChild(li);
+    if(n.key===key){a.focus({preventScroll:true});}
+  });
+}
+function dot(status){
+  var at=['backlog','todo','in-progress','in-review','done','cancelled','blocked','ready'].indexOf(status)<0?'todo':status;
+  var el=make('span','dot dot--'+at);el.title=status;return el;
+}
+function milestone(card,n){
+  var stats=card.querySelector('.stats'),old=card.querySelector('.dot');
+  if(old&&old.title!==n.status){old.replaceWith(dot(n.status));}
+  if(!n.total)return;
+  card.querySelector('.ms-bar rect').setAttribute('width',String(Math.floor(n.done*100/n.total)));
+  stats.textContent='';
+  stats.appendChild(make('span','',n.done+'/'+n.total+' done'));
+  if(n.active){stats.appendChild(make('span','ms-active',n.active+' active'));}
+  stats.appendChild(make('span',n.ready?'frontier':'',n.ready+' ready'));
+}
+function frontier(g,head){
+  var panel=head.parentNode,rows=g.nodes.filter(function(n){return n.free;}),says=rows.map(function(n){return n.key+' '+n.status+' '+n.title;}).join('\n');
+  if(panel.dripSays===says||panel.contains(document.activeElement))return;
+  panel.dripSays=says;
+  head.querySelector('.badge').textContent=rows.length;
+  while(head.nextSibling){head.nextSibling.remove();}
+  if(!rows.length){panel.appendChild(make('p','muted','Nothing is ready. Every open issue is blocked, claimed or waiting on its children.'));return;}
+  var list=make('ul','frontier-list');
+  rows.forEach(function(n){
+    var li=make('li'),a=make('a');
+    a.setAttribute('href','/n/'+n.key);
+    a.appendChild(dot(n.status));a.appendChild(make('span','issue-key',n.key));
+    a.appendChild(make('span','',n.title.length>60?n.title.slice(0,57)+'...':n.title));
+    li.appendChild(a);list.appendChild(li);
+  });
+  panel.appendChild(list);
+}
+document.addEventListener('click',function(e){
+  var a=e.target.closest&&e.target.closest('[data-roster]');
+  if(!a||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+  graphs.forEach(function(g){if(g.root.contains(a)&&g.centre(a.getAttribute('data-roster'))){e.preventDefault();}});
+});
+
+// ---- countdowns
+
+var LOW=120,hands=[],timer=0;
+function two(n){return n<10?'0'+n:String(n);}
+function clock(s){
+  if(s<=0)return 'expired';
+  var h=Math.floor(s/3600),m=Math.floor(s%3600/60);
+  return h?h+':'+two(m)+':'+two(s%60):m+':'+two(s%60);
+}
+function span(s){
+  if(s<60)return s+'s';
+  if(s<3600)return Math.floor(s/60)+'m';
+  if(s<86400)return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';
+  return Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h';
+}
+// Finds the places that show a lease's time.
+function clocks(){
+  hands=[];
+  all(function(g){g.nodes.forEach(function(n){
+    if(!n.lease)return;
+    var left=n.link.querySelector('.dag-left');
+    if(left){hands.push({lease:n.lease,left:left,cls:'dag-left'});}
+    var row=g.root.querySelector('[data-roster="'+n.key+'"]');
+    if(row){hands.push({lease:n.lease,left:row.querySelector('.dr-left'),held:row.querySelector('.dr-held'),cls:'dr-left'});}
+  });});
+  wake();
+}
+function put(el,text){if(el.textContent!==text){el.textContent=text;}}
+function tick(){
+  timer=0;
+  var t=Math.floor(now());
+  hands.forEach(function(h){
+    var s=h.lease.expires-t,cls=h.cls+(s<=0?' is-out':s<LOW?' is-low':'');
+    put(h.left,clock(s));
+    if(h.left.className!==cls){h.left.className=cls;}
+    if(h.held){put(h.held,span(Math.max(0,t-h.lease.acquired)));}
+  });
+  if(hands.length&&!document.hidden){timer=setTimeout(tick,1005-Math.floor(now()*1000)%1000);}
+}
+function rest(){clearTimeout(timer);timer=0;}
+function wake(){rest();if(!document.hidden){tick();}}
+document.addEventListener('visibilitychange',wake);
+
+// ---- what a screen reader hears of unlocks
+
+var QUIET=5000,voice=null,waiting=new Set(),speaking=0,spoke=-QUIET;
+if(graphs.length){voice=make('p','dag-voice');voice.setAttribute('role','status');voice.setAttribute('aria-live','polite');app.appendChild(voice);}
+function announce(keys){
+  keys.forEach(function(key){waiting.add(key);});
+  if(waiting.size&&!speaking){speaking=setTimeout(speak,Math.max(0,spoke+QUIET-window.performance.now()));}
+}
+function speak(){
+  var keys=Array.from(waiting);
+  waiting.clear();speaking=0;spoke=window.performance.now();
+  voice.textContent='Now ready: '+keys.slice(0,6).join(', ')+(keys.length>6?' and '+(keys.length-6)+' more':'')+'.';
+}
+
+clocks();
+connect();
+})();
+"##
+}
+
+/// The countdowns, the roster and the motion of `pulse_script`. Goes after `dag_css`, whose colours
+/// it uses. Only `transform` and `opacity` move. What never stops moving does so in steps: the browser
+/// draws a frame per step, not 60 a second, and 20 leases breathing smoothly took a tenth of a core.
+pub fn pulse_css() -> str {
+    r##".dag-pills .dag-left{font-variant-numeric:tabular-nums}
+.dag-pills .dag-left.is-low{border-color:rgba(255,178,36,.7);background:var(--dg-dep);color:#2b1a00}
+.dag-pills .dag-left.is-out{border-color:rgba(255,116,128,.6);background:rgba(255,93,108,.16);color:var(--dg-red)}
+.dag-frame .dag-link{position:relative}
+.is-pulsing .dag-link[data-fence]::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;box-shadow:inset 0 0 22px rgba(255,178,36,.75);opacity:.15;animation:dag-breathe 4.8s steps(5) infinite}
+.live-state.is-live i{animation-timing-function:steps(3)}
+@keyframes dag-breathe{50%{opacity:.8}}
+.dag-ring{position:absolute;inset:0;border:2px solid var(--dg-ready);border-radius:10px;opacity:0;pointer-events:none}
+.dag-drop{position:absolute;left:-6px;top:-6px;width:12px;height:12px;border-radius:50%;background:var(--dg-ready);box-shadow:0 0 14px 3px rgba(46,230,255,.7);opacity:0;pointer-events:none}
+.dag-voice{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.dag-roster{margin-bottom:12px;padding:10px 8px 8px;border:1px solid var(--dg-line);border-radius:10px;background:var(--dg-card)}
+.dag-roster .dr-head{display:flex;justify-content:space-between;padding:0 6px 6px;font:600 11.5px/1.4 var(--sans);color:var(--dg-ink-2)}
+.dr-head b{font:600 11px/1.4 var(--mono);color:var(--dg-dep)}
+.dag-roster ul{max-height:150px;margin:0;padding:0;overflow:auto;list-style:none}
+.dag-roster a{display:grid;grid-template-columns:minmax(0,1fr) auto 6ch 7ch;gap:0 8px;align-items:center;padding:5px 6px;border-radius:6px;color:var(--dg-ink-2);font:500 11px/1.3 var(--mono);text-decoration:none;white-space:nowrap}
+.dag-roster a:hover{background:var(--dg-raise);color:var(--dg-ink);text-decoration:none}
+.dag-roster a:focus-visible{outline:2px solid var(--dg-ready);outline-offset:-2px}
+.dr-who{overflow:hidden;text-overflow:ellipsis;color:#ffd58a}
+.dr-held,.dr-left{text-align:right;font-variant-numeric:tabular-nums}
+.dr-held{color:var(--dg-muted)}
+.dr-left.is-low{color:var(--dg-dep);font-weight:700}
+.dr-left.is-out{color:var(--dg-red)}
+.dag-roster .dr-none{padding:0 6px 2px;font-size:12px;color:var(--dg-muted)}
+.dag-roster ul:not(:empty)+.dr-none{display:none}
+.is-full .dag-side{display:flex;flex-direction:column;min-height:0}
+.is-full .dag-roster{flex:none}
+.is-full .dag-side .dag-inspect{flex:1;min-height:0}
+@media (prefers-reduced-motion:reduce){.is-pulsing .dag-link[data-fence]::after{animation:none;opacity:.4}}
+"##
+}
