@@ -1,0 +1,358 @@
+namespace drip.web
+
+// The People and bots page: the delegation tree and the invite, spawn and revoke forms.
+
+priv fn right_pills(mut b: HtmlBuf, r: drip.ocap.CapRights) {
+    for x in drip.ocap.all_rights() {
+        if r.has(x) { b.elem("span", "badge", x.name()) }
+    }
+}
+
+/// Whether `c` simply ran out, as every browser sign-in does. A revoked one did not: somebody ended it.
+priv fn cap_expired(c: drip.views.CapRow, now: u64) -> bool { !c.revoked && c.expires_at is .Some(t) && t <= now }
+
+/// Every capability of one principal. Expired ones pile up with each sign-in, so they fold away.
+priv fn cap_lines(mut b: HtmlBuf, st: drip.state.WorldState, caps: Vec<drip.views.CapRow>, now: u64) {
+    let expired: u64 = 0
+    for c in caps {
+        if cap_expired(c, now) { expired += 1 } else { cap_line(mut b, st, c, now) }
+    }
+    if expired == 0 { return }
+    b.open("details")
+    b.attr("class", "expired-caps")
+    b.elem("summary", "", "${expired} expired")
+    for c in caps {
+        if cap_expired(c, now) { cap_line(mut b, st, c, now) }
+    }
+    b.close("details")
+}
+
+priv fn cap_line(mut b: HtmlBuf, st: drip.state.WorldState, c: drip.views.CapRow, now: u64) {
+    let eff: Option<drip.ocap.Effective> = (try drip.ocap.resolve(st, c.cap, now)).ok()
+    b.open("div")
+    b.attr("class", "cap-line")
+    b.attr("data-cap", c.cap.as_str())
+    b.open("span")
+    b.attr("class", if c.live { "cap-chip" } else { "cap-chip is-dead" })
+    b.elem("b", "", c.cap.as_str())
+    match eff {
+        .Some(e) => b.text(e.scope.label()),
+        .None => b.text(c.scope),
+    }
+    b.close("span")
+    match eff {
+        .Some(e) => {
+            right_pills(mut b, e.rights)
+            b.elem("span", "badge badge--violet", "bot depth ${e.max_bot_depth} left")
+            match e.expires_at {
+                .Some(t) => b.elem("span", "badge", "expires ${fmt_rel(t, now)}"),
+                .None => b.elem("span", "badge", "no expiry"),
+            }
+            b.elem("span", "badge badge--green", "live")
+        },
+        .None => {
+            b.elem("span", "badge", c.rights)
+            b.elem("span", "badge", "bot depth ${c.max_bot_depth}")
+            if c.revoked {
+                b.elem("span", "badge badge--red", "revoked")
+            } else if cap_expired(c, now) {
+                b.elem("span", "badge", "expired ${fmt_rel(c.expires_at ?? now, now)}")
+            } else {
+                b.elem("span", "badge badge--red", "dead chain")
+            }
+        },
+    }
+    match c.parent {
+        .Some(p) => b.elem("span", "hash", "from ${p.as_str()}"),
+        .None => b.elem("span", "badge badge--amber", "root grant"),
+    }
+    budget_meter(mut b, st, c.cap, now)
+    b.close("div")
+}
+
+priv fn agent_card(mut b: HtmlBuf, st: drip.state.WorldState, r: drip.views.AgentRow, now: u64) {
+    let kind: str = if !r.is_bot { "human" } else if r.depth <= 1 { "bot" } else { "child" }
+    let cls: str = "deleg-card deleg-card--${kind}"
+    if r.revoked { cls.push(" is-revoked") }
+    b.open("div")
+    b.attr("class", cls)
+    b.attr("data-principal", r.id.as_str())
+    agent_live_attrs(mut b, st, r, now)
+    b.elem("span", if r.is_bot { "avatar avatar--bot" } else { "avatar" }, initials(r.display))
+    b.open("div")
+    b.elem("div", "deleg-name", r.display)
+    let sub: str = r.id.as_str()
+    if r.is_bot {
+        sub.push(" · bot depth ${r.depth} · owner ${principal_name(st, r.owner)}")
+        if r.creator is .Some(c) { sub.push(" · created by ${principal_name(st, c)}") }
+    } else {
+        sub.push(" · person")
+    }
+    b.elem("div", "deleg-sub", sub)
+    b.open("div")
+    b.attr("class", "deleg-caps")
+    if r.caps.is_empty() { b.elem("span", "deleg-sub", "No capabilities.") }
+    cap_lines(mut b, st, r.caps, now)
+    b.close("div")
+    if !r.claims.is_empty() {
+        b.open("div")
+        b.attr("class", "deleg-meta")
+        for k in r.claims {
+            b.open("a")
+            b.attr("class", "chip")
+            b.attr("href", node_path(k))
+            b.text("holds ${k.as_str()}")
+            b.close("a")
+        }
+        b.close("div")
+    }
+    b.close("div")
+    if r.revoked {
+        b.elem("span", "badge badge--red", "revoked")
+    } else {
+        b.elem("span", if r.is_bot { "badge badge--cyan" } else { "badge badge--violet" }, if r.is_bot { "bot" } else { "person" })
+    }
+    b.close("div")
+}
+
+/// The delegation tree: people at the root, each bot under the principal that created it.
+priv fn delegation_tree(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<drip.views.AgentRow>, now: u64) {
+    b.open("div")
+    b.attr("class", "deleg")
+    let open: u64 = 0
+    for r in rows {
+        while open > r.indent {
+            b.close("div")
+            open -= 1
+        }
+        while open < r.indent {
+            b.open("div")
+            b.attr("class", "deleg-children")
+            open += 1
+        }
+        agent_card(mut b, st, r, now)
+    }
+    while open > 0 {
+        b.close("div")
+        open -= 1
+    }
+    b.close("div")
+}
+
+/// Whether the principal can still act: not revoked itself, and holding a capability whose whole
+/// chain is live. Everyone else is what the page calls revoked.
+priv fn row_live(r: drip.views.AgentRow) -> bool { !r.revoked && r.caps.any { c => c.live } }
+
+/// `rows` without the principals that are not live. A live one below a hidden one moves up to its
+/// nearest visible ancestor; its card still names who created it.
+priv fn live_rows(rows: Vec<drip.views.AgentRow>) -> Vec<drip.views.AgentRow> {
+    let out: Vec<drip.views.AgentRow> = []
+    // Whether each ancestor of the current row is shown, outermost first.
+    let above: Vec<bool> = []
+    for r in rows {
+        while above.len() > r.indent { let _ = above.pop() ?? false }
+        let live: bool = row_live(r)
+        if live {
+            let shown: u64 = 0
+            for a in above {
+                if a { shown += 1 }
+            }
+            let kept = r.clone()
+            kept.indent = shown
+            out.push(kept)
+        }
+        above.push(live)
+    }
+    out
+}
+
+/// The count of principals, the toggle for revoked ones, and the delegation tree. Revoked ones are
+/// left out unless `show_revoked`. `path` is the page's own address, which the toggle links to.
+priv fn people_section(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<drip.views.AgentRow>, path: str, show_revoked: bool, now: u64) {
+    let live = live_rows(rows)
+    let gone: u64 = rows.len() - live.len()
+    b.open("div")
+    b.attr("class", "chips")
+    b.elem("span", "muted", if gone == 0 {
+        "${live.len()} live"
+    } else if show_revoked {
+        "${live.len()} live · ${gone} revoked"
+    } else {
+        "${live.len()} live · ${gone} revoked hidden"
+    })
+    if gone > 0 {
+        b.open("a")
+        b.attr("class", "btn btn--ghost btn--sm")
+        b.attr("href", if show_revoked { path } else { "${path}?show_revoked=1" })
+        b.text(if show_revoked { "Hide revoked" } else { "Show revoked (${gone})" })
+        b.close("a")
+    }
+    b.close("div")
+    if rows.is_empty() {
+        b.elem("div", "empty panel", "No principals yet.")
+    } else if show_revoked {
+        delegation_tree(mut b, st, rows, now)
+    } else if live.is_empty() {
+        b.elem("div", "empty panel", "Nobody here is live.")
+    } else {
+        delegation_tree(mut b, st, live, now)
+    }
+}
+
+/// Whether the holder of `e` may revoke `p`: a bot they created or own, or, with the grant right
+/// (or for any bot), a principal whose every capability came through theirs.
+priv fn may_revoke(st: drip.state.WorldState, e: drip.ocap.Effective, p: drip.ocap.Principal) -> bool {
+    if p.kind is .Bot { owner, creator, .. } && (owner == e.holder || creator == e.holder) { return true }
+    if !p.is_bot() && !e.rights.has(.Grant) { return false }
+    let held = st.caps_held_by(p.id)
+    for c in held {
+        if c.id == e.cap || !st.cap_descends_from(c.id, e.cap) { return false }
+    }
+    !held.is_empty()
+}
+
+/// The invite, spawn and revoke forms the holder of `e` can use. Every preset is one the kernel
+/// accepts: scope, rights and depth start inside the viewer's own. Only the live among `rows` are
+/// offered for revocation.
+priv fn delegation_forms(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, e: drip.ocap.Effective, rows: Vec<drip.views.AgentRow>) {
+    let scope: str = e.scope.label()
+    let person: bool = st.principal(v.principal) is .Some(me) && !me.is_bot()
+    let depth: u64 = e.max_bot_depth.to_u64()
+    if person && e.rights.has(.Grant) {
+        form_open(mut b, INVITE_PERSON_ACTION, v, "form panel panel-pad")
+        b.elem("div", "panel-head", "Invite a person")
+        b.open("div")
+        b.attr("class", "form-inline")
+        input_field(mut b, fld("invite-handle", "handle", "Handle"), "", "grace", true)
+        input_field(mut b, fld("invite-name", "display", "Name (optional)"), "", "Grace Hopper", false)
+        b.close("div")
+        input_field(mut b, fld("invite-scope", "scope", "Scope"), scope, "*, stream:KEY or subtree:KEY-1", true)
+        rights_checks(mut b, "invite-rights", e.rights)
+        b.open("div")
+        b.attr("class", "form-inline")
+        number_field(mut b, "invite-depth", "max_bot_depth", "Bot depth", std.num.min(1, depth), 0, std.num.min(8, depth))
+        number_field(mut b, "invite-ttl", "ttl_hours", "Expires in (hours)", 168, 1, 8760)
+        b.close("div")
+        b.elem("p", "hint", "You get a link to send them. It works once and is shown once.")
+        submit_button(mut b, "Create invite", "btn--primary")
+        b.close("form")
+    }
+    if e.rights.has(.SpawnBot) {
+        if depth == 0 {
+            b.open("section")
+            b.attr("class", "panel panel-pad")
+            b.elem("div", "panel-head", "Spawn a child bot")
+            b.elem("p", "muted", "Your capability has no bot depth left, so it cannot spawn bots.")
+            b.close("section")
+        } else {
+            form_open(mut b, SPAWN_BOT_ACTION, v, "form panel panel-pad")
+            b.elem("div", "panel-head", "Spawn a child bot")
+            input_field(mut b, fld("spawn-name", "display", "Bot name"), "", "planner", true)
+            input_field(mut b, fld("spawn-scope", "scope", "Scope"), scope, "subtree:KEY-1", true)
+            rights_checks(mut b, "spawn-rights", e.rights)
+            bot_limits(mut b, "spawn", e)
+            b.elem("p", "hint", "Scope, rights and expiry can only narrow yours. The bot's token is shown once.")
+            submit_button(mut b, "Spawn bot", "btn--primary")
+            b.close("form")
+        }
+    }
+    if !e.rights.has(.Grant) && !e.rights.has(.SpawnBot) { return }
+    let caps: Vec<(str, str)> = [("", "Choose a capability")]
+    for c in st.capabilities() {
+        if c.revoked || c.id == v.cap || !st.cap_descends_from(c.id, v.cap) { continue }
+        caps.push((c.id.as_str(), "${principal_name(st, c.holder)}: ${c.scope.label()} (${c.id.as_str()})"))
+    }
+    let people: Vec<(str, str)> = [("", "Choose a person or bot")]
+    for r in rows {
+        if !row_live(r) || r.id == v.principal { continue }
+        let .Some(p) = st.principal(r.id) else { continue }
+        if !may_revoke(st, e, p) { continue }
+        people.push((p.id.as_str(), "${p.display} (${p.id.as_str()})"))
+    }
+    revoke_form(mut b, v, REVOKE_CAP_ACTION, "Revoke a capability", fld("revoke-cap", "cap", "Capability"), caps, "You have granted no live capabilities.", "Every capability minted below it dies too. This cannot be undone.", "Revoke capability")
+    revoke_form(mut b, v, REVOKE_PRINCIPAL_ACTION, "Revoke a person or bot", fld("revoke-principal", "principal", "Person or bot"), people, "There is nobody you can revoke.", "Kills every bot it created and every capability below its own. This cannot be undone.", "Revoke person or bot")
+}
+
+/// A revoke form over `options`, whose first entry is only a prompt. With nothing else to choose,
+/// a disabled select says `none` and there is no form to send.
+priv fn revoke_form(mut b: HtmlBuf, v: Viewer, action: str, heading: str, f: Field, options: Vec<(str, str)>, none: str, warning: str, button: str) {
+    if options.len() < 2 {
+        b.open("section")
+        b.attr("class", "panel panel-pad")
+        b.elem("div", "panel-head", heading)
+        b.open("div")
+        b.attr("class", "field")
+        field_label(mut b, f.id, f.label)
+        b.open("select")
+        b.attr("class", "select")
+        b.attr("id", f.id)
+        b.flag("disabled")
+        b.open("option")
+        b.attr("value", "")
+        b.flag("disabled")
+        b.flag("selected")
+        b.text(none)
+        b.close("option")
+        b.close("select")
+        b.close("div")
+        b.close("section")
+        return
+    }
+    form_open(mut b, action, v, "form panel panel-pad")
+    b.elem("div", "panel-head", heading)
+    select_field(mut b, f.id, f.name, f.label, options, "")
+    b.elem("p", "hint", warning)
+    submit_button(mut b, button, "btn--danger")
+    b.close("form")
+}
+
+/// People & Bots: the Human, Bot, Child-Bot delegation tree with each capability's live
+/// effective scope, rights, remaining bot depth, expiry and revocation, plus the invite,
+/// spawn and revoke forms. Principals that are not live are left out unless `show_revoked`.
+pub fn render_agents_view(st: drip.state.WorldState, v: Viewer, show_revoked: bool, now: u64) -> SafeHtml {
+    let rows: Vec<drip.views.AgentRow> = match drip.views.eval_agents(st, now) {
+        .Agents { rows } => rows.clone(),
+        _ => [],
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    scrubber_bar(mut b, v)
+    page_head(mut b, "Workspace / People and bots", "Delegation tree", "Every capability chains to a root grant and narrows at each hop. Revoking a link kills everything below it.")
+    match (try drip.ocap.resolve(st, v.cap, now)).ok() {
+        .Some(e) => {
+            b.open("div")
+            b.attr("class", "audit")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Your capability")
+            b.elem("span", "hash", e.cap.as_str())
+            b.close("div")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Effective scope")
+            b.elem("span", "mono", e.scope.label())
+            b.close("div")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Rights")
+            b.open("span")
+            b.attr("class", "chips")
+            right_pills(mut b, e.rights)
+            b.close("span")
+            b.close("div")
+            b.open("div")
+            b.attr("class", "kv")
+            b.elem("span", "k", "Bot depth left")
+            b.elem("span", "mono", "${e.max_bot_depth}")
+            b.close("div")
+            b.close("div")
+        },
+        // The capability may be younger than the moment a replay shows; that is no reason to sign in.
+        .None => if v.replay is .None { b.elem("div", "callout callout--bad", "Your capability chain is not live. Sign in again.") },
+    }
+    people_section(mut b, st, rows, AGENTS_PATH, show_revoked, now)
+    b.open("div")
+    b.attr("class", "forms-grid")
+    if v.replay is .None && (try drip.ocap.resolve(st, v.cap, now)).ok() is .Some(e) { delegation_forms(mut b, st, v, e, rows) }
+    b.close("div")
+    app_page(st, v, AppNav { stream: .None, active: "agents", crumbs: ["People and bots"] }, "People and bots", b.finish())
+}
