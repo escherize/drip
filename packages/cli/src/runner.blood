@@ -148,25 +148,231 @@ priv fn give_back(s: Server, l: HeldLease) -> Option<Note> needs { http.Call } {
     }
 }
 
-priv fn run_leased(inv: Invocation) -> Reply
-    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
-    let key = node_key(inv.operands[0])?.as_str()
+/// How long `drip run --pty --detach` waits for the background session descriptor to appear.
+priv const DETACH_WAIT_NS: u64 = 3_000_000_000
+priv const DETACH_POLL_NS: u64 = 50_000_000
+
+/// The exit status for a `pty.ExitStatus`, as a shell reports it.
+priv fn pty_status_of(e: pty.ExitStatus) -> u8 {
+    match e {
+        .Exited(code) => (code & 255u32).to_u8(),
+        .Signaled(sig) => (128u32 + (sig & 127u32)).to_u8(),
+        .Unknown => Exit.Failed.status(),
+    }
+}
+
+/// Terminal dimensions for an interactive `--pty` run: local TTY size if available, else 30x120.
+priv fn initial_pty_size(headless: bool) -> (u16, u16) needs { std.sys.Stdio, std.sys.Tty } {
+    if !headless && std.sys.Stdio.is_tty(0i32) {
+        let fd = std.os.from_raw(0i32)
+        defer { let _ = std.os.into_raw(move fd) }
+        if (try std.sys.Tty.winsize(fd)).ok() is .Some(ws) && ws.rows > 0u16 && ws.cols > 0u16 {
+            return (ws.rows, ws.cols)
+        }
+    }
+    (30u16, 120u16)
+}
+
+/// Runs `argv` inside an attachable `drip.session` PTY while renewing `l` and forwarding signals.
+priv fn supervise_pty(
+    s: Server,
+    l: HeldLease,
+    node: drip.domain.NodeKey,
+    argv: Vec<str>,
+    session_dir: drip.session.SessionDir,
+    headless: bool,
+    json_errors: bool,
+) -> pty.ExitStatus
+    needs { http.Call, pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty }
+    fails { CliError } {
+    let signals = std.sys.Signals.open([.Int, .Quit, .Term, .Hup]) catch { e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}") }
+    defer signals.close() ?? ()
+    let (rows, cols) = initial_pty_size(headless)
+    let attach_local = !headless
+    let interactive_tty = attach_local && std.sys.Stdio.is_tty(0i32)
+    let saved_tty: Option<std.sys.TtyMode> = if interactive_tty {
+        let fd = std.os.from_raw(0i32)
+        defer { let _ = std.os.into_raw(move fd) }
+        (try std.sys.Tty.raw_mode(fd)).ok()
+    } else {
+        .None
+    }
+    defer {
+        if saved_tty is .Some(mode) {
+            let fd = std.os.from_raw(0i32)
+            defer { let _ = std.os.into_raw(move fd) }
+            std.sys.Tty.restore(fd, mode) ?? ()
+        }
+    }
+    let cfg = drip.session.HostConfig {
+        node: node.clone(),
+        fence: l.fence,
+        command: argv.clone(),
+        cwd: .None,
+        env: .Some(child_env(l)),
+        rows,
+        cols,
+        session_dir: session_dir.clone(),
+        attach_local_stdio: attach_local,
+        replay_cap_bytes: drip.session.DEFAULT_REPLAY_CAP,
+    }
+    defer {
+        if interactive_tty && std.os.target_os() < 2u8 {
+            std.os.fcntl_nonblocking(0i32, false) ?? ()
+        }
+    }
+    let (host, handle) = drip.session.start_session(cfg) catch { e => fail session_error(e) }
+    defer { let _ = host.close() }
+    let exit_status: pty.ExitStatus = scope {
+        let runner = fork {
+            let h = host.share()
+            let st = h.run()
+            let _ = h.close()
+            st
+        }
+        let due: Option<u64> = .Some(std.sys.Clock.now() + l.half())
+        loop {
+            if handle.try_exit() is .Some(_) { break }
+            while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(sig) {
+                match sig {
+                    .Term => handle.send_signal(.Terminate),
+                    .Hup => handle.send_signal(.Hangup),
+                    .Int => if headless { handle.send_signal(.Interrupt) },
+                    .Quit => if headless { handle.send_signal(.Quit) },
+                    _ => {},
+                }
+            }
+            if due is .Some(at) && std.sys.Clock.now() >= at {
+                due = match try renew(s, l.key, l.ttl, l.fence) {
+                    .Ok(_) => .Some(std.sys.Clock.now() + l.half()),
+                    .Err(e) => {
+                        let next = if is_final(e) { "the command keeps running without it" } else { "trying again" }
+                        warn(Note.of("lease_not_renewed", "the lease on ${l.key} (fence=${l.fence}) was not renewed: ${e.message}; ${next}"), json_errors)
+                        if is_final(e) { .None } else { .Some(std.sys.Clock.now() + l.retry()) }
+                    },
+                }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: SLICE_NS.to_i64() })
+        }
+        std.tasks.Task.join_ok(move runner)
+    }
+    handle.release()
+    exit_status
+}
+
+/// Launches `drip run --pty --headless` in a detached background process, waits up to 3s for the
+/// session descriptor to appear, and returns its redacted `SessionSummary`.
+priv fn run_pty_detached(
+    inv: Invocation,
+    node: drip.domain.NodeKey,
+    session_dir: drip.session.SessionDir,
+    result: str,
+    as_json: bool,
+) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let _ = drip.session.prune_stale(session_dir) ?? 0u64
+    if (try drip.session.read_record(session_dir, node)).ok() is .Some(existing) && drip.session.is_pid_alive(existing.pid) {
+        fail CliError.of(.Conflict, "session_exists", "an active local session already exists for ${node.as_str()} (pid ${existing.pid})")
+            .hinted(.Some("attach with: drip attach ${node.as_str()}"))
+    }
+    let exe = (try std.sys.Process.self_path()).ok() ?? "drip"
+    let child_args: Vec<str> = ["run", node.as_str(), "--pty", "--headless", "--session-dir", session_dir.as_str()]
+    for name in ["--url", "--token", "--profile", "--ttl", "--fence"] {
+        if inv.value(name) is .Some(v) {
+            child_args.push(name.clone())
+            child_args.push(v)
+        }
+    }
+    if inv.has("--done") { child_args.push("--done") }
+    if inv.has("--result") {
+        child_args.push("--result")
+        child_args.push(result.clone())
+    }
+    if inv.has("--json-errors") { child_args.push("--json-errors") }
+    child_args.push("--")
+    for a in inv.tail { child_args.push(a.clone()) }
+
+    let cmd = std.sys.command(exe)
+    cmd.args = child_args
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail CliError.of(.Failed, "cannot_run", "cannot launch detached session '${exe}': ${e.kind}") }
+    let deadline = std.sys.Clock.now() + DETACH_WAIT_NS
+    loop {
+        if (try drip.session.read_record(session_dir, node)).ok() is .Some(rec) {
+            match move child.detach() {
+                .Ok(_) => (),
+                .Err(err) => {
+                    let std.sys.IoDetachError { child: failed_child, .. } = move err
+                    failed_child.abort()
+                },
+            }
+            let summary = rec.to_summary()
+            let dir_flag = if inv.value("--session-dir") is .Some(d) { " --session-dir ${shell_word(d)}" } else { "" }
+            let text = "started ${summary.node} pid=${summary.pid} (${summary.cols}x${summary.rows})\nattach: drip attach${dir_flag} ${summary.node}\n"
+            return either<drip.session.SessionSummary>(as_json, summary, text)
+        }
+        if (child.wait_within(DETACH_POLL_NS) ?? .None) is .Some(exit) {
+            let final_exit = child.close_exit() ?? exit
+            fail CliError.of(.Failed, "detach_failed", "detached session for ${node.as_str()} exited before becoming ready (status ${status_of(final_exit)})")
+        }
+        if std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail CliError.of(.Failed, "detach_timeout", "timed out waiting for detached session ${node.as_str()} to start")
+        }
+    }
+}
+
+priv fn run_leased(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, pty.PtySys, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty }
+    fails { CliError } {
+    let parsed_key = node_key(inv.operands[0])?
+    let key = parsed_key.as_str()
     let ttl = duration_option(inv, "--ttl")?
     if ttl is .Some(t) && t < SHORTEST_RUN_LEASE { fail CliError.usage("--ttl must be at least ${SHORTEST_RUN_LEASE}s, to leave time to renew the lease") }
     let fence = number_option(inv, "--fence")?
     if inv.has("--result") && !inv.has("--done") { fail CliError.usage("--result goes with --done") }
+    let use_pty = inv.has("--pty")
+    let detach = inv.has("--detach")
+    let headless = inv.has("--headless")
+    let session_dir_arg = inv.value("--session-dir")
+    if !use_pty && (detach || headless || session_dir_arg is .Some(_)) {
+        fail CliError.usage("--detach, --headless and --session-dir go with --pty")
+    }
+    if use_pty && detach {
+        let session_dir = resolve_session_dir(session_dir_arg)?
+        let result = result_of(inv)?
+        return run_pty_detached(inv, parsed_key, session_dir, result, as_json)?
+    }
+    let session_dir_opt: Option<drip.session.SessionDir> = if use_pty { .Some(resolve_session_dir(session_dir_arg)?) } else { .None }
     let s = connection(inv)?
     // Before the command starts, which has stdin from then on.
     let result = result_of(inv)?
     let json_errors = inv.has("--json-errors")
     let l = take_lease(s, key, ttl, fence, json_errors)?
     let r = reply("")
-    match try supervise(s, l, inv.tail, json_errors) {
-        .Ok(exit) => r.status = status_of(exit),
-        .Err(e) => {
-            if give_back(s, l) is .Some(why) { warn(why, json_errors) }
-            fail e.clone()
-        },
+    if session_dir_opt is .Some(session_dir) {
+        match try supervise_pty(s, l, parsed_key, inv.tail, session_dir, headless, json_errors) {
+            .Ok(exit) => r.status = pty_status_of(exit),
+            .Err(e) => {
+                if give_back(s, l) is .Some(why) { warn(why, json_errors) }
+                fail e.clone()
+            },
+        }
+    } else {
+        match try supervise(s, l, inv.tail, json_errors) {
+            .Ok(exit) => r.status = status_of(exit),
+            .Err(e) => {
+                if give_back(s, l) is .Some(why) { warn(why, json_errors) }
+                fail e.clone()
+            },
+        }
     }
     if inv.has("--done") && r.status == 0 {
         match try finish(s, key, l.fence, result, .None) {
