@@ -1,0 +1,217 @@
+/// drip.desktop — Headless `pkg/ui` render & Control Room behavioral tests.
+namespace drip.desktop
+
+priv fn render_headless(s: DesktopState, w_pt: f32, h_pt: f32) -> (u64, u64) {
+    let scene = ui.Scene.open<Msg>(1024u64, w_pt, h_pt)
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText { advance: 8.4 }
+    let kind = scene.step_with(s, mut sh, text, draw_control_room)
+    assert !(kind is ui.engine.FrameKind.Idle)
+    let quads = sh.core.fb.quads.len()
+    let runs = sh.core.fb.runs.len()
+    scene.close()
+    (quads, runs)
+}
+
+test "Control Room demo state renders cleanly into headless ui.Window across live terminal and dispatch views" {
+    let s = build_demo_state()
+    assert s.selected == .Some("DRIP-101")
+    assert s.tasks.len() == 5u64
+    assert s.panes.contains("DRIP-101")
+    assert s.panes.contains("DRIP-102")
+    assert s.panes.contains("DRIP-105")
+
+    // Live terminal view (DRIP-101)
+    let (quads_live, runs_live) = render_headless(s, 1280.0, 800.0)
+    assert quads_live > 0u64
+    assert runs_live > 0u64
+
+    // Blocked task Dispatch Card (DRIP-103)
+    let _ = s.reduce(.SelectTask("DRIP-103"))
+    assert s.selected == .Some("DRIP-103")
+    let (quads_blk, runs_blk) = render_headless(s, 1280.0, 800.0)
+    assert quads_blk > 0u64
+    assert runs_blk > 0u64
+
+    // Ready Frontier Dispatch Card (DRIP-104) with inspector toggled closed
+    let _ = s.reduce(.SelectTask("DRIP-104"))
+    let _ = s.reduce(.ToggleInspector)
+    assert !s.inspector_open
+    let (quads_rdy, runs_rdy) = render_headless(s, 1280.0, 800.0)
+    assert quads_rdy > 0u64
+    assert runs_rdy > 0u64
+}
+
+test "Ctrl+K Teleport Palette filters case-insensitively, renders headlessly, and teleports with AttachSession" {
+    let s = build_demo_state()
+    let _ = s.reduce(.OpenPalette)
+    assert s.palette.open
+
+    // Empty query prioritizes live PTY + attention first (DRIP-101 before ready/other).
+    let all_ranked = filter_tasks(s)
+    assert all_ranked.len() == 5u64
+    assert all_ranked[0] == "DRIP-101"
+
+    // Query by substring "102" matches DRIP-102 and renders cleanly with overlay open.
+    let _ = s.reduce(.PaletteQueryChanged("102"))
+    let matches = filter_tasks(s)
+    assert matches.len() == 1u64
+    assert matches[0] == "DRIP-102"
+
+    let (quads, runs) = render_headless(s, 1280.0, 800.0)
+    assert quads > 0u64
+    assert runs > 0u64
+
+    // Confirming teleports immediately and emits AttachSession.
+    let effects = s.reduce(.PaletteConfirm)
+    assert !s.palette.open
+    assert s.selected == .Some("DRIP-102")
+    assert effects.len() == 1u64
+    assert effects[0] == Effect.AttachSession { node: "DRIP-102" }
+
+    // Command substring match (case-insensitive) finds DRIP-101 ("CLAUDE").
+    let _ = s.reduce(.OpenPalette)
+    let _ = s.reduce(.PaletteQueryChanged("CLAUDE"))
+    let cmd_matches = filter_tasks(s)
+    assert cmd_matches.len() == 1u64
+    assert cmd_matches[0] == "DRIP-101"
+}
+
+test "Teleporting between tasks preserves independent PaneState terminal buffers without corruption" {
+    let s = build_demo_state()
+    let _ = s.reduce(.PtyOutput {
+        node: "DRIP-101",
+        bytes: std.bytes.of_str("\r\n\x1b[32mUNIQUE_ALPHA_TOKEN_101\x1b[0m\r\n"),
+    })
+    let _ = s.reduce(.PtyOutput {
+        node: "DRIP-102",
+        bytes: std.bytes.of_str("\r\n\x1b[34mUNIQUE_BETA_TOKEN_102\x1b[0m\r\n"),
+    })
+
+    // Teleport DRIP-101 -> DRIP-102 -> DRIP-101 and verify both buffers remain distinct and intact.
+    let eff_102 = s.reduce(.SelectTask("DRIP-102"))
+    assert s.selected == .Some("DRIP-102")
+    assert eff_102.contains(Effect.AttachSession { node: "DRIP-102" })
+    let (q102, r102) = render_headless(s, 1280.0, 800.0)
+    assert q102 > 0u64 && r102 > 0u64
+
+    let eff_101 = s.reduce(.SelectTask("DRIP-101"))
+    assert s.selected == .Some("DRIP-101")
+    assert eff_101.contains(Effect.AttachSession { node: "DRIP-101" })
+    let (q101, r101) = render_headless(s, 1280.0, 800.0)
+    assert q101 > 0u64 && r101 > 0u64
+
+    let snap_101 = s.pane_text_snapshot("DRIP-101")
+    let snap_102 = s.pane_text_snapshot("DRIP-102")
+    assert snap_101.contains("UNIQUE_ALPHA_TOKEN_101")
+    assert !snap_101.contains("UNIQUE_BETA_TOKEN_102")
+    assert snap_102.contains("UNIQUE_BETA_TOKEN_102")
+    assert !snap_102.contains("UNIQUE_ALPHA_TOKEN_101")
+}
+
+test "Dispatch, RevokeAndStop, SubmitNote, and lifecycle actions emit expected Effects" {
+    let s = build_demo_state()
+
+    // Select Ready Frontier task DRIP-104 and dispatch with preset 1 ("codex").
+    let _ = s.reduce(.SelectTask("DRIP-104"))
+    let _ = s.reduce(.SetPreset(1u64))
+    let disp_eff = s.reduce(.DispatchSelected)
+    assert disp_eff.len() == 1u64
+    assert disp_eff[0] == Effect.DispatchTask { node: "DRIP-104", command: ["codex"] }
+
+    // Select DRIP-101 and test RevokeAndStop + Ctrl-C + Complete + Release.
+    let _ = s.reduce(.SelectTask("DRIP-101"))
+    let rev_eff = s.reduce(.RevokeAndStopSelected)
+    assert rev_eff.len() == 1u64
+    assert rev_eff[0] == Effect.RevokeAndStop { node: "DRIP-101", cap: .Some("cap_w101") }
+
+    let ctrlc_eff = s.reduce(.SendCtrlC)
+    assert ctrlc_eff.len() == 1u64
+    assert ctrlc_eff[0] == Effect.SendPtyBytes { node: "DRIP-101", bytes: [3u8] }
+
+    let done_eff = s.reduce(.MarkDoneSelected)
+    assert done_eff.len() == 1u64
+    assert done_eff[0] == Effect.CompleteTask { node: "DRIP-101", fence: 11u64 }
+
+    let rel_eff = s.reduce(.ReleaseSelected)
+    assert rel_eff.len() == 1u64
+    assert rel_eff[0] == Effect.ReleaseTask { node: "DRIP-101", fence: 11u64 }
+
+    // Submit steering note emits AppendNote and clears note_draft.
+    let _ = s.reduce(.NoteDraftChanged("  please check edge case  "))
+    assert s.note_draft == "  please check edge case  "
+    let note_eff = s.reduce(.SubmitNote)
+    assert note_eff.len() == 1u64
+    assert note_eff[0] == Effect.AppendNote {
+        node: "DRIP-101",
+        schema: "comment@1",
+        body: "please check edge case",
+    }
+    assert s.note_draft.is_empty()
+
+    // Forwarding a printable text HostEvent to focused pane emits SendPtyBytes.
+    let ev_a = ui.engine.HostEvent {
+        kind: ui.engine.EV_TEXT,
+        mods: 0u32,
+        a: 0i32,
+        b: 97i32,
+        t_ns: 2_000_000u64,
+    }
+    let key_eff = s.reduce(.PaneEvent(ev_a))
+    assert key_eff.len() == 1u64
+    assert key_eff[0] == Effect.SendPtyBytes { node: "DRIP-101", bytes: [97u8] }
+
+    // Forwarding a resize HostEvent followed by a tick past the 50ms debounce emits ResizePty.
+    let ev_resize = ui.engine.HostEvent {
+        kind: ui.engine.EV_RESIZE,
+        mods: 0u32,
+        a: 640i32 * 16i32,
+        b: 360i32 * 16i32,
+        t_ns: 100_000_000u64,
+    }
+    let _ = s.reduce(.PaneEvent(ev_resize))
+    let ev_tick = ui.engine.HostEvent {
+        kind: ui.engine.EV_TICK,
+        mods: 0u32,
+        a: 0i32,
+        b: 0i32,
+        t_ns: 200_000_000u64,
+    }
+    let resize_eff = s.reduce(.PaneEvent(ev_tick))
+    assert resize_eff.len() == 1u64
+    let is_resize = match resize_eff[0] {
+        .ResizePty { node, rows, cols } => node == "DRIP-101" && rows > 0u16 && cols > 0u16,
+        _ => false,
+    }
+    assert is_resize
+
+    // CycleTask teleports cleanly through tasks and Refresh emits RefreshNow.
+    let cyc_eff = s.reduce(.CycleTask(1i64))
+    assert s.selected != .Some("DRIP-101")
+    let _ = cyc_eff
+    let ref_eff = s.reduce(.Refresh)
+    assert ref_eff.len() == 1u64
+    assert ref_eff[0] == Effect.RefreshNow
+}
+
+test "Background task PTY bell sets has_bell until selected and teleported" {
+    let s = build_demo_state()
+    assert s.selected == .Some("DRIP-101")
+
+    // DRIP-102 is in the background; feed a standalone BEL (0x07).
+    let _ = s.reduce(.PtyOutput {
+        node: "DRIP-102",
+        bytes: std.bytes.of_str("waiting for approval\x07\r\n"),
+    })
+    let .Some(t102_bg) = s.task_by_key("DRIP-102") else { assert false; return }
+    assert t102_bg.has_bell
+    assert t102_bg.attention == .PtyBell
+    assert t102_bg.last_output_preview.contains("waiting for approval")
+
+    // Selecting/teleporting to DRIP-102 clears has_bell and resets PtyBell attention.
+    let _ = s.reduce(.SelectTask("DRIP-102"))
+    let .Some(t102_fg) = s.task_by_key("DRIP-102") else { assert false; return }
+    assert !t102_fg.has_bell
+    assert t102_fg.attention == .None
+}

@@ -1,0 +1,760 @@
+/// drip.desktop — Pure, zero-IO Control Room domain state & reducer.
+///
+/// Every user gesture, snapshot sync, and PTY byte chunk flows through `DesktopState.reduce`
+/// and produces explicit `Effect` values for the live shell (`DRIP-96`) to execute.
+namespace drip.desktop
+
+/// Default terminal viewport rows when a session has not reported explicit dimensions.
+pub const DEFAULT_PTY_ROWS: u64 = 32u64
+
+/// Default terminal viewport columns when a session has not reported explicit dimensions.
+pub const DEFAULT_PTY_COLS: u64 = 110u64
+
+/// Maximum bytes retained in `TaskCard.last_output_preview`.
+priv const MAX_PREVIEW_BYTES: u64 = 96u64
+
+/// Why a task is calling for operator attention in the Control Room.
+@derive(Copy, Eq, Hash, Show)
+pub enum AttentionKind {
+    Mention
+    SteeringNote
+    Review
+    PtyBell
+    Ready
+    None
+}
+
+/// Short uppercase pill text for an `AttentionKind`.
+pub fn AttentionKind.label(k: AttentionKind) -> str {
+    match k {
+        .Mention => "MENTION",
+        .SteeringNote => "NOTE",
+        .Review => "REVIEW",
+        .PtyBell => "BELL",
+        .Ready => "READY",
+        .None => "",
+    }
+}
+
+/// Whether this attention kind belongs in the top `NEEDS ATTENTION` section of the rail.
+pub fn AttentionKind.is_urgent(k: AttentionKind) -> bool {
+    match k {
+        .Mention => true,
+        .SteeringNote => true,
+        .Review => true,
+        .PtyBell => true,
+        .Ready => false,
+        .None => false,
+    }
+}
+
+/// Sort urgency (lower is more pressing).
+pub fn AttentionKind.priority(k: AttentionKind) -> u64 {
+    match k {
+        .Mention => 0u64,
+        .PtyBell => 1u64,
+        .SteeringNote => 2u64,
+        .Review => 3u64,
+        .Ready => 4u64,
+        .None => 5u64,
+    }
+}
+
+/// Unified Control Room view model for one DAG task and its optional live PTY session.
+@derive(Eq, Show)
+pub struct TaskCard {
+    pub node: str
+    pub title: str
+    pub status: str
+    pub labels: Map<str, str>
+    pub ready: bool
+    pub claimed_by: Option<str>
+    pub claim_cap: Option<str>
+    pub claim_fence: Option<u64>
+    pub claim_expires_at: Option<u64>
+    pub parent: Option<str>
+    pub blocked_by: Vec<str>
+    pub blocks: Vec<str>
+    pub attention: AttentionKind
+    pub inbox_snippet: str
+    pub session: Option<drip.session.SessionSummary>
+    pub idle_ms: u64
+    pub has_bell: bool
+    pub last_output_preview: str
+}
+
+/// Whether this task has an active running PTY session attached.
+pub fn TaskCard.has_live_pty(c: TaskCard) -> bool {
+    c.session is .Some(sess) && sess.state == "running"
+}
+
+/// Whether this task should be surfaced in `NEEDS ATTENTION`.
+pub fn TaskCard.needs_attention(c: TaskCard) -> bool {
+    c.has_bell || c.attention.is_urgent()
+}
+
+/// Single-line command summary for the attached PTY session, or empty string if none.
+pub fn TaskCard.command_summary(c: TaskCard) -> str {
+    match c.session {
+        .Some(sess) => std.text.join(sess.command, " "),
+        .None => "",
+    }
+}
+
+/// Projected schema block displayed in the right-hand inspector drawer.
+@derive(Eq, Show)
+pub struct TaskBlockView {
+    pub seq: u64
+    pub schema: str
+    pub author: str
+    pub created_at: u64
+    pub body: str
+}
+
+/// State of the `Ctrl+K` Teleport command palette.
+@derive(Eq, Show)
+pub struct TeleportPalette {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected_idx: u64 = 0u64
+}
+
+/// One-click launch command preset for dispatching tasks from the Ready Frontier.
+@derive(Eq, Show)
+pub struct LaunchPreset {
+    pub name: str
+    pub command: Vec<str>
+}
+
+/// Outbound side effects emitted by `DesktopState.reduce` for the live shell to execute.
+@derive(Eq, Show)
+pub enum Effect {
+    AttachSession { node: str }
+    DetachSession { node: str }
+    SendPtyBytes { node: str, bytes: Vec<u8> }
+    ResizePty { node: str, rows: u16, cols: u16 }
+    SignalPty { node: str, signal: str }
+    DispatchTask { node: str, command: Vec<str> }
+    CompleteTask { node: str, fence: u64 }
+    ReleaseTask { node: str, fence: u64 }
+    RevokeAndStop { node: str, cap: Option<str> }
+    AppendNote { node: str, schema: str, body: str }
+    RefreshNow
+}
+
+/// All messages handled by the pure Control Room state machine.
+pub enum Msg {
+    SelectTask(str)
+    OpenPalette
+    ClosePalette
+    PaletteQueryChanged(str)
+    PaletteMove(i64)
+    PaletteConfirm
+    ToggleInspector
+    SetPreset(u64)
+    DispatchSelected
+    DetachSelected
+    SendCtrlC
+    StopSelected
+    MarkDoneSelected
+    ReleaseSelected
+    RevokeAndStopSelected
+    NoteDraftChanged(str)
+    SubmitNote
+    PtyOutput { node: str, bytes: Vec<u8> }
+    PaneEvent(ui.engine.HostEvent)
+    SyncSnapshot { tasks: Vec<TaskCard>, active_blocks: Vec<TaskBlockView>, whoami: str, connected: bool }
+    SetBanner(Option<str>)
+    CycleTask(i64)
+    Refresh
+}
+
+/// Complete pure UI state for the drip Control Room.
+pub struct DesktopState {
+    pub whoami: str
+    pub connected: bool
+    pub banner: Option<str>
+    pub tasks: Vec<TaskCard>
+    pub selected: Option<str>
+    pub panes: Map<str, ui.terminal.PaneState>
+    pub active_blocks: Vec<TaskBlockView>
+    pub inspector_open: bool
+    pub palette: TeleportPalette
+    pub presets: Vec<LaunchPreset>
+    pub preset_idx: u64
+    pub note_draft: str
+    pub theme: ui.terminal.Theme
+    pub input_tracker: ui.terminal.InputTracker
+    pub clock_ns: u64
+}
+
+/// Constructs an empty Control Room state with dark terminal theme and default launch presets.
+pub fn DesktopState.new() -> DesktopState {
+    DesktopState {
+        whoami: "disconnected",
+        connected: false,
+        banner: .None,
+        tasks: [],
+        selected: .None,
+        panes: Map.new(),
+        active_blocks: [],
+        inspector_open: true,
+        palette: TeleportPalette {},
+        presets: [
+            LaunchPreset { name: "claude", command: ["claude"] },
+            LaunchPreset { name: "codex", command: ["codex"] },
+            LaunchPreset { name: "sh", command: ["sh"] },
+        ],
+        preset_idx: 0u64,
+        note_draft: "",
+        theme: ui.terminal.Theme.dark(),
+        input_tracker: ui.terminal.InputTracker.new(),
+        clock_ns: 1_000_000u64,
+    }
+}
+
+/// Looks up a task card by node key.
+pub fn DesktopState.task_by_key(s: DesktopState, node: str) -> Option<TaskCard> {
+    for t in s.tasks {
+        if t.node == node { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Returns the currently selected `TaskCard`, if any.
+pub fn DesktopState.selected_task(s: DesktopState) -> Option<TaskCard> {
+    let .Some(sel) = s.selected else { return .None }
+    s.task_by_key(sel)
+}
+
+/// Returns a plain-text snapshot of the visible rows in a task's terminal pane.
+pub fn DesktopState.pane_text_snapshot(s: DesktopState, node: str) -> str {
+    let .Some(pane) = s.panes.get_view(node) else { return "" }
+    let out = std.text.with_capacity(512u64)
+    let first = true
+    for row in pane.snap.rows {
+        let line = std.text.with_capacity(64u64)
+        for run in row.runs {
+            line.push(run.text)
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if !first { out.push("\n") }
+        out.push(trimmed)
+        first = false
+    }
+    out
+}
+
+/// Filters and ranks tasks for the `Ctrl+K` Teleport palette.
+///
+/// Matches `node`, `title`, `status`, or session command substring case-insensitively and
+/// prioritizes live PTY and attention-needing tasks ahead of ready and other tasks.
+pub fn filter_tasks(state: DesktopState) -> Vec<str> {
+    filter_tasks_with_query(state.tasks, state.palette.query)
+}
+
+@derive(Eq)
+priv struct ScoredTask {
+    tier: u64
+    match_rank: u64
+    urgency: u64
+    node: str
+}
+
+priv fn compare_scored(a: ScoredTask, b: ScoredTask) -> Ordering {
+    let by_tier = a.tier.cmp(b.tier)
+    if by_tier != Ordering.Equal { return by_tier }
+    let by_match = a.match_rank.cmp(b.match_rank)
+    if by_match != Ordering.Equal { return by_match }
+    let by_urg = a.urgency.cmp(b.urgency)
+    if by_urg != Ordering.Equal { return by_urg }
+    a.node.cmp(b.node)
+}
+
+priv fn filter_tasks_with_query(tasks: [TaskCard], raw_query: str) -> Vec<str> {
+    let q = std.text.ascii_lower_str(raw_query.trim())
+    let scored: Vec<ScoredTask> = []
+    for t in tasks {
+        let match_rank: u64 = if q.is_empty() {
+            0u64
+        } else {
+            let k_low = std.text.ascii_lower_str(t.node)
+            let title_low = std.text.ascii_lower_str(t.title)
+            let status_low = std.text.ascii_lower_str(t.status)
+            let cmd_low = std.text.ascii_lower_str(t.command_summary())
+            if k_low == q {
+                0u64
+            } else if k_low.starts_with(q) {
+                1u64
+            } else if k_low.contains(q) {
+                2u64
+            } else if title_low.contains(q) {
+                3u64
+            } else if cmd_low.contains(q) {
+                4u64
+            } else if status_low.contains(q) {
+                5u64
+            } else {
+                continue
+            }
+        }
+        let live = t.has_live_pty()
+        let attn = t.needs_attention()
+        let tier: u64 = if attn && live {
+            0u64
+        } else if attn {
+            1u64
+        } else if live {
+            2u64
+        } else if t.ready {
+            3u64
+        } else {
+            4u64
+        }
+        scored.push(ScoredTask {
+            tier,
+            match_rank,
+            urgency: t.attention.priority(),
+            node: t.node.clone(),
+        })
+    }
+    scored.sort_by { a, b => compare_scored(a, b) }
+    let out: Vec<str> = Vec.with_capacity(scored.len())
+    for item in scored {
+        out.push(item.node.clone())
+    }
+    out
+}
+
+/// Pure reducer advancing `DesktopState` and returning all side effects to execute.
+pub fn DesktopState.reduce(mut s: DesktopState, move msg: Msg) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    match move msg {
+        .SelectTask(node) => {
+            s.palette.open = false
+            select_task_inner(mut s, node, mut effects)
+        }
+        .OpenPalette => {
+            s.palette.open = true
+            s.palette.query = ""
+            s.palette.selected_idx = 0u64
+        }
+        .ClosePalette => {
+            s.palette.open = false
+        }
+        .PaletteQueryChanged(query) => {
+            s.palette.query = move query
+            s.palette.selected_idx = 0u64
+        }
+        .PaletteMove(delta) => {
+            let matches = filter_tasks(s)
+            if !matches.is_empty() {
+                s.palette.selected_idx = wrap_index(s.palette.selected_idx, delta, matches.len())
+            } else {
+                s.palette.selected_idx = 0u64
+            }
+        }
+        .PaletteConfirm => {
+            let matches = filter_tasks(s)
+            s.palette.open = false
+            if !matches.is_empty() {
+                let idx = if s.palette.selected_idx < matches.len() {
+                    s.palette.selected_idx
+                } else {
+                    matches.len() - 1u64
+                }
+                let target = matches[idx].clone()
+                select_task_inner(mut s, target, mut effects)
+            }
+        }
+        .ToggleInspector => {
+            s.inspector_open = !s.inspector_open
+        }
+        .SetPreset(idx) => {
+            if idx < s.presets.len() {
+                s.preset_idx = idx
+            }
+        }
+        .DispatchSelected => {
+            if s.selected is .Some(node) && s.preset_idx < s.presets.len() {
+                let cmd = s.presets[s.preset_idx].command.clone()
+                ensure_pane_for_node(mut s, node, DEFAULT_PTY_ROWS, DEFAULT_PTY_COLS)
+                effects.push(.DispatchTask { node: node.clone(), command: move cmd })
+            }
+        }
+        .DetachSelected => {
+            if s.selected is .Some(node) {
+                effects.push(.DetachSession { node: node.clone() })
+            }
+        }
+        .SendCtrlC => {
+            if s.selected is .Some(node) {
+                effects.push(.SendPtyBytes { node: node.clone(), bytes: [3u8] })
+            }
+        }
+        .StopSelected => {
+            if s.selected is .Some(node) {
+                effects.push(.SignalPty { node: node.clone(), signal: "TERM" })
+            }
+        }
+        .MarkDoneSelected => {
+            if s.selected_task() is .Some(task) && task.claim_fence is .Some(fence) {
+                effects.push(.CompleteTask { node: task.node.clone(), fence })
+            }
+        }
+        .ReleaseSelected => {
+            if s.selected_task() is .Some(task) && task.claim_fence is .Some(fence) {
+                effects.push(.ReleaseTask { node: task.node.clone(), fence })
+            }
+        }
+        .RevokeAndStopSelected => {
+            if s.selected_task() is .Some(task) {
+                effects.push(.RevokeAndStop { node: task.node.clone(), cap: task.claim_cap.clone() })
+            }
+        }
+        .NoteDraftChanged(text) => {
+            s.note_draft = move text
+        }
+        .SubmitNote => {
+            let trimmed = s.note_draft.trim()
+            if s.selected is .Some(node) && !trimmed.is_empty() {
+                effects.push(.AppendNote {
+                    node: node.clone(),
+                    schema: "comment@1",
+                    body: move trimmed,
+                })
+                s.note_draft = ""
+            }
+        }
+        .PtyOutput { node, bytes } => {
+            handle_pty_output(mut s, node, bytes, mut effects)
+        }
+        .PaneEvent(ev) => {
+            handle_pane_event(mut s, ev, mut effects)
+        }
+        .SyncSnapshot { tasks, active_blocks, whoami, connected } => {
+            handle_sync_snapshot(mut s, move tasks, move active_blocks, move whoami, connected)
+        }
+        .SetBanner(banner) => {
+            s.banner = move banner
+        }
+        .CycleTask(delta) => {
+            let ordered = filter_tasks_with_query(s.tasks, "")
+            if !ordered.is_empty() {
+                let cur_idx: u64 = match s.selected {
+                    .Some(sel) => find_str_index(ordered, sel) ?? 0u64,
+                    .None => 0u64,
+                }
+                let next_idx = wrap_index(cur_idx, delta, ordered.len())
+                let target = ordered[next_idx].clone()
+                select_task_inner(mut s, target, mut effects)
+            }
+        }
+        .Refresh => {
+            effects.push(.RefreshNow)
+        }
+    }
+    effects
+}
+
+priv fn find_str_index(items: [str], needle: str) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wrap_index(cur: u64, delta: i64, len: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    let n = len.to_i64()
+    let m = (cur.to_i64() + delta) % n
+    let wrapped = if m < 0i64 { m + n } else { m }
+    wrapped.to_u64()
+}
+
+priv fn select_task_inner(mut s: DesktopState, node: str, mut effects: Vec<Effect>) {
+    let prev = s.selected.clone()
+    if prev is .Some(old) && old != node {
+        let now_ns = s.clock_ns
+        let _ = s.panes.modify(old) { mut p =>
+            let ignored: Vec<ui.terminal.PaneAction> = []
+            p.handle_input(.Focus(false), now_ns, mut ignored)
+        }
+    }
+    s.selected = .Some(node.clone())
+    let has_live = false
+    let rows = DEFAULT_PTY_ROWS
+    let cols = DEFAULT_PTY_COLS
+    for i in 0u64..s.tasks.len() {
+        if s.tasks[i].node == node {
+            s.tasks[i].has_bell = false
+            if s.tasks[i].attention == .PtyBell {
+                s.tasks[i].attention = if s.tasks[i].ready { .Ready } else { .None }
+            }
+            if s.tasks[i].session is .Some(sess) {
+                if sess.rows > 0u16 { rows = sess.rows.to_u64() }
+                if sess.cols > 0u16 { cols = sess.cols.to_u64() }
+                if sess.state == "running" { has_live = true }
+            }
+            break
+        }
+    }
+    if has_live {
+        ensure_pane_for_node(mut s, node, rows, cols)
+        effects.push(.AttachSession { node: node.clone() })
+    }
+    let now_ns = s.clock_ns
+    let _ = s.panes.modify(node) { mut p =>
+        let ignored: Vec<ui.terminal.PaneAction> = []
+        p.handle_input(.Focus(true), now_ns, mut ignored)
+    }
+}
+
+priv fn ensure_pane_for_node(mut s: DesktopState, node: str, rows: u64, cols: u64) {
+    if s.panes.contains(node) { return }
+    let r = if rows == 0u64 { DEFAULT_PTY_ROWS } else { rows }
+    let c = if cols == 0u64 { DEFAULT_PTY_COLS } else { cols }
+    let pane = ui.terminal.PaneState.new(r, c, .Dark)
+    pane.set_custom_theme(move clone_theme(s.theme), .Dark)
+    s.panes.insert(node.clone(), move pane)
+}
+
+priv fn clone_theme(t: ui.terminal.Theme) -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: t.fg,
+        bg: t.bg,
+        cursor: t.cursor,
+        cursor_text: t.cursor_text,
+        selection_bg: t.selection_bg,
+        selection_alpha: t.selection_alpha,
+        match_bg: t.match_bg,
+        active_match_bg: t.active_match_bg,
+        link_color: t.link_color,
+        ansi: t.ansi,
+    }
+}
+
+priv fn handle_pty_output(mut s: DesktopState, node: str, bytes: Vec<u8>, mut effects: Vec<Effect>) {
+    s.clock_ns += 1_000_000u64
+    let now_ns = s.clock_ns
+    let rows = DEFAULT_PTY_ROWS
+    let cols = DEFAULT_PTY_COLS
+    for t in s.tasks {
+        if t.node == node && t.session is .Some(sess) {
+            if sess.rows > 0u16 { rows = sess.rows.to_u64() }
+            if sess.cols > 0u16 { cols = sess.cols.to_u64() }
+            break
+        }
+    }
+    ensure_pane_for_node(mut s, node, rows, cols)
+    let pane_actions: Vec<ui.terminal.PaneAction> = []
+    let _ = s.panes.modify(node) { mut p =>
+        p.feed(bytes.view_of(), now_ns, mut pane_actions)
+    }
+    let got_bell = false
+    for act in move pane_actions {
+        match move act {
+            .Bell => { got_bell = true }
+            .SendBytes(reply) => {
+                effects.push(.SendPtyBytes {
+                    node: node.clone(),
+                    bytes: std.bytes.Bytes.into_vec(move reply),
+                })
+            }
+            .ResizePty { size, .. } => {
+                effects.push(.ResizePty {
+                    node: node.clone(),
+                    rows: size.rows.to_u16(),
+                    cols: size.cols.to_u16(),
+                })
+            }
+            _ => {}
+        }
+    }
+    let preview = extract_output_preview(bytes.view_of())
+    let is_selected = s.selected is .Some(sel) && sel == node
+    for i in 0u64..s.tasks.len() {
+        if s.tasks[i].node == node {
+            s.tasks[i].idle_ms = 0u64
+            if !preview.is_empty() {
+                s.tasks[i].last_output_preview = preview.clone()
+            }
+            if got_bell && !is_selected {
+                s.tasks[i].has_bell = true
+                if s.tasks[i].attention == .None || s.tasks[i].attention == .Ready {
+                    s.tasks[i].attention = .PtyBell
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn handle_pane_event(mut s: DesktopState, ev: ui.engine.HostEvent, mut effects: Vec<Effect>) {
+    if s.palette.open { return }
+    let .Some(node) = s.selected.clone() else { return }
+    if !s.panes.contains(node) { return }
+    if ev.t_ns > s.clock_ns {
+        s.clock_ns = ev.t_ns
+    } else {
+        s.clock_ns += 1_000_000u64
+    }
+    let now_ns = s.clock_ns
+    let pane_actions: Vec<ui.terminal.PaneAction> = []
+    if ev.kind == ui.engine.EV_TICK {
+        let _ = s.panes.modify(node) { mut p =>
+            p.tick(now_ns, mut pane_actions)
+        }
+    } else {
+        let metrics = ui.terminal.CellMetrics.default_mono()
+        let size = vt.GridSize { rows: DEFAULT_PTY_ROWS, cols: DEFAULT_PTY_COLS }
+        let has_overlay = false
+        let has_sel = false
+        if s.panes.get_view(node) is .Some(p) {
+            metrics = p.metrics
+            size = p.snap.size
+            has_overlay = !(p.overlay is ui.terminal.Overlay.None)
+            has_sel = p.selection is .Some(_)
+        }
+        let ctx = ui.terminal.InputContext {
+            overlay_open: has_overlay,
+            has_selection: has_sel,
+            platform: ui.terminal.HostPlatform.current(),
+        }
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        let translated = ui.terminal.translate_host_event(
+            ev,
+            metrics,
+            size,
+            px,
+            py,
+            ctx,
+            "",
+            mut s.input_tracker,
+        )
+        let .Some(pane_in) = translated else { return }
+        let _ = s.panes.modify(node) { mut p =>
+            p.handle_input(pane_in, now_ns, mut pane_actions)
+        }
+    }
+    for act in move pane_actions {
+        match move act {
+            .SendBytes(out_bytes) => {
+                effects.push(.SendPtyBytes {
+                    node: node.clone(),
+                    bytes: std.bytes.Bytes.into_vec(move out_bytes),
+                })
+            }
+            .ResizePty { size: new_size, .. } => {
+                effects.push(.ResizePty {
+                    node: node.clone(),
+                    rows: new_size.rows.to_u16(),
+                    cols: new_size.cols.to_u16(),
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn handle_sync_snapshot(
+    mut s: DesktopState,
+    move tasks: Vec<TaskCard>,
+    move active_blocks: Vec<TaskBlockView>,
+    move whoami: str,
+    connected: bool,
+) {
+    let prev_bells: Map<str, bool> = Map.new()
+    let prev_previews: Map<str, str> = Map.new()
+    for old in s.tasks {
+        if old.has_bell { prev_bells.insert(old.node.clone(), true) }
+        if !old.last_output_preview.is_empty() {
+            prev_previews.insert(old.node.clone(), old.last_output_preview.clone())
+        }
+    }
+    let merged: Vec<TaskCard> = []
+    for t in move tasks {
+        let card = t
+        let is_sel = s.selected is .Some(sel) && sel == card.node
+        if !is_sel && prev_bells.contains(card.node) {
+            card.has_bell = true
+            if card.attention == .None || card.attention == .Ready {
+                card.attention = .PtyBell
+            }
+        }
+        if card.last_output_preview.is_empty() && prev_previews.get_cloned(card.node) is .Some(p) {
+            card.last_output_preview = move p
+        }
+        if card.session is .Some(sess) && sess.state == "running" {
+            ensure_pane_for_node(mut s, card.node, sess.rows.to_u64(), sess.cols.to_u64())
+        }
+        merged.push(move card)
+    }
+    s.tasks = move merged
+    s.active_blocks = move active_blocks
+    s.whoami = move whoami
+    s.connected = connected
+    if s.selected is .None && !s.tasks.is_empty() {
+        let ranked = filter_tasks_with_query(s.tasks, "")
+        if !ranked.is_empty() {
+            s.selected = .Some(ranked[0].clone())
+        }
+    }
+}
+
+/// Strips ANSI CSI/OSC escape sequences and returns the last non-empty printable line snippet.
+priv fn extract_output_preview(bytes: [u8]) -> str {
+    let clean = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b == 0x1bu8 {
+            i += 1u64
+            if i >= n { break }
+            let next = bytes[i]
+            if next == '[' {
+                i += 1u64
+                while i < n {
+                    let c = bytes[i]
+                    i += 1u64
+                    if c >= 0x40u8 && c <= 0x7eu8 { break }
+                }
+            } else if next == ']' {
+                i += 1u64
+                while i < n {
+                    let c = bytes[i]
+                    if c == 0x07u8 {
+                        i += 1u64
+                        break
+                    }
+                    if c == 0x1bu8 && i + 1u64 < n && bytes[i + 1u64] == '\\' {
+                        i += 2u64
+                        break
+                    }
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if b == '\r' || b == '\n' {
+            clean.push_byte('\n')
+        } else if b >= 0x20u8 && b != 0x7fu8 {
+            clean.push_byte(b)
+        }
+        i += 1u64
+    }
+    let text = std.text.from_utf8_lossy(clean.view_of())
+    let last_line = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { last_line = move t }
+    }
+    if last_line.len() <= MAX_PREVIEW_BYTES { return last_line }
+    let cut = last_line.floor_char_boundary(MAX_PREVIEW_BYTES)
+    "${last_line[0..cut].trim()}…"
+}
