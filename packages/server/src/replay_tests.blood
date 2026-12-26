@@ -1,0 +1,387 @@
+/// Tests of replay over HTTP: `GET /api/v1/replay` and pages with `?at=`. The harness is in
+/// `server_tests.blood`.
+///
+/// The oracle is the live server: what it answered when an event was the newest is what a replay
+/// of that event must answer later.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------------------------
+
+/// What the live server showed while event `seq` was the newest.
+priv struct Shot {
+    seq: u64
+    dag: str
+    agents: str
+    /// `cards` of the graph page, and of the saved view.
+    drawn: Vec<str>
+    viewed: Vec<str>
+}
+
+/// The start tag of every issue on a graph page: its key, title, status, holder and readiness.
+priv fn cards(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in html.split("data-key=\"") {
+        if part.contains("data-ready=") { out.push(std.text.splitn(part, ">", 2)[0].clone()) }
+    }
+    out
+}
+
+priv fn shoot(root: str, cookie: str) -> Shot needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    Shot {
+        seq: log_len(root)? - 1,
+        dag: api(.Get, "/streams/ENG/dag", root, "")?.text,
+        agents: api(.Get, "/agents", root, "")?.text,
+        drawn: cards(page("/s/ENG/dag", cookie)?.text),
+        viewed: cards(page("/v/dag", cookie)?.text),
+    }
+}
+
+priv fn replay_at(at: str, token: str) -> ReplayDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/replay?at=${at}", token, "")?
+    assert r.status == 200
+    std.json.decode<ReplayDoc>(r.text)?
+}
+
+/// Claims `node` as `token` and returns the fence.
+priv fn take(node: str, token: str, ttl: u64) -> u64 needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/nodes/${node}/claim", token, "{\"ttl\":${ttl}}")?
+    assert r.status == 200 && r.applied()?.claim is .Some(_)
+    r.applied()?.seq
+}
+
+// ---------------------------------------------------------------------------------------------
+// The past is what the present was
+// ---------------------------------------------------------------------------------------------
+
+test "every moment of a scripted run shows what the live server showed then" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let coder = bot(root, "coder", "*", "\"read\",\"write\",\"claim\"", 0)?
+            let token = coder.token ?? ""
+            let shots: Vec<Shot> = [shoot(root, cookie)?]
+
+            drip.engine.ClockControl.advance(10)
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            shots.push(shoot(root, cookie)?)
+            drip.engine.ClockControl.advance(10)
+            let fence = take("ENG-3", token, 100)?
+            shots.push(shoot(root, cookie)?)
+            drip.engine.ClockControl.advance(10)
+            assert api(.Post, "/nodes/ENG-3/complete", token, "{\"fence\":${fence}}")?.status == 200
+            shots.push(shoot(root, cookie)?)
+            let _ = take("ENG-4", token, 60)?
+            shots.push(shoot(root, cookie)?)
+            // The lease runs out before the next event, so from there on nobody holds ENG-4.
+            drip.engine.ClockControl.advance(500)
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"Renamed leaf\",\"labels\":{\"status\":\"in-review\"}}")?.status == 200
+            shots.push(shoot(root, cookie)?)
+            assert api(.Post, "/principals/${coder.principal ?? ""}/revoke", root, "")?.status == 200
+            shots.push(shoot(root, cookie)?)
+
+            let last = log_len(root)? - 1
+            // Newest first, so that no answer can lean on the order the log was read in.
+            for i in 0..shots.len() {
+                let was = shots[shots.len() - 1 - i]
+                let doc = replay_at("${was.seq}&stream=ENG", root)?
+                assert doc.seq == was.seq && doc.last == last && doc.root_ok
+                let .Some(dag) = doc.dag else { fail ApiError.not_found("graph") }
+                assert std.json.encode<DagDoc>(dag) == was.dag
+                assert std.json.encode<Vec<AgentDoc>>(doc.agents) == was.agents
+                assert was.drawn.len() == 4 && cards(page("/s/ENG/dag?at=${was.seq}", cookie)?.text) == was.drawn
+                assert was.viewed.len() == 4 && cards(page("/v/dag?at=${was.seq}", cookie)?.text) == was.viewed
+            }
+
+            // The oracle did move: these are the facts of the script, spelled out.
+            let held = replay_at("${shots[2].seq}", root)?
+            assert held.dag is .None && held.claims.len() == 1
+            let c = held.claims[0]
+            assert c.node == "ENG-3" && c.fence == fence && c.expires_at == held.at + 100 && c.holder == (coder.principal ?? "")
+            assert shots[2].drawn != shots[1].drawn && shots[2].dag != shots[1].dag
+            assert replay_at("${shots[3].seq}", root)?.claims.is_empty()
+            assert replay_at("${shots[4].seq}", root)?.claims[0].node == "ENG-4"
+            assert replay_at("${shots[5].seq}", root)?.claims.is_empty()
+            let ready: Vec<Vec<str>> = []
+            for i in 0..4 {
+                let .Some(dag) = replay_at("${shots[i].seq}&stream=ENG", root)?.dag else { fail ApiError.not_found("graph") }
+                ready.push(dag.ready.clone())
+            }
+            assert ready[0].contains("ENG-4") && !ready[1].contains("ENG-4") && ready[1].contains("ENG-3")
+            assert !ready[2].contains("ENG-3") && ready[3].contains("ENG-4")
+        }
+    }
+}
+
+test "the root holds at every seq and is the one the log verifies to" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let _ = take("ENG-4", root, 60)?
+            let verified = std.json.decode<VerifyDoc>(api(.Get, "/verify-log", root, "")?.text)?
+            let events = events_doc("/events", root)?.events
+            assert verified.ok && events.len() == verified.len
+            for e in events {
+                let doc = replay_at("${e.seq}", root)?
+                assert doc.root_ok && doc.root == e.root && doc.seq == e.seq && doc.last == verified.len - 1
+            }
+            assert replay_at("${verified.len - 1}", root)?.root == verified.root
+        }
+    }
+}
+
+test "a page of the past is stamped, has no form and names what did not exist yet" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/views", root, view_body("mine", "ENG-2"))?.status == 201
+            let cookie = signed_in(root)?
+            let last = log_len(root)? - 1
+            for path in ["/s/ENG/dag", "/s/ENG/dag/ENG-2", "/agents", "/v/dag", "/v/agents", "/v/mine", "/v/log"] {
+                let live = page(path, cookie)?.text
+                let past = page("${path}?at=${last}", cookie)?
+                assert past.status == 200 && past.kind.starts_with("text/html")
+                assert live.contains("name=\"_csrf\"") && !past.text.contains("name=\"_csrf\"")
+                assert page("${path}?at=${last + 1}", cookie)?.status == 404
+                assert page("${path}?at=", cookie)?.status == 400 && page("${path}?at=soon", cookie)?.status == 400
+                assert page("${path}?at=${last}", "")?.location == "/signin"
+            }
+            // Event 2 made the stream, 3 its first issue and the last one the saved view.
+            assert page("/s/ENG/dag?at=1", cookie)?.status == 404 && page("/s/ENG/dag?at=2", cookie)?.status == 200
+            assert page("/s/ENG/dag/ENG-2?at=3", cookie)?.text.contains("ENG-2 did not exist yet at event 3")
+            assert page("/v/mine?at=${last - 1}", cookie)?.status == 404
+            assert api(.Get, "/replay?at=1&stream=ENG", root, "")?.status == 404
+            assert api(.Get, "/replay?at=1&stream=NOPE", root, "")?.status == 404
+            // The log as it was ends at its moment.
+            assert !page("/v/log?at=3", cookie)?.text.contains("ViewSaved") && !page("/v/log?at=3", cookie)?.text.contains("view_saved")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Naming a moment
+// ---------------------------------------------------------------------------------------------
+
+test "a time names the last event at or before it" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            // The clock starts at 2023-11-14T22:13:20Z.
+            assert api(.Post, "/streams", root, "{\"key\":\"ENG\",\"title\":\"Engineering\"}")?.status == 201
+            let early = log_len(root)? - 1
+            drip.engine.ClockControl.advance(60)
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Later\"}")?.status == 201
+            let late = log_len(root)? - 1
+            assert replay_at("2023-11-14T22:13:20Z", root)?.seq == early && replay_at("2023-11-14T22:14:19.9Z", root)?.seq == early
+            assert replay_at("2023-11-14T22:14:20Z", root)?.seq == late && replay_at("2030-01-01T00:00:00Z", root)?.seq == late
+            assert replay_at("2023-11-14T23:14:19%2B01:00", root)?.seq == early
+            for before in ["2023-11-14T22:13:19Z", "1969-01-01T00:00:00Z"] {
+                let r = api(.Get, "/replay?at=${before}", root, "")?
+                assert r.status == 404 && r.code() == "not_found"
+            }
+            // A clock set back does not hide the events that came before.
+            drip.engine.ClockControl.set(drip.engine.MANUAL_EPOCH + 5)
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Set back\"}")?.status == 201
+            assert replay_at("2023-11-14T22:13:30Z", root)?.seq == early && replay_at("2023-11-14T22:14:20Z", root)?.seq == late + 1
+        }
+    }
+}
+
+test "a seq past the end names the last one, and nonsense is refused" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let last = log_len(root)? - 1
+            let r = api(.Get, "/replay?at=${last + 1}", root, "")?
+            assert r.status == 404 && r.text.contains("the last one is ${last}")
+            for bad in ["at=", "at=-1", "at=x", "at=1&marks=3", "marks=", "marks=x", "at=2023-11-14"] {
+                assert api(.Get, "/replay?${bad}", root, "")?.status == 400
+            }
+        }
+    }
+}
+
+test "marks are bounded ticks of the log" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let claimed = take("ENG-4", root, 60)?
+            let all = std.json.decode<MarksDoc>(api(.Get, "/replay?marks=100000", root, "")?.text)?
+            assert all.last == claimed && all.marks.len() == claimed + 1
+            for i in 0..all.marks.len() { assert all.marks[i].seq == i }
+            let one = std.json.decode<MarksDoc>(api(.Get, "/replay?marks=1", root, "")?.text)?
+            assert one.last == claimed && one.marks.len() == 1 && one.marks[0].seq == claimed && one.marks[0].node == .Some("ENG-4")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// History under today's rules
+// ---------------------------------------------------------------------------------------------
+
+test "a revoked reader is refused at the seqs they were live at" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let reader = bot(root, "reader", "*", "\"read\"", 0)?
+            let token = reader.token.clone() ?? ""
+            let cookie = signed_in(token)?
+            let live = log_len(root)? - 1
+            assert replay_at("${live}", token)?.seq == live && page("/s/ENG/dag?at=${live}", cookie)?.status == 200
+            assert api(.Post, "/caps/${reader.cap ?? ""}/revoke", root, "")?.status == 200
+            for ask in ["at=${live}", "at=0", "at=99", "marks=5"] {
+                let r = api(.Get, "/replay?${ask}", token, "")?
+                assert r.status == 401 && r.code() == "capability_revoked"
+            }
+            for path in ["/s/ENG/dag", "/s/ENG/dag/ENG-1", "/agents", "/v/dag"] {
+                assert page("${path}?at=${live}", cookie)?.location == "/signin"
+            }
+            // They were live then, and the others still see that.
+            let then = replay_at("${live}", root)?.agents
+            assert then.len() == 2 && !then[1].revoked && replay_at("${live + 1}", root)?.agents[1].caps[0].revoked
+        }
+    }
+}
+
+test "a write-only bot cannot replay" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let writer = bot(root, "writer", "*", "\"write\"", 0)?.token ?? ""
+            for ask in ["at=0", "marks=5"] { assert api(.Get, "/replay?${ask}", writer, "")?.code() == "missing_right" }
+            assert page("/agents?at=0", signed_in(writer)?)?.status == 403
+        }
+    }
+}
+
+test "redacted text is at no seq" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Rotate sk-live-title\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"note@1\",\"body\":\"it is sk-live-note\"}")?.status == 201
+            let note = log_len(root)? - 1
+            let cookie = signed_in(root)?
+            // Asked before, so that a keyframe or a cache could have kept the title.
+            assert page("/s/ENG/dag?at=${note}", cookie)?.text.contains("sk-live-title")
+            assert api(.Get, "/replay?at=${note}&stream=ENG", root, "")?.text.contains("sk-live-title")
+            let events = events_doc("/events", root)?.events
+            for seq in [note - 1, note] {
+                assert api(.Post, "/blobs/${events[seq].payload_hash}/redact", root, "{\"reason\":\"leaked\"}")?.status == 200
+            }
+            let len = log_len(root)?
+            assert len == note + 3
+            for seq in 0..len {
+                let stream = if seq < 2 { "" } else { "&stream=ENG" }
+                let doc = api(.Get, "/replay?at=${seq}${stream}", root, "")?
+                assert doc.status == 200 && !doc.text.contains("sk-live")
+                for path in ["/s/ENG/dag", "/agents", "/v/dag", "/v/board", "/v/log"] {
+                    assert !page("${path}?at=${seq}", cookie)?.text.contains("sk-live")
+                }
+            }
+            assert page("/s/ENG/dag?at=${note}", cookie)?.text.contains(drip.event.TOMBSTONE)
+        }
+    }
+}
+
+test "answers about the past may not be stored" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for path in ["/api/v1/replay?at=0", "/api/v1/replay?marks=3", "/agents?at=0", "/agents?at=99"] {
+                let r = http.Call.execute(http.ClientRequest.get("http://local${path}").with_bearer(root)?)?
+                assert (r.header("cache-control") ?? "").contains("no-store")
+            }
+        }
+    }
+}
+
+test "a scoped reader replays only the events in their sight" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let cookie = signed_in(child)?
+            assert api(.Post, "/views", root, view_body("theirs", "ENG-3"))?.status == 201
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"Seen\"}")?.status == 200
+            let shown = log_len(root)? - 1
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"title\":\"Nightjar two\"}")?.status == 200
+            let _ = take("ENG-3", root, 600)?
+            let end = log_len(root)?
+
+            let seen: Vec<u64> = [e.seq for e in events_doc("/events", child)?.events]
+            assert seen.contains(shown) && !seen.contains(shown + 1) && seen.len() < shown
+            for seq in 0..end + 3 {
+                let r = api(.Get, "/replay?at=${seq}", child, "")?
+                if seen.contains(seq) {
+                    // Before there was a stream there is no graph of it, which is all a 404 says.
+                    if r.status == 404 {
+                        assert seq < 2 && r.text.contains("ENG did not exist yet")
+                        continue
+                    }
+                    let doc = std.json.decode<ReplayDoc>(r.text)?
+                    assert doc.last == shown && doc.root_ok && doc.claims.is_empty()
+                    let .Some(dag) = doc.dag else { fail ApiError.not_found("graph") }
+                    for n in dag.nodes { assert n.key == "ENG-2" || n.key == "ENG-4" }
+                } else {
+                    // A hidden event and one that never happened differ in nothing but the number asked.
+                    assert r.status == 404 && r.text.replace("event ${seq} ", "event N ") == api(.Get, "/replay?at=9999", child, "")?.text.replace("event 9999 ", "event N ")
+                    assert page("/agents?at=${seq}", cookie)?.status == 404
+                }
+                for secret in ["Secret branch", "nightjar", "Nightjar", "theirs"] {
+                    assert !r.text.contains(secret)
+                    for path in ["/s/ENG/dag", "/v/dag", "/v/log", "/v/theirs"] { assert !page("${path}?at=${seq}", cookie)?.text.contains("${secret}<") }
+                }
+            }
+            // At their last event they see what they see live, since nothing in sight came after.
+            let .Some(now) = replay_at("${shown}", child)?.dag else { fail ApiError.not_found("graph") }
+            assert std.json.encode<DagDoc>(now) == api(.Get, "/streams/ENG/dag", child, "")?.text
+
+            let marks = std.json.decode<MarksDoc>(api(.Get, "/replay?marks=50", child, "")?.text)?
+            assert marks.last == shown && !marks.marks.is_empty()
+            for m in marks.marks { assert seen.contains(m.seq) }
+            // The far future is their last event, not the log's.
+            assert replay_at("2030-01-01T00:00:00Z", child)?.seq == shown
+            // Nodes and streams out of scope are refused as they are live.
+            assert page("/s/ENG/dag/ENG-3?at=${shown}", cookie)?.status == 403 && api(.Get, "/replay?at=${shown}&stream=OPS", child, "")?.status == 403
+        }
+    }
+}
+
+test "a node moved into scope since is in the graph of the past" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let before = log_len(root)? - 1
+            let request = http.ClientRequest.new(.Delete, "http://local/api/v1/nodes/ENG-3/edges").with_bearer(root)?.with_json_body("{\"from\":\"ENG-1\",\"kind\":\"parent_of\"}")
+            assert http.Call.execute(request)?.status == 200
+            assert api(.Post, "/nodes/ENG-3/edges", root, "{\"from\":\"ENG-2\",\"kind\":\"parent_of\"}")?.status == 201
+            let .Some(dag) = replay_at("${before}", child)?.dag else { fail ApiError.not_found("graph") }
+            assert [n.key.clone() for n in dag.nodes] == ["ENG-2", "ENG-3", "ENG-4"]
+            assert page("/s/ENG/dag/ENG-3?at=${before}", signed_in(child)?)?.status == 200
+        }
+    }
+}
