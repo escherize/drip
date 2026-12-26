@@ -1042,9 +1042,13 @@ priv fn view_save(s: Server, given: str, idem: Option<str>, as_json: bool) -> Re
 // Event log
 // ---------------------------------------------------------------------------------------------
 
+/// The hash of no text, which events without any carry.
+priv const NO_PAYLOAD: str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+/// One line an event: seq, time, kind, issue, who, what about, and the hash of its text.
 priv fn events_text(events: Vec<drip.server.EventDoc>) -> str {
     let text = ""
-    for e in events { text.push("${e.seq}  ${when(e.at)}  ${e.kind}  ${e.node ?? "-"}  ${e.actor}  ${e.payload_hash}\n") }
+    for e in events { text.push("${e.seq}  ${when(e.at)}  ${e.kind}  ${e.node ?? "-"}  ${e.actor}  ${terminal_text(e.about ?? "-")}  ${if e.payload_hash == NO_PAYLOAD { "-" } else { e.payload_hash }}\n") }
     text
 }
 
@@ -1090,19 +1094,63 @@ priv fn log(inv: Invocation, as_json: bool) -> Reply needs { http.Call, std.sys.
 /// stops moving. An empty page does not end the log: the cursor also passes events the caller may not see.
 priv fn events_after(s: Server, from: Option<u64>, node: Option<str>) -> drip.server.EventsDoc needs { http.Call } fails { CliError } {
     let after = from
+    let revoked = false
     let kept: Vec<drip.server.EventDoc> = []
     loop {
         let path = "/events"
         if after is .Some(n) { path.push("?after=${n}") }
         let page = decoded<drip.server.EventsDoc>(s.get(path)?)?
         for e in page.events {
-            if node is .None || e.node == node { kept.push(e.clone()) }
+            if e.kind.ends_with("Revoked") { revoked = true }
+            if node is .None || e.node == node || e.kind.ends_with("Revoked") { kept.push(e.clone()) }
         }
         let .Some(next) = page.next_after else { break }
         if after is .Some(n) && next <= n { break }
         after = .Some(next)
     }
-    drip.server.EventsDoc { events: kept, next_after: after }
+    if node is .None || !revoked { return drip.server.EventsDoc { events: kept, next_after: after } }
+    // Whether a revocation ended a lease on the issue depends on who held it, which may be older news.
+    if from is .Some(_) { kept = events_after(s, .None, node)?.events }
+    let agents = decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)?
+    let events = [e.clone() for e in lease_story(kept, agents) if !(from is .Some(n) && e.seq <= n)]
+    drip.server.EventsDoc { events, next_after: after }
+}
+
+/// Of the events about one issue and every revocation, those about the issue and the revocations that
+/// ended a lease on it. `agents` says which capability was granted from which, and who holds each.
+priv fn lease_story(events: Vec<drip.server.EventDoc>, agents: Vec<drip.server.AgentDoc>) -> Vec<drip.server.EventDoc> {
+    let parents: Map<str, str> = Map.new()
+    let holders: Map<str, str> = Map.new()
+    for a in agents {
+        for c in a.caps {
+            holders.insert(c.cap.clone(), a.principal.clone())
+            if c.parent is .Some(p) { parents.insert(c.cap.clone(), p.clone()) }
+        }
+    }
+    let out: Vec<drip.server.EventDoc> = []
+    // What the live lease hangs from: its capability, all those above that, and who holds each.
+    let roots: Vec<str> = []
+    for e in events {
+        match e.kind {
+            "ClaimAcquired" => {
+                roots = [e.actor.clone()]
+                let cap = e.cap.clone()
+                while cap is .Some(c) {
+                    roots.push(c.clone())
+                    if holders.get_cloned(c) is .Some(p) { roots.push(p) }
+                    cap = parents.get_cloned(c)
+                }
+            },
+            "ClaimReleased" => roots = [],
+            "CapabilityRevoked" | "PrincipalRevoked" => {
+                if !(e.about is .Some(id) && roots.contains(id)) { continue }
+                roots = []
+            },
+            _ => {},
+        }
+        out.push(e.clone())
+    }
+    out
 }
 
 priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKey>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {

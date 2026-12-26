@@ -124,6 +124,18 @@ Before something that cannot be undone, call `drip_request_approval` with the is
 
 Right before acting, call `drip_check_gate`. Go on only if `approved` is true. An approval stops standing when the gate changes or the approver is revoked.
 
+## Look back in time
+
+To find out why work stalled, read the event log and then the workspace as it was. No tool does this, so use the command line or HTTP with the same credential.
+
+```sh
+drip log --node CORE-3    # each event about it: leases, links, and the revocation that ended a lease
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/v1/replay?marks=1000"           # events you may see: seq, at, kind, node
+curl -H "Authorization: Bearer $TOKEN" "$URL/api/v1/replay?at=27&stream=CORE"    # just after event 27
+```
+
+The answer to `?at=` has `dag.nodes` (each with `status`, `blocked_by`, `ready` and `claim`), `dag.ready`, `claims` and `agents`, which gives the name behind each ID. `at` takes a `seq`, or a time such as `2026-12-25T09:30:00Z`. Compare `at=N-1` with `at=N` to see what event N changed. `marks=N` lists at most N events; when there are more, it keeps claims, closes, spawns and revocations first.
+
 ## Protocol
 
 - It serves versions `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`. The newest has no handshake: each request names its version in `_meta`. The older three start with `initialize`.
