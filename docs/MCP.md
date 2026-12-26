@@ -13,7 +13,7 @@ drip spawn worker-1 --under CORE-2 --rights read,write,claim --ttl 2h --save-pro
 drip whoami --profile worker-1    # scope subtree:CORE-2
 ```
 
-`drip login` uses the server of your own default profile, the one `drip spawn` just asked. For another server add `--url`. The profile remembers it.
+The profile remembers the server too. If you were given a token instead, pipe it into `drip login --profile worker-1`; for a server other than that of your default profile, add `--url`.
 
 ## 2. Configure your client
 
@@ -25,7 +25,7 @@ Every client needs the same thing: the command `drip` with the arguments `mcp --
 claude mcp add drip -- drip mcp --profile worker-1
 ```
 
-Add `--scope project` before the name to write it to `.mcp.json` instead.
+Add `--scope project` before the name to write it to `.mcp.json` instead. If it says that `drip` already exists, look at that entry with `claude mcp get drip`. The tools appear in the next session you start, not in one that is already running.
 
 **Antigravity CLI** (tested: `agy` saves and lists this entry; calling a tool from it is untested)
 
@@ -146,4 +146,6 @@ The answer to `?at=` has `dag.nodes` (each with `status`, `blocked_by`, `ready` 
 | Only `drip_whoami` is listed | The credential or the server does not answer. Call `drip_whoami`: it says why. |
 | A tool is missing | The credential lacks the right. Compare `drip_whoami` with the table. |
 | `capability_revoked`, or `there is no profile ...` when `drip mcp` starts | The bot was revoked, which also removes its profile. Ask whoever spawned you for a new one. |
+| `stale_fence` | You claimed the issue again, which gave you a new fence, or someone else did. Use the fence of your newest claim. |
+| `not_claimed` | Your lease ran out or was given back. Claim the issue again if it is still open. |
 | `a check needs 'evidence'` | Give `command`, `result` and `evidence` for every check. |
