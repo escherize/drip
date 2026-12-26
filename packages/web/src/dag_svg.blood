@@ -6,11 +6,13 @@ namespace drip.web
 //   1. layering: longest path inside the drawn node set, so every `parent_of` and `blocks`
 //      edge points strictly downward;
 //   2. dummy vertices on every edge that spans more than one layer;
-//   3. crossing reduction: barycentre sweeps (down, then up), keeping the ordering with the
-//      fewest crossings, ties broken by creation order;
-//   4. coordinates: each layer centred, then drawn toward its neighbours. The dummies of one edge
-//      then share one x, its channel, so a long edge runs straight and bends only at its ends;
-//      ports spread along node edges;
+//   3. crossing reduction: nodes and channels (the dummies of one edge, which move as one) stand in
+//      one left-to-right order that every layer follows. Barycentre sweeps go down and up it, then
+//      single swaps move each node and channel to where the fewest edges cross, again and again from
+//      a few of them misplaced. A crossing of two `blocks` edges outweighs any number of others;
+//   4. coordinates: each layer centred, then drawn toward its neighbours without changing the order.
+//      A channel has one x, so a long edge runs straight and bends only at its ends; ports spread
+//      along node edges;
 //   5. lanes: every edge crossing the gap between two layers turns at its own height, and a gap
 //      grows when it holds more edges than fit, so no two edges ever share a line.
 // Nodes are HTML cards placed over a thin SVG layer that holds only the edges. `parent_of`
@@ -32,7 +34,23 @@ priv const DAG_DUMMY_W: u64 = 24
 priv const DAG_HGAP: u64 = 34
 priv const DAG_VGAP: u64 = 92
 priv const DAG_PAD: u64 = 32
+/// Barycentre sweeps, down and up by turns.
 priv const DAG_SWEEPS: u64 = 8
+/// The most rounds of moving every node and channel to its best place.
+priv const DAG_ROUNDS: u64 = 20
+/// Bounds the work of those rounds, in pairs compared, so that a huge graph still draws at once.
+priv const DAG_WORK: u64 = 4000000
+/// Up to this much work the search goes on from a changed order: a small graph gets many tries.
+priv const DAG_SEARCH: u64 = 1000000
+/// How many nodes and channels each such try puts somewhere else first.
+priv const DAG_KICKS: u64 = 3
+/// What a crossing costs: of two `blocks` edges, of one with a `parent_of` edge, and of two of those.
+priv const DAG_CROSS_DEPS: u64 = 1048576
+priv const DAG_CROSS_MIXED: u64 = 2
+priv const DAG_CROSS_CONTAIN: u64 = 1
+/// How much more a `blocks` edge weighs than a `parent_of` edge in a barycentre. The children of
+/// one parent all have the same one from it, so their dependencies must decide.
+priv const DAG_DEP_PULL: u64 = 8
 /// The least height between two `parent_of` lanes in one gap, and between two `blocks` lanes.
 priv const DAG_LANE: u64 = 8
 priv const DAG_BEND: u64 = 6
@@ -295,40 +313,21 @@ pub fn layout_dag(dag: drip.state.Dag, keys: Vec<drip.domain.NodeKey>) -> DagLay
             up[z] = u
         }
     }
-    // 3. Barycentre crossing reduction.
+    // 3. Crossing reduction. `column` names the channel of each dummy by its first one; a node is a
+    // column of its own.
     let layer_count: u64 = max_level + 1
-    let rows: Vec<Vec<u64>> = []
-    for _ in 0..layer_count { rows.push([]) }
-    for v in 0..n {
-        let l: u64 = verts[v].layer
-        let r: Vec<u64> = std.mem.take(mut rows[l])
-        r.push(v)
-        rows[l] = r
+    let column: Vec<u64> = [v for v in 0..n]
+    let blocking: Vec<bool> = [e.2 is .Blocks for e in edge_list]
+    for c in chains {
+        for i in 1..c.len() - 1 { column[c[i]] = c[1] }
     }
-    let pos: Vec<u64> = [0 for _ in 0..n]
-    let bary: Vec<u64> = [0 for _ in 0..n]
-    renumber(rows, mut pos)
-    let best_rows: Vec<Vec<u64>> = rows.clone()
-    let best: u64 = count_crossings(rows, down, pos)
-    for s in 0..DAG_SWEEPS {
-        if best == 0 { break }
-        if s % 2 == 0 {
-            for l in 1..layer_count { reorder_layer(mut rows, l, up, mut pos, mut bary) }
-        } else {
-            let l: u64 = layer_count - 1
-            while l > 0 {
-                l -= 1
-                reorder_layer(mut rows, l, down, mut pos, mut bary)
-            }
-        }
-        let c: u64 = count_crossings(rows, down, pos)
-        if c < best {
-            best = c
-            best_rows = rows.clone()
-        }
+    let tangle = Tangle.of(verts, chains, blocking, column, layer_count)
+    let order: Vec<u64> = tangle.untangle()
+    let rows: Vec<Vec<u64>> = [[] for _ in 0..layer_count]
+    for v in order {
+        // The dummies of a channel are numbered one after another.
+        for i in 0..tangle.items[v].bottom - tangle.items[v].top + 1 { add_to(mut rows, tangle.items[v].top + i, v + i) }
     }
-    rows = best_rows
-    renumber(rows, mut pos)
     // 4. Coordinates: centre each layer under the widest.
     let widths: Vec<u64> = []
     let max_w: u64 = 0
@@ -345,37 +344,22 @@ pub fn layout_dag(dag: drip.state.Dag, keys: Vec<drip.domain.NodeKey>) -> DagLay
         let x: u64 = DAG_PAD + (max_w - widths[l]) / 2
         for v in rows[l] {
             verts[v].x = x
-            verts[v].order = pos[v]
             x += verts[v].w + DAG_HGAP
         }
+        for i in 0..rows[l].len() { verts[rows[l][i]].order = i }
     }
     // First every vertex moves by itself, which shows where each long edge would like to run. Then
-    // each layer is put in order again by those places, one per edge, so that no two long edges
-    // cross between their ends, and the dummies of an edge move as one.
-    settle_columns(mut verts, rows, chains, up, down, [v for v in 0..n])
-    let column: Vec<u64> = [v for v in 0..n]
-    let place: Vec<u64> = [centre(verts, v) for v in 0..n]
+    // the dummies of an edge start from the middle of those places and move as one.
+    let apart: Vec<u64> = []
+    for r in rows { for v in r { apart.push(v) } }
+    settle_columns(mut verts, rows, chains, up, down, [v for v in 0..n], apart)
     for c in chains {
         if c.len() < 3 { continue }
-        let xs: Vec<u64> = [place[c[i]] for i in 1..c.len() - 1]
+        let xs: Vec<u64> = [verts[c[i]].x for i in 1..c.len() - 1]
         xs.sort()
-        for i in 1..c.len() - 1 {
-            column[c[i]] = c[1]
-            place[c[i]] = xs[xs.len() / 2]
-        }
+        for i in 1..c.len() - 1 { verts[c[i]].x = xs[xs.len() / 2] }
     }
-    for l in 0..layer_count {
-        let row: Vec<u64> = std.mem.take(mut rows[l])
-        row.sort_by { a, b => cmp_pair(place[a], column[a], place[b], column[b]) }
-        rows[l] = row
-    }
-    renumber(rows, mut pos)
-    best = count_crossings(rows, down, pos)
-    for v in 0..n {
-        verts[v].order = pos[v]
-        verts[v].x = place[v] - verts[v].w / 2
-    }
-    settle_columns(mut verts, rows, chains, up, down, column)
+    settle_columns(mut verts, rows, chains, up, down, column, order)
     max_w = 0
     for v in verts { max_w = std.num.max(max_w, v.x + v.w - DAG_PAD) }
     // Ports: spread each node's outgoing and incoming edges along its bottom and top sides.
@@ -472,7 +456,7 @@ pub fn layout_dag(dag: drip.state.Dag, keys: Vec<drip.domain.NodeKey>) -> DagLay
         vertices: verts,
         routes,
         layers: layer_count,
-        crossings: best,
+        crossings: tangle.crossings(order).all,
         width: max_w + 2 * DAG_PAD,
         height: gap_top[layer_count - 1] + DAG_PAD,
     }
@@ -484,14 +468,14 @@ priv fn spacing(a: DagVertex, b: DagVertex) -> i64 {
 }
 
 /// Moves every column toward the mean of its neighbours, keeping each layer's order and spacing.
-/// `column` names the column each vertex is in, by one of its vertices, and those move as one. The
-/// columns must not cross: sorted by x, then by name, each layer is in the order of `rows`.
+/// `column` names the column each vertex is in, by one of its vertices, and those move as one.
+/// `order` is all the columns, such that each comes after those on its left in any layer of `rows`.
 ///
 /// Every pass moves the columns part of the way to where they want to be, then pushes apart those that
 /// come too close, the lighter one further, so that a packed layer ends up where the pulls on it
 /// balance. What is still too close at the end is pushed only to the right, and only to the left: the
 /// middle of the two keeps every distance. `settle` in `dag_script` does the same.
-priv fn settle_columns(mut verts: Vec<DagVertex>, rows: Vec<Vec<u64>>, chains: Vec<Vec<u64>>, up: Vec<Vec<u64>>, down: Vec<Vec<u64>>, column: Vec<u64>) {
+priv fn settle_columns(mut verts: Vec<DagVertex>, rows: Vec<Vec<u64>>, chains: Vec<Vec<u64>>, up: Vec<Vec<u64>>, down: Vec<Vec<u64>>, column: Vec<u64>, order: Vec<u64>) {
     let n: u64 = verts.len()
     // In 1/256 pixels, and far from zero, so that halving always rounds the same way.
     let base: i64 = 1 << 40
@@ -520,13 +504,6 @@ priv fn settle_columns(mut verts: Vec<DagVertex>, rows: Vec<Vec<u64>>, chains: V
             add_pull(mut rights, column[a], column[z], room)
         }
     }
-    // Left to right, so that a column comes after all those it must stay clear of. Alone, a vertex
-    // has only its own layer to keep clear of, and there the order may differ from that of x.
-    let order: Vec<u64> = []
-    for row in rows {
-        for v in row { if column[v] == v { order.push(v) } }
-    }
-    if order.len() < n { order.sort_by { a, b => cmp_pair(centre(verts, a), a, centre(verts, b), b) } }
     let mass: Vec<i64> = [1 for _ in 0..n]
     for v in order {
         for (_o, w) in pulls[v] { mass[v] += w }
@@ -597,11 +574,12 @@ priv fn pull(a: DagVertex, b: DagVertex) -> i64 {
 }
 
 /// Whether a port of `v` at `port` may move to `to`: a short way, still on the card's side and
-/// clear of the side's other ports.
+/// clear of the side's other ports, without passing any, which would make two edges cross.
 priv fn can_snap(v: DagVertex, port: u64, to: u64, others: Vec<u64>) -> bool {
     if to < v.x + 14 || to + 14 > v.x + v.w || to > port + DAG_SNAP || port > to + DAG_SNAP { return false }
+    let (lo, hi) = (std.num.min(port, to), std.num.max(port, to))
     for o in others {
-        if to < o + 12 && o < to + 12 { return false }
+        if lo < o + 12 && o < hi + 12 { return false }
     }
     true
 }
@@ -700,32 +678,229 @@ priv fn add_to(mut lists: Vec<Vec<u64>>, i: u64, x: u64) {
     lists[i] = list
 }
 
-/// Writes each vertex's index within its layer into `pos`.
-priv fn renumber(rows: Vec<Vec<u64>>, mut pos: Vec<u64>) {
-    for r in rows {
-        for i in 0..r.len() { pos[r[i]] = i }
+/// An edge as one of the two columns it joins sees it: the other column, and whether it is a `blocks`.
+@derive(Copy)
+priv struct Tie {
+    to: u64
+    dep: bool
+}
+
+/// A column to put in order: a node, or the channel of a long edge.
+priv struct Strand {
+    top: u64
+    bottom: u64
+    /// Its edges into the layer above `top`, and into the one below `bottom`.
+    ups: Vec<Tie>
+    downs: Vec<Tie>
+    /// A channel's tie to itself, from one of its layers to the next.
+    own: Vec<Tie>
+}
+
+/// What the strand is tied to across the gap above `layer`, one of its own: itself, unless it starts
+/// there. `below` is the same for the gap below.
+priv fn Strand.above(s: Strand, layer: u64) -> view Vec<Tie> { if s.top == layer { s.ups } else { s.own } }
+
+priv fn Strand.below(s: Strand, layer: u64) -> view Vec<Tie> { if s.bottom == layer { s.downs } else { s.own } }
+
+/// The part of an edge that crosses one gap, from a column above to one below.
+@derive(Copy)
+priv struct Segment {
+    from: u64
+    to: u64
+    dep: bool
+}
+
+/// The crossings of one order: how many, and what they cost.
+@derive(Copy)
+priv struct Knots {
+    all: u64 = 0
+    cost: u64 = 0
+}
+
+/// The crossing-reduction problem. One left-to-right order of all the columns gives the order of
+/// every layer, so a channel is on the same side of its neighbours all the way down, and it can
+/// always be drawn straight. `untangle` in `dag_script` does the same.
+priv struct Tangle {
+    /// By vertex: the strand of the column it names. The other dummies have an empty one.
+    items: Vec<Strand>
+    /// The names of the columns, in creation order.
+    names: Vec<u64>
+    /// The segments across the gap below each layer.
+    gaps: Vec<Vec<Segment>>
+}
+
+priv fn Tangle.of(verts: Vec<DagVertex>, chains: Vec<Vec<u64>>, blocking: Vec<bool>, column: Vec<u64>, layers: u64) -> Tangle {
+    let t = Tangle { items: [], names: [], gaps: [[] for _ in 0..layers] }
+    for v in 0..verts.len() {
+        let l: u64 = verts[v].layer
+        t.items.push(Strand { top: l, bottom: l, ups: [], downs: [], own: [] })
+        if column[v] == v { t.names.push(v) } else { t.items[column[v]].bottom = l }
+    }
+    for ci in 0..chains.len() {
+        let c = chains[ci]
+        let dep: bool = blocking[ci]
+        for i in 1..c.len() {
+            let (a, z) = (column[c[i - 1]], column[c[i]])
+            t.gaps[verts[c[i - 1]].layer].push(Segment { from: a, to: z, dep })
+            if a == z { continue }
+            t.items[a].downs.push(Tie { to: z, dep })
+            t.items[z].ups.push(Tie { to: a, dep })
+        }
+        if c.len() > 2 { t.items[c[1]].own.push(Tie { to: c[1], dep }) }
+    }
+    t
+}
+
+/// The order with the fewest crossings found: barycentre sweeps from creation order, then swaps from
+/// the best of them. Swaps alone get stuck, so while there is work left a few columns of the best
+/// order are misplaced and the swaps run again; what that gives counts only if it is better. The
+/// misplaced ones follow a fixed sequence, so the same graph always gets the same order.
+priv fn Tangle.untangle(t: Tangle) -> Vec<u64> {
+    let order: Vec<u64> = t.names.clone()
+    let best: Vec<u64> = order.clone()
+    let least: u64 = t.crossings(order).cost
+    // Each comes after all that its barycentre looks at.
+    let downward: Vec<u64> = order.clone()
+    downward.sort_by { a, b => cmp_pair(t.items[a].top, a, t.items[b].top, b) }
+    let upward: Vec<u64> = order.clone()
+    upward.sort_by { a, b => cmp_pair(t.items[b].bottom, a, t.items[a].bottom, b) }
+    for s in 0..DAG_SWEEPS {
+        if least == 0 { break }
+        if s % 2 == 0 { t.sweep(mut order, downward, true) } else { t.sweep(mut order, upward, false) }
+        let cost: u64 = t.crossings(order).cost
+        if cost < least {
+            least = cost
+            best = order.clone()
+        }
+    }
+    let work: u64 = 0
+    if least > 0 {
+        t.transpose(mut best, mut work)
+        least = t.crossings(best).cost
+    }
+    let seed: u64 = 1
+    while least > 0 && work < DAG_SEARCH {
+        order = best.clone()
+        for _ in 0..DAG_KICKS {
+            let from: u64 = next_below(mut seed, order.len())
+            shift(mut order, from, next_below(mut seed, order.len()))
+        }
+        t.transpose(mut order, mut work)
+        let cost: u64 = t.crossings(order).cost
+        if cost < least {
+            least = cost
+            best = order.clone()
+        }
+    }
+    best
+}
+
+/// The next number below `n` of a fixed sequence (Lehmer's), which a double holds too.
+priv fn next_below(mut seed: u64, n: u64) -> u64 {
+    seed = seed * 16807 % 2147483647
+    seed % n
+}
+
+/// Moves what is at `from` to `to`; all between moves up by one.
+priv fn shift(mut order: Vec<u64>, from: u64, to: u64) {
+    let v: u64 = order[from]
+    let i: u64 = from
+    while i != to {
+        let next: u64 = if to > i { i + 1 } else { i - 1 }
+        order[i] = order[next]
+        i = next
+    }
+    order[to] = v
+}
+
+/// Where each column is in `order`, by name.
+priv fn Tangle.places(t: Tangle, order: Vec<u64>) -> Vec<u64> {
+    let pos: Vec<u64> = [0 for _ in 0..t.items.len()]
+    for i in 0..order.len() { pos[order[i]] = i }
+    pos
+}
+
+/// Sorts `order` by the weighted barycentre of each column's edges on one side. `turns` is the
+/// columns so that each comes after those on that side of it. One without edges there stays.
+priv fn Tangle.sweep(t: Tangle, mut order: Vec<u64>, turns: Vec<u64>, from_above: bool) {
+    let pos: Vec<u64> = t.places(order)
+    // In 1/65536 places.
+    let mean: Vec<u64> = [p * 65536 for p in pos]
+    for v in turns {
+        let sum: u64 = 0
+        let weight: u64 = 0
+        for tie in if from_above { t.items[v].ups } else { t.items[v].downs } {
+            let w: u64 = if tie.dep { DAG_DEP_PULL } else { 1 }
+            sum += mean[tie.to] * w
+            weight += w
+        }
+        if weight > 0 { mean[v] = sum / weight }
+    }
+    order.sort_by { a, b => cmp_pair(mean[a], pos[a], mean[b], pos[b]) }
+}
+
+/// Swaps each column with one neighbour after the other, first to its right and then to its left, and
+/// leaves it where that saved the most, the nearest such place on a tie. Goes on until nothing gets
+/// better, so the cost only ever falls.
+priv fn Tangle.transpose(t: Tangle, mut order: Vec<u64>, mut work: u64) {
+    let pos: Vec<u64> = t.places(order)
+    for _ in 0..DAG_ROUNDS {
+        let better: bool = false
+        for v in t.names {
+            if work > DAG_WORK { return }
+            let at: u64 = pos[v]
+            let to: u64 = at
+            let best: i64 = 0
+            let change: i64 = 0
+            for i in at + 1..order.len() {
+                change += t.swap(v, order[i], pos, mut work)
+                if change < best {
+                    best = change
+                    to = i
+                }
+            }
+            change = 0
+            let i: u64 = at
+            while i > 0 {
+                i -= 1
+                change += t.swap(order[i], v, pos, mut work)
+                if change < best {
+                    best = change
+                    to = i
+                }
+            }
+            if to == at { continue }
+            better = true
+            shift(mut order, at, to)
+            for j in std.num.min(at, to)..std.num.max(at, to) + 1 { pos[order[j]] = j }
+        }
+        if !better { return }
     }
 }
 
-/// Sorts layer `l` by the barycentre of each vertex's neighbours in `adj` (scaled by 1024);
-/// a vertex with no neighbours keeps its own position as its barycentre. `bary` is scratch space,
-/// one slot per vertex.
-priv fn reorder_layer(mut rows: Vec<Vec<u64>>, l: u64, adj: Vec<Vec<u64>>, mut pos: Vec<u64>, mut bary: Vec<u64>) {
-    let row: Vec<u64> = std.mem.take(mut rows[l])
-    for v in row {
-        let nb = adj[v]
-        let mean: u64 = pos[v] * 1024
-        if !nb.is_empty() {
-            let sum: u64 = 0
-            for u in nb { sum += pos[u] * 1024 }
-            mean = sum / nb.len()
-        }
-        bary[v] = mean
-    }
-    row.sort_by { a, b => cmp_pair(bary[a], pos[a], bary[b], pos[b]) }
-    for i in 0..row.len() { pos[row[i]] = i }
-    rows[l] = row
+/// What it costs to swap `a` with `b`, which is on its right. Only the gaps above and below the
+/// layers they share change: between those, two channels run side by side either way.
+priv fn Tangle.swap(t: Tangle, a: u64, b: u64, pos: Vec<u64>, mut work: u64) -> i64 {
+    work += 1
+    let top: u64 = std.num.max(t.items[a].top, t.items[b].top)
+    let bottom: u64 = std.num.min(t.items[a].bottom, t.items[b].bottom)
+    if top > bottom { return 0 }
+    swap_side(t.items[a].above(top), t.items[b].above(top), pos, mut work) + swap_side(t.items[a].below(bottom), t.items[b].below(bottom), pos, mut work)
 }
+
+priv fn swap_side(left: Vec<Tie>, right: Vec<Tie>, pos: Vec<u64>, mut work: u64) -> i64 {
+    work += left.len() * right.len()
+    let cost: i64 = 0
+    for p in left {
+        for q in right {
+            if pos[p.to] < pos[q.to] { cost += cross_cost(p.dep, q.dep).to_i64() }
+            if pos[p.to] > pos[q.to] { cost -= cross_cost(p.dep, q.dep).to_i64() }
+        }
+    }
+    cost
+}
+
+priv fn cross_cost(a: bool, b: bool) -> u64 { if a && b { DAG_CROSS_DEPS } else if a || b { DAG_CROSS_MIXED } else { DAG_CROSS_CONTAIN } }
 
 /// The sum of the first `idx` slots of a Fenwick tree (slot 0 is unused).
 priv fn bit_sum(bit: Vec<u64>, idx: u64) -> u64 {
@@ -747,23 +922,35 @@ priv fn bit_inc(mut bit: Vec<u64>, idx: u64) {
     }
 }
 
-/// Edge crossings between every pair of adjacent layers, in O(E log V). Each layer is walked left to
-/// right: an edge crosses those from further left that end further right. The edges of one vertex
-/// are counted before any of them is added, since they do not cross each other.
-priv fn count_crossings(rows: Vec<Vec<u64>>, down: Vec<Vec<u64>>, pos: Vec<u64>) -> u64 {
-    let total: u64 = 0
-    for l in 1..rows.len() {
-        let bit: Vec<u64> = [0 for _ in 0..rows[l].len() + 1]
-        let added: u64 = 0
-        for a in rows[l - 1] {
-            for z in down[a] { total += added - bit_sum(bit, pos[z] + 1) }
-            for z in down[a] {
-                bit_inc(mut bit, pos[z] + 1)
-                added += 1
+/// The crossings that `order` leaves, in O(E log E). The edges across each gap are taken from left to
+/// right by their upper end: each crosses those before it that end further right. Edges that share
+/// an end never cross.
+priv fn Tangle.crossings(t: Tangle, order: Vec<u64>) -> Knots {
+    let pos: Vec<u64> = t.places(order)
+    let out = Knots {}
+    for gap in t.gaps {
+        let runs: Vec<Segment> = gap.clone()
+        runs.sort_by { a, b => cmp_pair(pos[a.from], pos[a.to], pos[b.from], pos[b.to]) }
+        // By kind: how many so far, and where they end.
+        let seen: [u64; 2] = [0, 0]
+        let contain: Vec<u64> = [0 for _ in 0..order.len() + 1]
+        let deps: Vec<u64> = contain.clone()
+        for r in runs {
+            let at: u64 = pos[r.to] + 1
+            let c: u64 = seen[0] - bit_sum(contain, at)
+            let d: u64 = seen[1] - bit_sum(deps, at)
+            out.all += c + d
+            out.cost += c * cross_cost(false, r.dep) + d * cross_cost(true, r.dep)
+            if r.dep {
+                seen[1] += 1
+                bit_inc(mut deps, at)
+            } else {
+                seen[0] += 1
+                bit_inc(mut contain, at)
             }
         }
     }
-    total
+    out
 }
 
 // ---------------------------------------------------------------- drawing
@@ -925,6 +1112,8 @@ priv fn dag_stage(st: drip.state.WorldState, scope: DagScope, move rolls: Map<dr
     for size in [
         ("node-w", DAG_NODE_W), ("node-h", DAG_NODE_H), ("hgap", DAG_HGAP), ("vgap", DAG_VGAP), ("pad", DAG_PAD), ("via", DAG_DUMMY_W),
         ("lane", DAG_LANE), ("lane-pad", DAG_LANE_PAD), ("bend", DAG_BEND), ("bend-pad", DAG_BEND_PAD), ("corner", DAG_CORNER), ("passes", DAG_PASSES), ("snap", DAG_SNAP),
+        ("sweeps", DAG_SWEEPS), ("rounds", DAG_ROUNDS), ("work", DAG_WORK), ("search", DAG_SEARCH), ("kicks", DAG_KICKS), ("dep-pull", DAG_DEP_PULL),
+        ("cross-contain", DAG_CROSS_CONTAIN), ("cross-mixed", DAG_CROSS_MIXED), ("cross-deps", DAG_CROSS_DEPS),
     ] {
         b.attr("data-${size.0}", "${size.1}")
     }
