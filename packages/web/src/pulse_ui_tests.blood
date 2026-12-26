@@ -1,0 +1,109 @@
+namespace drip.web
+
+// Tests for what `pulse_script` needs of the graph: the lease on a card, its countdown, the roster,
+// and what the drawing leaves out. They share the fixture of `web_tests.blood`.
+
+/// The opening tag of the card of `key` in `html`.
+priv fn pulse_card_tag(html: str, key: str) -> str { cut_out(html, "data-key=\"${key}\"", ">") }
+
+test "a claimed card carries its lease and a countdown, and no other card does" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let .Some(c) = st.live_claim(wk("DRIP-5")?, now) else { fail std.NotFound {} }
+        let svg: str = dag_svg(st, stream_scope(st, fx.stream), now).as_str()
+        let tag: str = pulse_card_tag(svg, "DRIP-5")
+        assert tag.contains("data-fence=\"${c.fence}\" data-acquired=\"${c.acquired_at}\" data-expires=\"${c.expires_at}\"")
+        for name in ["data-fence", "data-acquired", "data-expires", "data-holder", "class=\"dag-left"] { assert hits(svg, "${name}") == 1 }
+        assert cut_out(svg, "data-key=\"DRIP-5\"", "</a>").contains("<span class=\"dag-left\">${lease_left(c.expires_at, now)}</span>")
+        // Once it has run out, the lease is off the card.
+        let later: str = dag_svg(st, stream_scope(st, fx.stream), c.expires_at).as_str()
+        assert !later.contains("data-fence") && !later.contains("dag-left") && !later.contains("dag-claim")
+        assert dag_svg(st, stream_scope(st, fx.stream), c.expires_at - 119).contains("class=\"dag-left is-low\">1:59<")
+        assert dag_svg(st, stream_scope(st, fx.stream), c.expires_at - 120).contains("class=\"dag-left\">2:00<")
+    }
+}
+
+test "time left reads as a clock" {
+    for x in [(0u64, "expired"), (1, "0:01"), (59, "0:59"), (60, "1:00"), (3599, "59:59"), (3600, "1:00:00"), (86399, "23:59:59")] { assert lease_left(1000 + x.0, 1000) == x.1 }
+    assert lease_left(5, 1000) == "expired"
+}
+
+test "markup in a handle stays text on the card and in the roster" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let bot = wspawn(mut fx.eng, fx.root, "<img onerror=alert(1) src=x>", "DRIP-4", 0)?
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: wnode("DRIP-4")?, ttl: 60 })?
+        let html: str = render_dag_view(fx.eng.state(), founder_viewer(fx), fx.stream, .None, drip.engine.Clock.now()).as_str()
+        assert check_page(html) && !html.contains("<img")
+        let safe: str = "@&lt;img onerror=alert(1) src=x&gt;"
+        assert cut_out(html, "data-key=\"DRIP-4\"", "</a>").contains("<span class=\"dag-claim\">${safe}</span>")
+        assert cut_out(html, "data-roster=\"DRIP-4\"", "</a>").contains("<span class=\"dr-who\">${safe}</span>")
+    }
+}
+
+test "the roster lists the leases in the drawing, the longest held first" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        drip.engine.ClockControl.advance(60)
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: wnode("DRIP-4")?, ttl: 90 })?
+        let st = fx.eng.state()
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        let html: str = render_dag_view(st, v, fx.stream, .None, now).as_str()
+        assert check_page(html)
+        let roster: str = cut_out(html, "<section class=\"dag-roster\"", "</section>")
+        assert roster.contains("Working now<b>2</b>") && hits(roster, "data-roster=\"") == 2
+        assert (roster.find("data-roster=\"DRIP-5\"") ?? 0) < (roster.find("data-roster=\"DRIP-4\"") ?? 0)
+        assert roster.contains("href=\"/n/DRIP-4\"") && roster.contains("<span class=\"dr-left is-low\">1:30</span>")
+        assert roster.contains("<span class=\"dr-held\">1m</span>")
+        // Only what is drawn counts, and an issue's own page has no roster.
+        let one: str = render_dag_view(st, v, fx.stream, .Some(wk("DRIP-7")?), now).as_str()
+        assert one.contains("Working now<b>0</b>") && !without_scripts(one).contains("data-roster=\"")
+        assert !cut_out(detail_of(fx, "DRIP-1")?, "<section class=\"subtree\"", "<script>").contains("dag-roster")
+    }
+}
+
+test "a card names the closed blockers and the uncounted issues its drawing leaves out" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: wnode("DRIP-4")?, title: .None, set: [drip.event.Label.of("status", "done")], clear: [], expected_seq: .None, fence: .None })?
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        let blocked: str = dag_svg(st, DagScope { keys: [wk("DRIP-6")?], context: [], focus: .None }, now).as_str()
+        assert blocked.contains("data-outside=\"DRIP-5 active\"") && blocked.contains("data-outside-done=\"DRIP-4 done\"")
+        // DRIP-3 holds DRIP-4 and DRIP-5, and its card counts both.
+        let top: str = dag_svg(st, DagScope { keys: [wk("DRIP-3")?], context: [], focus: .None }, now).as_str()
+        assert top.contains("data-away=\"DRIP-4 done,DRIP-5 active\"") && top.contains("data-desc-active=\"1\"")
+        let all: str = dag_svg(st, stream_scope(st, fx.stream), now).as_str()
+        assert !all.contains("data-away") && !all.contains("data-outside")
+    }
+}
+
+test "the pulse writes no markup, holds one stream and lets go of it with the page" {
+    let js: str = pulse_script()
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "/*", "</"] { assert !js.contains(bad) }
+    assert hits(js, "new EventSource(") == 1 && !app_script().contains("new EventSource(") && js.contains("'${PULSE_PATH}'")
+    // Without `data-live-seq`, as in a replay, it stops before it does anything.
+    assert js.starts_with("(function(){\nvar app=document.querySelector('.app');\nif(!app||!app.hasAttribute('data-live-seq')||!window.EventSource)return;\nwindow.__dripPulseOwned=true;")
+    assert js.contains("new CustomEvent('drip:pulse',{detail:d})") && js.contains("addEventListener('pagehide',function(){clearTimeout(lost);lost=0;if(src){src.close();}rest();})")
+    assert js.contains("addEventListener('pageshow',function(e){if(e.persisted){connect();wake();}})")
+    assert hits(js, "setTimeout(tick,") == 1 && !js.contains("setInterval") && js.contains("if(hands.length&&!document.hidden)")
+    assert js.contains("setAttribute('aria-live','polite')") && js.contains("QUIET=5000")
+}
+
+test "an app page leaves the reload to pages that do not patch themselves" {
+    let js: str = app_script()
+    assert js.contains("var patch=app.getAttribute('data-live-patch');") && js.contains("if(!patch){if(d.id){news();}return;}")
+    assert pulse_script().contains("app.setAttribute('data-live-patch','graph')")
+}
+
+test "only transform and opacity move, in steps, and not for a reader who wants stillness" {
+    let css: str = pulse_css()
+    assert css.contains("@keyframes dag-breathe{50%{opacity:.8}}") && hits(css, "@keyframes") == 1
+    assert css.contains("dag-breathe 4.8s steps(5) infinite") && !css.contains("transition")
+    assert css.contains("@media (prefers-reduced-motion:reduce){.is-pulsing .dag-link[data-fence]::after{animation:none")
+    assert dag_script().contains("function still(){return document.hidden||!stage.animate||window.matchMedia('(prefers-reduced-motion: reduce)').matches;}")
+    assert slots_css().contains(css) && check_no_dashes(css)
+}

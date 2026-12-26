@@ -766,10 +766,12 @@ priv struct DagTree {
     /// The scope's `keys` and `context`, to look up in.
     members: Set<drip.domain.NodeKey>
     context: Set<drip.domain.NodeKey>
+    /// The undrawn descendants of each node that has some.
+    away: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
 }
 
 priv fn dag_tree(st: drip.state.WorldState, scope: DagScope, move rolls: Map<drip.domain.NodeKey, Rollup>) -> DagTree {
-    let t = DagTree { rolls, parent: Map.new(), depth: Map.new(), parents: [], members: [], context: [] }
+    let t = DagTree { rolls, parent: Map.new(), depth: Map.new(), parents: [], members: [], context: [], away: Map.new() }
     for k in scope.keys { t.members.insert(k.clone()) }
     for k in scope.context { t.context.insert(k.clone()) }
     for k in scope.keys {
@@ -785,6 +787,20 @@ priv fn dag_tree(st: drip.state.WorldState, scope: DagScope, move rolls: Map<dri
         t.depth.insert(k.clone(), depth)
     }
     t
+}
+
+/// Finds the descendants that the drawing leaves out but the counts on its cards include, so that
+/// `dag_script` can keep those counts right.
+priv fn DagTree.find_away(mut t: DagTree, st: drip.state.WorldState) {
+    for n in st.nodes() {
+        if t.members.contains(n.key) { continue }
+        for a in st.dag().ancestors(n.key) {
+            if !t.members.contains(a) { continue }
+            let list = t.away.get_cloned(a) ?? []
+            list.push(n.key.clone())
+            t.away.insert(a.clone(), list)
+        }
+    }
 }
 
 /// The work graph of `scope`: a `.dag-stage` holding one HTML card per node, placed over a
@@ -846,6 +862,8 @@ priv fn dag_stage(st: drip.state.WorldState, scope: DagScope, move rolls: Map<dr
     b.close("g")
     b.close("svg")
     let tree = dag_tree(st, scope, move rolls)
+    // The other two figures always draw whole subtrees.
+    if home == .App { tree.find_away(st) }
     for v in lay.vertices {
         if v.key is .Some(k) { draw_node(mut b, st, scope, tree, k, v, now, home) }
     }
@@ -886,15 +904,36 @@ priv fn draw_route(mut b: HtmlBuf, r: DagRoute) {
     b.close("path")
 }
 
-/// The open blockers of `k` that the drawing leaves out, as `KEY state` pairs split by commas. The
-/// inspector names them, so a card never reads as blocked by nothing.
-priv fn outside_blockers(st: drip.state.WorldState, tree: DagTree, k: drip.domain.NodeKey, now: u64) -> str {
-    let out: Vec<str> = []
-    for bl in st.dag().blockers(k) {
-        if tree.members.contains(bl) { continue }
-        if st.node(bl) is .Some(n) && !n.is_closed() { out.push("${bl.as_str()} ${node_state(st, bl, now)}") }
-    }
-    std.text.join(out, ",")
+/// The blockers of `k` that the drawing leaves out, the open or the `closed` ones, as `KEY state`
+/// pairs split by commas. The inspector names the open ones, so a card never reads as blocked by
+/// nothing; a closed one may open again.
+priv fn outside_blockers(st: drip.state.WorldState, tree: DagTree, k: drip.domain.NodeKey, closed: bool, now: u64) -> str {
+    state_pairs(st, [bl.clone() for bl in st.dag().blockers(k) if !tree.members.contains(bl) && st.node(bl) is .Some(n) && n.is_closed() == closed], now)
+}
+
+/// `keys` as `KEY state` pairs split by commas.
+priv fn state_pairs(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>, now: u64) -> str {
+    std.text.join(["${k.as_str()} ${node_state(st, k, now)}" for k in keys], ",")
+}
+
+/// The time left on a lease that ends at `expires`, as `1:02:03` or `4:05`, or `expired`.
+/// `clock` in `pulse_script` writes the same.
+priv fn lease_left(expires: u64, now: u64) -> str {
+    if expires <= now { return "expired" }
+    let s: u64 = expires - now
+    let (h, m, sec) = (s / 3600, s % 3600 / 60, two_digits(s % 60))
+    if h > 0 { "${h}:${two_digits(m)}:${sec}" } else { "${m}:${sec}" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// Below this many seconds left, a countdown warns.
+priv const LEASE_LOW: u64 = 120
+
+/// The countdown of a lease that ends at `expires`: `cls`, and how urgent it is.
+priv fn draw_countdown(mut b: HtmlBuf, cls: str, expires: u64, now: u64) {
+    let tone: str = if expires <= now { " is-out" } else if expires - now < LEASE_LOW { " is-low" } else { "" }
+    b.elem("span", "${cls}${tone}", lease_left(expires, now))
 }
 
 priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tree: DagTree, k: drip.domain.NodeKey, v: DagVertex, now: u64, home: DagHome) {
@@ -906,7 +945,8 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tr
     let milestone: bool = is_milestone(n.labels)
     if milestone { cls.push(" dag-node--milestone") }
     let roll: Rollup = tree.rolls.get_cloned(k) ?? Rollup {}
-    let holder: str = match st.live_claim(k, now) {
+    let claim = st.live_claim(k, now)
+    let holder: str = match claim {
         .Some(c) => principal_name(st, c.holder),
         .None => "",
     }
@@ -940,9 +980,20 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tr
     b.attr("data-desc-total", "${roll.total}")
     b.attr("data-desc-done", "${roll.done}")
     b.attr("data-desc-ready", "${roll.ready}")
-    if !holder.is_empty() { b.attr("data-holder", holder) }
-    let outside: str = outside_blockers(st, tree, k, now)
-    if !outside.is_empty() { b.attr("data-outside", outside) }
+    b.attr("data-desc-active", "${roll.active}")
+    if claim is .Some(c) {
+        b.attr("data-holder", holder)
+        b.attr("data-fence", "${c.fence}")
+        b.attr("data-acquired", "${c.acquired_at}")
+        b.attr("data-expires", "${c.expires_at}")
+    }
+    let away = tree.away.get_cloned(k) ?? []
+    for x in [
+        ("data-outside", outside_blockers(st, tree, k, false, now)), ("data-outside-done", outside_blockers(st, tree, k, true, now)),
+        ("data-away", state_pairs(st, away, now)),
+    ] {
+        if !x.1.is_empty() { b.attr(x.0, x.1) }
+    }
     b.open("span")
     b.attr("class", "dag-top")
     b.elem("span", "k", k.as_str())
@@ -954,11 +1005,15 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tr
     })
     b.close("span")
     b.elem("span", "t", n.title)
-    if milestone || roll.total > 0 || !holder.is_empty() {
+    if milestone || roll.total > 0 || claim is .Some(_) {
         b.open("span")
         b.attr("class", "dag-pills")
         if milestone { b.elem("span", "dag-milestone", "MILESTONE") }
-        if !holder.is_empty() { b.elem("span", "dag-claim", "@${holder}") }
+        if claim is .Some(c) {
+            b.elem("span", "dag-claim", "@${holder}")
+            // The landing page has no script to keep a countdown right.
+            if home != .Showcase { draw_countdown(mut b, "dag-left", c.expires_at, now) }
+        }
         if roll.total > 0 { b.elem("span", if roll.done == roll.total { "dag-progress is-complete" } else { "dag-progress" }, "${roll.done}/${roll.total} done") }
         b.close("span")
     }
@@ -1046,7 +1101,7 @@ priv fn draw_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, 
         b.close("div")
     }
     b.close("div")
-    if home != .Mini && !scope.keys.is_empty() { inspector(mut b, home) }
+    if home != .Mini && !scope.keys.is_empty() { inspector(mut b, st, scope, home, now) }
     b.close("div")
     b.open("div")
     b.attr("class", "dag-legend")
@@ -1148,14 +1203,48 @@ priv fn pill(mut b: HtmlBuf, t: DagTool, on: bool, counted: bool) {
     b.close("button")
 }
 
+/// Who holds a lease on what in the drawing, longest first: the issue, the time held and the time
+/// left. `pulse_script` keeps it current, and `dag_script` centres the card of the row clicked.
+priv fn roster(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, now: u64) {
+    let held: Vec<drip.state.Claim> = []
+    for k in scope.keys { if st.live_claim(k, now) is .Some(c) { held.push(c) } }
+    held.sort_by { x, y => x.fence.cmp(y.fence) }
+    b.open("section")
+    b.attr("class", "dag-roster")
+    b.attr("aria-label", "Active workers")
+    b.attr("data-dag-roster", "1")
+    b.open("p")
+    b.attr("class", "dr-head")
+    b.text("Working now")
+    b.elem("b", "", "${held.len()}")
+    b.close("p")
+    b.open("ul")
+    for c in held {
+        b.open("li")
+        b.open("a")
+        b.attr("href", node_path(c.node))
+        b.attr("data-roster", c.node.as_str())
+        b.elem("span", "dr-who", "@${principal_name(st, c.holder)}")
+        b.elem("span", "dr-key", c.node.as_str())
+        b.elem("span", "dr-held", span_text(if now > c.acquired_at { now - c.acquired_at } else { 0 }))
+        draw_countdown(mut b, "dr-left", c.expires_at, now)
+        b.close("a")
+        b.close("li")
+    }
+    b.close("ul")
+    b.elem("p", "dr-none", "Nobody holds a lease here.")
+    b.close("section")
+}
+
 /// The inspector beside the drawing: what the pointed-at or selected issue is, why it is in its
 /// state and what it is tied to. The script fills it in, and its size never depends on what it says.
-priv fn inspector(mut b: HtmlBuf, home: DagHome) {
+priv fn inspector(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, home: DagHome, now: u64) {
     b.open("aside")
     b.attr("class", "dag-side")
     b.attr("aria-label", "Issue inspector")
     b.attr("data-dag-inspect", "1")
     b.flag("hidden")
+    if home == .App { roster(mut b, st, scope, now) }
     b.open("div")
     b.attr("class", "dag-inspect")
     b.open("div")
