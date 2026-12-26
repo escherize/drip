@@ -37,11 +37,11 @@ Send your agent:
 read https://escherize.com/drip/SETUP.md and setup drip
 ```
 
-Or try the [v0.4.1 release](https://github.com/escherize/drip/releases/tag/v0.4.1) yourself, with sample work loaded (Linux x86_64):
+Or try the [v0.5.0 release](https://github.com/escherize/drip/releases/tag/v0.5.0) yourself, with sample work loaded (Linux x86_64):
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.4.1/drip-v0.4.1-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.4.1-linux-x86_64 && ./drip up --demo
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.5.0/drip-v0.5.0-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.5.0-linux-x86_64 && ./drip up --demo
 ```
 
 The first start prints a root token once, along with the address to sign in at. On other platforms, [build from source](#build-from-source).
@@ -101,7 +101,7 @@ The planner runs one stream. The worker reaches one issue and whatever is below 
 
 New in v0.5.0. All of it needs only the server and a browser, and each reader sees only what their scope allows.
 
-- **Control room** (`/control`, or press `g` then `c`). What needs a person, most urgent first: gates to decide, leases about to end without a recent renewal, and proven work in review that nobody holds. Beside it are the active workers and what was unlocked in the last hour. You can decide a gate in place.
+- **Control room** (`/control`, or press `g` then `c`). What needs a person, most urgent first: gates to decide, leases about to end without a recent renewal, and proven work in review that nobody holds. Beside it are the active workers, plus Ready next and Recently finished. You can decide a gate in place.
 - **Live graph** (`/s/CORE/dag`). Claimed cards pulse and count down to the end of their lease. When an issue closes, a ripple runs along its edges to the work it unlocked. The page follows the server without reloading.
 - **Live delegation tree** (`/agents`). New bots appear under whoever spawned them, with the issues they hold. Point at a revoke button to see everything that would end with it. "Working now" keeps only the branches that hold a lease.
 - **Replay**. Press **Replay** on the graph, the agents page or a saved view, then drag through the event log, step, or play it at 1, 4 or 16 events a second. The bar shows the Merkle root of each moment and whether the log reaches it. `?at=` takes an event number or an RFC 3339 time, so a moment is a link: `/s/CORE/dag?at=120`.
