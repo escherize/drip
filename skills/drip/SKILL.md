@@ -5,6 +5,23 @@ description: Navigate the drip issue DAG, claim work, record typed evidence, and
 
 # Operate drip
 
+## How work is organized
+
+| Level | Use one per | Make it | Matching scope |
+| --- | --- | --- | --- |
+| Workspace | team: one server, one database, one event log | `drip up` | `*` |
+| Stream | repository, product or domain | `drip stream CORE "Core"` | `stream:CORE` |
+| Milestone | release or initiative: a root issue labelled `kind=milestone` | `drip new "Ship v1.0" --milestone` | `subtree:CORE-1` |
+| Issue | unit that one worker can claim, finish and prove | `drip new "Write the importer" --parent CORE-1` | `subtree:CORE-2` |
+
+**Milestone or new stream?** Add a milestone when the work ends and belongs to a stream you already have: a release, a migration, a launch. Add a stream when the work has no end date and its own repository, product or audience. Do not make a stream per release, per sprint or per agent. Progress adds up below a milestone, and a parent and its children always share a stream. A `blocks` link may cross streams, so a website launch can wait for an API release.
+
+A scope covers its level and everything below it. Work at the level you were given: with `subtree:CORE-2` you can neither read nor change its siblings.
+
+## MCP tools or commands
+
+If your client lists tools named `drip_...`, use them first and the CLI for the rest. They act with their own credential, so check `drip_whoami` as well as `drip whoami`. The loop is `drip_claim_ready`, `drip_show`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete`. No tool sets a status: use `drip edit`. Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md).
+
 ## Commands
 
 Run `drip -h` for the full list on one screen and `drip COMMAND -h` for a command's flags.
@@ -32,11 +49,21 @@ drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
 drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
-drip inbox --after 359                           # mentions, notes, work to review, new ready issues
+drip inbox --after 359                           # mentions, notes, work to review, approvals, ready issues
+drip gate                                        # gates that await a person's decision
+drip gate DRIP-9 --check                         # exits 0 only while an approval stands
 drip wait DRIP-43 --after 359 --timeout 10m      # sleep until the issue changes
 drip agents --all                                # people and bots, expired capabilities included
 drip backup drip-backup.db                       # verified copy of .drip/drip.db; needs no server
 ```
+
+## Gates
+
+A gate (`kind=gate`, shown as `[GATE]`) is an issue that only a person's decision closes. It cannot be claimed and is never `[READY]`. A bot may ask for one, read it and check it, but never decide it.
+
+- Ask before anything that cannot be undone: `drip_request_approval`, or `drip new "Deploy?" --parent KEY --label kind=gate --body EVIDENCE` and `drip link GATE ISSUE`. In a plan, use `"gate": true`.
+- Run `drip gate KEY --check && COMMAND` right before acting, even if the gate is closed. An approval stops standing when the gate changes or its approver is revoked. Only a `comment@1` leaves it as it was.
+- A person decides in the browser, or with `drip gate KEY --approve` or `--reject`. After a rejection, read why, and do not go on.
 
 ## Find work and wait for it
 

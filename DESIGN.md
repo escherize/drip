@@ -61,7 +61,7 @@ Every authorization check resolves the full chain `cap -> parent_cap -> ... -> r
 
 In Blood, `linear struct` types have **compiler-sealed construction and destructuring** restricted strictly to their declaring `(package, namespace)`, and linear values **must be consumed exactly once** (`linear_not_consumed`).
 
-`namespace drip.proofs` exports four sealed linear witnesses:
+`namespace drip.proofs` exports five sealed linear witnesses:
 
 | Linear Proof Type | Minted By | Consumed By | Compile-Time Guarantee |
 | --- | --- | --- | --- |
@@ -69,6 +69,19 @@ In Blood, `linear struct` types have **compiler-sealed construction and destruct
 | `AcyclicEdgeProof` | `proofs.prove_acyclic(...)` | `engine.add_edge` / `create_node` | No cycle can ever enter the `parent_of` or `blocks` DAG |
 | `HeldClaimProof` | `proofs.prove_claim_held(...)` | `engine.renew_claim` / `release_claim` / `complete_node` | Only the current active lease holder can renew, release, or complete |
 | `AttenuationProof` | `proofs.prove_attenuation(...)` | `engine.mint_capability` / `spawn_bot` | No principal or bot can ever escalate scope, rights, depth, or TTL |
+| `ApprovalProof` | `proofs.prove_approval(...)` | `engine.decide_gate` | Only a live person can decide a gate, and only the version of it they read |
+
+### Gates: decisions only a person makes
+
+A gate is a node labelled `kind=gate`. It awaits a decision once everything it waits for is closed. It is never in the Ready Frontier and cannot be claimed.
+
+- **Deciding.** `Engine.decide_gate` is the only way to close a gate. It consumes an `ApprovalProof`, which is minted only for a principal that is a `Person`. That is a fact about the principal and not a right, so no capability can pass it to a bot. The fold refuses the same things on replay, so no valid log holds a bot's approval.
+- **No way around.** A bot cannot close a gate, forge an `approval@1` on one, change its kind, or unlink what waits for it.
+- **What was judged.** Every decision names a `subject_seq`: the newest event that changed the gate's title, labels, incoming edges or blocks, not counting `comment@1` and the `approval@1` of a decision. If the gate has moved on, the decision is refused with `gate_changed`.
+- **What it is worth.** An approval stands while the subject is unchanged and the approver, and everyone they owe their existence to, is live. Closing the gate unblocks its dependents, but the approval can stop standing afterwards. So whoever acts checks right before: `drip gate KEY --check`, `GET /api/v1/gates/{key}/check` or `drip_check_gate`.
+- **Rejecting** leaves the gate open and blocking. It can be decided again.
+
+The kernel can also spend an approval on a single act (`Engine.use_gate`, event `GateUsed`). No command, route or tool does that yet.
 
 ---
 
@@ -95,6 +108,26 @@ In Blood, `linear struct` types have **compiler-sealed construction and destruct
 
 ---
 
+### Events added in v0.5
+
+`GateDecided` holds the gate, the answer and the `subject_seq`; its comment is a redactable payload, so scrubbing the comment never changes what was decided. `GateUsed` is described above. v0.4 cannot open a log that holds either one. All other events keep their v0.4 bytes and hashes.
+
+### Replay: the world at any event
+
+`?at=` on the graph, the agents page and saved views, and `GET /api/v1/replay?at=`, take a `seq` or an RFC 3339 time and show the workspace just after that event.
+
+- **Time.** The newest event time up to that moment serves as "now". A lease that was live then is drawn as live, with the time it had left then.
+- **Proof.** The state is folded from the nearest of at most 32 keyframes and checked against the Merkle root that its event committed to.
+- **Redaction.** Text comes from the current blob store. What is redacted today is redacted at every earlier moment.
+- **Authority.** The caller is checked against the live state first, and sees of the past only what they may see today. For a scoped caller, an event out of sight answers exactly like one that never happened.
+- **Read-only.** A replayed page has no forms. The control room shows only the present.
+
+### Pulse: what is happening now
+
+`GET /pulse/stream` (SSE) opens with a snapshot of leases, ready issues, gates and capabilities, then sends one typed frame per visible event, saying what it changed. `GET /api/v1/pulse` returns the snapshot as JSON. Each frame is cut to its reader's scope when it is sent, and the grant is checked again before every write. A reader more than 500 events behind starts over from a snapshot. The live pages run on this stream.
+
+---
+
 ## 5. Baked-In Linear-Like Views & User-Written Views
 
 The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, str>` (conventionally `status=backlog|todo|in-progress|in-review|done|cancelled`, `priority=0..4`, plus arbitrary user/agent tags). Any status is accepted, but only `done` and `cancelled` close a node, so the CLI warns on a status outside that list.
@@ -103,6 +136,13 @@ The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, s
   - `board`: dark instrument-panel Linear-style Kanban board
   - `list`: compact scannable issue table with filters & Ready Frontier indicator
   - `dag`: deterministic Sugiyama-layered DAG of HTML cards over laned SVG edges (dashed `parent_of` hierarchy, solid `blocks` arrows, Ready Frontier glow), with an inspector that says why each issue is in its state
+  - `control`: what needs a person (gates, leases about to end, proven work in review), who is working, and what was just unlocked
   - `agents`: live People & Bots delegation tree showing every capability's scope, depth, rights, and revocation status
   - `log`: live SSE tail of the hash-chained event log + Merkle root audit bar
 - **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view <slug>`.
+
+---
+
+## 6. MCP: The Same Authority for Agents
+
+`drip mcp` serves drip as tools over stdin and stdout, acting with one credential like any other command. The compiler limits what its tools can touch: they declare only `http.Call` and `ProfileSink`, so none can run a command or open a file, and the one local change they can make is to save or remove a bot's profile. A new bot's token goes straight into such a profile, and everything the server writes has tokens blotted out. No tool approves a gate. The tools listed depend on the rights of the credential, but that is a convenience: the server authorizes every call. See [docs/MCP.md](docs/MCP.md).

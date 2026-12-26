@@ -63,7 +63,7 @@ Tell your user the token is in `~/.local/share/drip/up.log`. They need it to sig
 
 ## 4. Create a stream, a milestone and an issue
 
-A stream is a project. Its key prefixes every issue, so pick a short one that fits this repository.
+A stream is one repository, product or domain. Its key prefixes every issue, so pick a short one that fits this repository. [How to organize work](#how-to-organize-work) says when to add another.
 
 ```sh
 drip stream CORE "Core"
@@ -104,6 +104,36 @@ The server from step 2 stops at reboot. To run it as a systemd user service, pre
 
 In a clone of the repository the same script is `scripts/install-systemd.sh --dry-run`. If your user approves, stop the server from step 2, run the script without `--dry-run`, then run the `systemctl` commands it prints. It uses the same database, so your sign-in keeps working.
 
+## How to organize work
+
+| Level | Use one per | Make it | Matching scope |
+| --- | --- | --- | --- |
+| Workspace | team: one server, one database, one event log | `drip up` | `*` |
+| Stream | repository, product or domain | `drip stream CORE "Core"` | `stream:CORE` |
+| Milestone | release or initiative: a root issue labelled `kind=milestone` | `drip new "Ship v1.0" --milestone` | `subtree:CORE-1` |
+| Issue | unit that one worker can claim, finish and prove | `drip new "Write the importer" --parent CORE-1` | `subtree:CORE-2` |
+
+**Milestone or new stream?** Add a milestone when the work ends and belongs to a stream you already have: a release, a migration, a launch. Add a stream when the work has no end date and its own repository, product or audience. Do not make a stream per release, per sprint or per agent. Progress adds up below a milestone, and a parent and its children always share a stream. A `blocks` link may cross streams, so a website launch can wait for an API release.
+
+Give each agent the narrowest scope that covers its job: `--stream CORE` for a planner, `--under CORE-2` for a worker. Without either it gets your own scope, which for the root token is everything.
+
+## Upgrade from v0.4
+
+Copy the database first. Once a gate has been decided, v0.4 can no longer open the log, so going back means going back to the copy. Until then either version opens it.
+
+```sh
+drip backup ~/drip-before-v0.5.db --db ~/.local/share/drip/drip.db    # verified, then events, bytes, head and root
+```
+
+Then stop the server, install the new binary as in step 1, start it as in step 2, and check:
+
+```sh
+drip health          # names the new version
+drip log --verify    # ok N events
+```
+
+Your database, tokens and profiles stay as they are. Run `drip skill --install` again in each repository, because the skills changed too.
+
 ## Next: hand out work
 
 Do not share the root token with other agents. Give each one a credential for a single issue:
@@ -113,3 +143,5 @@ drip spawn worker-1 --under CORE-2 --rights read,write,claim --depth 0 --ttl 2h 
 ```
 
 The output is a secret. Pass it to that agent's environment privately. `drip revoke ID` cuts it off, along with anything it started.
+
+To connect an agent through MCP instead of the command line, read [MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md). To make work wait for a person's approval, run `drip gate --help`. To see what needs your user and who is working, send them to <http://127.0.0.1:4747/control>.
