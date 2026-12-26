@@ -616,6 +616,67 @@ test "the log is read past one page" {
     }
 }
 
+test "a scoped bot's log reads on past events it may not see" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["Hidden", "Shown"] { assert cli_as(root, ["new", t.clone(), "--stream", "ENG"])?.status == 0 }
+                let bot = applied(cli_as(root, ["spawn", "scoped", "--under", "ENG-2", "--rights", "read", "--json"])?)?.token ?? ""
+                let s = Server.at("http://local", .Some(root.clone()))?
+                let first = comment(s, "ENG-2", "before", .None, .None)?.seq
+                for i in 0..drip.server.EVENT_PAGE + 1 { let _ = comment(s, "ENG-1", "${i}", .None, .None)? }
+                let second = comment(s, "ENG-2", "after", .None, .None)?.seq
+                let last = second
+                for i in 0..3 { last = comment(s, "ENG-1", "tail ${i}", .None, .None)?.seq }
+
+                let seen = std.json.decode<drip.server.EventsDoc>(cli_as(bot, ["log", "--after", "${first - 1}", "--json"])?.out)?
+                assert [e.seq for e in seen.events] == [first, second] && seen.next_after == .Some(last)
+                // With nothing to show, the cursor still passes the hidden stretch.
+                let idle = std.json.decode<drip.server.EventsDoc>(cli_as(bot, ["log", "--after", "${second}", "--json"])?.out)?
+                assert idle.events.is_empty() && idle.next_after == .Some(last)
+                assert cli_as(bot, ["log", "--after", "${second}"])?.out.ends_with("next: drip log --after ${last}\n")
+            }
+        }
+    }
+}
+
+/// One page of the log, as the server writes it.
+priv fn log_page(events: Vec<drip.server.EventDoc>, next: Option<u64>) -> str {
+    std.json.encode<drip.server.EventsDoc>(drip.server.EventsDoc { events: events.clone(), next_after: next })
+}
+
+test "the log goes on after an empty page that moved the cursor, and stops at one that did not" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let real = provide { drip.server.DripApp(h), http.Call.Loopback } {
+                std.json.decode<drip.server.EventsDoc>(Server.at("http://local", .Some(root.clone()))?.get("/events")?)?.events
+            }
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                // Neither a cursor that stays, one that goes back, nor none at all is followed.
+                let stops: Vec<Option<u64>> = [.Some(20), .Some(5), .None]
+                for stuck in stops {
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=5"), 200, log_page([], .Some(10)))
+                    http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=10"), 200, log_page(real, .Some(20)))
+                    http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=20"), 200, log_page([], stuck))
+                    http.ClientStubCtrl.clear_requests()
+                    let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--after", "5", "--json"])?.out)?
+                    assert seen.events.len() == real.len() && seen.next_after == .Some(20)
+                    assert http.ClientStubCtrl.request_count() == 3
+                }
+                http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=30"), 200, log_page(real, .Some(30)))
+                let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--after", "30", "--json"])?.out)?
+                assert seen.events.len() == real.len() && seen.next_after == .Some(30)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------------------------
@@ -1221,6 +1282,55 @@ test "login redeems an invite into a profile, once" {
                 assert identity(cli_env(env, ["whoami", "--json"])?)? == "Bob (@bob)"
                 assert cli_env(env, login)?.status == 3
                 assert cli_env(env, ["login", "--invite", ""])?.status == 2
+            }
+        }
+    }
+}
+
+test "an invite link is redeemed at its own server, never at DRIP_URL" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let me = provide { drip.server.DripApp(h), http.Call.Loopback } { Server.at("http://local", .Some(root.clone()))?.get("/whoami")? }
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-link")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let env: Vec<(str, str)> = [("DRIP_CONFIG", std.path.join(std.r#test.TempDir.path(dir), "config.json")), ("DRIP_URL", "http://wrong.example:4747")]
+            let link = "https://other.example/invite/inv_secret"
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                // These answer whichever host is asked, so only the recorded requests tell where the code went.
+                http.ClientStubCtrl.on_post("/api/v1/invites/redeem", 200, std.json.encode<drip.server.RedeemedDoc>(drip.server.RedeemedDoc { token: root.clone() }))
+                http.ClientStubCtrl.on_get("/api/v1/whoami", 200, me)
+
+                // Refused before anything is sent, and without repeating the code.
+                let refused: Vec<Vec<str>> = [
+                    [link.clone(), "--url", "http://wrong.example:4747"], [link.clone(), "--url", "http://other.example"], [link.clone(), "--url", "https://other.example:8443"],
+                    ["other.example/invite/inv_secret"], ["/invite/inv_secret"], ["https://other.example/invite?code=inv_secret"],
+                    ["https://other.example/invite/inv_secret?x=1"], ["https://other.example/invite/"],
+                ]
+                for more in refused {
+                    let r = cli_env(env, plus(["login", "--json-errors", "--invite"], more))?
+                    assert refusal(r)?.exit == 2 && !r.err.contains("inv_secret")
+                }
+                assert http.ClientStubCtrl.request_count() == 0
+
+                // The same server named twice is no conflict, however its port is spelled.
+                let agreed: Vec<Vec<str>> = [[], ["--url", "https://other.example/"], ["--url", "https://other.example:443"]]
+                for more in agreed {
+                    http.ClientStubCtrl.clear_requests()
+                    let made = cli_env(env, plus(["login", "--json", "--invite", link.clone()], more))?
+                    assert made.status == 0 && std.json.decode<ProfileDoc>(made.out)?.url.starts_with("https://other.example")
+                    let sent = http.ClientStubCtrl.requests()
+                    assert sent.len() == 2 && sent[0].method is .Post && sent[0].url.ends_with("/api/v1/invites/redeem")
+                    for q in sent { assert q.url.starts_with("https://other.example") && !q.url.contains("wrong.example") }
+                }
+                let saved = cli_env(env, ["login", "--invite", link.clone()])?
+                assert saved.out.starts_with("signed in to https://other.example as ")
+
+                // A bare code says nothing of a server, so DRIP_URL still does.
+                http.ClientStubCtrl.clear_requests()
+                assert cli_env(env, ["login", "--invite", "inv_secret"])?.status == 0
+                assert http.ClientStubCtrl.requests()[0].url == "http://wrong.example:4747/api/v1/invites/redeem"
             }
         }
     }
