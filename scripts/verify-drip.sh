@@ -122,12 +122,14 @@ ok() {
   printf '  ok    %s\n' "$1"
 }
 
-hide_tokens() { sed -E 's/drip_[A-Za-z0-9_-]{8,}/drip_(hidden)/g'; }
+# Not the names of tools, which also start with drip_.
+hide_tokens() { sed -E 's/drip_[0-9a-f]{16,}/drip_(hidden)/g'; }
 
 fail() {
   {
     printf '  FAIL  %s\n' "$1"
-    if [ $# -gt 1 ]; then printf '%s\n' "$2" | sed 's/^/        /'; fi
+    # A whole page would bury the message.
+    if [ $# -gt 1 ]; then printf '%s\n' "${2:0:4000}" | sed 's/^/        /'; fi
     if [ -s "$work/up.log" ]; then
       printf '\nServer log:\n'
       tail -n 20 "$work/up.log"
@@ -384,7 +386,7 @@ if [[ $out =~ data-live-seq=\"([0-9]+)\" ]]; then
 else
   fail "/n/$parser has no data-live-seq attribute"
 fi
-has "/n/$parser subscribes to the event stream" "$out" "new EventSource('/log/stream'"
+has "/n/$parser subscribes to the pulse" "$out" "new EventSource('/pulse/stream'"
 
 # The server ends each answer and the browser's EventSource asks again from the last event, as here.
 stream_from() { curl -fsS --max-time 10 -H "Authorization: Bearer $root" -H "Last-Event-ID: $1" "$url/log/stream"; }
@@ -644,7 +646,329 @@ same "and releases the issue" "$(lease_end "$job")" 0
 has "the command saw its issue in DRIP_NODE" "$(<"$work/run.out")" "$job "
 
 # ------------------------------------------------------------------------------------------------
-section "13. Shutdown"
+section "13. MCP, in both generations of the protocol"
+# ------------------------------------------------------------------------------------------------
+
+modern=2026-07-28
+legacy=2025-11-25
+
+# message VERSION ID METHOD PARAMS: one request as a line, where PARAMS is a JSON object. Since
+# 2026-07-28 each request names its version; before that, `initialize` settles it.
+message() {
+  python3 -c '
+import json, sys
+version, id, method, params = sys.argv[1:]
+params = json.loads(params)
+if version == "2026-07-28":
+    prefix = "io.modelcontextprotocol/"
+    params["_meta"] = {prefix + "protocolVersion": version, prefix + "clientCapabilities": {},
+                       prefix + "clientInfo": {"name": "verify-drip", "version": "1"}}
+print(json.dumps({"jsonrpc": "2.0", "id": int(id), "method": method, "params": params}))' "$@"
+}
+
+initialize() {
+  message none 0 initialize '{"protocolVersion": "'"$1"'", "capabilities": {}, "clientInfo": {"name": "verify-drip", "version": "1"}}'
+  printf '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+}
+
+# mcp VERSION TOKEN METHOD PARAMS: asks a fresh `drip mcp` one thing; the whole answer goes into $out.
+mcp() {
+  local version=$1 token=$2
+  {
+    if [ "$version" != "$modern" ]; then initialize "$version"; fi
+    message "$version" 1 "$3" "$4"
+  } >"$work/mcp.in"
+  mcp_session() { as_bot "$token" mcp <"$work/mcp.in"; }
+  run 0 "drip mcp $3 ($version)" mcp_session
+  out=${out##*$'\n'}
+}
+
+# tool VERSION TOKEN NAME ARGUMENTS: calls a tool that must succeed; its structured answer goes into $out.
+tool() {
+  mcp "$1" "$2" tools/call '{"name": "'"$3"'", "arguments": '"$4"'}'
+  case "$out" in
+    *'"isError":false'*) out=$(json "$out" result.structuredContent) ;;
+    *) fail "$3 ($1) was refused" "$out" ;;
+  esac
+}
+
+# The names in the answer to tools/list, on one line.
+tool_names() { json "$out" result.tools | python3 -c 'import json, sys; print(*(t["name"] for t in json.load(sys.stdin)))'; }
+
+mcp "$modern" "$root" server/discover '{}'
+same "MCP $modern: server/discover needs no handshake" "$(json "$out" result.supportedVersions.0) $(json "$out" result.resultType)" "$modern complete"
+versions=$(json "$out" result.supportedVersions)
+for version in 2025-11-25 2025-06-18 2025-03-26; do
+  has "server/discover also names $version" "$versions" "\"$version\""
+  initialize "$version" >"$work/mcp.in"
+  hello() { as_bot "$leaf" mcp <"$work/mcp.in"; }
+  run 0 "initialize $version" hello
+  same "MCP $version: initialize agrees on the version, and the notification gets no answer" "$(json "$out" result.protocolVersion)" "$version"
+done
+message none 1 tools/list '{}' >"$work/mcp.in"
+run 0 "a request without a version" hello
+same "a request before initialize that names no version is refused" "$(json "$out" error.code)" -32602
+message "$modern" 1 tools/list '{}' | sed "s/$modern/1999-01-01/" >"$work/mcp.in"
+run 0 "a request for an unknown version" hello
+same "an unknown version is refused, with those that would do" "$(json "$out" error.code) $(json "$out" error.data.supported)" "-32022 $versions"
+
+mcp "$modern" "$root" tools/list '{}'
+all_tools=$(tool_names)
+has "tools/list offers a founder drip_spawn_worker" " $all_tools " " drip_spawn_worker "
+lacks "no tool decides a gate" "$all_tools" approve
+for version in "$modern" "$legacy"; do
+  mcp "$version" "$leaf" tools/list '{}'
+  leaf_tools=$(tool_names)
+  has "MCP $version: tools/list offers a leaf bot drip_claim_ready" " $leaf_tools " " drip_claim_ready "
+  lacks "MCP $version: but not drip_spawn_worker" "$leaf_tools" drip_spawn_worker
+
+  new "Work over MCP $version" --parent "$milestone" --label "mcp=$version"; mcp_job=$key
+  tool "$version" "$leaf" drip_whoami '{}'
+  same "MCP $version: drip_whoami is the leaf bot" "$(json "$out" is_bot) $(json "$out" cap)" "true $leaf_cap"
+  tool "$version" "$leaf" drip_claim_ready '{"under": "'"$milestone"'", "labels": ["mcp='"$version"'"]}'
+  same "MCP $version: drip_claim_ready takes the issue" "$(json "$out" node)" "$mcp_job"
+  mcp_fence=$(json "$out" fence)
+  mcp "$version" "$leaf" tools/call '{"name": "drip_complete", "arguments": {"node": "'"$mcp_job"'", "fence": '"$((mcp_fence - 1))"'}}'
+  same "MCP $version: a stale fence is refused as a result" "$(json "$out" result.isError)" true
+  tool "$version" "$leaf" drip_submit_proof '{"node": "'"$mcp_job"'", "fence": '"$mcp_fence"', "summary": "Done over MCP",
+    "checks": [{"command": "true", "result": "exit 0", "evidence": "none"}]}'
+  tool "$version" "$leaf" drip_complete '{"node": "'"$mcp_job"'", "fence": '"$mcp_fence"'}'
+  run 0 "show the MCP issue" drip show "$mcp_job" --json
+  same "MCP $version: proof and completion are recorded" \
+    "$(json "$out" node.status) $(json "$out" node.claim) $(json "$out" blocks.-1.schema)" "done null proof@1"
+  mcp "$version" "$leaf" tools/call '{"name": "drip_show", "arguments": {"node": "'"$outside"'"}}'
+  same "MCP $version: an issue out of scope is refused as a result" "$(json "$out" result.isError)" true
+done
+
+tool "$modern" "$root" drip_spawn_worker '{"handle": "mcp-worker", "under": "'"$milestone"'"}'
+lacks "drip_spawn_worker never shows the token" "$out" "drip_"
+worker_cap=$(json "$out" cap)
+worker_profile=$(json "$out" mcp.args.-1)
+run 0 "whoami with the worker's profile" drip --profile "$worker_profile" whoami --json
+same "the profile it names is the worker's" "$(json "$out" cap) $(json "$out" scope)" "$worker_cap subtree:$milestone"
+tool "$legacy" "$root" drip_revoke_worker '{"cap": "'"$worker_cap"'"}'
+same "drip_revoke_worker removes the profile" "$(json "$out" profiles_removed)" "[\"$worker_profile\"]"
+
+# ------------------------------------------------------------------------------------------------
+section "14. Gates and the control room"
+# ------------------------------------------------------------------------------------------------
+
+# request METHOD PATH TOKEN [BODY]: the status goes into $code and the body into $out.
+request() {
+  local method=$1 path=$2 token=$3
+  shift 3
+  code=$(curl -sS --max-time 10 -X "$method" -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+    ${1:+--data-binary "$1"} -o "$work/reply" -w '%{http_code}' "$url$path") || fail "$method $path"
+  out=$(<"$work/reply")
+}
+
+# gate_stands GATE WANT: the CLI, HTTP and both MCP generations must all say that GATE stands as WANT.
+gate_stands() {
+  local gate=$1 want=$2 version
+  request GET "/api/v1/gates/$gate/check" "$leaf"
+  if [ "$want" = approved ]; then
+    same "HTTP: the approval of $gate stands" "$code $(json "$out" ok)" "200 true"
+    check 0 "CLI: drip gate $gate --check exits 0" as_bot "$leaf" gate "$gate" --check
+  else
+    same "HTTP: $gate is not approved: $want" "$code $(json "$out" error.code)" "409 $want"
+    check 4 "CLI: drip gate $gate --check exits 4" as_bot "$leaf" gate "$gate" --check
+  fi
+  for version in "$modern" "$legacy"; do
+    tool "$version" "$leaf" drip_check_gate '{"gate": "'"$gate"'"}'
+    same "MCP $version: drip_check_gate agrees" "$(json "$out" standing)" "$want"
+  done
+}
+
+# needs_you: how many issues the control room says need the founder.
+needs_you() {
+  request GET "/control?count=1" "$root"
+  [ "$code" = 200 ] || fail "GET /control?count=1: $code" "$out"
+  needs=$(json "$out" needs)
+}
+
+ready_now() {
+  run 0 "show $1" drip show "$1" --json
+  json "$out" node.ready
+}
+
+needs_you
+needs_before=$needs
+new "Drop the old table" --parent "$milestone"; risky=$key
+run 0 "spawn a bot that may ask" drip spawn asker --under "$milestone" --rights read,write,claim,spawn_issue --json
+asker=$(json "$out" token)
+for version in "$modern" "$legacy"; do
+  tool "$version" "$asker" drip_request_approval '{"node": "'"$risky"'", "title": "Drop it? ('"$version"')", "evidence": "Unread for **30** days"}'
+  same "MCP $version: a bot asks for approval" "$(json "$out" node)" "$risky"
+  if [ "$version" = "$modern" ]; then gate=$(json "$out" gate); else second_gate=$(json "$out" gate); fi
+done
+same "the issue waits for its gates" "$(ready_now "$risky")" false
+gate_stands "$gate" gate_pending
+run 0 "drip gate" drip gate E2E
+has "drip gate lists the gate" "$out" "$gate  ["
+request GET "/api/v1/gates?stream=E2E" "$leaf"
+has "GET /api/v1/gates lists it too" "$out" "\"key\":\"$gate\""
+
+page /control control
+has "/control shows the gate to the founder" "$out" "/n/$gate"
+needs_you
+same "and counts both gates" "$needs" "$((needs_before + 2))"
+run 0 "spawn a bot elsewhere" drip spawn elsewhere --under "$outside" --json
+elsewhere=$(json "$out" token)
+request GET /control "$elsewhere"
+same "/control answers a scoped bot" "$code" 200
+lacks "but shows it no gate out of its scope" "$out" "$gate"
+request GET "/control?at=1" "$root"
+same "/control does not pass the present off as the past" "$code" 501
+
+subject_of() {
+  run 0 "drip gate $1" drip gate "$1" --json
+  json "$out" gate.subject_seq
+}
+subject=$(subject_of "$gate")
+check 4 "CLI: a bot cannot approve" as_bot "$leaf" gate "$gate" --approve --expected-seq "$subject"
+check 4 "CLI: nor close the gate as an issue" as_bot "$leaf" edit "$gate" --status done
+request POST "/api/v1/gates/$gate/decide" "$leaf" '{"approve": true, "subject_seq": '"$subject"'}'
+same "HTTP: a bot cannot approve" "$code" 403
+request POST "/api/v1/gates/$gate/decide" "$root" '{"approve": true}'
+same "HTTP: an approval that names no version is refused" "$code" 400
+check 0 "new evidence arrives" drip note "$gate" finding@1 "A report still reads it"
+request POST "/api/v1/gates/$gate/decide" "$root" '{"approve": true, "subject_seq": '"$subject"'}'
+same "HTTP: an approval of the older version is refused" "$code $(json "$out" error.code)" "409 gate_changed"
+check 4 "CLI: and so it is there" drip gate "$gate" --approve --expected-seq "$subject"
+gate_stands "$gate" gate_pending
+
+run 0 "log --verify" drip log --verify --json
+before_approval=$(($(json "$out" len) - 1))
+check 0 "CLI: the founder approves what is there now" drip gate "$gate" --approve --expected-seq "$(subject_of "$gate")" --comment "Checked"
+gate_stands "$gate" approved
+same "one approval of two does not free the issue" "$(ready_now "$risky")" false
+second_subject=$(subject_of "$second_gate")
+request POST "/api/v1/gates/$second_gate/decide" "$root" '{"approve": false, "subject_seq": '"$second_subject"', "comment": "Not yet"}'
+same "HTTP: the founder rejects the second gate" "$code $(json "$out" approved)" "200 false"
+gate_stands "$second_gate" gate_rejected
+same "a rejected gate goes on blocking" "$(ready_now "$risky")" false
+request POST "/api/v1/gates/$second_gate/decide" "$root" '{"approve": true, "subject_seq": '"$(subject_of "$second_gate")"'}'
+same "HTTP: the founder approves it after all" "$code $(json "$out" approved)" "200 true"
+gate_stands "$second_gate" approved
+same "with both approved, the issue is ready" "$(ready_now "$risky")" true
+needs_you
+same "and the control room is as it was" "$needs" "$needs_before"
+
+# ------------------------------------------------------------------------------------------------
+section "15. The pulse"
+# ------------------------------------------------------------------------------------------------
+
+# listen NAME TOKEN [CURL OPTIONS]: a pulse stream into $work/NAME.sse, by process $listener.
+listen() {
+  local name=$1 token=$2
+  shift 2
+  curl -sSN --max-time 60 -H "Authorization: Bearer $token" "$@" "$url/pulse/stream" >"$work/$name.sse" 2>/dev/null &
+  listener=$!
+  until_true 5 grep -q '^event: snapshot' "$work/$name.sse" || fail "the pulse stream sent no snapshot" "$(<"$work/$name.sse")"
+}
+heard() { grep -qx "id: $2" "$work/$1.sse"; }
+
+request GET /api/v1/pulse "$root"
+same "GET /api/v1/pulse answers" "$code" 200
+pulse=$out
+run 0 "log --verify" drip log --verify --json
+same "its cursor is the newest event" "$(json "$pulse" cursor)" "$(($(json "$out" len) - 1))"
+has "it lists what is ready" "$(json "$pulse" ready)" "\"$risky\""
+has "and who holds what" "$(json "$pulse" leases)" "\"node\": \"$raced\""
+lacks "and holds no token" "$pulse" "drip_"
+
+listen first "$root"
+ok "/pulse/stream opens with a snapshot"
+run 0 "a claim" drip claim "$risky" --json
+claimed_seq=$(json "$out" claim.fence)
+until_true 5 heard first "$claimed_seq" || fail "the pulse missed the claim" "$(<"$work/first.sse")"
+has "a claim is on the stream as it happens" "$(<"$work/first.sse")" '"state":"acquired"'
+kill -TERM "$listener"
+finish "$listener"
+run 0 "a completion while nobody listens" drip done "$risky" --fence "$claimed_seq" --json
+missed=$(json "$out" seq)
+listen second "$root" -H "Last-Event-ID: $claimed_seq"
+until_true 5 heard second "$missed" || fail "the resumed pulse missed event $missed" "$(<"$work/second.sse")"
+ok "a stream that was cut resumes with what it missed"
+if heard second "$claimed_seq"; then fail "the resumed pulse repeated event $claimed_seq"; fi
+ok "and repeats nothing"
+kill -TERM "$listener"
+finish "$listener"
+
+run 0 "spawn a listener" drip spawn listener --under "$milestone" --json
+listener_token=$(json "$out" token)
+listener_cap=$(json "$out" cap)
+listen third "$listener_token"
+run 0 "a note out of its scope" drip note "$outside" "not for the listener" --json
+unseen=$(json "$out" seq)
+run 0 "a note in its scope" drip note "$milestone" "for the listener" --json
+until_true 5 heard third "$(json "$out" seq)" || fail "the scoped pulse missed a note" "$(<"$work/third.sse")"
+if heard third "$unseen"; then fail "the scoped pulse shows event $unseen, which is out of scope"; fi
+ok "a scoped bot hears what is in its scope, and nothing else"
+run 0 "revoke the listener" drip revoke "$listener_cap"
+until_true 5 stopped "$listener" || fail "the pulse stream outlived the revocation"
+finish "$listener"
+has "revoking the bot ends its stream" "$(<"$work/third.sse")" "event: refused"
+
+# ------------------------------------------------------------------------------------------------
+section "16. Replay"
+# ------------------------------------------------------------------------------------------------
+
+request GET "/api/v1/replay?at=$before_approval&stream=E2E" "$root"
+same "GET /api/v1/replay?at=$before_approval answers for that event" "$code $(json "$out" seq) $(json "$out" root_ok)" "200 $before_approval true"
+# status_then KEY: its status in the graph of $out.
+status_then() {
+  json "$out" dag.nodes |
+    python3 -c 'import json, sys; print(*(n["status"] for n in json.load(sys.stdin) if n["key"] == sys.argv[1]))' "$1"
+}
+same "before the approval, the gate was open" "$(status_then "$gate")" backlog
+request GET "/api/v1/replay?at=$missed&stream=E2E" "$root"
+same "and later it was closed" "$(status_then "$gate")" done
+page "/s/E2E/dag?at=$before_approval" dag-replay
+has "/s/E2E/dag?at=$before_approval draws that moment" "$out" "data-scrub"
+lacks "and does not follow the present" "$out" "data-live-seq="
+request GET "/api/v1/replay?marks=20" "$root"
+same "?marks=20 gives at most 20 ticks" "$code $(json "$out" marks | python3 -c 'import json, sys; print(len(json.load(sys.stdin)) <= 20)')" "200 True"
+
+run 0 "log --verify" drip log --verify --json
+length=$(json "$out" len)
+newest_root=$(json "$out" root)
+request GET "/api/v1/replay?at=$length" "$root"
+same "an event that has not happened is not found" "$code" 404
+
+# Every event, against the root that the log itself gives for it.
+replay_all() {
+  VERIFY_TOKEN=$root python3 - "$url" "$length" <<'PY'
+import json, os, sys, urllib.request
+
+url, length = sys.argv[1], int(sys.argv[2])
+
+def get(path):
+    request = urllib.request.Request(url + path, headers={"Authorization": "Bearer " + os.environ["VERIFY_TOKEN"]})
+    with urllib.request.urlopen(request, timeout=10) as answer:
+        return json.load(answer)
+
+events, after = [], ""
+while len(events) < length:
+    page = get("/api/v1/events" + after)
+    if not page["events"]:
+        break
+    events += page["events"]
+    after = f"?after={page['next_after']}"
+if [e["seq"] for e in events] != list(range(length)):
+    sys.exit(f"the log lists {len(events)} events, not {length}")
+for event in events:
+    past = get(f"/api/v1/replay?at={event['seq']}")
+    if not past["root_ok"] or (past["seq"], past["root"]) != (event["seq"], event["root"]):
+        sys.exit(f"event {event['seq']}: the replay does not have its root")
+print(events[-1]["root"])
+PY
+}
+check 0 "all $length events replay to the root the log gives" replay_all
+same "and the last root is the one drip log --verify reaches" "$out" "$newest_root"
+
+# ------------------------------------------------------------------------------------------------
+section "17. Shutdown"
 # ------------------------------------------------------------------------------------------------
 
 run 0 "a last write" drip note "$outside" "last words"
