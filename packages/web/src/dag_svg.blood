@@ -8,8 +8,9 @@ namespace drip.web
 //   2. dummy vertices on every edge that spans more than one layer;
 //   3. crossing reduction: barycentre sweeps (down, then up), keeping the ordering with the
 //      fewest crossings, ties broken by creation order;
-//   4. coordinates: each layer centred, then drawn toward its neighbours so long edges run
-//      straight; ports spread along node edges;
+//   4. coordinates: each layer centred, then drawn toward its neighbours. The dummies of one edge
+//      then share one x, its channel, so a long edge runs straight and bends only at its ends;
+//      ports spread along node edges;
 //   5. lanes: every edge crossing the gap between two layers turns at its own height, and a gap
 //      grows when it holds more edges than fit, so no two edges ever share a line.
 // Nodes are HTML cards placed over a thin SVG layer that holds only the edges. `parent_of`
@@ -38,8 +39,8 @@ priv const DAG_BEND: u64 = 6
 /// Room kept clear above and below the lanes of a gap: for collapse buttons, and for arrowheads.
 priv const DAG_LANE_PAD: u64 = 22
 priv const DAG_BEND_PAD: u64 = 28
-/// How many times `straighten` goes over the layers.
-priv const DAG_PASSES: u64 = 24
+/// The most times `settle_columns` goes over the drawing; it stops once nothing moves.
+priv const DAG_PASSES: u64 = 400
 /// The furthest a port moves to make its edge straight.
 priv const DAG_SNAP: u64 = 40
 /// The radius of a `parent_of` corner.
@@ -348,7 +349,33 @@ pub fn layout_dag(dag: drip.state.Dag, keys: Vec<drip.domain.NodeKey>) -> DagLay
             x += verts[v].w + DAG_HGAP
         }
     }
-    straighten(mut verts, rows, up, down)
+    // First every vertex moves by itself, which shows where each long edge would like to run. Then
+    // each layer is put in order again by those places, one per edge, so that no two long edges
+    // cross between their ends, and the dummies of an edge move as one.
+    settle_columns(mut verts, rows, chains, up, down, [v for v in 0..n])
+    let column: Vec<u64> = [v for v in 0..n]
+    let place: Vec<u64> = [centre(verts, v) for v in 0..n]
+    for c in chains {
+        if c.len() < 3 { continue }
+        let xs: Vec<u64> = [place[c[i]] for i in 1..c.len() - 1]
+        xs.sort()
+        for i in 1..c.len() - 1 {
+            column[c[i]] = c[1]
+            place[c[i]] = xs[xs.len() / 2]
+        }
+    }
+    for l in 0..layer_count {
+        let row: Vec<u64> = std.mem.take(mut rows[l])
+        row.sort_by { a, b => cmp_pair(place[a], column[a], place[b], column[b]) }
+        rows[l] = row
+    }
+    renumber(rows, mut pos)
+    best = count_crossings(rows, down, pos)
+    for v in 0..n {
+        verts[v].order = pos[v]
+        verts[v].x = place[v] - verts[v].w / 2
+    }
+    settle_columns(mut verts, rows, chains, up, down, column)
     max_w = 0
     for v in verts { max_w = std.num.max(max_w, v.x + v.w - DAG_PAD) }
     // Ports: spread each node's outgoing and incoming edges along its bottom and top sides.
@@ -451,55 +478,113 @@ pub fn layout_dag(dag: drip.state.Dag, keys: Vec<drip.domain.NodeKey>) -> DagLay
     }
 }
 
-/// Moves every vertex toward the mean of its neighbours, keeping each layer's order and spacing.
-/// Long edges pull hardest, so they straighten first. `straighten` in `dag_script` does the same.
-priv fn straighten(mut verts: Vec<DagVertex>, rows: Vec<Vec<u64>>, up: Vec<Vec<u64>>, down: Vec<Vec<u64>>) {
-    let at: Vec<i64> = [(v.x + v.w / 2).to_i64() for v in verts]
-    for pass in 0..DAG_PASSES {
-        for i in 0..rows.len() {
-            let row = rows[if pass % 2 == 0 { i } else { rows.len() - 1 - i }]
-            // Runs of touching vertices, each as a weighted sum, a weight and a length.
-            let runs: Vec<(i64, i64, u64)> = []
-            let offs: Vec<i64> = []
-            let off: i64 = 0
-            for j in 0..row.len() {
-                let v: u64 = row[j]
-                if j > 0 { off += ((verts[row[j - 1]].w + verts[v].w) / 2 + DAG_HGAP).to_i64() }
-                offs.push(off)
-                let sum: i64 = 0
-                let weight: i64 = 0
-                for adj in [up[v].view_of(), down[v].view_of()] {
-                    for o in adj {
-                        let w: i64 = pull(verts[v], verts[o])
-                        sum += w * at[o]
-                        weight += w
-                    }
-                }
-                if weight == 0 {
-                    sum = at[v]
-                    weight = 1
-                }
-                let run: (i64, i64, u64) = (sum - off * weight, weight, 1)
-                while !runs.is_empty() {
-                    let last = runs[runs.len() - 1]
-                    if last.0 / last.1 < run.0 / run.1 { break }
-                    run = (last.0 + run.0, last.1 + run.1, last.2 + run.2)
-                    runs.truncate(runs.len() - 1)
-                }
-                runs.push(run)
-            }
-            let j: u64 = 0
-            for run in runs {
-                for _ in 0..run.2 {
-                    at[row[j]] = run.0 / run.1 + offs[j]
-                    j += 1
-                }
-            }
+/// Room between the middles of two neighbours in a layer. Two long edges may run close together.
+priv fn spacing(a: DagVertex, b: DagVertex) -> i64 {
+    ((a.w + b.w) / 2 + if a.key is .None && b.key is .None { 0 } else { DAG_HGAP }).to_i64()
+}
+
+/// Moves every column toward the mean of its neighbours, keeping each layer's order and spacing.
+/// `column` names the column each vertex is in, by one of its vertices, and those move as one. The
+/// columns must not cross: sorted by x, then by name, each layer is in the order of `rows`.
+///
+/// Every pass moves the columns part of the way to where they want to be, then pushes apart those that
+/// come too close, the lighter one further, so that a packed layer ends up where the pulls on it
+/// balance. What is still too close at the end is pushed only to the right, and only to the left: the
+/// middle of the two keeps every distance. `settle` in `dag_script` does the same.
+priv fn settle_columns(mut verts: Vec<DagVertex>, rows: Vec<Vec<u64>>, chains: Vec<Vec<u64>>, up: Vec<Vec<u64>>, down: Vec<Vec<u64>>, column: Vec<u64>) {
+    let n: u64 = verts.len()
+    // In 1/256 pixels, and far from zero, so that halving always rounds the same way.
+    let base: i64 = 1 << 40
+    let at: Vec<i64> = [base + centre(verts, v).to_i64() * 256 for v in 0..n]
+    let pulls: Vec<Vec<(u64, i64)>> = [[] for _ in 0..n]
+    for c in chains {
+        // A long edge keeps to the end it shares with the fewest others, the upper one on a tie:
+        // from there it runs straight, and it bends once, at the other.
+        let last: u64 = c.len() - 1
+        let top: bool = down[c[0]].len() <= up[c[last]].len()
+        for i in 1..c.len() {
+            let (a, z) = (c[i - 1], c[i])
+            if column[a] == column[z] { continue }
+            let w: i64 = pull(verts[a], verts[z])
+            if last == 1 || i < last || !top { add_pull(mut pulls, column[a], column[z], w) }
+            if last == 1 || i > 1 || top { add_pull(mut pulls, column[z], column[a], w) }
         }
     }
+    let lefts: Vec<Vec<(u64, i64)>> = [[] for _ in 0..n]
+    let rights: Vec<Vec<(u64, i64)>> = [[] for _ in 0..n]
+    for row in rows {
+        for i in 1..row.len() {
+            let (a, z) = (row[i - 1], row[i])
+            let room: i64 = spacing(verts[a], verts[z]) * 256
+            add_pull(mut lefts, column[z], column[a], room)
+            add_pull(mut rights, column[a], column[z], room)
+        }
+    }
+    // Left to right, so that a column comes after all those it must stay clear of. Alone, a vertex
+    // has only its own layer to keep clear of, and there the order may differ from that of x.
+    let order: Vec<u64> = []
+    for row in rows {
+        for v in row { if column[v] == v { order.push(v) } }
+    }
+    if order.len() < n { order.sort_by { a, b => cmp_pair(centre(verts, a), a, centre(verts, b), b) } }
+    let mass: Vec<i64> = [1 for _ in 0..n]
+    for v in order {
+        for (_o, w) in pulls[v] { mass[v] += w }
+    }
+    let want: Vec<i64> = at.clone()
+    for pass in 0..DAG_PASSES {
+        // Half the way at first, then ever less, so that in the end the spacing wins.
+        let slow: i64 = (2 + pass / 16).to_i64()
+        let before: Vec<i64> = at.clone()
+        for v in order {
+            let sum: i64 = 0
+            let weight: i64 = 0
+            for (o, w) in pulls[v] {
+                sum += (at[o] - base) * w
+                weight += w
+            }
+            want[v] = if weight == 0 { at[v] } else { at[v] + (base + sum / weight - at[v]) / slow }
+        }
+        for v in order { at[v] = want[v] }
+        for v in order { make_room(mut at, v, lefts[v], mass) }
+        for i in 0..order.len() {
+            let v: u64 = order[order.len() - 1 - i]
+            make_room(mut at, v, lefts[v], mass)
+        }
+        let moved: bool = false
+        for v in order { if at[v] != before[v] { moved = true } }
+        if !moved { break }
+    }
+    let from_left: Vec<i64> = at.clone()
+    let from_right: Vec<i64> = at.clone()
+    for v in order {
+        for (o, room) in lefts[v] { from_left[v] = std.num.max(from_left[v], from_left[o] + room) }
+    }
+    for i in 0..order.len() {
+        let v: u64 = order[order.len() - 1 - i]
+        for (o, room) in rights[v] { from_right[v] = std.num.min(from_right[v], from_right[o] - room) }
+    }
+    for v in order { at[v] = (from_left[v] + from_right[v]) / 2 }
     let left: i64 = std.i64.MAX
-    for v in 0..verts.len() { left = std.num.min(left, at[v] - (verts[v].w / 2).to_i64()) }
-    for v in 0..verts.len() { verts[v].x = DAG_PAD + (at[v] - (verts[v].w / 2).to_i64() - left).to_u64() }
+    for v in 0..n { left = std.num.min(left, at[column[v]] / 256 - (verts[v].w / 2).to_i64()) }
+    for v in 0..n { verts[v].x = DAG_PAD + (at[column[v]] / 256 - (verts[v].w / 2).to_i64() - left).to_u64() }
+}
+
+/// Pushes column `v` and those on its left apart, by their `mass`, where they are too close.
+priv fn make_room(mut at: Vec<i64>, v: u64, lefts: Vec<(u64, i64)>, mass: Vec<i64>) {
+    for (o, room) in lefts {
+        let short: i64 = at[o] + room - at[v]
+        if short <= 0 { continue }
+        let part: i64 = short * mass[o] / (mass[o] + mass[v])
+        at[v] += part
+        at[o] -= short - part
+    }
+}
+
+priv fn add_pull(mut lists: Vec<Vec<(u64, i64)>>, v: u64, to: u64, w: i64) {
+    let list: Vec<(u64, i64)> = std.mem.take(mut lists[v])
+    list.push((to, w))
+    lists[v] = list
 }
 
 /// How hard an edge pulls: most between two dummies, least between two nodes.
@@ -754,6 +839,14 @@ pub fn principal_name(st: drip.state.WorldState, p: drip.domain.PrincipalId) -> 
     }
 }
 
+/// `name` led by exactly one `@`: a person's handle has one already, a bot's name has none.
+/// `at` in `dag_script` does the same.
+priv fn at_name(name: str) -> str {
+    let i: u64 = 0
+    while i < name.len() && name.byte(i) == '@' { i += 1 }
+    "@${name[i..name.len()]}"
+}
+
 /// What drawing one node needs to know about the rest of the drawing.
 priv struct DagTree {
     rolls: Map<drip.domain.NodeKey, Rollup>
@@ -898,6 +991,7 @@ priv fn draw_route(mut b: HtmlBuf, r: DagRoute) {
     b.attr("data-from", r.from.as_str())
     b.attr("data-to", r.to.as_str())
     b.attr("data-edge-kind", r.kind.name())
+    if r.points.len() > 2 { b.attr("data-via", "${r.points[1].x}") }
     b.open("title")
     b.text("${r.from.as_str()} ${r.kind.name()} ${r.to.as_str()}")
     b.close("title")
@@ -1009,7 +1103,7 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tr
         b.attr("class", "dag-pills")
         if milestone { b.elem("span", "dag-milestone", "MILESTONE") }
         if claim is .Some(c) {
-            b.elem("span", "dag-claim", "@${holder}")
+            b.elem("span", "dag-claim", at_name(holder))
             // The landing page has no script to keep a countdown right.
             if home != .Showcase { draw_countdown(mut b, "dag-left", c.expires_at, now) }
         }
@@ -1071,6 +1165,15 @@ priv fn draw_figure(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, 
             b.close("p")
             tool_button(mut b, DagTool { attr: "data-dag-reset", what: "Put every issue back", label: "Reset graph" })
         },
+    }
+    if home != .Mini {
+        b.open("button")
+        b.attr("class", "dag-btn dag-unhide")
+        b.attr("type", "button")
+        b.attr("title", "Bring back every issue you hid (Escape)")
+        b.attr("data-dag-unhide", "1")
+        b.flag("hidden")
+        b.close("button")
     }
     b.open("div")
     b.attr("class", "dag-zoom")
@@ -1210,7 +1313,7 @@ priv fn roster(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, now: 
         b.open("a")
         b.attr("href", node_path(c.node))
         b.attr("data-roster", c.node.as_str())
-        b.elem("span", "dr-who", "@${principal_name(st, c.holder)}")
+        b.elem("span", "dr-who", at_name(principal_name(st, c.holder)))
         b.elem("span", "dr-key", c.node.as_str())
         b.elem("span", "dr-held", span_text(if now > c.acquired_at { now - c.acquired_at } else { 0 }))
         draw_countdown(mut b, "dr-left", c.expires_at, now)
@@ -1259,6 +1362,15 @@ priv fn inspector(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, ho
         b.text("Complete this issue")
         b.close("button")
     }
+    b.open("button")
+    b.attr("class", "dag-btn di-hide")
+    b.attr("type", "button")
+    b.attr("title", "Also on a right-click, or Shift+F10 on a card")
+    b.attr("aria-haspopup", "menu")
+    b.attr("aria-expanded", "false")
+    b.attr("data-dag-menu", "1")
+    b.text("Hide or isolate...")
+    b.close("button")
     di_slot(mut b, "code", "cli")
     b.close("div")
     for rel in [("parent", "Parent"), ("needs", "Blocked by"), ("frees", "Blocks"), ("kids", "Children")] {
