@@ -47,6 +47,16 @@ absolute() {
   esac
 }
 
+# An absolute path without '.', '..' or doubled slashes, which systemd refuses in a program's path.
+# Links are kept, so that a link to the current version stays one, unless dropping a '..' that
+# follows a link would name another file.
+normalized() {
+  local path
+  path=$(realpath -sm -- "$1") || return
+  if [ -e "$1" ] && ! [ "$path" -ef "$1" ]; then path=$(realpath -m -- "$1") || return; fi
+  printf '%s' "$path"
+}
+
 # One argument of ExecStart=, quoted. systemd expands % and $ even inside quotes.
 unit_word() {
   local s=$1
@@ -108,6 +118,7 @@ if [ -z "$bin" ]; then
   [ -n "$bin" ] || bin=$HOME/.local/bin/drip
 fi
 bin=$(absolute "$bin")
+bin=$(normalized "$bin") || die "cannot normalize the path given to --bin"
 db=$(absolute "$db")
 # systemd reads the program's own path by stricter rules than its arguments.
 case "$bin" in
