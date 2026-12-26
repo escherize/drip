@@ -1,0 +1,127 @@
+/// drip.engine — Gates: nodes that only a person's decision closes.
+///
+/// A gate is a node labelled `kind=gate`. It is awaiting while it is open and everything it waits
+/// for is closed. `Engine.decide_gate` is the one way to close it, and consumes an `ApprovalProof`,
+/// which only a person can be given. The `guard_*` functions refuse every other way, for the
+/// operations in `engine.blood` that could otherwise close a gate, forge its approval, or let go
+/// what waits for it.
+///
+/// An approval is of one version of the gate (`Gate.subject_seq`), stands only while the approver's
+/// principal chain is live, and is spent at most once. Whoever is about to do what cannot be undone
+/// calls `Engine.use_gate` right before.
+namespace drip.engine
+
+/// What the latest decision on `gate` is worth at `now`. Only an `Approved` lets anybody act.
+///
+/// Nothing in it runs out with time today, but a caller must ask as of the moment it acts, so it
+/// has to say when that is.
+pub fn gate_standing(st: drip.state.WorldState, gate: drip.domain.NodeKey, _now: u64) -> drip.state.GateStanding {
+    st.gate_standing(gate)
+}
+
+/// Approves or rejects a gate, as one batch: the decision, an `approval@1` block that tells readers
+/// of it and, when approved, `status=done`. A rejected gate stays open and goes on blocking; it can
+/// be decided again. Consumes an `AuthProof` for `Write` on the gate and the `ApprovalProof` derived
+/// from it. A lease on the gate, from before it was one, is no obstacle.
+pub fn Engine.decide_gate(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move approval: drip.proofs.ApprovalProof,
+    approved: bool,
+    comment: str,
+) needs { EventStore, Clock } fails { EngineError } {
+    let a = drip.proofs.consume_approval(move approval)
+    let g = grant_on(eng, move auth, .Write, a.gate)?
+    check_fresh(eng, a.seq, a.head)?
+    if a.approver != g.actor { fail EngineError.Forbidden { why: "approval proof belongs to another principal" } }
+    let verdict = if approved { "approved" } else { "rejected" }
+    let note = "${verdict} (subject ${a.subject_seq})"
+    let body = if comment.trim().is_empty() { note } else { "${note}\n\n${comment}" }
+    if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+    let schema = drip.domain.SchemaTag.parse(drip.state.APPROVAL_SCHEMA) catch { e => fail domain_err(e) }
+    let steps: Vec<Step> = [
+        Step { kind: .GateDecided { gate: a.gate.clone(), approved, subject_seq: a.subject_seq }, text: comment.clone() },
+        Step { kind: .BlockAppended { node: a.gate.clone(), schema }, text: body },
+    ]
+    if approved {
+        steps.push(Step { kind: .NodeUpdated { node: a.gate.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" })
+    }
+    append_steps(mut eng, g, steps)?
+}
+
+/// Spends the standing approval of `gate` on the one act `digest` names. Fails, writing nothing,
+/// unless the approval stands on the very state this commits on. Anyone with `Write` on the gate may:
+/// the person decided, and it is often a bot that then acts.
+pub fn Engine.use_gate(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    gate: drip.domain.NodeKey,
+    digest: merkle.Digest,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = grant_on(eng, move auth, .Write, gate)?
+    if !eng.state.is_gate(gate) { fail gate_err(.NotAGate { node: gate.as_str() }) }
+    let standing = eng.state.gate_standing(gate)
+    if !(standing is .Approved { .. }) { fail gate_err(.NotApproved { node: gate.as_str(), standing: standing.name() }) }
+    append_steps(mut eng, g, [Step { kind: .GateUsed { gate: gate.clone(), digest }, text: "" }])?
+}
+
+// ---------------------------------------------------------------------------------------------
+// No way around
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_person(eng: Engine, who: drip.domain.PrincipalId) -> bool {
+    eng.state.principal(who) is .Some(p) && !p.is_bot()
+}
+
+/// The refusal to close gate `node` other than by deciding it.
+priv fn closing_err(eng: Engine, actor: drip.domain.PrincipalId, node: drip.domain.NodeKey) -> EngineError {
+    if !is_person(eng, actor) { return gate_err(.NotAPerson { node: node.as_str(), what: "close it" }) }
+    gate_err(.Guarded { node: node.as_str(), why: "a gate is closed only by deciding it" })
+}
+
+/// `Node.is_gate`, for labels that are not on a node yet: one value per key.
+priv fn is_gate_labels(labels: Vec<drip.event.Label>) -> bool { labels.any({ l => l.key == "kind" && l.value == drip.state.GATE_KIND }) }
+
+priv fn status_in(labels: Vec<drip.event.Label>) -> str {
+    for l in labels {
+        if l.key == "status" { return l.value.clone() }
+    }
+    drip.state.DEFAULT_STATUS
+}
+
+/// Refuses to create a gate that is already closed.
+priv fn guard_create(eng: Engine, actor: drip.domain.PrincipalId, node: drip.domain.NodeKey, labels: Vec<drip.event.Label>) fails { EngineError } {
+    let after = drip.state.merge_labels([], labels, [])
+    if is_gate_labels(after) && drip.state.is_closed_status(status_in(after)) { fail closing_err(eng, actor, node) }
+}
+
+/// Refuses an update that would give a gate a closed status, or make a gate of a closed node, and
+/// one by a bot that would turn a gate into something it could close.
+priv fn guard_relabel(eng: Engine, actor: drip.domain.PrincipalId, node: drip.domain.NodeKey, set: Vec<drip.event.Label>, clear: Vec<str>) fails { EngineError } {
+    let .Some(n) = eng.state.node(node) else { return }
+    let after = drip.state.merge_labels(n.labels, set, clear)
+    if !is_gate_labels(after) {
+        if n.is_gate() && !is_person(eng, actor) { fail gate_err(.NotAPerson { node: node.as_str(), what: "change its kind" }) }
+        return
+    }
+    let status = status_in(after)
+    let settled = n.is_gate() && n.status() == status
+    if drip.state.is_closed_status(status) && !settled { fail closing_err(eng, actor, node) }
+}
+
+/// Refuses a bot that would let go what waits for a gate: a node it blocks, or its parent, which
+/// waits for its children.
+priv fn guard_unlink(eng: Engine, actor: drip.domain.PrincipalId, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) fails { EngineError } {
+    let gate = match kind {
+        .Blocks => from,
+        .ParentOf => to,
+    }
+    if eng.state.is_gate(gate) && !is_person(eng, actor) { fail gate_err(.NotAPerson { node: gate.as_str(), what: "unlink what waits for it" }) }
+}
+
+/// Refuses an `approval@1` on a gate that no decision wrote.
+priv fn guard_block(eng: Engine, actor: drip.domain.PrincipalId, node: drip.domain.NodeKey, schema: drip.domain.SchemaTag) fails { EngineError } {
+    if schema.as_str() != drip.state.APPROVAL_SCHEMA || !eng.state.is_gate(node) { return }
+    if !is_person(eng, actor) { fail gate_err(.NotAPerson { node: node.as_str(), what: "approve it" }) }
+    fail gate_err(.Guarded { node: node.as_str(), why: "an approval@1 is written only by deciding the gate" })
+}

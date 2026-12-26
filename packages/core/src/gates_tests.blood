@@ -1,0 +1,443 @@
+/// Tests for gates (`Engine.decide_gate`, `Engine.use_gate` and what guards them), against the real
+/// engine.
+namespace drip.tests
+
+/// The founder's workspace with a gate that blocks a task, a person who may decide it and a bot
+/// with every right there is.
+priv struct GateFx {
+    eng: drip.engine.Engine
+    root: drip.domain.RawToken
+    stream: drip.domain.StreamKey
+    gate: drip.domain.NodeKey
+    task: drip.domain.NodeKey
+    ann: drip.domain.RawToken
+    ann_id: drip.domain.PrincipalId
+    ann_cap: drip.domain.CapId
+    bot: drip.domain.RawToken
+}
+
+priv fn gate_setup() -> GateFx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    let gate = mk_gate(mut fx.eng, fx.root, fx.stream, .None)?
+    let task = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Deploy")?
+    let _ = fx.eng.run(fx.root, .AddEdge { from: gate.clone(), to: task.clone(), kind: .Blocks })?
+    let ann = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.everywhere(), worker_rights(), 0)?
+    let ann_id = fx.eng.whoami(ann.token)?.holder
+    let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights.all(), 7)?
+    GateFx { eng: fx.eng, root: fx.root, stream: fx.stream, gate, task, ann: ann.token, ann_id, ann_cap: ann.cap, bot: bot.token }
+}
+
+priv fn mk_gate(mut eng: drip.engine.Engine, token: drip.domain.RawToken, stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>) -> drip.domain.NodeKey
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match eng.run(token, .CreateNode { stream: stream.clone(), parent: parent.clone(), title: etitle("Ship it?")?, labels: [label("kind", "gate")] })? {
+        .Node(k) => k,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a gate" },
+    }
+}
+
+priv fn subject_of(eng: drip.engine.Engine, k: drip.domain.NodeKey) -> u64 {
+    match eng.state().gate(k) {
+        .Some(g) => g.subject_seq,
+        .None => 0,
+    }
+}
+
+/// Answers the gate as it is now.
+priv fn decide(mut fx: GateFx, token: drip.domain.RawToken, approved: bool, comment: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = fx.eng.run(token, .DecideGate { gate: fx.gate.clone(), approved, subject_seq: subject_of(fx.eng, fx.gate), comment: comment.clone() })?
+}
+
+priv fn standing(fx: GateFx) -> str needs { drip.engine.Clock } { drip.engine.gate_standing(fx.eng.state(), fx.gate, drip.engine.Clock.now()).name() }
+
+priv fn act() -> merkle.Digest { drip.event.digest_of(std.bytes.of_str("deploy 42")) }
+
+priv fn relabel(k: drip.domain.NodeKey, set: Vec<drip.event.Label>, clear: Vec<str>) -> drip.engine.Command {
+    .UpdateNode { node: k.clone(), title: .None, set: set.clone(), clear: clear.clone() }
+}
+
+/// Which `GateError` refused, or why it was something else.
+priv fn gate_refusal(r: Result<drip.engine.Outcome, drip.engine.EngineError>) -> str {
+    match r {
+        .Ok(_) => "not refused",
+        .Err(.Gate(g)) => match g {
+            .Auth(_) => "auth",
+            .NotAGate { .. } => "not-a-gate",
+            .NotAPerson { .. } => "not-a-person",
+            .NotAwaiting { .. } => "not-awaiting",
+            .SubjectMoved { .. } => "subject-moved",
+            .NotApproved { standing, .. } => "not-approved:${standing}",
+            .Guarded { .. } => "guarded",
+        },
+        .Err(e) => "${e}",
+    }
+}
+
+test "a person's approval closes the gate in one batch and readies what waited for it" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        assert fx.eng.ready_frontier().is_empty() && fx.eng.state().is_awaiting(fx.gate)
+        assert standing(fx) == "pending"
+        let (before, subject) = (fx.eng.seq(), subject_of(fx.eng, fx.gate))
+        decide(mut fx, fx.ann, true, "looks good")?
+        let made = fx.eng.events_after(before - 1)?
+        assert [e.kind.name() for e in made] == ["GateDecided", "BlockAppended", "NodeUpdated"]
+        assert made[0].kind is .GateDecided { approved, subject_seq, .. } && approved && subject_seq == subject
+        assert fx.eng.payload_text(made[0].payload_hash) == .Some("looks good")
+        let blocks = fx.eng.state().blocks_of(fx.gate)
+        assert blocks.len() == 1 && blocks[0].schema.as_str() == "approval@1" && blocks[0].author == fx.ann_id
+        assert fx.eng.payload_text(blocks[0].payload) == .Some("approved (subject ${subject})\n\nlooks good")
+        assert node_of(fx.eng, fx.gate)?.status() == "done"
+        assert fx.eng.ready_frontier() == [fx.task.clone()]
+        assert drip.engine.gate_standing(fx.eng.state(), fx.gate, 0) == .Approved { by: fx.ann_id.clone(), seq: before }
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a rejection leaves the gate open and blocking, and it can be decided again" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        decide(mut fx, fx.ann, false, "")?
+        assert standing(fx) == "rejected" && !node_of(fx.eng, fx.gate)?.is_closed()
+        assert fx.eng.ready_frontier().is_empty()
+        assert gate_refusal(try fx.eng.run(fx.bot, .UseGate { gate: fx.gate.clone(), digest: act() })) == "not-approved:rejected"
+        decide(mut fx, fx.ann, true, "")?
+        assert standing(fx) == "approved"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "no bot decides, closes, claims, unmakes or unlinks a gate, whatever its rights" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let deep = spawn(mut fx.eng, fx.bot, "deep", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights.all(), 6)?
+        let parent = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Release")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: parent.clone(), to: fx.gate.clone(), kind: .ParentOf })?
+        let g = fx.gate.clone()
+        let before = fx.eng.seq()
+        for who in [fx.bot.clone(), deep.token] {
+            let decision = drip.engine.Command.DecideGate { gate: g.clone(), approved: true, subject_seq: subject_of(fx.eng, g) }
+            assert gate_refusal(try fx.eng.run(who, decision)) == "not-a-person"
+            for cmd in [
+                relabel(g, [label("status", "done")], []),
+                relabel(g, [label("status", "cancelled")], []),
+                relabel(g, [label("status", "todo"), label("status", "done")], []),
+                relabel(g, [], ["kind"]),
+                relabel(g, [label("kind", "task"), label("status", "done")], []),
+                drip.engine.Command.AppendBlock { node: g.clone(), schema: schema("approval@1")?, body: "approved" },
+                drip.engine.Command.RemoveEdge { from: g.clone(), to: fx.task.clone(), kind: .Blocks },
+                // Its parent waits for it just the same.
+                drip.engine.Command.RemoveEdge { from: parent.clone(), to: g.clone(), kind: .ParentOf },
+                drip.engine.Command.CreateNode { stream: fx.stream.clone(), parent: .None, title: title("Done deal")?, labels: [label("status", "done"), label("kind", "gate")] },
+            ] {
+                assert gate_refusal(try fx.eng.run(who, cmd)) == "not-a-person"
+            }
+            assert gate_refusal(try fx.eng.run(who, .AcquireClaim { node: g.clone(), ttl: 60 })) == "guarded"
+            assert (try fx.eng.run(who, .ClaimReady { stream: .None, under: .None, ttl: 60 })) is .Err(.NotFound { .. })
+        }
+        assert fx.eng.seq() == before
+        assert fx.eng.ready_frontier().is_empty()
+    }
+}
+
+test "a lease from before the node was a gate closes nothing and keeps nobody from deciding" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        let _ = fx.eng.run(fx.bot, .AcquireClaim { node: n.clone(), ttl: 600 })?
+        let fence: Option<u64> = .Some(fence_of(fx.eng, n)?)
+        let _ = fx.eng.run(fx.bot, .UpdateNode { node: n.clone(), title: .None, set: [label("kind", "gate")], clear: [], fence })?
+        assert gate_refusal(try fx.eng.run(fx.bot, .CompleteNode { node: n.clone(), fence })) == "not-a-person"
+        let done = drip.engine.Command.UpdateNode { node: n.clone(), title: .None, set: [label("status", "done")], clear: [], fence }
+        assert gate_refusal(try fx.eng.run(fx.bot, done)) == "not-a-person"
+        let forged = drip.engine.Command.AppendBlock { node: n.clone(), schema: schema("approval@1")?, body: "ok", fence }
+        assert gate_refusal(try fx.eng.run(fx.bot, forged)) == "not-a-person"
+        let _ = fx.eng.run(fx.ann, .DecideGate { gate: n.clone(), approved: true, subject_seq: subject_of(fx.eng, n) })?
+        assert node_of(fx.eng, n)?.is_closed()
+    }
+}
+
+test "a person closes a gate only by deciding it, but may unmake or unlink it" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let g = fx.gate.clone()
+        assert gate_refusal(try fx.eng.run(fx.ann, relabel(g, [label("status", "done")], []))) == "guarded"
+        assert gate_refusal(try fx.eng.run(fx.ann, .AppendBlock { node: g.clone(), schema: schema("approval@1")?, body: "ok" })) == "guarded"
+        assert gate_refusal(try fx.eng.run(fx.ann, .AcquireClaim { node: g.clone(), ttl: 60 })) == "guarded"
+        let _ = fx.eng.run(fx.ann, .RemoveEdge { from: g.clone(), to: fx.task.clone(), kind: .Blocks })?
+        assert fx.eng.ready_frontier() == [fx.task.clone()]
+        let _ = fx.eng.run(fx.ann, relabel(g, [label("status", "done")], ["kind"]))?
+        // A closed node does not become an approved gate by relabelling it.
+        assert gate_refusal(try fx.eng.run(fx.ann, relabel(g, [label("kind", "gate")], []))) == "guarded"
+        assert fx.eng.state().gate(g) is .None
+        // An approval@1 elsewhere means nothing, as before.
+        let _ = fx.eng.run(fx.bot, .AppendBlock { node: fx.task.clone(), schema: schema("approval@1")?, body: "ok" })?
+    }
+}
+
+test "an approval names the subject it saw, and every change to that moves it on" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let g = fx.gate.clone()
+        let other = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Other")?
+        set_status(mut fx.eng, fx.root, other, "done")?
+        for cmd in [
+            drip.engine.Command.UpdateNode { node: g.clone(), title: .Some(title("Ship that?")?), set: [], clear: [] },
+            relabel(g, [label("priority", "1")], []),
+            drip.engine.Command.AppendBlock { node: g.clone(), schema: schema("body@1")?, body: "Now with more" },
+            drip.engine.Command.AppendBlock { node: g.clone(), schema: schema("decision@1")?, body: "We skip QA" },
+            drip.engine.Command.AddEdge { from: other.clone(), to: g.clone(), kind: .Blocks },
+            drip.engine.Command.RemoveEdge { from: other.clone(), to: g.clone(), kind: .Blocks },
+            drip.engine.Command.AddEdge { from: other.clone(), to: g.clone(), kind: .ParentOf },
+        ] {
+            let seen = subject_of(fx.eng, g)
+            let _ = fx.eng.run(fx.bot, cmd)?
+            assert subject_of(fx.eng, g) == fx.eng.seq() - 1
+            assert gate_refusal(try fx.eng.run(fx.ann, .DecideGate { gate: g.clone(), approved: true, subject_seq: seen })) == "subject-moved"
+        }
+        // Talk about the gate, and what hangs below it, is not the subject.
+        let seen = subject_of(fx.eng, g)
+        say(mut fx.eng, fx.bot, g, "comment@1", "ping")?
+        let after = mk_node(mut fx.eng, fx.root, fx.stream, .Some(g.clone()), "Announce")?
+        set_status(mut fx.eng, fx.root, after, "done")?
+        let _ = fx.eng.run(fx.bot, .AddEdge { from: g.clone(), to: mk_node(mut fx.eng, fx.root, fx.stream, .None, "Celebrate")?, kind: .Blocks })?
+        assert subject_of(fx.eng, g) == seen
+        let _ = fx.eng.run(fx.ann, .DecideGate { gate: g.clone(), approved: true, subject_seq: seen })?
+        assert standing(fx) == "approved"
+        // Neither is what is said after the decision; an edit is, and takes the approval with it.
+        say(mut fx.eng, fx.bot, g, "comment@1", "thanks")?
+        assert standing(fx) == "approved"
+        let _ = fx.eng.run(fx.bot, .UpdateNode { node: g.clone(), title: .Some(title("Ship everything?")?), set: [], clear: [] })?
+        assert standing(fx) == "changed" && node_of(fx.eng, g)?.is_closed()
+        assert gate_refusal(try fx.eng.run(fx.bot, .UseGate { gate: g, digest: act() })) == "not-approved:changed"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a gate is decided only while it is open and everything it waits for is closed" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let g = fx.gate.clone()
+        let blocker = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Test")?
+        let kid = mk_node(mut fx.eng, fx.root, fx.stream, .Some(g.clone()), "Notes")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: blocker.clone(), to: g.clone(), kind: .Blocks })?
+        for left in [blocker, kid] {
+            assert !fx.eng.state().is_awaiting(g)
+            assert gate_refusal(try fx.eng.run(fx.ann, .DecideGate { gate: g.clone(), approved: false, subject_seq: subject_of(fx.eng, g) })) == "not-awaiting"
+            set_status(mut fx.eng, fx.root, left, "done")?
+        }
+        decide(mut fx, fx.ann, true, "")?
+        assert gate_refusal(try fx.eng.run(fx.ann, .DecideGate { gate: g.clone(), approved: false, subject_seq: subject_of(fx.eng, g) })) == "not-awaiting"
+        assert gate_refusal(try fx.eng.run(fx.ann, .DecideGate { gate: fx.task.clone(), approved: true, subject_seq: 0 })) == "not-a-gate"
+        assert gate_refusal(try fx.eng.run(fx.ann, .UseGate { gate: fx.task.clone(), digest: act() })) == "not-a-gate"
+    }
+}
+
+test "an approval is spent once, and a reopened gate needs a new one" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let spend = drip.engine.Command.UseGate { gate: fx.gate.clone(), digest: act() }
+        assert gate_refusal(try fx.eng.run(fx.bot, spend)) == "not-approved:pending"
+        decide(mut fx, fx.ann, true, "")?
+        let version = version_of(fx.eng, fx.gate)?
+        let first = fx.eng.run_idempotent(fx.bot, .Some("deploy"), spend)?
+        // A retry of the same request is answered, not run again.
+        assert fx.eng.run_idempotent(fx.bot, .Some("deploy"), spend)?.seq == first.seq
+        assert standing(fx) == "used" && version_of(fx.eng, fx.gate)? == version
+        assert fx.eng.state().gate(fx.gate) is .Some(g) && g.used is .Some(u) && u.digest == act() && u.seq == first.seq
+        for digest in [act(), drip.event.digest_of(std.bytes.of_str("deploy 43"))] {
+            assert gate_refusal(try fx.eng.run(fx.bot, .UseGate { gate: fx.gate.clone(), digest })) == "not-approved:used"
+        }
+        set_status(mut fx.eng, fx.bot, fx.gate, "todo")?
+        assert gate_refusal(try fx.eng.run(fx.bot, relabel(fx.gate, [label("status", "done")], []))) == "not-a-person"
+        assert gate_refusal(try fx.eng.run(fx.bot, spend)) == "not-approved:used"
+        decide(mut fx, fx.ann, true, "again")?
+        assert standing(fx) == "approved"
+        let _ = fx.eng.run(fx.bot, spend)?
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "revoking the approver ends the approval but does not reopen the gate" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        decide(mut fx, fx.ann, true, "")?
+        // Losing one capability is not being off-boarded: the person who said yes is still there.
+        let _ = fx.eng.run(fx.root, .RevokeCapability { cap: fx.ann_cap.clone() })?
+        assert standing(fx) == "approved"
+        let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: fx.ann_id.clone() })?
+        assert standing(fx) == "approver_revoked"
+        assert node_of(fx.eng, fx.gate)?.is_closed() && fx.eng.ready_frontier() == [fx.task.clone()]
+        assert gate_refusal(try fx.eng.run(fx.bot, .UseGate { gate: fx.gate.clone(), digest: act() })) == "not-approved:approver_revoked"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+/// The refusal of an approval proof, consuming the proof when it was minted.
+priv fn approval_refusal(move r: Result<drip.proofs.ApprovalProof, drip.proofs.GateError>) -> Option<drip.proofs.GateError> {
+    match move r {
+        .Ok(p) => {
+            let _ = drip.proofs.consume_approval(move p)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Ann's two proofs for deciding the gate as it was at `subject`.
+priv fn ann_approves(fx: GateFx, subject: u64) -> (drip.proofs.AuthProof, drip.proofs.ApprovalProof) needs { drip.engine.Clock } fails { drip.engine.EngineError } {
+    let auth = fx.eng.authorize(fx.ann, .Write, .Node(fx.gate.clone()))?
+    match move (try fx.eng.prove_approval(auth, fx.gate, subject)) {
+        .Ok(p) => (move auth, move p),
+        .Err(e) => {
+            let _ = drip.proofs.consume_auth(move auth)
+            fail e
+        },
+    }
+}
+
+test "an approval proof needs a current write proof on that gate, and is no good later or for another" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let now = drip.engine.Clock.now()
+        let subject = subject_of(fx.eng, fx.gate)
+        let on = drip.ocap.Target.Node(fx.gate.clone())
+        let claim = fx.eng.authorize(fx.ann, .Claim, on)?
+        assert approval_refusal(try drip.proofs.prove_approval(fx.eng.state(), claim, fx.gate, subject, now)) is .Some(.Auth(.Mismatch { .. }))
+        let _ = drip.proofs.consume_auth(move claim)
+        let elsewhere = fx.eng.authorize(fx.ann, .Write, .Node(fx.task.clone()))?
+        assert approval_refusal(try drip.proofs.prove_approval(fx.eng.state(), elsewhere, fx.gate, subject, now)) is .Some(.Auth(.Mismatch { .. }))
+        let _ = drip.proofs.consume_auth(move elsewhere)
+
+        // Another person's authority does not carry Ann's approval.
+        let (auth, proof) = ann_approves(fx, subject)?
+        let _ = drip.proofs.consume_auth(move auth)
+        let theirs = match move (try fx.eng.authorize(fx.root, .Write, on)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                let _ = drip.proofs.consume_approval(move proof)
+                fail e
+            },
+        }
+        assert (try fx.eng.decide_gate(move theirs, move proof, true, "")) is .Err(.Forbidden { .. })
+
+        let (held, late) = ann_approves(fx, subject)?
+        let said = try fx.eng.run(fx.root, relabel(fx.task, [label("priority", "1")], []))
+        let stale = approval_refusal(try drip.proofs.prove_approval(fx.eng.state(), held, fx.gate, subject, now))
+        let refused = try fx.eng.decide_gate(move held, move late, true, "")
+        assert said.is_ok() && stale is .Some(.Auth(.StaleProof { .. })) && refused is .Err(.Stale { .. })
+        assert standing(fx) == "pending"
+    }
+}
+
+test "the fold refuses a bot's decision, a stale one and a second use, however they got in the log" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        decide(mut fx, fx.ann, false, "")?
+        let subject = subject_of(fx.eng, fx.gate)
+        let (ann, bot) = (fx.eng.whoami(fx.ann)?, fx.eng.whoami(fx.bot)?)
+        let g = fx.gate.clone()
+        let hasher = drip.event.new_hasher()
+        for e in fx.eng.events()? { hasher.push_leaf(e.hash.bytes) }
+        let st = fx.eng.state().to_owned()
+        let blobs = fx.eng.blobs()
+        let undo = drip.state.UndoLog.new()
+        let yes = drip.event.EventKind.GateDecided { gate: g.clone(), approved: true, subject_seq: subject }
+        let stale = drip.event.EventKind.GateDecided { gate: g.clone(), approved: true, subject_seq: subject - 1 }
+        let elsewhere = drip.event.EventKind.GateDecided { gate: fx.task.clone(), approved: true, subject_seq: subject }
+        let spend = drip.event.EventKind.GateUsed { gate: g.clone(), digest: act() }
+        assert (try fold_one(mut st, mut hasher, blobs, mut undo, bot, yes)) is .Err(.Invalid { .. })
+        assert (try fold_one(mut st, mut hasher, blobs, mut undo, ann, stale)) is .Err(.Invalid { .. })
+        assert (try fold_one(mut st, mut hasher, blobs, mut undo, ann, elsewhere)) is .Err(.Invalid { .. })
+        assert (try fold_one(mut st, mut hasher, blobs, mut undo, bot, spend)) is .Err(.Invalid { .. })
+        assert st == fx.eng.state()
+        fold_one(mut st, mut hasher, blobs, mut undo, ann, yes)?
+        fold_one(mut st, mut hasher, blobs, mut undo, bot, spend)?
+        assert (try fold_one(mut st, mut hasher, blobs, mut undo, bot, spend)) is .Err(.Invalid { .. })
+        fold_one(mut st, mut hasher, blobs, mut undo, bot, .NodeUpdated { node: g, set: [label("x", "y")], clear: [], retitled: false })?
+        // A batch that fails after its decision takes the decision back too.
+        undo.rollback(mut st)
+        assert st == fx.eng.state()
+    }
+}
+
+test "redacting the comment of a decision changes neither the decision nor the replay" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let at = fx.eng.seq()
+        decide(mut fx, fx.ann, true, "the password is hunter2")?
+        let before = fx.eng.state().gate(fx.gate)
+        for i in 0u64..2 {
+            let .Some(e) = fx.eng.event_at(at + i)? else { fail std.NotFound {} }
+            let _ = fx.eng.run(fx.root, .RedactPayload { payload: e.payload_hash, reason: "leak" })?
+            assert fx.eng.payload_text(e.payload_hash) == .Some(drip.event.TOMBSTONE)
+        }
+        assert standing(fx) == "approved" && fx.eng.state().gate(fx.gate) == before
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a gate reaches the inbox of whoever can decide it, once per subject" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let watcher = invite(mut fx.eng, fx.root, "Wes", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true }, 0)?
+        let outsider = invite(mut fx.eng, fx.root, "Olga", drip.ocap.CapScope.subtree_of(fx.task), worker_rights(), 0)?
+        assert inbox_line(fx.eng, fx.ann, 0)? == "DRIP-1:approval"
+        // A bot, a reader and somebody out of reach cannot decide it.
+        for t in [fx.bot.clone(), watcher.token, outsider.token] { assert inbox_line(fx.eng, t, 0)? == "" }
+
+        let blocker = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Test")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: blocker.clone(), to: fx.gate.clone(), kind: .Blocks })?
+        assert inbox_line(fx.eng, fx.ann, 0)? == "DRIP-3:ready"
+        let seen = seen_all(fx.eng)
+        set_status(mut fx.eng, fx.root, blocker, "done")?
+        let v = inbox_of(fx.eng, fx.ann, seen, .None, .None)?
+        assert line_of(v) == "DRIP-1:approval" && v.items[0].latest_seq == fx.eng.seq() - 1 && !v.items[0].ready
+        // Old news once seen, until somebody changes what is to be approved.
+        seen = seen_all(fx.eng)
+        say(mut fx.eng, fx.bot, fx.gate, "comment@1", "any time now")?
+        assert inbox_line(fx.eng, fx.ann, seen)? == ""
+        let _ = fx.eng.run(fx.bot, relabel(fx.gate, [label("priority", "1")], []))?
+        assert inbox_line(fx.eng, fx.ann, seen)? == "DRIP-1:approval"
+        decide(mut fx, fx.ann, false, "")?
+        // Answered: what is left is the note that the decision wrote.
+        assert inbox_line(fx.eng, fx.root, seen)? == "DRIP-1:steering_note"
+        seen = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.ann, relabel(fx.gate, [], ["kind"]))?
+        // It is work like any other now, and was not at the cursor.
+        assert inbox_line(fx.eng, fx.ann, seen)? == "DRIP-1:ready"
+    }
+}
+
+test "a scoped reader sees the standing of a gate in reach and nothing of one outside" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        decide(mut fx, fx.ann, true, "")?
+        for inside in [true, false] {
+            let scope = drip.ocap.CapScope.subtree_of(if inside { fx.gate } else { fx.task })
+            let who = invite(mut fx.eng, fx.root, if inside { "In" } else { "Out" }, scope, drip.ocap.CapRights { read: true }, 0)?
+            let eff = fx.eng.whoami(who.token)?
+            let reach = drip.state.Reach.of(fx.eng.state(), eff)
+            let seen = fx.eng.state().project(fx.eng.blobs(), reach, eff.holder, "hidden")
+            assert seen.gate(fx.gate) == (if inside { fx.eng.state().gate(fx.gate) } else { .None })
+            assert seen.gate_standing(fx.gate).name() == (if inside { "approved" } else { "pending" })
+            let shown = [e.kind.name() for e in fx.eng.events()? if reach.sees_event(fx.eng.state(), fx.eng.blobs(), e)]
+            assert shown.contains("GateDecided") == inside
+        }
+    }
+}
+
+test "gate commands that differ in any argument have different fingerprints" {
+    let (a, b) = (nk("DRIP-1")?, nk("DRIP-2")?)
+    let all: Vec<drip.engine.Command> = [
+        .DecideGate { gate: a.clone(), approved: true, subject_seq: 1 },
+        .DecideGate { gate: a.clone(), approved: false, subject_seq: 1 },
+        .DecideGate { gate: a.clone(), approved: true, subject_seq: 2 },
+        .DecideGate { gate: a.clone(), approved: true, subject_seq: 1, comment: "x" },
+        .DecideGate { gate: b.clone(), approved: true, subject_seq: 1 },
+        .UseGate { gate: a.clone(), digest: act() },
+        .UseGate { gate: a, digest: drip.event.empty_payload() },
+        .UseGate { gate: b, digest: act() },
+    ]
+    let seen: Set<str> = []
+    for c in all { assert seen.insert(c.fingerprint().to_hex()) }
+}

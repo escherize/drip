@@ -14,6 +14,13 @@ pub fn is_closed_status(s: str) -> bool { s == "done" || s == "cancelled" }
 /// done, so it is not on the Ready Frontier; a reviewer may still claim it by name.
 pub fn is_review_status(s: str) -> bool { s == "in-review" || s == "in_review" }
 
+/// The value of the `kind` label that makes a node a gate: work that only a person's decision
+/// (`Engine.decide_gate`) can close.
+pub const GATE_KIND: str = "gate"
+
+/// The schema of the block a decision leaves on its gate.
+pub const APPROVAL_SCHEMA: str = "approval@1"
+
 /// The default status of a node with no `status` label.
 pub const DEFAULT_STATUS: str = "backlog"
 
@@ -64,6 +71,14 @@ pub fn Node.is_closed(n: Node) -> bool {
     false
 }
 
+/// Whether the node is a gate (`kind=gate`).
+pub fn Node.is_gate(n: Node) -> bool {
+    for l in n.labels {
+        if l.key == "kind" { return l.value == GATE_KIND }
+    }
+    false
+}
+
 priv fn Node.is_closed_or_review(n: Node) -> bool {
     for l in n.labels {
         if l.key == "status" { return is_closed_status(l.value) || is_review_status(l.value) }
@@ -98,6 +113,64 @@ pub struct Block {
     pub author: drip.domain.PrincipalId
     pub at: u64
     pub payload: merkle.Digest
+}
+
+/// A person's answer to a gate.
+@derive(Eq, Show)
+pub struct GateDecision {
+    /// The `seq` of the `GateDecided` event.
+    pub seq: u64
+    pub by: drip.domain.PrincipalId
+    pub approved: bool
+    /// The version of the gate that was judged.
+    pub subject_seq: u64
+}
+
+/// The one act an approval was spent on.
+@derive(Copy, Eq, Show)
+pub struct GateUse {
+    /// The `seq` of the `GateUsed` event.
+    pub seq: u64
+    pub digest: merkle.Digest
+}
+
+/// What the log says about a gate, besides what it says about any node.
+@derive(Eq, Show)
+pub struct Gate {
+    /// The newest event that changed what is being approved: the gate's title or labels, an edge
+    /// into it, or any block but a `comment@1` and the `approval@1` of a decision.
+    pub subject_seq: u64
+    /// The latest decision.
+    pub decision: Option<GateDecision>
+    /// What the latest decision was spent on.
+    pub used: Option<GateUse>
+}
+
+/// What a gate's latest decision is worth.
+@derive(Eq, Show)
+pub enum GateStanding {
+    /// `by` approved the gate as it is, in event `seq`, and nobody has spent that approval.
+    Approved { by: drip.domain.PrincipalId, seq: u64 }
+    /// Nobody has decided. Also the answer for what is no gate.
+    Pending
+    Rejected
+    /// The subject moved after the decision, which says nothing about what is there now.
+    Changed
+    /// The approval was spent.
+    Used
+    /// The approver, or somebody they owe their existence to, has been revoked since.
+    ApproverRevoked
+}
+
+pub fn GateStanding.name(g: GateStanding) -> str {
+    match g {
+        .Approved { .. } => "approved",
+        .Pending => "pending",
+        .Rejected => "rejected",
+        .Changed => "changed",
+        .Used => "used",
+        .ApproverRevoked => "approver_revoked",
+    }
 }
 
 /// A user-written view, saved by `ViewSaved`.
@@ -450,6 +523,8 @@ pub struct WorldState {
     priv trails: Map<drip.domain.NodeKey, Trail>
     /// The spec each `ViewDeleted` event removed, by the event's `seq`.
     priv deleted_views: Map<u64, merkle.Digest>
+    /// Every node that is, or once was, a gate.
+    priv gates: Map<drip.domain.NodeKey, Gate>
 }
 
 pub fn WorldState.new() -> WorldState {
@@ -473,6 +548,7 @@ pub fn WorldState.new() -> WorldState {
         payload_nodes: Map.new(),
         trails: Map.new(),
         deleted_views: Map.new(),
+        gates: Map.new(),
     }
 }
 
@@ -615,8 +691,45 @@ pub fn WorldState.payload_node(s: WorldState, d: merkle.Digest) -> Option<drip.d
     s.payload_nodes.get_cloned(d.to_hex()) ?? .None
 }
 
+/// What the log says about gate `k`; `.None` when `k` is no gate.
+pub fn WorldState.gate(s: WorldState, k: drip.domain.NodeKey) -> Option<Gate> {
+    if s.is_gate(k) { s.gates.get_cloned(k) } else { .None }
+}
+
+pub fn WorldState.is_gate(s: WorldState, k: drip.domain.NodeKey) -> bool {
+    s.nodes.get_view(k) is .Some(n) && n.is_gate()
+}
+
+/// Whether gate `k` waits for a person: it is open, and all its blockers and children are closed.
+pub fn WorldState.is_awaiting(s: WorldState, k: drip.domain.NodeKey) -> bool {
+    s.nodes.get_view(k) is .Some(n) && n.is_gate() && !n.is_closed() && s.nothing_pending(k)
+}
+
+/// Every gate that is awaiting a decision and whose latest one, if any, does not answer for what is
+/// there now. A gate rejected as it stands has its answer.
+pub fn WorldState.undecided_gates(s: WorldState) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for k in s.gates.keys_view() {
+        if s.is_awaiting(k) && s.gate_standing(k) != GateStanding.Rejected { out.push(k.clone()) }
+    }
+    out
+}
+
+/// What the latest decision on gate `k` is worth now. Revocation cannot be undone, so an approval
+/// that stopped standing never stands again.
+pub fn WorldState.gate_standing(s: WorldState, k: drip.domain.NodeKey) -> GateStanding {
+    let .Some(g) = s.gate(k) else { return .Pending }
+    let .Some(d) = g.decision else { return .Pending }
+    if g.used is .Some(_) { return .Used }
+    if d.subject_seq != g.subject_seq { return .Changed }
+    if !d.approved { return .Rejected }
+    if (try drip.ocap.principal_live(s, d.by)).is_err() { return .ApproverRevoked }
+    .Approved { by: d.by.clone(), seq: d.seq }
+}
+
 /// The Ready Frontier at `now`: open nodes, not in review, whose blockers and children are all
-/// closed and that nobody holds a live claim on. These are the nodes a worker can pick up next.
+/// closed and that nobody holds a live claim on. These are the nodes a worker can pick up next, so
+/// gates are not among them: they wait for a person's decision, not for work.
 pub fn WorldState.ready_frontier(s: WorldState, now: u64) -> Vec<drip.domain.NodeKey> {
     let out: Vec<drip.domain.NodeKey> = []
     for n in s.nodes.values_view() {
@@ -627,8 +740,13 @@ pub fn WorldState.ready_frontier(s: WorldState, now: u64) -> Vec<drip.domain.Nod
 
 pub fn WorldState.is_ready(s: WorldState, k: drip.domain.NodeKey, now: u64) -> bool {
     let .Some(n) = s.nodes.get_view(k) else { return false }
-    if n.is_closed_or_review() { return false }
+    if n.is_closed_or_review() || n.is_gate() { return false }
     if s.claims.get_view(k) is .Some(c) && s.is_claim_live(c, now) { return false }
+    s.nothing_pending(k)
+}
+
+/// Whether every blocker and child of `k` is closed.
+priv fn WorldState.nothing_pending(s: WorldState, k: drip.domain.NodeKey) -> bool {
     if s.dag.blocks_in.get_view(k) is .Some(bs) {
         for i in 0..bs.len() {
             if !s.node_closed(bs[i]) { return false }
@@ -692,6 +810,7 @@ pub fn apply_event(mut s: WorldState, mut hasher: merkle.RootHasher, e: drip.eve
     fold_kind(mut s, e, blobs)?
     leave_trail(mut s, e)
     own_payload(mut s, e.payload_hash, e.kind.node())
+    track_gate(mut s, e)
     hasher.push_leaf(h.bytes)
     s.seq = e.seq + 1
     s.head = h
@@ -728,6 +847,7 @@ priv enum UndoStep {
     TruncateTrailActors { node: drip.domain.NodeKey, len: u64 }
     TruncateTrailCaps { node: drip.domain.NodeKey, len: u64 }
     RestorePayloadNode { key: str, prev: Option<Option<drip.domain.NodeKey>> }
+    RestoreGate { node: drip.domain.NodeKey, prev: Option<Gate> }
 }
 
 /// Like `apply_event`, recording O(1) undo steps into `undo` so a failed batch can be rolled back
@@ -758,6 +878,7 @@ pub fn apply_event_recorded(
     }
     leave_trail_recorded(mut s, e, mut undo)
     own_payload_recorded(mut s, e.payload_hash, e.kind.node(), mut undo)
+    track_gate_recorded(mut s, e, mut undo)
     hasher.push_leaf(h.bytes)
     s.seq = e.seq + 1
     s.head = h
@@ -858,6 +979,12 @@ priv fn UndoLog.rollback_to(mut undo: UndoLog, mut s: WorldState, target: u64) {
                 match move prev {
                     .Some(v) => { s.payload_nodes.insert(key, v) },
                     .None => { let _ = s.payload_nodes.shift_remove(key) },
+                }
+            },
+            .RestoreGate { node, prev } => {
+                match move prev {
+                    .Some(g) => { s.gates.insert(node, g) },
+                    .None => { let _ = s.gates.shift_remove(node) },
                 }
             },
         }
@@ -1114,6 +1241,8 @@ priv fn record_fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.
             s.deleted_views.insert(seq, spec_payload)
             undo.steps.push(.RemoveDeletedView { seq })
         },
+        .GateDecided { gate, subject_seq, .. } => check_decision(s, e, gate, subject_seq)?,
+        .GateUsed { gate, .. } => check_use(s, seq, gate)?,
     }
 }
 
@@ -1295,7 +1424,69 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
             let .Some(gone) = s.views.shift_remove(slug) else { fail invalid(seq, "unknown view ${slug.as_str()}") }
             s.deleted_views.insert(seq, gone.spec_payload)
         },
+        .GateDecided { gate, subject_seq, .. } => check_decision(s, e, gate, subject_seq)?,
+        .GateUsed { gate, .. } => check_use(s, seq, gate)?,
     }
+}
+
+/// A decision only folds when a person made it, on a gate that was awaiting one, about the gate as
+/// it was. So no log can hold an approval by a bot, or one of something else.
+priv fn check_decision(s: WorldState, e: drip.event.LogEvent, gate: drip.domain.NodeKey, subject_seq: u64) fails { ApplyError } {
+    let .Some(g) = s.gate(gate) else { fail invalid(e.seq, "${gate.as_str()} is not a gate") }
+    if !(s.principals.get_view(e.actor) is .Some(p) && !p.is_bot()) { fail invalid(e.seq, "a gate decided by no person") }
+    if !s.is_awaiting(gate) { fail invalid(e.seq, "gate ${gate.as_str()} is not awaiting a decision") }
+    if g.subject_seq != subject_seq { fail invalid(e.seq, "a decision about another version of ${gate.as_str()}") }
+}
+
+/// An approval is only spent while it stands, and it no longer does afterwards: once at most.
+priv fn check_use(s: WorldState, seq: u64, gate: drip.domain.NodeKey) fails { ApplyError } {
+    if !(s.gate_standing(gate) is .Approved { .. }) { fail invalid(seq, "no standing approval of ${gate.as_str()} to use") }
+}
+
+/// The node whose gate record `e`, already folded into `s`, changes, and the new record.
+priv fn gate_after(s: WorldState, e: drip.event.LogEvent) -> Option<(drip.domain.NodeKey, Gate)> {
+    let k: drip.domain.NodeKey = e.kind.node() ?? return .None
+    let known = s.gates.get_cloned(k)
+    if known is .None && !s.is_gate(k) { return .None }
+    let g = known ?? Gate { subject_seq: e.seq, decision: .None, used: .None }
+    match e.kind {
+        .GateDecided { approved, subject_seq, .. } => {
+            g.decision = .Some(GateDecision { seq: e.seq, by: e.actor.clone(), approved, subject_seq })
+            g.used = .None
+        },
+        .GateUsed { digest, .. } => g.used = .Some(GateUse { seq: e.seq, digest }),
+        .NodeUpdated { set, clear, retitled, .. } => {
+            if !retitled && clear.is_empty() && g.is_closing(set) { return .None }
+            g.subject_seq = e.seq
+        },
+        .BlockAppended { schema, .. } => {
+            if schema.as_str() == "comment@1" || schema.as_str() == APPROVAL_SCHEMA { return .None }
+            g.subject_seq = e.seq
+        },
+        .NodeCreated { .. } | .EdgeAdded { .. } | .EdgeRemoved { .. } => g.subject_seq = e.seq,
+        _ => return .None,
+    }
+    .Some((k, g))
+}
+
+/// Whether setting `set` does no more than close the gate as its standing approval says. That is
+/// the decision taking effect, not a new subject.
+priv fn Gate.is_closing(g: Gate, set: Vec<drip.event.Label>) -> bool {
+    let approved = g.decision is .Some(d) && d.approved && d.subject_seq == g.subject_seq
+    approved && set == [drip.event.Label.of("status", "done")]
+}
+
+priv fn track_gate(mut s: WorldState, e: drip.event.LogEvent) {
+    let .Some(x) = gate_after(s, e) else { return }
+    let (k, g) = x
+    s.gates.insert(k, g)
+}
+
+priv fn track_gate_recorded(mut s: WorldState, e: drip.event.LogEvent, mut undo: UndoLog) {
+    let .Some(x) = gate_after(s, e) else { return }
+    let (k, g) = x
+    undo.steps.push(.RestoreGate { node: k.clone(), prev: s.gates.get_cloned(k) })
+    s.gates.insert(k, g)
 }
 
 /// Replaces every current title or display name stored at `d` with the tombstone, so the live
@@ -1346,6 +1537,7 @@ pub fn replay_checked(
         fold_kind(mut s, e, blobs) catch { err => fail ReplayError.Apply(err) }
         leave_trail(mut s, e)
         own_payload(mut s, e.payload_hash, e.kind.node())
+        track_gate(mut s, e)
         s.seq = i + 1
         s.head = h
         s.root = e.root
