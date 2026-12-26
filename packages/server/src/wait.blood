@@ -250,10 +250,8 @@ priv fn ServerHandle.end_wait(h: view ServerHandle, id: u64) {
     Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.end_wait(id) })
 }
 
-priv fn is_wait(req: http.Request) -> bool {
-    if !(req.method() is .Get) || http.unmatched_response(req) is .Some(_) { return false }
-    route_action(req.route_id) is .Some(.Api(.Wait))
-}
+/// The action of `req`, if it matched a route.
+priv fn matched(req: http.Request) -> Option<Action> { if http.unmatched_response(req) is .Some(_) { .None } else { route_action(req.route_id) } }
 
 priv fn stream_head() -> http.ResponseHead {
     let head = http.ResponseHead.sse()
@@ -265,20 +263,49 @@ priv fn stream_head() -> http.ResponseHead {
     head
 }
 
-/// The `http.App` in scope, with `/wait` held open. `running` is the server it runs in: once that
-/// is stopping, open waits end at once instead of holding up its exit.
+/// The `http.App` in scope, with `/wait`, the pulse stream and card pipes held open. A hook asks
+/// `pulse.blood`, then `cards.blood`, and what neither claims is a wait or a plain reply.
+/// `running` is the server it runs in: once that is stopping, open streams end at once instead of
+/// holding up its exit.
 pub layer DripExchange(h: view ServerHandle, running: view http.ServerHandle): http.Exchange
     needs { http.App, drip.engine.EventStore, drip.engine.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if !is_wait(req) { return .Reply(http.App.handle(mut req)) }
-        match h.open_wait(meta.request_id, req) {
-            .Ok(_) => .Pull { head: stream_head(), flight: http.FlightId.new(meta.request_id) },
-            .Err(e) => .Reply(guarded(error_json(e))),
+        // A HEAD request matches its GET route, but there is no body to hold open.
+        let reads = req.method() is .Get
+        let opened: Option<http.Outcome> = match matched(req) {
+            .Some(.Feature(.PulseStream)) if reads => h.open_pulse(meta, req),
+            .Some(.Feature(.CardGet)) | .Some(.Feature(.CardPost)) => h.open_card(meta, req),
+            .Some(.Api(.Wait)) if reads => match h.open_wait(meta.request_id, req) {
+                .Ok(_) => .Some(.Pull { head: stream_head(), flight: http.FlightId.new(meta.request_id) }),
+                .Err(e) => .Some(.Reply(guarded(error_json(e)))),
+            },
+            _ => .None,
+        }
+        match move opened {
+            .Some(o) => o,
+            .None => .Reply(http.App.handle(mut req)),
         }
     }
-    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
-        if running.is_stopping() || h.step_wait(flight.raw(), mut out) { .Done } else { .Wait }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        h.send_pulse(meta, mut head)
+        h.send_card(meta, mut head)
     }
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { h.end_wait(meta.request_id) }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if running.is_stopping() { return .Done }
+        if h.pull_pulse(meta, mut out) is .Some(step) { return step }
+        if h.pull_card(meta, mut out) is .Some(step) { return step }
+        if h.step_wait(flight.raw(), mut out) { .Done } else { .Wait }
+    }
+    // Only cards have an upstream. A pipe they do not claim passes through unchanged.
+    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        if h.pipe_card(meta, chunk, done, mut out) is .Some(step) { return step }
+        out.push_bytes(chunk)
+        if done { .Done } else { .More }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        h.close_pulse(meta)
+        h.close_card(meta)
+        h.end_wait(meta.request_id)
+    }
 }
