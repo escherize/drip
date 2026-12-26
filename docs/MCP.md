@@ -9,9 +9,7 @@ You need `drip` on your `PATH` and a running server ([SETUP.md](SETUP.md)). If t
 Give each agent its own bot, limited to its work. This creates one for CORE-2 and everything below it, and saves its token without showing it. Run it as someone who may spawn bots:
 
 ```sh
-drip spawn worker-1 --under CORE-2 --rights read,write,claim --ttl 2h --json |
-  grep -oE 'drip_[0-9a-f]{64}' |
-  drip login --profile worker-1
+drip spawn worker-1 --under CORE-2 --rights read,write,claim --ttl 2h --save-profile worker-1
 drip whoami --profile worker-1    # scope subtree:CORE-2
 ```
 
@@ -97,9 +95,7 @@ Tools that write take an `idem` key. Repeating a call with the same key and argu
 The planner needs `spawn_bot`, a delegation depth of at least 1, and `spawn_issue` to create issues:
 
 ```sh
-drip spawn planner --stream CORE --rights read,write,claim,spawn_issue,spawn_bot --depth 1 --ttl 8h --json |
-  grep -oE 'drip_[0-9a-f]{64}' |
-  drip login --profile planner --stream CORE
+drip spawn planner --stream CORE --rights read,write,claim,spawn_issue,spawn_bot --depth 1 --ttl 8h --save-profile planner
 ```
 
 1. The planner calls `drip_create_issue`, then `drip_spawn_worker` with `under` set to the new issue. The bot lives an hour unless `ttl` says otherwise.
