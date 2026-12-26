@@ -31,19 +31,31 @@ flowchart LR
 
 ## Quickstart
 
-Build the native binary and start a local instance with a seeded demo workspace:
+Send your agent:
 
-```sh
-blood build drip.cli.main -o drip
-./drip up --demo
+```
+read https://escherize.com/drip/SETUP.md and setup drip
 ```
 
-From a second terminal with the printed `DRIP_URL` and `DRIP_TOKEN` exported, open a stream, create an issue, and inspect the graph:
+Or try the [v0.4.1 release](https://github.com/escherize/drip/releases/tag/v0.4.1) yourself, with sample work loaded (Linux x86_64):
 
 ```sh
-./drip stream DRIP "Core"
-./drip new "Verify the importer against a representative fixture" --stream DRIP
-./drip dag DRIP
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.4.1/drip-v0.4.1-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.4.1-linux-x86_64 && ./drip up --demo
+```
+
+The first start prints a root token once, along with the address to sign in at. On other platforms, [build from source](#build-from-source).
+
+### First commands
+
+The agent setup installs `drip` on your `PATH` and signs you in. If you ran the release by hand, use `./drip` from a second terminal in the same directory, with `DRIP_TOKEN` set to the root token.
+
+Create a stream (a project), add an issue, and inspect the graph:
+
+```sh
+drip stream DRIP "Core"
+drip new "Verify the importer against a representative fixture" --stream DRIP
+drip dag DRIP
 ```
 
 `ls`, `new`, and `dag` need no stream when the workspace has only one, or when your profile has a default: `drip login --stream DRIP` saves one at sign-in, and `drip stream --default DRIP` changes it. Run `drip -h` for every command on one screen.
@@ -51,10 +63,19 @@ From a second terminal with the printed `DRIP_URL` and `DRIP_TOKEN` exported, op
 Use the issue ID returned by `drip new` in the delegation command. This example assumes DRIP-1:
 
 ```sh
-./drip spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
+drip spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
 ```
 
 Deliver the emitted credential privately to the worker process. `DRIP_TOKEN` wins over `DRIP_PROFILE` and any saved profile, so the worker acts as itself. It checks `drip whoami`, claims the ready node, runs the acceptance checks, and attaches findings and proof. The reviewer checks the evidence and closes the node. The coordinator retires the capability.
+
+### Build from source
+
+With [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later:
+
+```sh
+git clone https://github.com/escherize/drip && cd drip
+blood build drip.cli.main -o drip
+```
 
 ## Views
 
