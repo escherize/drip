@@ -137,5 +137,5 @@ Right before acting, call `drip_check_gate`. Go on only if `approved` is true. A
 | --- | --- |
 | Only `drip_whoami` is listed | The credential or the server does not answer. Call `drip_whoami`: it says why. |
 | A tool is missing | The credential lacks the right. Compare `drip_whoami` with the table. |
-| `capability_revoked` | Ask whoever spawned you for a new profile. |
+| `capability_revoked`, or `there is no profile ...` when `drip mcp` starts | The bot was revoked, which also removes its profile. Ask whoever spawned you for a new one. |
 | `a check needs 'evidence'` | Give `command`, `result` and `evidence` for every check. |
