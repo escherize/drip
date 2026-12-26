@@ -1,49 +1,714 @@
 /// drip.server — The pulse: what every agent is doing now, as a document and as a live stream.
 ///
+/// A raw event does not say what it changed: which issues a completion unlocked, which
+/// capabilities died with the one that was revoked. `ServerState.follow` works that out once per
+/// commit, when the response of the write that made it is about to go out, and keeps it as a
+/// `Beat` for as long as a reader may still need it. A stream is no more than a credential and a
+/// place in those beats, so a slow reader costs nothing: one that fell more than `PULSE_LAG`
+/// events behind starts over from a new `snapshot`.
+///
+/// Beats hold what happened, to everybody. Every turn of a stream that has something to send
+/// authenticates its caller again, and `ServerState.frame` cuts each beat down to what that caller
+/// may see at that moment.
+///
+/// The stream starts with `retry` and a `snapshot`. Then comes one `pulse` per visible event, with
+/// the event's `seq` as its `id`. A lease that runs out writes no event, so its `pulse` has no `id`.
+/// A stream that resumes gets the snapshot too, as of now, and then every event after its cursor.
+/// A caller who may no longer read gets one `refused` frame, and the stream ends.
+///
 /// `DripExchange` calls the `ServerHandle` functions below, outside the state lock. Each answers
 /// `.None` (or does nothing) for a request that is not an open pulse stream.
 namespace drip.server
 
-/// One open pulse stream.
-pub struct PulseFlight {
-    /// What to write on the next turn.
-    pub pending: str
+/// The most pulse streams open at once.
+pub const MAX_PULSES: u64 = 200
+
+/// How many events a reader may fall behind before it starts over from a snapshot.
+pub const PULSE_LAG: u64 = 500
+
+/// How long a stream stays silent before it sends a comment to keep proxies from dropping it.
+priv const PULSE_BEAT: u64 = 15
+
+/// About how much one turn of a stream writes, in bytes.
+priv const PULSE_TURN: u64 = 32_768
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct PulseLease {
+    pub node: str
+    pub holder: str
+    /// Null, like `acquired_at`, only for a lease that ended and was taken before the server's
+    /// memory of the log begins.
+    pub fence: Option<u64>
+    pub acquired_at: Option<u64>
+    pub expires_at: u64
 }
 
-/// What the pulse keeps between requests: its open streams by request id.
+@derive(std.Json)
+pub struct PulseCap {
+    pub cap: str
+    /// The capability it was granted from, when the reader may see that one.
+    pub parent: Option<str>
+    pub holder: str
+    pub display: str
+    pub scope: str
+    pub rights: Vec<str>
+    pub max_bot_depth: u8
+    pub expires_at: Option<u64>
+}
+
+/// The state of things: `GET /api/v1/pulse`, and the `snapshot` frame.
+@derive(std.Json)
+pub struct PulseDoc {
+    /// The server's time, in Unix epoch seconds.
+    pub now: u64
+    /// The event to read on from: the `after` of a stream that is to miss nothing.
+    pub cursor: u64
+    pub leases: Vec<PulseLease>
+    pub ready: Vec<str>
+    /// Gates that wait for a person's decision.
+    pub gates: Vec<str>
+    pub caps: Vec<PulseCap>
+}
+
+@derive(std.Json)
+pub struct LeaseBeat {
+    /// `acquired`, `renewed`, `released` or `expired`.
+    pub state: str
+    pub lease: PulseLease
+}
+
+@derive(std.Json)
+pub struct NodeBeat {
+    pub node: str
+    pub created: bool
+    /// The new status, when the event set one.
+    pub status: Option<str>
+    /// The title as it reads now, when the event changed it.
+    pub title: Option<str>
+    /// The labels the event set, and the keys of those it removed.
+    pub set: Map<str, str>
+    pub clear: Vec<str>
+}
+
+@derive(std.Json)
+pub struct FrontierBeat {
+    /// The node whose change moved the frontier, when the reader may see it.
+    pub cause: Option<str>
+    pub unlocked: Vec<str>
+    pub locked: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CapBeat {
+    /// `minted` or `revoked`.
+    pub state: str
+    /// The capability or principal the event names, when the reader may see it.
+    pub cap: Option<str>
+    pub principal: Option<str>
+    pub minted: Option<PulseCap>
+    /// Every capability that died: the revoked one and all that descended from it.
+    pub died: Vec<str>
+    /// The nodes whose leases ended with them.
+    pub freed: Vec<str>
+}
+
+@derive(std.Json)
+pub struct GateVerdict {
+    pub node: str
+    pub approved: bool
+}
+
+@derive(std.Json)
+pub struct GateBeat {
+    /// Gates that now wait for a decision.
+    pub awaiting: Vec<str>
+    /// Gates that no longer do, though nobody decided.
+    pub withdrawn: Vec<str>
+    pub decided: Option<GateVerdict>
+}
+
+/// The data of a `pulse` frame. What the event did not touch is null.
+@derive(std.Json)
+pub struct PulseFrame {
+    /// The event, or null for a lease that ran out.
+    pub seq: Option<u64>
+    pub at: u64
+    /// The event's kind, actor and node. All null when only its consequences are in scope.
+    pub kind: Option<str> = .None
+    pub actor: Option<str> = .None
+    pub about: Option<str> = .None
+    pub lease: Option<LeaseBeat> = .None
+    pub node: Option<NodeBeat> = .None
+    pub frontier: Option<FrontierBeat> = .None
+    pub cap: Option<CapBeat> = .None
+    pub gate: Option<GateBeat> = .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+/// What one event, or one lease running out, changed for everybody.
+pub struct Beat {
+    /// How many events came before it, itself not counted.
+    priv before: u64
+    priv at: u64
+    priv event: Option<drip.event.LogEvent>
+    /// What became of a lease, and the lease. A `fence` of 0 is not known.
+    priv lease: Option<(str, drip.state.Claim)> = .None
+    priv unlocked: Vec<drip.domain.NodeKey> = []
+    priv locked: Vec<drip.domain.NodeKey> = []
+    priv awaiting: Vec<drip.domain.NodeKey> = []
+    priv withdrawn: Vec<drip.domain.NodeKey> = []
+    priv died: Vec<drip.domain.CapId> = []
+    priv freed: Vec<drip.domain.NodeKey> = []
+}
+
+/// One open pulse stream. It outlives the request that opened it, so it holds what identifies the
+/// caller rather than what they were allowed then.
+pub struct PulseFlight {
+    priv token: drip.domain.RawToken
+    /// The session cookie, for a caller who sent that instead of a token.
+    priv session: Option<str>
+    /// The one stream to report on, if the caller named one.
+    priv stream: Option<drip.domain.StreamKey>
+    /// The cursor the caller came with.
+    priv after: Option<u64>
+    /// The next beat to send, counted from the first one ever; `.None` before the first turn.
+    priv at: Option<u64> = .None
+    priv beat_at: u64 = 0
+}
+
+/// What the pulse keeps between requests: its open streams by request id, the latest beats, and
+/// what was so when the last of them was made, to compare the next commit with.
 pub struct PulseState {
     pub flights: Map<u64, PulseFlight>
+    priv beats: std.VecDeque<Beat>
+    /// The number of the oldest beat still kept.
+    priv base: u64
+    /// The log as far as it was followed: its length and head.
+    priv seen: Option<(u64, merkle.Digest)>
+    priv leases: Map<drip.domain.NodeKey, drip.state.Claim>
+    priv ready: Set<drip.domain.NodeKey>
+    priv gates: Set<drip.domain.NodeKey>
+    /// Capabilities that no revocation has reached.
+    priv caps: Set<drip.domain.CapId>
+    /// When the next lease runs out.
+    priv next_expiry: u64
+    /// Beats as text, by number, for readers of the whole workspace, who all see the same. Good for
+    /// one state of the log only.
+    priv drawn: Map<u64, str>
 }
 
-pub fn PulseState.new() -> PulseState { PulseState { flights: Map.new() } }
+pub fn PulseState.new() -> PulseState {
+    PulseState {
+        flights: Map.new(), beats: std.VecDeque.new(), base: 0, seen: .None, leases: Map.new(), ready: [], gates: [], caps: [],
+        next_expiry: std.u64.MAX, drawn: Map.new(),
+    }
+}
 
-/// `GET /api/v1/pulse`.
+/// The number the next beat gets.
+priv fn PulseState.end(p: PulseState) -> u64 { p.base + p.beats.len() }
+
+/// Keeps `b`, and forgets beats no reader within `PULSE_LAG` events still needs.
+priv fn PulseState.keep(mut p: PulseState, move b: Beat, seq: u64) {
+    p.beats.push_back(b)
+    while p.beats.front() is .Some(old) && seq - old.before > PULSE_LAG {
+        let _ = p.beats.pop_front()
+        p.base += 1
+    }
+}
+
+/// The first beat after event `after`, if every one since is still there.
+priv fn PulseState.place_of(p: PulseState, after: u64, seq: u64) -> Option<u64> {
+    if after >= seq || seq - (after + 1) > PULSE_LAG { return .None }
+    let i = p.beats.len()
+    while i > 0 && p.beats.get(i - 1) is .Some(b) && b.before > after { i -= 1 }
+    .Some(p.base + i)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Following the log
+// ---------------------------------------------------------------------------------------------
+
+/// Whether gate `k` waits for a decision, as `WorldState.undecided_gates` has it.
+priv fn awaits(st: drip.state.WorldState, k: drip.domain.NodeKey) -> bool {
+    st.is_awaiting(k) && st.gate_standing(k) != drip.state.GateStanding.Rejected
+}
+
+/// The nodes whose readiness event `e` can change: its node, what that blocks, and its parent; for
+/// an edge, both ends.
+priv fn affected(st: drip.state.WorldState, e: drip.event.LogEvent) -> Vec<drip.domain.NodeKey> {
+    match e.kind {
+        .EdgeAdded { from, to, .. } | .EdgeRemoved { from, to, .. } => [from.clone(), to.clone()],
+        .NodeCreated { node, .. } | .NodeUpdated { node, .. } => {
+            let out = st.dag().blocking(node)
+            if st.dag().parent_of(node) is .Some(p) { out.push(p) }
+            out.push(node.clone())
+            out
+        },
+        _ => match e.kind.node() {
+            .Some(k) => [k],
+            .None => [],
+        },
+    }
+}
+
+/// Folds lease event `e` into `leases`, and says what became of which lease.
+priv fn fold_lease(st: drip.state.WorldState, mut leases: Map<drip.domain.NodeKey, drip.state.Claim>, e: drip.event.LogEvent) -> Option<(str, drip.state.Claim)> {
+    match e.kind {
+        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+            let c = drip.state.Claim { node: node.clone(), holder: holder.clone(), cap: cap.clone(), lease, acquired_at: e.at, expires_at, fence: e.seq }
+            leases.insert(node.clone(), c.clone())
+            .Some(("acquired", c))
+        },
+        .ClaimRenewed { node, holder, lease, expires_at } => {
+            let c: drip.state.Claim = known_lease(st, leases, e, node, holder, lease) ?? return .None
+            c.expires_at = expires_at
+            leases.insert(node.clone(), c.clone())
+            .Some(("renewed", c))
+        },
+        .ClaimReleased { node, holder, lease } => {
+            let c: drip.state.Claim = known_lease(st, leases, e, node, holder, lease) ?? return .None
+            let _ = leases.remove(node)
+            .Some(("released", c))
+        },
+        _ => .None,
+    }
+}
+
+/// Lease `lease` on `node` as last heard of, or else what event `e` itself says of it.
+priv fn known_lease(
+    st: drip.state.WorldState,
+    leases: Map<drip.domain.NodeKey, drip.state.Claim>,
+    e: drip.event.LogEvent,
+    node: drip.domain.NodeKey,
+    holder: drip.domain.PrincipalId,
+    lease: u64,
+) -> Option<drip.state.Claim> {
+    if leases.get_cloned(node) is .Some(c) && c.lease == lease { return .Some(c) }
+    if st.claim(node) is .Some(c) && c.lease == lease { return .Some(c) }
+    let .Some(cap) = e.cap else { return .None }
+    .Some(drip.state.Claim { node: node.clone(), holder: holder.clone(), cap: cap.clone(), lease, acquired_at: 0, expires_at: e.at, fence: 0 })
+}
+
+/// Whether `k` is a revocation.
+priv fn revokes(k: drip.event.EventKind) -> bool { k is .CapabilityRevoked { .. } | .PrincipalRevoked { .. } }
+
+/// Brings the beats up to `now`. Costs next to nothing when nothing happened since the last call.
+priv fn ServerState.follow(mut s: ServerState, now: u64) needs { drip.engine.EventStore } fails { ApiError } {
+    let end = s.engine.seq()
+    let .Some(seen) = s.pulse.seen else { return s.follow_afresh(now)? }
+    let (len, head) = seen
+    if end == len && now < s.pulse.next_expiry { return }
+    if end < len || end - len > PULSE_LAG { return s.follow_afresh(now)? }
+    let news: Vec<drip.event.LogEvent> = if end > len { s.engine.events_from(len, end - len) catch { e => fail ApiError.from_engine(e) } } else { [] }
+    if news.len() != end - len { fail ApiError.of(500, "storage_error", "the event log is shorter than its state") }
+    // The log is another one than was followed, as after a reload.
+    if !news.is_empty() && news[0].prev_hash != head { return s.follow_afresh(now)? }
+
+    let beats: Vec<Beat> = if news.is_empty() { [] } else { s.run_out(news[0].at, now, len) }
+    let first = beats.len()
+    // By node: the last of `news` that can have changed whether it is ready.
+    let touched: Map<drip.domain.NodeKey, u64> = Map.new()
+    let decided: Set<drip.domain.NodeKey> = []
+    for i in 0..news.len() {
+        let e = news[i]
+        let b = Beat { before: e.seq, at: e.at, event: .Some(e.clone()), lease: fold_lease(s.engine.state(), mut s.pulse.leases, e) }
+        for k in affected(s.engine.state(), e) { touched.insert(k.clone(), i) }
+        if e.kind is .GateDecided { gate, .. } { decided.insert(gate.clone()) }
+        if e.kind is .CapabilityMinted { cap, .. } { s.pulse.caps.insert(cap.clone()) }
+        if revokes(e.kind) {
+            s.bury(mut b)
+            for k in b.freed { touched.insert(k.clone(), i) }
+        }
+        beats.push(b)
+    }
+    let late = s.run_out(now, now, end)
+    let st = s.engine.state()
+    for x in touched.into_entries() {
+        let (k, i) = x
+        let ready = st.is_ready(k, now)
+        if ready && s.pulse.ready.insert(k.clone()) { beats[first + i].unlocked.push(k.clone()) }
+        if !ready && s.pulse.ready.remove(k) { beats[first + i].locked.push(k.clone()) }
+        let waits = awaits(st, k)
+        if waits && s.pulse.gates.insert(k.clone()) { beats[first + i].awaiting.push(k.clone()) }
+        if !waits && s.pulse.gates.remove(k) && !decided.contains(k) { beats[first + i].withdrawn.push(k.clone()) }
+    }
+    for b in move beats { s.pulse.keep(b, end) }
+    for b in move late { s.pulse.keep(b, end) }
+    s.pulse.followed(end, s.engine.head())
+}
+
+priv fn PulseState.followed(mut p: PulseState, len: u64, head: merkle.Digest) {
+    p.seen = .Some((len, head))
+    p.drawn = Map.new()
+    p.next_expiry = std.u64.MAX
+    for c in p.leases.values_view() { p.next_expiry = std.num.min(p.next_expiry, c.expires_at) }
+}
+
+/// Notes in `b` every capability and lease that the revocations so far have ended.
+priv fn ServerState.bury(mut s: ServerState, mut b: Beat) {
+    let st = s.engine.state()
+    for id in s.pulse.caps.items() {
+        if drip.ocap.chain_unrevoked(st, id) { continue }
+        let _ = s.pulse.caps.remove(id)
+        // One that had run out was dead before.
+        if st.capability(id) is .Some(c) && c.expires_at is .Some(t) && t <= b.at { continue }
+        b.died.push(id.clone())
+    }
+    for c in s.pulse.leases.values() {
+        if drip.ocap.chain_unrevoked(st, c.cap) { continue }
+        let _ = s.pulse.leases.remove(c.node)
+        b.freed.push(c.node.clone())
+    }
+}
+
+/// Ends the leases that have run out by `until`, one beat each, the earliest first.
+priv fn ServerState.run_out(mut s: ServerState, until: u64, now: u64, before: u64) -> Vec<Beat> {
+    if s.pulse.leases.is_empty() { return [] }
+    let over: Vec<drip.state.Claim> = [c.clone() for c in s.pulse.leases.values_view() if c.expires_at <= until]
+    over.sort_by { a, b => a.expires_at.cmp(b.expires_at) }
+    let out: Vec<Beat> = []
+    for c in over {
+        let _ = s.pulse.leases.remove(c.node)
+        let b = Beat { before, at: c.expires_at, event: .None, lease: .Some(("expired", c.clone())) }
+        if s.engine.state().is_ready(c.node, now) && s.pulse.ready.insert(c.node.clone()) { b.unlocked.push(c.node.clone()) }
+        out.push(b)
+    }
+    out
+}
+
+/// Starts following from here, as at the first request after a start. Beats made from the log alone
+/// say what each event was but not what it moved: every reader of them has just had a snapshot.
+/// Streams already open get one too, since their place is no longer kept.
+priv fn ServerState.follow_afresh(mut s: ServerState, now: u64) needs { drip.engine.EventStore } fails { ApiError } {
+    let end = s.engine.seq()
+    let some = std.num.min(end, PULSE_LAG)
+    let past: Vec<drip.event.LogEvent> = if some == 0 { [] } else { s.engine.events_from(end - some, some) catch { e => fail ApiError.from_engine(e) } }
+    let st = s.engine.state()
+    let p = PulseState { base: s.pulse.end() + 1, ..PulseState.new() }
+    p.flights = std.mem.take(mut s.pulse.flights)
+    let held: Map<drip.domain.NodeKey, drip.state.Claim> = Map.new()
+    for e in past {
+        let b = Beat { before: e.seq, at: e.at, event: .Some(e.clone()), lease: fold_lease(st, mut held, e), died: descent(st, e.kind) }
+        p.keep(b, end)
+    }
+    for c in st.live_claims(now) { p.leases.insert(c.node.clone(), c.clone()) }
+    for k in st.ready_frontier(now) { p.ready.insert(k.clone()) }
+    for k in st.undecided_gates() { p.gates.insert(k.clone()) }
+    for c in st.capabilities() { if drip.ocap.chain_unrevoked(st, c.id) { p.caps.insert(c.id.clone()) } }
+    p.followed(end, s.engine.head())
+    s.pulse = p
+}
+
+/// Every capability at or below what revocation `k` names.
+priv fn descent(st: drip.state.WorldState, k: drip.event.EventKind) -> Vec<drip.domain.CapId> {
+    let roots: Vec<drip.domain.CapId> = match k {
+        .CapabilityRevoked { cap } => [cap.clone()],
+        .PrincipalRevoked { principal } => [c.id.clone() for c in st.caps_held_by(principal)],
+        _ => return [],
+    }
+    [c.id.clone() for c in st.capabilities() if roots.any({ r => st.cap_descends_from(c.id, r) })]
+}
+
+// ---------------------------------------------------------------------------------------------
+// What one reader sees
+// ---------------------------------------------------------------------------------------------
+
+/// `c`, kept to `stream` when a stream was asked for.
+priv fn kept_to(c: Caller, stream: Option<drip.domain.StreamKey>) -> drip.ocap.Effective {
+    let eff = c.eff.clone()
+    if eff.scope.stream is .None && stream is .Some(k) { eff.scope = drip.ocap.CapScope.stream_only(k) }
+    eff
+}
+
+priv fn sees(st: drip.state.WorldState, eff: drip.ocap.Effective, k: drip.domain.NodeKey) -> bool { read_unscoped(eff.scope) || read_sees(st, eff.scope, k) }
+
+/// Whether capability `id` lies inside the scope of `eff`, or was granted from it.
+priv fn sees_cap(st: drip.state.WorldState, eff: drip.ocap.Effective, id: drip.domain.CapId) -> bool {
+    if read_unscoped(eff.scope) { return true }
+    let .Some(c) = st.capability(id) else { return false }
+    st.cap_descends_from(id, eff.cap) || drip.ocap.scope_within(st, c.scope, eff.scope)
+}
+
+/// Whether the reader may see `e` itself. The rule is `Reach.sees_event`, over a reach that holds
+/// only what `e` can ask about: the whole one costs a walk of the state for each reader and event.
+priv fn sees_event(st: drip.state.WorldState, blobs: drip.event.BlobStore, eff: drip.ocap.Effective, e: drip.event.LogEvent) -> bool {
+    if read_unscoped(eff.scope) { return true }
+    let r = drip.state.Reach { scope: eff.scope.clone(), nodes: [], streams: [], open_stubs: [], caps: [], people: [], claim_caps: [], claim_people: [] }
+    let near: Vec<drip.domain.NodeKey> = match e.kind {
+        .EdgeAdded { from, to, .. } | .EdgeRemoved { from, to, .. } => [from.clone(), to.clone()],
+        .PayloadRedacted { payload } => match st.payload_node(payload) {
+            .Some(k) => [k],
+            .None => [],
+        },
+        _ => match e.kind.node() {
+            .Some(k) => [k],
+            .None => [],
+        },
+    }
+    for k in near { if read_sees(st, eff.scope, k) { r.nodes.insert(k.clone()) } }
+    match e.kind {
+        .CapabilityMinted { cap, .. } | .CapabilityRevoked { cap } => if sees_cap(st, eff, cap) { r.caps.insert(cap.clone()) },
+        .PrincipalCreated { principal, .. } | .PrincipalRevoked { principal } => {
+            if principal == eff.holder || st.caps_held_by(principal).any({ c => sees_cap(st, eff, c.id) }) { r.people.insert(principal.clone()) }
+        },
+        _ => {},
+    }
+    r.sees_event(st, blobs, e)
+}
+
+priv fn seen_keys(st: drip.state.WorldState, eff: drip.ocap.Effective, ks: Vec<drip.domain.NodeKey>) -> Vec<str> { [k.as_str() for k in ks if sees(st, eff, k)] }
+
+priv fn lease_of(c: drip.state.Claim) -> PulseLease {
+    let known = c.fence != 0
+    PulseLease {
+        node: c.node.as_str(), holder: c.holder.as_str(), fence: if known { .Some(c.fence) } else { .None },
+        acquired_at: if known { .Some(c.acquired_at) } else { .None }, expires_at: c.expires_at,
+    }
+}
+
+priv fn cap_of(st: drip.state.WorldState, eff: drip.ocap.Effective, c: drip.ocap.Capability) -> PulseCap {
+    PulseCap {
+        cap: c.id.as_str(),
+        parent: if c.parent_cap is .Some(p) && sees_cap(st, eff, p) { .Some(p.as_str()) } else { .None },
+        holder: c.holder.as_str(),
+        display: match st.principal(c.holder) {
+            .Some(p) => p.display.clone(),
+            .None => "",
+        },
+        scope: c.scope.label(),
+        rights: [r.name() for r in drip.ocap.all_rights() if c.rights.has(r)],
+        max_bot_depth: c.max_bot_depth,
+        expires_at: c.expires_at,
+    }
+}
+
+/// What is so now, as far as `eff` reaches.
+priv fn snapshot_of(st: drip.state.WorldState, eff: drip.ocap.Effective, now: u64, cursor: u64) -> PulseDoc {
+    PulseDoc {
+        now,
+        cursor,
+        leases: [lease_of(c) for c in st.live_claims(now) if sees(st, eff, c.node)],
+        ready: seen_keys(st, eff, st.ready_frontier(now)),
+        gates: seen_keys(st, eff, st.undecided_gates()),
+        caps: [cap_of(st, eff, c) for c in st.capabilities() if sees_cap(st, eff, c.id) && (try drip.ocap.resolve(st, c.id, now)).is_ok()],
+    }
+}
+
+/// `b` as `eff` may see it now; `.None` when nothing of it is in scope.
+priv fn ServerState.frame(s: ServerState, eff: drip.ocap.Effective, b: Beat) -> Option<PulseFrame> {
+    let st = s.engine.state()
+    let out = PulseFrame { seq: .None, at: b.at }
+    let cause: Option<drip.domain.NodeKey> = .None
+    let shown = false
+    if b.lease is .Some(x) {
+        let (state, c) = x
+        cause = .Some(c.node.clone())
+        if sees(st, eff, c.node) { out.lease = .Some(LeaseBeat { state: state.clone(), lease: lease_of(c) }) }
+    }
+    if b.event is .Some(e) {
+        out.seq = .Some(e.seq)
+        cause = e.kind.node()
+        shown = sees_event(st, s.engine.blobs(), eff, e)
+        if shown {
+            out.kind = .Some(e.kind.name())
+            out.actor = .Some(e.actor.as_str())
+            out.node = node_beat(st, eff, e.kind)
+        }
+        out.cap = cap_beat(st, eff, b, e.kind, shown)
+    }
+    if cause is .Some(k) && !sees(st, eff, k) { cause = .None }
+    let at_node = opt_node(cause)
+    if shown || b.event is .None { out.about = at_node.clone() }
+    let (unlocked, locked) = (seen_keys(st, eff, b.unlocked), seen_keys(st, eff, b.locked))
+    if !unlocked.is_empty() || !locked.is_empty() { out.frontier = .Some(FrontierBeat { cause: at_node, unlocked, locked }) }
+    let (awaiting, withdrawn) = (seen_keys(st, eff, b.awaiting), seen_keys(st, eff, b.withdrawn))
+    let decided: Option<GateVerdict> = if shown && b.event is .Some(e) && e.kind is .GateDecided { gate, approved, .. } {
+        .Some(GateVerdict { node: gate.as_str(), approved })
+    } else { .None }
+    if !awaiting.is_empty() || !withdrawn.is_empty() || decided is .Some(_) { out.gate = .Some(GateBeat { awaiting, withdrawn, decided }) }
+    let any = shown || out.lease is .Some(_) || out.frontier is .Some(_) || out.cap is .Some(_) || out.gate is .Some(_)
+    if any { .Some(out) } else { .None }
+}
+
+/// Beat number `n` as `eff` is sent it: a `pulse` frame, or nothing.
+priv fn ServerState.draw(s: ServerState, eff: drip.ocap.Effective, n: u64) -> str {
+    let .Some(b) = s.pulse.beats.get(n - s.pulse.base) else { return "" }
+    let .Some(doc) = s.frame(eff, b) else { return "" }
+    let id = match doc.seq {
+        .Some(x) => "${x}",
+        .None => "",
+    }
+    let out = std.bytes.Bytes.new()
+    http.sse_event(mut out, "pulse", id, std.json.encode<PulseFrame>(doc))
+    out.to_str() ?? ""
+}
+
+priv fn node_beat(st: drip.state.WorldState, eff: drip.ocap.Effective, k: drip.event.EventKind) -> Option<NodeBeat> {
+    let none: Vec<str> = []
+    let (node, labels, clear, retitled, created) = match k {
+        .NodeCreated { node, labels, .. } => (node.clone(), labels.clone(), none, true, true),
+        .NodeUpdated { node, set, clear, retitled } => (node.clone(), set.clone(), clear.clone(), retitled, false),
+        _ => return .None,
+    }
+    let .Some(n) = st.node(node) else { return .None }
+    if !sees(st, eff, node) { return .None }
+    let set: Map<str, str> = Map.new()
+    for l in labels { set.insert(l.key.clone(), l.value.clone()) }
+    let status = set.get_cloned("status")
+    if status is .None && (created || clear.contains("status")) { status = .Some(drip.state.DEFAULT_STATUS) }
+    // The title is read from the state, never kept in a beat: it may have been redacted since.
+    .Some(NodeBeat { node: node.as_str(), created, status, title: if retitled { .Some(n.title.clone()) } else { .None }, set, clear })
+}
+
+priv fn cap_beat(st: drip.state.WorldState, eff: drip.ocap.Effective, b: Beat, k: drip.event.EventKind, shown: bool) -> Option<CapBeat> {
+    if k is .CapabilityMinted { cap, .. } {
+        if !shown { return .None }
+        let .Some(c) = st.capability(cap) else { return .None }
+        return .Some(CapBeat { state: "minted", cap: .Some(cap.as_str()), principal: .Some(c.holder.as_str()), minted: .Some(cap_of(st, eff, c)), died: [], freed: [] })
+    }
+    if !revokes(k) { return .None }
+    let died: Vec<str> = [c.as_str() for c in b.died if sees_cap(st, eff, c)]
+    let freed = seen_keys(st, eff, b.freed)
+    if !shown && died.is_empty() && freed.is_empty() { return .None }
+    let out = CapBeat { state: "revoked", cap: .None, principal: .None, minted: .None, died, freed }
+    if shown {
+        match k {
+            .CapabilityRevoked { cap } => out.cap = .Some(cap.as_str()),
+            .PrincipalRevoked { principal } => out.principal = .Some(principal.as_str()),
+            _ => {},
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------------------------
+
+/// Starts pulse stream `id` as `req` asks, or refuses it while there is still a status line to do
+/// it with.
+priv fn ServerState.start_pulse(mut s: ServerState, id: u64, req: http.Request) needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let place = s.place(c, value_of(query_of(req)?, "stream"), .None)?
+    let after = cursor_of(req)?
+    if s.pulse.flights.len() >= MAX_PULSES { fail ApiError.of(503, "too_many_streams", "too many pulse streams are open; retry shortly") }
+    let session: Option<str> = if c.csrf is .Some(_) { session_id(req) } else { .None }
+    s.pulse.flights.insert(id, PulseFlight { token: c.token.clone(), session, stream: place.stream, after })
+}
+
+/// Who `f` belongs to, as of now: a grant can end while its holder listens.
+priv fn ServerState.listener(s: ServerState, f: PulseFlight) -> Caller needs { drip.engine.Clock } fails { ApiError } {
+    let c = match f.session {
+        .Some(cookie) => s.session_caller(cookie)?,
+        .None => Caller { token: f.token.clone(), eff: s.grant(f.token)?, csrf: .None },
+    }
+    c.need(.Read)?
+    c
+}
+
+/// Writes what pulse stream `id` has to say now, if anything.
+priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { drip.engine.EventStore, drip.engine.Clock } {
+    let now = drip.engine.Clock.now()
+    // A store that cannot be read now may be later; until then there is nothing to say.
+    if (try s.follow(now)).is_err() { return .Wait }
+    let end = s.pulse.end()
+    let .Some(held) = s.pulse.flights.get_view(id) else { return .Done }
+    if held.at == .Some(end) && now < held.beat_at { return .Wait }
+    let .Some(f) = s.pulse.flights.get_cloned(id) else { return .Done }
+    let c = match try s.listener(f) {
+        .Ok(x) => x,
+        .Err(e) => {
+            http.sse_event(mut out, "refused", "", std.json.encode<ErrorDoc>(error_doc(e)))
+            let _ = s.pulse.flights.remove(id)
+            return .Done
+        },
+    }
+    let eff = kept_to(c, f.stream)
+    let start = out.len()
+    let seq = s.engine.seq()
+    if f.at is .None { out.push_str("retry: ${SSE_RETRY_MS}\n\n") }
+    let next: u64 = end
+    if f.at is .Some(at) && at >= s.pulse.base {
+        next = at
+    } else {
+        let cursor = std.num.max(seq, 1) - 1
+        // Only a stream that just opened has a cursor of its own to go back to.
+        if f.at is .None && f.after is .Some(k) && s.pulse.place_of(k, seq) is .Some(at) {
+            next = at
+            cursor = k
+        }
+        http.sse_event(mut out, "snapshot", "", std.json.encode<PulseDoc>(snapshot_of(s.engine.state(), eff, now, cursor)))
+    }
+    while next < end && out.len() - start < PULSE_TURN {
+        if read_unscoped(eff.scope) {
+            if !s.pulse.drawn.contains(next) { s.pulse.drawn.insert(next, s.draw(eff, next)) }
+            if s.pulse.drawn.get_view(next) is .Some(text) { out.push_str(text) }
+        } else { out.push_str(s.draw(eff, next)) }
+        next += 1
+    }
+    if out.len() == start && now >= f.beat_at { http.sse_keepalive(mut out) }
+    if out.len() > start { f.beat_at = now + PULSE_BEAT }
+    f.at = .Some(next)
+    s.pulse.flights.insert(id, f)
+    if next < end { .More } else { .Wait }
+}
+
+/// `GET /api/v1/pulse`: the snapshot, of one stream with `?stream=`.
 pub fn ServerState.pulse_doc(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
-    let _ = s.authenticate(req)?
-    fail ApiError.of(501, "not_implemented", "the pulse is not available yet")
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let place = s.place(c, value_of(query_of(req)?, "stream"), .None)?
+    let cursor = std.num.max(s.engine.seq(), 1) - 1
+    json<PulseDoc>(200, snapshot_of(s.engine.state(), kept_to(c, place.stream), drip.engine.Clock.now(), cursor))
 }
 
-/// `GET /pulse/stream` where no stream was opened: under a bare `DripApp`, or for a `HEAD`.
-pub fn ServerState.pulse_once(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
-    let _ = s.authenticate(req)?
-    fail ApiError.of(501, "not_implemented", "the pulse stream is not available yet")
+/// The id of a stream that one call opens and closes. The ids of held ones start at 1.
+priv const ONE_TURN: u64 = 0
+
+/// `GET /pulse/stream` where no stream was opened: under a bare `DripApp`, or for a `HEAD`. What
+/// the stream would say at once; `retry` says when to come back for more.
+pub fn ServerState.pulse_once(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    s.start_pulse(ONE_TURN, req)?
+    let out = std.bytes.Bytes.new()
+    while s.step_pulse(ONE_TURN, mut out) is .More {}
+    let _ = s.pulse.flights.remove(ONE_TURN)
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move out)).with_content_type("text/event-stream").with_header("X-Accel-Buffering", "no")
 }
 
-/// Opens a stream for a matched `GET /pulse/stream`. `.None` leaves the request to `pulse_once`.
-pub fn ServerHandle.open_pulse(_h: view ServerHandle, _meta: http.RequestMeta, _req: http.Request) -> Option<http.Outcome> from {} { .None }
+/// Opens a stream for a matched `GET /pulse/stream`, or refuses it.
+pub fn ServerHandle.open_pulse(h: view ServerHandle, meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome> from {} needs { drip.engine.Clock } {
+    let opened = Shared.with_mutex<ServerState, Result<(), ApiError>>(h.state, { mut s: ServerState => try s.start_pulse(meta.request_id, req) })
+    match opened {
+        .Ok(_) => .Some(.Pull { head: stream_head(), flight: http.FlightId.new(meta.request_id) }),
+        .Err(e) => .Some(.Reply(guarded(error_json(e)))),
+    }
+}
 
 /// The next bytes of pulse stream `meta.request_id`.
-pub fn ServerHandle.pull_pulse(h: view ServerHandle, meta: http.RequestMeta, mut out: std.bytes.Bytes) -> Option<http.PullStep> from {} {
+pub fn ServerHandle.pull_pulse(h: view ServerHandle, meta: http.RequestMeta, mut out: std.bytes.Bytes) -> Option<http.PullStep> from {}
+    needs { drip.engine.EventStore, drip.engine.Clock } {
     Shared.with_mutex<ServerState, Option<http.PullStep>>(h.state, { mut s: ServerState =>
-        let .Some(f) = s.pulse.flights.get_cloned(meta.request_id) else { return .None }
-        out.push_str(f.pending)
-        s.pulse.flights.insert(meta.request_id, PulseFlight { pending: "" })
-        .Some(.Wait)
+        if !s.pulse.flights.contains(meta.request_id) { return .None }
+        .Some(s.step_pulse(meta.request_id, mut out))
     })
 }
 
-/// Last look at the head of a response, before it is sent. Asked about every response.
-pub fn ServerHandle.send_pulse(_h: view ServerHandle, _meta: http.RequestMeta, mut _head: http.ResponseHead) {}
+/// Last look at the head of a response, before it is sent. Asked about every response, so whatever
+/// the request committed is compared with what was so right before it, whoever is listening.
+pub fn ServerHandle.send_pulse(h: view ServerHandle, _meta: http.RequestMeta, mut _head: http.ResponseHead) needs { drip.engine.EventStore, drip.engine.Clock } {
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        // What fails now is made up for on the next look; the response is not to blame.
+        if (try s.follow(drip.engine.Clock.now())).is_err() { return }
+    })
+}
 
 /// Forgets pulse stream `meta.request_id`. Asked about every request that ends.
 pub fn ServerHandle.close_pulse(h: view ServerHandle, meta: http.RequestMeta) {
