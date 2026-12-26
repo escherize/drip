@@ -1,0 +1,679 @@
+/// Budgets: lattice laws, boundaries, `parse_usd`, an exhaustive model of one parent with two
+/// children, and random histories on a small tree checked against a naive recomputation. The model
+/// and the histories each run with planted flaws too, which they must catch.
+namespace drip.budget_tests
+
+const MAX: u64 = std.u64.MAX
+
+priv fn limits(usd: u64, tokens: u64, bots: u64) -> drip.ocap.Budget {
+    drip.ocap.Budget { usd_micros: .Some(usd), tokens: .Some(tokens), bots: .Some(bots) }
+}
+
+priv fn cost(usd: u64, tokens: u64) -> drip.ocap.Spend { drip.ocap.Spend { usd_micros: usd, tokens } }
+
+// ---------------------------------------------------------------------------------------------
+// The attenuation lattice
+// ---------------------------------------------------------------------------------------------
+
+/// Every budget over `dims` in each dimension.
+priv fn grid(dims: Vec<Option<u64>>) -> Vec<drip.ocap.Budget> {
+    let out: Vec<drip.ocap.Budget> = []
+    for usd_micros in dims {
+        for tokens in dims {
+            for bots in dims { out.push(drip.ocap.Budget { usd_micros, tokens, bots }) }
+        }
+    }
+    out
+}
+
+test "within is a partial order with unlimited on top, and meet is its greatest lower bound" {
+    let all = grid([.None, .Some(0), .Some(MAX)])
+    let broken: u64 = 0
+    for a in all {
+        if !a.within(a) || !a.within(drip.ocap.Budget.unlimited()) { broken += 1 }
+        for b in all {
+            let m = a.meet(b)
+            if a.within(b) && b.within(a) && a != b { broken += 1 }
+            if !m.within(a) || !m.within(b) || m != b.meet(a) { broken += 1 }
+            if a.within(b) != (m == a) { broken += 1 }
+            for c in all {
+                if a.within(b) && b.within(c) && !a.within(c) { broken += 1 }
+                if c.within(a) && c.within(b) && !c.within(m) { broken += 1 }
+            }
+        }
+    }
+    assert all.len() == 27
+    assert broken == 0
+}
+
+test "a limited parent never has an unlimited or larger child, in any dimension" {
+    let parent = limits(5, 5, 5)
+    assert limits(5, 5, 5).within(parent)
+    assert !drip.ocap.Budget { usd_micros: .None, ..parent }.within(parent)
+    assert !drip.ocap.Budget { tokens: .None, ..parent }.within(parent)
+    assert !drip.ocap.Budget { bots: .None, ..parent }.within(parent)
+    assert !limits(6, 5, 5).within(parent)
+    assert !limits(5, 6, 5).within(parent)
+    assert !limits(5, 5, 6).within(parent)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Boundaries
+// ---------------------------------------------------------------------------------------------
+
+test "holds fit at zero and exactly the limit, and not one above it" {
+    for limit in [0u64, 1, 10, MAX - 1, MAX] {
+        let l = drip.ocap.Ledger.open(limits(limit, limit, 0))
+        assert l.can_hold(cost(0, 0))
+        assert l.can_hold(cost(limit, limit))
+        if limit < MAX {
+            assert !l.can_hold(cost(limit + 1, 0))
+            assert !l.can_hold(cost(0, limit + 1))
+        }
+        l.hold(cost(limit, limit))?
+        assert l.available() == limits(0, 0, 0)
+        let full = l.clone()
+        assert (try l.hold(cost(1, 0))) is .Err(drip.ocap.BudgetError.OverBudget)
+        assert (try l.hold(cost(0, 1))) is .Err(drip.ocap.BudgetError.OverBudget)
+        assert (try l.hold(cost(MAX, MAX))) is .Err(drip.ocap.BudgetError.OverBudget)
+        assert l == full
+    }
+}
+
+test "carves fit at zero and exactly the limit, and not one above it" {
+    for limit in [0u64, 1, 10, MAX - 1, MAX] {
+        let l = drip.ocap.Ledger.open(limits(limit, limit, 1))
+        assert l.can_carve(limits(0, 0, 0))
+        assert l.can_carve(limits(limit, limit, 0))
+        if limit < MAX {
+            assert !l.can_carve(limits(limit + 1, 0, 0))
+            assert !l.can_carve(limits(0, limit + 1, 0))
+        }
+        let child = l.carve(limits(limit, limit, 0))?
+        assert child == drip.ocap.Ledger.open(limits(limit, limit, 0))
+        assert l.available() == limits(0, 0, 0)
+        l.retire(child)?
+        assert l.available() == limits(limit, limit, 0)
+    }
+}
+
+test "a child bot takes one slot plus the slots it may fill itself" {
+    let none = drip.ocap.Ledger.open(limits(9, 9, 0))
+    assert !none.can_carve(limits(0, 0, 0))
+    let l = drip.ocap.Ledger.open(limits(9, 9, 3))
+    assert l.can_carve(limits(0, 0, 2))
+    assert !l.can_carve(limits(0, 0, 3))
+    let top = drip.ocap.Ledger.open(limits(9, 9, MAX))
+    assert top.can_carve(limits(0, 0, MAX - 1))
+    assert !top.can_carve(limits(0, 0, MAX))
+}
+
+test "revoking and respawning does not refill bot slots" {
+    let l = drip.ocap.Ledger.open(limits(9, 9, 3))
+    let a = l.carve(limits(0, 0, 1))?
+    let _ = a.carve(limits(0, 0, 0))?
+    assert l.available().bots == .Some(1)
+    l.retire(a)?
+    assert l.bots_used == 2 && l.bots_carved == 0
+    let b = l.carve(limits(0, 0, 0))?
+    l.retire(b)?
+    assert l.available().bots == .Some(0)
+    assert !l.can_carve(limits(0, 0, 0))
+}
+
+test "siblings cannot exceed their parent together" {
+    let l = drip.ocap.Ledger.open(limits(10, 10, 9))
+    let _ = l.carve(limits(6, 0, 0))?
+    assert limits(6, 0, 0).within(l.limit)
+    assert (try l.carve(limits(6, 0, 0))) is .Err(drip.ocap.BudgetError.OverBudget)
+    let _ = l.carve(limits(4, 0, 0))?
+    assert !l.can_hold(cost(1, 0))
+}
+
+test "an unlimited ledger stays unlimited, and its counters stay exact at u64.MAX" {
+    let l = drip.ocap.Ledger.open(drip.ocap.Budget.unlimited())
+    assert l.can_carve(drip.ocap.Budget.unlimited())
+    let big = limits(MAX, MAX, MAX)
+    let a = l.carve(big)?
+    assert l.available() == drip.ocap.Budget.unlimited()
+    assert !l.can_carve(limits(1, 0, 0))
+    assert !l.can_carve(limits(0, 1, 0))
+    assert !l.can_carve(limits(0, 0, 1))
+    l.retire(a)?
+    assert l.can_carve(big)
+    l.hold(cost(MAX, MAX))?
+    assert (try l.hold(cost(1, 0))) is .Err(drip.ocap.BudgetError.OverBudget)
+    l.settle(cost(MAX, MAX), cost(3, 4))?
+    assert l.spent == cost(3, 4) && l.held == cost(0, 0)
+}
+
+test "a settlement above its reservation is recorded in full and leaves nothing available" {
+    let l = drip.ocap.Ledger.open(limits(10, 10, 1))
+    l.hold(cost(4, 4))?
+    l.settle(cost(4, 4), cost(25, 4))?
+    assert l.spent == cost(25, 4)
+    assert l.available() == limits(0, 6, 1)
+    assert l.can_hold(cost(0, 6)) && !l.can_hold(cost(1, 0))
+    l.hold(cost(0, 1))?
+    l.settle(cost(0, 1), cost(MAX, MAX))?
+    assert l.spent == cost(MAX, MAX)
+    assert l.available() == limits(0, 0, 1)
+}
+
+test "a child's overrun is charged to its parent in full when it dies" {
+    let l = drip.ocap.Ledger.open(limits(10, 10, 1))
+    let c = l.carve(limits(3, 3, 0))?
+    c.hold(cost(3, 3))?
+    c.settle(cost(3, 3), cost(50, 1))?
+    l.retire(c)?
+    assert l.carved == cost(50, 1)
+    assert l.available() == limits(0, 9, 0)
+}
+
+test "a dead child returns its unspent carve, but not its spend or its open reservations" {
+    let l = drip.ocap.Ledger.open(limits(10, 10, 1))
+    let c = l.carve(limits(8, 8, 0))?
+    c.hold(cost(2, 2))?
+    c.hold(cost(3, 3))?
+    c.settle(cost(2, 2), cost(1, 1))?
+    l.retire(c)?
+    assert l.carved == cost(4, 4)
+    assert l.available() == limits(6, 6, 0)
+    c.settle(cost(3, 3), cost(1, 0))?
+    l.settle_retired(cost(3, 3), cost(1, 0))?
+    assert l.carved == c.committed()
+    assert l.available() == limits(8, 9, 0)
+}
+
+test "closing what is not open is refused and changes nothing" {
+    let l = drip.ocap.Ledger.open(limits(10, 10, 5))
+    l.hold(cost(2, 2))?
+    let _ = l.carve(limits(3, 3, 1))?
+    let before = l.clone()
+    assert (try l.settle(cost(3, 0), cost(0, 0))) is .Err(drip.ocap.BudgetError.NotOpen)
+    assert (try l.settle(cost(0, 3), cost(0, 0))) is .Err(drip.ocap.BudgetError.NotOpen)
+    assert (try l.settle_retired(cost(4, 0), cost(0, 0))) is .Err(drip.ocap.BudgetError.NotOpen)
+    assert (try l.retire(drip.ocap.Ledger.open(limits(4, 0, 0)))) is .Err(drip.ocap.BudgetError.NotOpen)
+    assert (try l.retire(drip.ocap.Ledger.open(limits(0, 0, 2)))) is .Err(drip.ocap.BudgetError.NotOpen)
+    assert l == before
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing and display
+// ---------------------------------------------------------------------------------------------
+
+test "parse_usd is exact" {
+    assert drip.ocap.Budget.parse_usd("4.50")? == 4_500_000
+    assert drip.ocap.Budget.parse_usd("4")? == 4_000_000
+    assert drip.ocap.Budget.parse_usd("0")? == 0
+    assert drip.ocap.Budget.parse_usd("0.000001")? == 1
+    assert drip.ocap.Budget.parse_usd("0.1")? == 100_000
+    assert drip.ocap.Budget.parse_usd("10.010203")? == 10_010_203
+    assert drip.ocap.Budget.parse_usd("18446744073709.551615")? == MAX
+}
+
+test "parse_usd refuses signs, exponents, a seventh decimal, overflow and anything malformed" {
+    let bad: Vec<str> = [
+        "-1", "+1", "-0", "1e3", "1E3", "1.5e2", "0.0000001", "1.0000000",
+        "18446744073709.551616", "18446744073710", "99999999999999999999999999",
+        "", ".", "4.", ".5", "1.2.3", "1..2", "00", "01", "00.5", " 1", "1 ", "1,000", "$$1", "0x10", "nan", "inf", "٣",
+    ]
+    for s in bad {
+        assert (try drip.ocap.Budget.parse_usd(s)) is .Err(_)
+    }
+}
+
+test "label shows every dimension, and money exactly" {
+    assert limits(4_500_000, 200_000, 1).label() == "$$4.50, 200000 tokens, 1 bot"
+    assert limits(0, 1, 0).label() == "$$0.00, 1 token, 0 bots"
+    assert limits(1, 0, 2).label() == "$$0.000001, 0 tokens, 2 bots"
+    assert limits(MAX, 0, 0).label() == "$$18446744073709.551615, 0 tokens, 0 bots"
+    assert drip.ocap.Budget.unlimited().label() == "unlimited usd, unlimited tokens, unlimited bots"
+}
+
+test "a labelled amount parses back to itself" {
+    verify.property(.{ name: "usd_round_trip", seed: 65, trials: 300 }) { mut t =>
+        let n = t.draw<u64>()
+        let label = drip.ocap.Budget { usd_micros: .Some(n) }.label()
+        let amount = label[1..label.find(",") ?? 1]
+        ((try drip.ocap.Budget.parse_usd(amount)).ok()) == .Some(n)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planted flaws, shared by the model and the random histories
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Flaw {
+    Sound
+    /// A child is checked against its parent's limit, not against what is left of it.
+    SiblingBlind
+    /// A dying child's open reservations are returned.
+    RefundHolds
+    /// A dying child's slot is returned.
+    RefillBots
+    /// A retired child's late settlement never reaches its parent.
+    LoseLate
+    /// A settlement is cut down to its reservation.
+    HideOverrun
+}
+
+priv fn carve_with(mut l: drip.ocap.Ledger, child: drip.ocap.Budget, flaw: Flaw) -> drip.ocap.Ledger fails { drip.ocap.BudgetError } {
+    if flaw != .SiblingBlind { return l.carve(child)? }
+    let fresh = drip.ocap.Ledger.open(l.limit)
+    let kid = fresh.carve(child)?
+    l.carved = l.carved.add(fresh.carved)
+    l.bots_used += fresh.bots_used
+    l.bots_carved += fresh.bots_carved
+    kid
+}
+
+priv fn settle_with(mut l: drip.ocap.Ledger, reserved: drip.ocap.Spend, actual: drip.ocap.Spend, flaw: Flaw) fails { drip.ocap.BudgetError } {
+    let told = if flaw == .HideOverrun {
+        cost(std.num.min(reserved.usd_micros, actual.usd_micros), std.num.min(reserved.tokens, actual.tokens))
+    } else {
+        actual
+    }
+    l.settle(reserved, told)?
+}
+
+priv fn retire_with(mut l: drip.ocap.Ledger, child: drip.ocap.Ledger, flaw: Flaw) fails { drip.ocap.BudgetError } {
+    let seen = if flaw == .RefundHolds { drip.ocap.Ledger { held: cost(0, 0), ..child.clone() } } else { child.clone() }
+    l.retire(seen)?
+    if flaw == .RefillBots { l.bots_used -= 1 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model: one parent and two children, every interleaving
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Hash)
+pub enum Kid {
+    Unborn
+    Live(drip.ocap.Ledger)
+    Dead(drip.ocap.Ledger)
+}
+
+@derive(Eq, Hash)
+pub struct FamilyState {
+    pub root: drip.ocap.Ledger
+    pub a: Kid
+    pub b: Kid
+    /// Children ever born, counted apart from the ledgers.
+    pub born: u64
+}
+
+/// `who` is 0 for the parent, 1 and 2 for the children.
+@derive(Copy, Eq, Hash)
+pub enum FamilyAct {
+    Carve { who: u8, usd: u64 }
+    Hold { who: u8, usd: u64 }
+    Settle { who: u8, reserved: u64, actual: u64 }
+    Retire { who: u8 }
+}
+
+pub const FAMILY_USD: u64 = 4
+
+pub const FAMILY_BOTS: u64 = 2
+
+@derive(Copy)
+pub struct FamilyModel { pub flaw: Flaw }
+
+priv fn kid_of(s: FamilyState, who: u8) -> Kid { if who == 1 { s.a.clone() } else { s.b.clone() } }
+
+/// `s` with its parent ledger and child `who` replaced.
+priv fn with_kid(s: FamilyState, move root: drip.ocap.Ledger, who: u8, move k: Kid) -> FamilyState {
+    if who == 1 { FamilyState { root, a: k, b: s.b.clone(), born: s.born } } else { FamilyState { root, a: s.a.clone(), b: k, born: s.born } }
+}
+
+priv fn with_root(s: FamilyState, move root: drip.ocap.Ledger) -> FamilyState {
+    FamilyState { root, a: s.a.clone(), b: s.b.clone(), born: s.born }
+}
+
+priv fn family_step(s: FamilyState, act: FamilyAct, flaw: Flaw) -> FamilyState fails { drip.ocap.BudgetError } {
+    let root = s.root.clone()
+    match act {
+        .Carve { who, usd } => {
+            if kid_of(s, who) != .Unborn { fail .NotOpen }
+            let kid = carve_with(mut root, limits(usd, 0, 0), flaw)?
+            let next = with_kid(s, move root, who, .Live(kid))
+            next.born += 1
+            next
+        },
+        .Hold { who, usd } => {
+            if who == 0 {
+                root.hold(cost(usd, 0))?
+                return with_root(s, move root)
+            }
+            let .Live(kid) = kid_of(s, who) else { fail .NotOpen }
+            kid.hold(cost(usd, 0))?
+            with_kid(s, move root, who, .Live(kid))
+        },
+        .Settle { who, reserved, actual } => {
+            if who == 0 {
+                settle_with(mut root, cost(reserved, 0), cost(actual, 0), flaw)?
+                return with_root(s, move root)
+            }
+            match kid_of(s, who) {
+                .Unborn => fail .NotOpen,
+                .Live(k) => {
+                    let kid = k.clone()
+                    settle_with(mut kid, cost(reserved, 0), cost(actual, 0), flaw)?
+                    with_kid(s, move root, who, .Live(kid))
+                },
+                .Dead(k) => {
+                    let kid = k.clone()
+                    settle_with(mut kid, cost(reserved, 0), cost(actual, 0), flaw)?
+                    if flaw != .LoseLate { root.settle_retired(cost(reserved, 0), cost(actual, 0))? }
+                    with_kid(s, move root, who, .Dead(kid))
+                },
+            }
+        },
+        .Retire { who } => {
+            let .Live(kid) = kid_of(s, who) else { fail .NotOpen }
+            retire_with(mut root, kid, flaw)?
+            with_kid(s, move root, who, .Dead(kid))
+        },
+    }
+}
+
+/// The oracle reads only the children's own ledgers and the parent's own spend, never `available`.
+priv fn family_check(s: FamilyState, mut broken: Vec<verify.FailureId>) {
+    let real = s.root.spent.usd_micros + s.root.held.usd_micros
+    let carved: u64 = 0
+    for k in [s.a.clone(), s.b.clone()] {
+        match k {
+            .Unborn => {},
+            .Live(l) => {
+                real += l.spent.usd_micros + l.held.usd_micros
+                carved += l.limit.usd_micros ?? 0
+                if !l.limit.within(s.root.limit) {
+                    broken.push(verify.FailureId.invariant("attenuation", verify.FailureKind.Custom("wider-child")))
+                }
+            },
+            .Dead(l) => {
+                real += l.spent.usd_micros + l.held.usd_micros
+                carved += l.spent.usd_micros + l.held.usd_micros
+            },
+        }
+    }
+    if real > FAMILY_USD { broken.push(verify.FailureId.invariant("overspent", verify.FailureKind.Custom("family"))) }
+    if s.root.carved.usd_micros != carved { broken.push(verify.FailureId.invariant("carved", verify.FailureKind.Custom("drift"))) }
+    if s.root.spent.usd_micros + s.root.held.usd_micros + carved > FAMILY_USD {
+        broken.push(verify.FailureId.invariant("conservation", verify.FailureKind.Custom("usd")))
+    }
+    if s.root.bots_used != s.born { broken.push(verify.FailureId.invariant("bots", verify.FailureKind.Custom("refilled"))) }
+}
+
+impl verify.Model<FamilyState, FamilyAct> for FamilyModel {
+    fn init(_m: Self, mut out: Vec<FamilyState>) {
+        out.push(FamilyState { root: drip.ocap.Ledger.open(limits(FAMILY_USD, 0, FAMILY_BOTS)), a: .Unborn, b: .Unborn, born: 0 })
+    }
+    fn actions(_m: Self, _s: FamilyState, mut out: Vec<FamilyAct>) {
+        for who in 0u8..3 {
+            for usd in 0..FAMILY_USD + 2 {
+                if who > 0 { out.push(FamilyAct.Carve { who, usd }) }
+                if usd > 0 { out.push(FamilyAct.Hold { who, usd }) }
+                for actual in 0..usd + 1 {
+                    if usd > 0 { out.push(FamilyAct.Settle { who, reserved: usd, actual }) }
+                }
+            }
+            if who > 0 { out.push(FamilyAct.Retire { who }) }
+        }
+    }
+    fn step(m: Self, s: FamilyState, a: FamilyAct) -> Option<FamilyState> { (try family_step(s, a, m.flaw)).ok() }
+    fn check(_m: Self, s: FamilyState, mut broken: Vec<verify.FailureId>) { family_check(s, mut broken) }
+}
+
+/// The invariant the explorer finds broken under `flaw`, or `""` when it proves the model.
+priv fn family_broken(flaw: Flaw) -> str {
+    let sp = verify.spec<FamilyModel, FamilyState, FamilyAct>(FamilyModel { flaw })
+    let found = sp.try_explore(.{ name: "budget-family", deadlock: false })
+    match found.verdict {
+        .Proved { .. } => "",
+        .Violated { id, .. } => id.op.clone(),
+        _ => "undecided",
+    }
+}
+
+test "model: a parent and its children never spend more than the parent's limit" {
+    let sp = verify.spec<FamilyModel, FamilyState, FamilyAct>(FamilyModel { flaw: .Sound })
+    let found = sp.try_explore(.{ name: "budget-family", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
+        assert states > 1_000
+        assert depth >= 6
+    } else {
+        assert false
+    }
+}
+
+test "model: the explorer catches each planted budget flaw" {
+    assert family_broken(.SiblingBlind) == "conservation"
+    assert family_broken(.RefundHolds) == "carved"
+    assert family_broken(.RefillBots) == "bots"
+    assert family_broken(.LoseLate) == "carved"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Random histories on a small tree, against a naive recomputation
+// ---------------------------------------------------------------------------------------------
+
+const MAX_NODES: u64 = 7
+
+const STEPS: u64 = 40
+
+/// One capability: its ledger under test, and the plain history the oracle recomputes from.
+pub struct TreeNode {
+    pub parent: u64
+    pub live: bool
+    pub ledger: drip.ocap.Ledger
+    pub open: Vec<drip.ocap.Spend>
+    pub paid: Vec<drip.ocap.Spend>
+}
+
+/// What a ledger should say, recomputed with plain sums.
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    pub spent: drip.ocap.Spend
+    pub held: drip.ocap.Spend
+    pub carved: drip.ocap.Spend
+    pub bots_used: u64
+    pub bots_carved: u64
+}
+
+priv fn sum(xs: Vec<drip.ocap.Spend>) -> drip.ocap.Spend {
+    let usd: u64 = 0
+    let tokens: u64 = 0
+    for x in xs {
+        usd += x.usd_micros
+        tokens += x.tokens
+    }
+    cost(usd, tokens)
+}
+
+priv fn tally(tree: Vec<TreeNode>, i: u64) -> Tally {
+    let usd: u64 = 0
+    let tokens: u64 = 0
+    let bots_used: u64 = 0
+    let bots_carved: u64 = 0
+    // A child always sits after its parent, so node 0 is nobody's child.
+    for k in i + 1..tree.len() {
+        if tree[k].parent != i { continue }
+        bots_used += 1
+        if tree[k].live {
+            let limit = tree[k].ledger.limit
+            usd += limit.usd_micros ?? 0
+            tokens += limit.tokens ?? 0
+            bots_carved += limit.bots ?? 0
+        } else {
+            let sub = tally(tree, k)
+            usd += sub.spent.usd_micros + sub.held.usd_micros + sub.carved.usd_micros
+            tokens += sub.spent.tokens + sub.held.tokens + sub.carved.tokens
+            bots_used += sub.bots_used + sub.bots_carved
+        }
+    }
+    Tally { spent: sum(tree[i].paid), held: sum(tree[i].open), carved: cost(usd, tokens), bots_used, bots_carved }
+}
+
+/// Everything really spent or reserved at or below `i`, whoever is alive, and the bots below it.
+priv fn really_used(tree: Vec<TreeNode>, i: u64) -> (u64, u64, u64) {
+    let paid = sum(tree[i].paid)
+    let open = sum(tree[i].open)
+    let usd = paid.usd_micros + open.usd_micros
+    let tokens = paid.tokens + open.tokens
+    let bots: u64 = 0
+    for k in i + 1..tree.len() {
+        if tree[k].parent == i {
+            let below = really_used(tree, k)
+            usd += below.0
+            tokens += below.1
+            bots += below.2 + 1
+        }
+    }
+    (usd, tokens, bots)
+}
+
+priv fn under(used: u64, limit: Option<u64>) -> bool {
+    match limit {
+        .None => true,
+        .Some(l) => used <= l,
+    }
+}
+
+/// `spent + held + carved <= limit`, and the same for bots.
+priv fn conserves(x: Tally, limit: drip.ocap.Budget) -> bool {
+    under(x.spent.usd_micros + x.held.usd_micros + x.carved.usd_micros, limit.usd_micros)
+        && under(x.spent.tokens + x.held.tokens + x.carved.tokens, limit.tokens)
+        && under(x.bots_used + x.bots_carved, limit.bots)
+}
+
+/// Whether `more` fits beside `used`. Zero always fits, even once an overrun has passed the limit.
+priv fn has_room(used: u64, more: u64, limit: Option<u64>) -> bool { more == 0 || under(used + more, limit) }
+
+/// Whether `usd`, `tokens` and `bots` more should be accepted on top of the tally.
+priv fn accepts(x: Tally, limit: drip.ocap.Budget, usd: u64, tokens: u64, bots: u64) -> bool {
+    has_room(x.spent.usd_micros + x.held.usd_micros + x.carved.usd_micros, usd, limit.usd_micros)
+        && has_room(x.spent.tokens + x.held.tokens + x.carved.tokens, tokens, limit.tokens)
+        && has_room(x.bots_used + x.bots_carved, bots, limit.bots)
+}
+
+priv fn draw_limit(mut t: std.Tape, hi: u64) -> Option<u64> {
+    if t.pick(5) == 0 { .None } else { .Some(t.uint_span(0, hi)) }
+}
+
+priv fn draw_budget(mut t: std.Tape, hi: u64) -> drip.ocap.Budget {
+    drip.ocap.Budget { usd_micros: draw_limit(mut t, hi), tokens: draw_limit(mut t, hi), bots: draw_limit(mut t, 6) }
+}
+
+/// Kills `i` and everything below it, deepest first.
+priv fn kill(mut tree: Vec<TreeNode>, i: u64, flaw: Flaw) fails { drip.ocap.BudgetError } {
+    for k in i + 1..tree.len() {
+        if tree[k].parent == i && tree[k].live { kill(mut tree, k, flaw)? }
+    }
+    let dead = tree[i].ledger.clone()
+    let p = tree[i].parent
+    retire_with(mut tree[p].ledger, dead, flaw)?
+    tree[i].live = false
+}
+
+/// Settles on `i`, then on each parent up to and including the first live one.
+priv fn settle_up(mut tree: Vec<TreeNode>, i: u64, reserved: drip.ocap.Spend, actual: drip.ocap.Spend, flaw: Flaw) fails { drip.ocap.BudgetError } {
+    settle_with(mut tree[i].ledger, reserved, actual, flaw)?
+    if flaw == .LoseLate { return }
+    let at = i
+    while !tree[at].live {
+        at = tree[at].parent
+        tree[at].ledger.settle_retired(reserved, actual)?
+    }
+}
+
+/// Runs one random history; false as soon as a ledger departs from the oracle.
+priv fn tree_history(mut t: std.Tape, flaw: Flaw) -> bool fails { drip.ocap.BudgetError } {
+    let overruns = t.bool()
+    let overran = false
+    let root = drip.ocap.Ledger.open(draw_budget(mut t, 30))
+    let tree: Vec<TreeNode> = [TreeNode { parent: 0, live: true, ledger: root, open: [], paid: [] }]
+    for _ in 0..STEPS {
+        let i = t.pick(tree.len())
+        let limit = tree[i].ledger.limit
+        let before = tree[i].ledger.available()
+        match t.pick(4) {
+            0 => {
+                if !tree[i].live || tree.len() >= MAX_NODES { continue }
+                let ask = draw_budget(mut t, 12)
+                let shaped = (ask.usd_micros is .Some(_) || limit.usd_micros is .None)
+                    && (ask.tokens is .Some(_) || limit.tokens is .None)
+                    && (ask.bots is .Some(_) || limit.bots is .None)
+                let fits = shaped
+                    && accepts(tally(tree, i), limit, ask.usd_micros ?? 0, ask.tokens ?? 0, (ask.bots ?? 0) + 1)
+                let got = try carve_with(mut tree[i].ledger, ask, flaw)
+                if got.is_ok() != fits { return false }
+                if got is .Ok(ledger) {
+                    if !ledger.limit.within(limit) || !tree[i].ledger.available().within(before) { return false }
+                    tree.push(TreeNode { parent: i, live: true, ledger, open: [], paid: [] })
+                }
+            },
+            1 => {
+                if !tree[i].live { continue }
+                let ask = cost(t.uint_span(0, 8), t.uint_span(0, 8))
+                let fits = accepts(tally(tree, i), limit, ask.usd_micros, ask.tokens, 0)
+                let got = try tree[i].ledger.hold(ask)
+                if got.is_ok() != fits { return false }
+                if fits {
+                    if !tree[i].ledger.available().within(before) { return false }
+                    tree[i].open.push(ask)
+                }
+            },
+            2 => {
+                if tree[i].open.is_empty() { continue }
+                let at = t.pick(tree[i].open.len())
+                let reserved = tree[i].open[at]
+                let extra: u64 = if overruns { 5 } else { 0 }
+                let actual = cost(t.uint_span(0, reserved.usd_micros + extra), t.uint_span(0, reserved.tokens + extra))
+                if actual.usd_micros > reserved.usd_micros || actual.tokens > reserved.tokens { overran = true }
+                settle_up(mut tree, i, reserved, actual, flaw)?
+                let _ = try tree[i].open.swap_remove(at)
+                tree[i].paid.push(actual)
+            },
+            _ => {
+                if i == 0 || !tree[i].live { continue }
+                kill(mut tree, i, flaw)?
+            },
+        }
+        for k in 0..tree.len() {
+            let l = tree[k].ledger.clone()
+            let want = tally(tree, k)
+            let told = Tally { spent: l.spent, held: l.held, carved: l.carved, bots_used: l.bots_used, bots_carved: l.bots_carved }
+            if told != want || !l.available().within(l.limit) { return false }
+            if !overran {
+                let real = really_used(tree, k)
+                if !conserves(want, l.limit) { return false }
+                if !under(real.0, l.limit.usd_micros) || !under(real.1, l.limit.tokens) || !under(real.2, l.limit.bots) { return false }
+            }
+        }
+    }
+    true
+}
+
+test "random carve, hold, settle and retire histories conserve every limit in the tree" {
+    verify.property(.{ name: "budget_tree", seed: 20261225, trials: 1000 }) { mut t =>
+        (try tree_history(mut t, .Sound)) is .Ok(true)
+    }
+}
+
+/// Whether random histories catch `flaw`.
+priv fn tree_catches(flaw: Flaw) -> bool {
+    let proof = verify.check(.{ name: "budget_tree_flawed", seed: 20261225, trials: 1000 }) { mut t =>
+        (try tree_history(mut t, flaw)) is .Ok(true)
+    }
+    proof is .Violated { .. }
+}
+
+test "random histories catch each planted budget flaw" {
+    assert tree_catches(.SiblingBlind)
+    assert tree_catches(.RefundHolds)
+    assert tree_catches(.RefillBots)
+    assert tree_catches(.LoseLate)
+    assert tree_catches(.HideOverrun)
+}
