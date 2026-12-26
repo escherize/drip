@@ -1,0 +1,105 @@
+/// Tests for commands that change the saved profiles while another one does.
+namespace drip.cli
+
+/// `drip mcp` in another process, which saves the profile of a new bot just as a command that is
+/// about to change the config waits for the server.
+priv layer SavesMeanwhile(name: str, token: str): http.Call needs { http.Call, ProfileSink } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let r = http.Call.open(req)?
+        // Only the first request finds the name free.
+        let saved: Option<bool> = try { ProfileSink.save(ProfileName.parse(name)?, "http://local", .Some(drip.domain.RawToken.parse(token)?))? }
+        let _ = saved
+        r
+    }
+    ..
+}
+
+test "a bot's token saved while another command waits for the server is not lost" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-race")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                let env: Vec<(str, str)> = [("DRIP_CONFIG", path.clone())]
+                let bot = bot_token(root, "helper")?
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let runs: Vec<(str, Vec<str>)> = [
+                    ("one", ["login", "--url", "http://local", "--token", root.clone(), "--profile", "me"]),
+                    ("two", ["login", "--url", "http://local", "--token", root.clone(), "--profile", "me"]),
+                    ("three", ["spawn", "saved", "--save-profile", "saved", "--stream", "ENG"]),
+                    ("four", ["stream", "--default", "ENG"]),
+                ]
+                let names: Vec<str> = []
+                for (name, args) in runs {
+                    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?), ProfileSink.Live } {
+                        provide { SavesMeanwhile(name, bot) } { assert cli_env(env, args)?.status == 0 }
+                        names.push(name.clone())
+                        let c = load_config()?
+                        for n in names { assert c.profiles.get_view(n) is .Some(p) && p.token == bot }
+                        // What the command itself was for is there too.
+                        assert c.default == .Some("me") && c.profiles.get_view("me") is .Some(p) && p.token == root
+                    }
+                }
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?) } {
+                    let c = load_config()?
+                    assert c.profiles.contains("saved") && c.profiles.get_view("me") is .Some(p) && p.stream == .Some("ENG")
+                }
+            }
+        }
+    }
+}
+
+/// Whether nobody holds the lock of the config at `path`.
+priv fn is_free(path: str) -> bool needs { std.sys.Fs } {
+    let got: Result<bool, std.sys.IoError> = try std.sys.Fs.with_lock("${path}.lock", .ExclusiveNonBlocking) { => true }
+    got.is_ok()
+}
+
+/// A disk that takes no new config from anyone who does not hold its lock.
+priv layer NeedsLock: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with("config.json") && is_free(to) { fail std.sys.io_of(std.os.EACCES, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let path = to.to_str() ?? ""
+        if path.ends_with("config.json") && is_free(path) { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "every command that changes the config holds its lock, and gives it back" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-lock")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "a/config.json")
+                let env: Vec<(str, str)> = [("DRIP_CONFIG", path.clone())]
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let runs: Vec<(Vec<str>, u8)> = [
+                    (["login", "--url", "http://local", "--token", root.clone(), "--profile", "me"], 0),
+                    (["spawn", "saved", "--save-profile", "saved", "--stream", "ENG"], 0),
+                    (["stream", "--default", "ENG"], 0),
+                    (["profile", "saved"], 0),
+                    (["profile", "nobody"], 3),
+                    (["profile", "--rm", "saved"], 0),
+                    (["profile", "--rm", "saved"], 3),
+                ]
+                for (args, status) in runs {
+                    assert provide { NeedsLock } { cli_env(env, args)?.status } == status
+                    assert is_free(path)
+                }
+                // The disk does refuse whoever has no lock.
+                let refused: Result<(), CliError> = provide { NeedsLock } { try save_config(path, StoredConfig { default: .None, profiles: Map.new() }) }
+                assert refused is .Err(e) && e.code == "io_error"
+            }
+        }
+    }
+}

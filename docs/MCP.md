@@ -147,5 +147,6 @@ The answer to `?at=` has `dag.nodes` (each with `status`, `blocked_by`, `ready` 
 | A tool is missing | The credential lacks the right. Compare `drip_whoami` with the table. |
 | `capability_revoked`, or `there is no profile ...` when `drip mcp` starts | The bot was revoked, which also removes its profile. Ask whoever spawned you for a new one. |
 | `stale_fence` | You claimed the issue again, which gave you a new fence, or someone else did. Use the fence of your newest claim. |
+| `gate` when you claim or complete | The issue waits for a gate that no person has approved. Ask a person to decide it, and take other work. |
 | `not_claimed` | Your lease ran out or was given back. Claim the issue again if it is still open. |
 | `a check needs 'evidence'` | Give `command`, `result` and `evidence` for every check. |

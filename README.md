@@ -108,7 +108,7 @@ New in v0.5.0. All of it needs only the server and a browser, and each reader se
 
 ## Ask a person first
 
-A gate is an issue that only a person's decision closes. Bots can ask, look and check, but the kernel refuses a bot's decision however it is sent. Whatever the gate blocks waits.
+A gate is an issue that only a person's decision closes. Bots can ask, look and check, but the kernel refuses a bot's decision however it is sent. Whatever the gate blocks waits: until a person approves, no bot can claim or close it, or anything further down the line. A person still can.
 
 ```sh
 drip new "Deploy to production" --parent CORE-1                                                  # CORE-3

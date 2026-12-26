@@ -110,13 +110,17 @@ priv fn RefoldReach.sees_spec(r: RefoldReach, st: drip.state.WorldState, blobs: 
 /// `updated_seq`, fencing tokens and block positions) are those of the real log. An event out of
 /// reach becomes a filler that changes nothing; a node out of reach becomes an untitled stub,
 /// since node numbers may not skip.
+///
+/// An edge to a stream that nothing in reach is linked to any more cannot be folded, for want of its
+/// far end, although the reader sees it come and go. The last answer holds, by its target, the newest
+/// such event: it is the target's version as much as any other.
 priv fn refold(
     st: drip.state.WorldState,
     blobs: drip.event.BlobStore,
     events: [drip.event.LogEvent],
     r: RefoldReach,
     me: drip.domain.PrincipalId,
-) -> (drip.state.WorldState, Vec<drip.event.LogEvent>) fails { drip.state.ApplyError } {
+) -> (drip.state.WorldState, Vec<drip.event.LogEvent>, Map<drip.domain.NodeKey, u64>) fails { drip.state.ApplyError } {
     let texts = blobs.clone()
     let stub_title = texts.put(0, STUB)
     let nothing = texts.put(0, "")
@@ -124,6 +128,7 @@ priv fn refold(
     let seen: Vec<drip.event.LogEvent> = []
     let views: Set<drip.domain.ViewSlug> = []
     let out = drip.state.WorldState.new()
+    let edged: Map<drip.domain.NodeKey, u64> = Map.new()
     let sealer = drip.event.new_hasher()
     let folder = drip.event.new_hasher()
     for e in events {
@@ -182,8 +187,9 @@ priv fn refold(
         let sealed = drip.event.seal(e.seq, move draft, out.head(), mut sealer)
         drip.state.apply_event(mut out, mut folder, sealed, texts)?
         if visible { seen.push(e.clone()) }
+        if visible && !keep && e.kind.node() is .Some(to) { edged.insert(to.clone(), e.seq) }
     }
-    (out, seen)
+    (out, seen, edged)
 }
 
 priv fn RefoldReach.keeps_edge(r: RefoldReach, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) -> bool {
@@ -197,7 +203,8 @@ priv fn RefoldReach.keeps_edge(r: RefoldReach, from: drip.domain.NodeKey, to: dr
 
 /// The first thing on which the projection `a` and the re-folded `b` disagree, at any of `times`.
 /// The two differ by design in the head, and in the version of a stub, which the projection hides.
-priv fn disagreement(a: drip.state.WorldState, b: drip.state.WorldState, r: drip.state.Reach, times: Vec<u64>) -> Option<str> {
+/// `edged` is what `refold` could not fold into the versions of `b`.
+priv fn disagreement(a: drip.state.WorldState, b: drip.state.WorldState, edged: Map<drip.domain.NodeKey, u64>, r: drip.state.Reach, times: Vec<u64>) -> Option<str> {
     if a.seq() != b.seq() { return .Some("seq") }
     if a.streams() != b.streams() { return .Some("streams: ${a.streams()} / ${b.streams()}") }
     let (xs, ys) = (a.nodes(), b.nodes())
@@ -207,7 +214,7 @@ priv fn disagreement(a: drip.state.WorldState, b: drip.state.WorldState, r: drip
         if !r.nodes.contains(want.key) {
             want.updated_seq = 0
             want.updated_at = want.created_at
-        }
+        } else if edged.get_cloned(want.key) is .Some(seq) { want.updated_seq = std.num.max(want.updated_seq, seq) }
         if xs[i] != want { return .Some("node: ${xs[i]} / ${want}") }
     }
     if a.dag() != b.dag() { return .Some("dag: ${a.dag().edges()} / ${b.dag().edges()}") }
@@ -246,12 +253,12 @@ priv fn agrees(eng: drip.engine.Engine, token: drip.domain.RawToken) -> Option<s
     let events = eng.events()?
     let r = drip.state.Reach.of(eng.state(), eff)
     let live = eng.state().project(eng.blobs(), r, eff.holder, STUB)
-    let (want, seen) = refold(eng.state(), eng.blobs(), events, RefoldReach.of(eng.state(), events, eff), eff.holder) catch { e => return .Some("the oracle failed: ${e}") }
+    let (want, seen, edged) = refold(eng.state(), eng.blobs(), events, RefoldReach.of(eng.state(), events, eff), eff.holder) catch { e => return .Some("the oracle failed: ${e}") }
     let shown = [e.seq for e in events if r.sees_event(eng.state(), eng.blobs(), e)]
     let expected = [e.seq for e in seen]
     if shown != expected { return .Some("events: ${shown} / ${expected}") }
     let now = drip.engine.Clock.now()
-    disagreement(live, want, r, [now, now + 30, now + 100, now + 1000])
+    disagreement(live, want, edged, r, [now, now + 30, now + 100, now + 1000])
 }
 
 priv fn spec_for(slug: str, stream: drip.domain.StreamKey, under: Option<drip.domain.NodeKey>) -> Option<drip.views.ViewSpec> {
@@ -307,12 +314,40 @@ priv fn scoped_history(mut t: std.Tape) -> str
     ""
 }
 
-test "the live projection agrees with a re-fold of the filtered log on random histories" {
-    verify.property(.{ name: "scoped_projection", seed: 20261224, trials: 300 }) { mut t =>
+/// Whether the projection and the oracle agree on `trials` random histories from `seed`.
+priv fn check_histories(seed: u64, trials: u64) needs { std.test.Asserts } {
+    verify.property(.{ name: "scoped_projection", seed, trials }) { mut t =>
         provide { drip.engine.TestKernel } {
             let parted: Option<str> = try scoped_history(mut t)
             parted == .Some("")
         }
+    }
+}
+
+test "the live projection agrees with a re-fold of the filtered log on random histories" { check_histories(20261224, 300) }
+
+// Its trial 114 links two streams and unlinks them again.
+test "the live projection agrees with a re-fold on the histories of seed 7932" { check_histories(7932, 150) }
+
+test "the live projection agrees with a re-fold on the histories of other seeds" {
+    for seed in 1..7 { check_histories(seed, 60) }
+}
+
+test "a link to another stream that came and went still counts as a change of its target" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ops = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: title("Ops")? })?
+        let far = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Far")?
+        let near = mk_node(mut fx.eng, fx.root, ops, .None, "Near")?
+        let viewer = spawn(mut fx.eng, fx.root, "viewer", drip.ocap.CapScope.stream_only(ops), drip.ocap.CapRights { read: true }, 0)?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: far.clone(), to: near.clone(), kind: .Blocks })?
+        assert agrees(fx.eng, viewer.token)? is .None
+        let _ = fx.eng.run(fx.root, .RemoveEdge { from: far, to: near.clone(), kind: .Blocks })?
+        assert agrees(fx.eng, viewer.token)? is .None
+        // Later news is newer than the link.
+        say(mut fx.eng, fx.root, near, "comment@1", "hello")?
+        assert agrees(fx.eng, viewer.token)? is .None
     }
 }
 
