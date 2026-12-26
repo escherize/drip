@@ -7,6 +7,19 @@ description: Run a drip project from /hq, maintain the Ready Frontier, delegate 
 
 Use [drip](../drip/SKILL.md) for the CLI contract and [drip-worker](../drip-worker/SKILL.md) for the worker handoff.
 
+## Organize the work
+
+| Level | Use one per | Make it | Matching scope |
+| --- | --- | --- | --- |
+| Workspace | team: one server, one database, one event log | `drip up` | `*` |
+| Stream | repository, product or domain | `drip stream CORE "Core"` | `stream:CORE` |
+| Milestone | release or initiative: a root issue labelled `kind=milestone` | `drip new "Ship v1.0" --milestone` | `subtree:CORE-1` |
+| Issue | unit that one worker can claim, finish and prove | `drip new "Write the importer" --parent CORE-1` | `subtree:CORE-2` |
+
+**Milestone or new stream?** Add a milestone when the work ends and belongs to a stream you already have: a release, a migration, a launch. Add a stream when the work has no end date and its own repository, product or audience. Do not make a stream per release, per sprint or per agent. Progress adds up below a milestone, and a parent and its children always share a stream. A `blocks` link may cross streams, so a website launch can wait for an API release.
+
+Scope a planner to its stream (`--stream KEY`) and a worker to its issue (`--under KEY`). A bot spawned with neither gets your own scope. Size an issue so that one worker can finish and prove it under one lease. If it needs two workers, split it.
+
 ## Build the issue DAG
 
 - Put the outcome and acceptance checks on the root. Mark structural release roots and release gates with `--milestone` (`kind=milestone`); rollups count `parent_of` descendants on roots and incoming `blocks` prerequisites on childless gates. Give each child a deliverable, a write boundary, a verification command or procedure, and an expected result.
@@ -24,7 +37,9 @@ Use `drip dag` (or `drip dag --milestones` / `--depth 0` for high-level progress
 
 Between dispatches, run `drip inbox --wait 10m --after CURSOR` with the cursor of the last answer: it returns when a worker mentions you, comments on work you created or sets it to `in-review`, or when an issue becomes ready. To follow one node, use `drip wait KEY --after SEQ --timeout 10m`, then `drip show KEY --after SEQ` for only its new blocks. Each answer ends with a `next:` line to copy. For a pool of interchangeable workers, scope them to a common parent and let each take its next node with `drip claim --ready --under KEY --wait 10m`. Pass long acceptance criteria to `drip new TITLE --parent GOAL --body -` on stdin.
 
-From the authorized coordinator identity, mint a leaf capability for DRIP-42:
+With the `drip_...` MCP tools, call `drip_create_issue`, then `drip_spawn_worker` with `under`. The token is saved as a profile and never shown; start the worker's agent with the `mcp` entry in the answer, and call `drip_revoke_worker` when it is done. See [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md).
+
+Without them, mint a leaf capability for DRIP-42 from the authorized coordinator identity:
 
 ```sh
 drip spawn worker-42 --under DRIP-42 --rights read,write,claim,spawn_issue --depth 0 --ttl 2h --env
@@ -33,6 +48,12 @@ drip spawn worker-42 --under DRIP-42 --rights read,write,claim,spawn_issue --dep
 Omit `spawn_issue` when the assignment needs no child issues. This issues a drip identity and credential. Before launching, confirm the grant with `drip whoami --check DRIP-42 --cap CAP_ID`, which explains what that capability may do there. Launch the worker with the host's agent runner and inject the credential privately. Keep `--env` output out of captured logs and shell traces. Record the principal and capability IDs, issue, and expiry in the dispatch record. Reconcile an ambiguous spawn before retrying.
 
 Give the worker its issue, approved paths, base revision, prerequisite evidence, acceptance checks, and review handoff. Include any context its subtree cannot read.
+
+## Leave decisions to people
+
+Put a gate before each step that a person must approve: `drip_request_approval`, `"gate": true` in a plan, or `--label kind=gate`. Put all the evidence on it first, since a later `finding@1`, `proof@1` or edit voids an approval. Tell the person the gate's key; `drip gate` and the control room at `/control` list what awaits them. Never decide a gate with a person's credential. Whoever acts on it runs `drip gate KEY --check` right before.
+
+`/control` also shows leases about to end and proven work in review that nobody holds. `/agents` shows what each worker holds and what a revocation would end. Both follow the server live.
 
 ## Review and retire
 

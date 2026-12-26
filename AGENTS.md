@@ -10,7 +10,7 @@ Core rules for every contributor and spawned agent:
 1. **Foundational thinking first:** Keep the kernel minimal and physical (DAG nodes/edges, append-only Merkle event log + redactable blobs, atomic claims, typed schema blocks, attenuable object capabilities). Never weld opinionated workflow state machines into the kernel — put policy in **views** and **skills** (Bitter Lesson).
 2. **Parse, Don't Validate:** Parse all external strings (CLI args, HTTP bodies, query params, tokens, keys) once at the boundary into opaque types in `drip.domain`. Internal code never accepts raw `str` for IDs, keys, or tokens.
 3. **Ghosts of Departed Proofs (GDP) — Structural, Never Ceremonial:**
-   - All proof witnesses (`AuthProof`, `AcyclicEdgeProof`, `HeldClaimProof`, `AttenuationProof`) are `linear struct` types sealed to `namespace drip.proofs`.
+   - All proof witnesses (`AuthProof`, `AcyclicEdgeProof`, `HeldClaimProof`, `AttenuationProof`, `ApprovalProof`) are `linear struct` types sealed to `namespace drip.proofs`.
    - Every kernel mutation consumes the required linear proofs. Never bypass `drip.proofs` or replace proof consumption with boolean checks.
 4. **True Object Capabilities (Zero Ambient Authority):**
    - No global "Admin" boolean, no legacy all-team hacks.
@@ -28,7 +28,7 @@ Core rules for every contributor and spawned agent:
 
 - `packages/core` — Pure Blood kernel (`caps: []`): domain types, OCap lattice, linear GDP proofs, Merkle event log, DAG projection (`pkg/graph`), view evaluator, and `pkg/verify` model checks.
 - `packages/store` — Persistent SQLite WAL + content-addressed blob store (`pkg/sql` + `pkg/sql/sqlite`).
-- `packages/web` — Pure Blood HTML/SVG/CSS UI (`caps: []`): landing page, Linear-like Board/List/Detail views, interactive Sugiyama-layered DAG view, Delegation Tree console, user-written views, and Event Log viewer.
-- `packages/server` — Multi-user HTTP/1.1 + SSE server (`pkg/http`), JSON API, OCap auth, invite links, and loopback integration tests.
-- `packages/cli` — Native `drip` binary: server runner (`drip up` / `drip serve`), agent/human CLI client, ASCII DAG renderer, and bundled skills (`drip skill`).
-- `skills/` — Full skillfile suite (`drip`, `drip-coordinator`, `drip-worker`, `drip-pstack`, `drip-views`, `drip-verify`).
+- `packages/web` — Pure Blood HTML/SVG/CSS UI (`caps: []`): landing page, Linear-like Board/List/Detail views, interactive Sugiyama-layered DAG view, live Delegation Tree, control room, gate pages, replay scrubber, user-written views, and Event Log viewer.
+- `packages/server` — Multi-user HTTP/1.1 + SSE server (`pkg/http`), JSON API, OCap auth, invite links, gates, replay, the live pulse stream, and loopback integration tests.
+- `packages/cli` — Native `drip` binary: server runner (`drip up` / `drip serve`), agent/human CLI client, ASCII DAG renderer, MCP server (`drip mcp`), and bundled skills (`drip skill`).
+- `skills/` — Full skillfile suite (`drip`, `drip-coordinator`, `drip-worker`, `drip-pstack`, `drip-views`, `drip-verify`). After editing one, copy it into `packages/cli/src/skills_embed.blood`: tests compare the two byte for byte.
