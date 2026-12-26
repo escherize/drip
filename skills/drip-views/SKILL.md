@@ -27,7 +27,7 @@ Keep workflow vocabulary in labels, ViewSpecs, and skills. The same graph can su
 - Pick `board` for grouped columns, `list` for a backlog or queue, `dag` for dependencies, `agents` for delegation, or `log` for activity.
 - Set `group_by` to a label key (boards group by it, with `status` ordered `backlog`, `todo`, `in-progress`, `in-review`, `done`, `cancelled`) and `columns` to the label keys that matter to readers. `drip view SLUG --json` returns whole issues, so read a column from the row's `labels`.
 - Put label predicates in `filter` (`key=value`, `key!=value`, `key?`, or `!key`). `under_node` selects the root and its `parent_of` descendants. `has_schema` selects nodes carrying the exact schema version. Set `ready_only` to `true` for the Ready Frontier. Combine these constraints to narrow the authorized projection.
-- Use `sort` (`number`, `title`, `created`, `updated`, `priority` (urgent first, no priority last), or `label:<key>`, with a leading `-` for descending) for deterministic display order. End with `number` if earlier sort fields can tie.
+- Use `sort` (`number`, `title`, `created`, `updated`, `priority` (urgent first, no priority last), or `label:<key>`, with a leading `-` for descending) for deterministic display order. End with `number` if earlier sort fields can tie. Cancelled issues always come last in a list or column.
 
 The example shows work in one subtree with a submitted proof. For an active-work board, omit `has_schema`. The presence of a proof says only that evidence was submitted. Use a review decision to record acceptance.
 
