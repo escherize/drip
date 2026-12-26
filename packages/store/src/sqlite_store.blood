@@ -142,20 +142,41 @@ priv fn insert_blob(seq: u64, text: str) -> sql.Query {
     sql"INSERT OR IGNORE INTO blobs(address, content) VALUES($address, $content)"
 }
 
-/// Runs `queries` in order, and then blanks what the redactions among `events` name, all in one
-/// transaction: a redaction's text is gone from the live rows as soon as its event is there.
-priv fn write_all(writer: Shared<Mutex<()>>, queries: Vec<sql.Query>, events: Vec<drip.event.LogEvent>) needs { sql.Db } fails { drip.engine.StoreError } {
-    let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () =>
-        try {
-            sql.tx_write(|mut tx: sql.Tx| -> () {
-                for q in queries { let _ = tx.exec(q)? }
-                for e in events {
-                    if e.kind is .PayloadRedacted { payload } { blank(mut tx, payload, e.at)? }
-                }
-            })?
+/// Refuses `events` unless they are, in order, the next ones of the log. A gap could never be
+/// filled again, and no workspace whose log has one opens.
+priv fn follow_on(mut tx: sql.Tx, events: [drip.event.LogEvent]) needs { sql.Db } fails { sql.Error, drip.engine.StoreError } {
+    if events.is_empty() { return }
+    let next: u64 = match tx.scalar_opt<str>(sql"SELECT MAX(seq) FROM events")? {
+        .Some(last) => number(last)? + 1,
+        .None => 0,
+    }
+    for i in 0..events.len() {
+        if events[i].seq != next + i {
+            fail drip.engine.StoreError { why: "the log has moved on: its next event is ${next + i}, not ${events[i].seq}" }
         }
-    })
-    if done is .Err(err) { fail storage_error(err) }
+    }
+}
+
+/// Appends `events` by running `queries` in order, and then blanks what the redactions among them
+/// name, all in one transaction: a redaction's text is gone from the live rows as soon as its event
+/// is there. Nothing is written unless `events` continue the log.
+priv fn write_tx(queries: Vec<sql.Query>, events: Vec<drip.event.LogEvent>) needs { sql.Db } fails { drip.engine.StoreError } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        follow_on(mut tx, events)?
+        for q in queries { let _ = tx.exec(q)? }
+        for e in events {
+            if e.kind is .PayloadRedacted { payload } { blank(mut tx, payload, e.at)? }
+        }
+    }) catch {
+        drip.engine.StoreError { why } => fail drip.engine.StoreError { why },
+        err => fail storage_error(err),
+    }
+}
+
+/// `write_tx`, as the only writer.
+priv fn write_all(writer: Shared<Mutex<()>>, queries: Vec<sql.Query>, events: Vec<drip.event.LogEvent>) needs { sql.Db } fails { drip.engine.StoreError } {
+    let done = Shared.with_mutex<(), Result<(), drip.engine.StoreError>>(writer, { mut _guard: () => try write_tx(queries, events) })
+    if done is .Err(err) { fail err }
 }
 
 /// Leaves no copy of scrubbed text in the database file or its WAL.
@@ -243,6 +264,8 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
     let writer: Shared<Mutex<()>> = initialize()?
 
     fn commit(batch: drip.engine.Batch) fails { drip.engine.StoreError } {
+        // Its key or invite would stand for an event that does not exist.
+        if batch.entries.is_empty() { fail drip.engine.StoreError { why: "a batch needs at least one event" } }
         let queries: Vec<sql.Query> = []
         let events: Vec<drip.event.LogEvent> = []
         for x in batch.entries {
@@ -604,7 +627,12 @@ priv fn verify_backup(snap: Snapshot, path: str, scratch: str) -> drip.event.Cha
     rep
 }
 
-/// Builds, verifies and syncs the backup inside `stage`, then moves it to `dest`.
+priv fn exists_already(path: str) -> drip.engine.StoreError { drip.engine.StoreError { why: "${path} already exists" } }
+
+/// Builds, verifies and syncs the backup inside `stage`, then publishes it at `dest`.
+///
+/// Until then nothing is at `dest`, and from then on nothing here touches it: whatever is there is
+/// either the finished backup or somebody else's file.
 priv fn build_backup(snap: Snapshot, stage: str, dest: str) -> BackupReport needs { std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError, std.sys.IoError } {
     let file = std.path.join(stage, "backup.db")
     create_private(file, [])?
@@ -616,16 +644,15 @@ priv fn build_backup(snap: Snapshot, stage: str, dest: str) -> BackupReport need
     let synced = try std.sys.Fs.sync(fd, .Stable)
     std.sys.Fs.close(move fd)?
     if synced is .Err(e) { fail e }
-    // Renaming replaces, so `dest` is claimed first: this fails if it has appeared meanwhile.
-    create_private(dest, [])?
-    let parent = std.path.parent(dest) catch { std.NotFound => "." }
-    let moved: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.rename(file, dest)?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    // Renaming would replace a file that has appeared meanwhile; linking fails instead. The name in
+    // `stage` goes with it.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(file), std.path.OsPath.from_str(dest)) catch {
+        std.sys.IoError { kind, .. } if kind is .Exists => fail exists_already(dest),
+        e => fail e,
     }
-    if moved is .Err(e) {
-        std.sys.Fs.remove(dest) catch { left => fail drip.engine.StoreError { why: "${e}; and the unfinished ${dest} could not be removed: ${left}" } }
-        fail e
+    let parent = std.path.parent(dest) catch { std.NotFound => "." }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent })) catch {
+        e => fail drip.engine.StoreError { why: "the backup at ${dest} is complete, but may not survive a power failure: ${e}" },
     }
     BackupReport { path: dest.clone(), events: rep.len, head: rep.head, root: rep.root, bytes }
 }
@@ -633,15 +660,18 @@ priv fn build_backup(snap: Snapshot, stage: str, dest: str) -> BackupReport need
 /// Writes a consistent, standalone copy of the live database to `dest`, readable by this user only.
 ///
 /// `dest` must not exist, and appears only once the backup has been opened on its own, replayed
-/// from genesis and found to hold exactly the live log; on any failure it is not created. Only live
-/// rows are copied, so text that was redacted but not yet purged stays out of the backup.
+/// from genesis and found to hold exactly the live log. On failure it is not created, but for one
+/// case, which the error names: the finished backup is there, and its directory could not be synced.
+/// Only live rows are copied, so text that was redacted but not yet purged stays out of the backup.
+///
+/// The file system must support hard links, the one way to publish a file without replacing another.
 ///
 /// This SQLite port has no `VACUUM INTO`; one read transaction over every table stands in for it.
 pub fn backup_to(dest: str) -> BackupReport needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { drip.engine.StoreError } {
     // A stale side file would be taken for the backup's own.
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = "${dest}${suffix}"
-        if std.sys.Fs.exists(path) catch { e => fail file_error(e) } { fail drip.engine.StoreError { why: "${path} already exists" } }
+        if std.sys.Fs.exists(path) catch { e => fail file_error(e) } { fail exists_already(path) }
     }
     let snap = snapshot() catch { e => fail storage_error(e) }
     let stage = private_dir("${dest}.partial")?

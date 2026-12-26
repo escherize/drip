@@ -125,3 +125,183 @@ test "the log is read from any point on" {
         assert eng.event_at(2)? == .Some(all[2].clone()) && eng.event_at(4)? is .None
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// DRIP-42: a commit continues the log, or is refused whole
+// ---------------------------------------------------------------------------------------------
+
+/// `n` events that follow each other from `first` on, by whoever wrote the last one of `eng`.
+priv fn following(eng: drip.engine.Engine, first: u64, n: u64) -> Vec<drip.engine.Entry> needs { drip.engine.EventStore } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let sealer = drip.event.new_hasher()
+    let events = eng.events()?
+    for e in events { sealer.push_leaf(e.hash.bytes) }
+    let last = events[events.len() - 1]
+    let prev = eng.head()
+    let out: Vec<drip.engine.Entry> = []
+    for i in 0..n {
+        let seq = first + i
+        let text = "Stream ${i}"
+        let kind = drip.event.EventKind.StreamCreated { stream: drip.domain.StreamKey.parse(["AAA", "BBB", "CCC"][i])? }
+        let draft = drip.event.Draft { at: last.at, actor: last.actor.clone(), cap: last.cap.clone(), kind, payload_hash: drip.event.payload_digest(seq, text) }
+        let event = drip.event.seal(seq, move draft, prev, mut sealer)
+        prev = event.hash
+        out.push(drip.engine.Entry { event, text })
+    }
+    out
+}
+
+test "a commit that is empty or leaves a gap is refused and changes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let (seq, head) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let _ = one_node(mut eng)?
+            let who = eng.events()?[0].actor.clone()
+            let next = eng.seq()
+            let idem = drip.engine.IdemEntry { actor: who.clone(), key: "k", record: drip.engine.IdemRecord { seq: next, request: eng.head() } }
+            let invite = drip.engine.PendingInvite { id: "inv", cap: drip.domain.CapId.parse("cap_x")?, sealed: "sealed" }
+            let good = following(eng, next, 3)?
+            let bad: Vec<Vec<drip.engine.Entry>> = [
+                [],
+                following(eng, next + 1, 1)?,
+                following(eng, next + 1, 2)?,
+                following(eng, next - 1, 1)?,
+                // These start where they should.
+                [good[0].clone(), good[2].clone()],
+                [good[0].clone(), good[0].clone()],
+                [good[0].clone(), good[2].clone(), good[1].clone()],
+            ]
+            let before = rows()?
+            for entries in bad {
+                let batch = drip.engine.Batch { entries: entries.clone(), idem: .Some(idem.clone()), invite: .Some(invite.clone()) }
+                let done = try drip.engine.EventStore.commit(batch)
+                assert done is .Err(e) && e.why.contains(if entries.is_empty() { "at least one event" } else { "the log has moved on" })
+                assert rows()? == before
+                assert drip.engine.EventStore.lookup_idem(who, "k")? is .None && drip.engine.EventStore.invites()?.is_empty()
+                assert verify_full_replay()?.head == eng.head()
+            }
+            assert (try drip.engine.EventStore.append(good[1].event)).is_err() && rows()? == before
+
+            // The same key, invite and events go through once they are in order.
+            drip.engine.EventStore.commit(drip.engine.Batch { entries: good.clone(), idem: .Some(idem.clone()), invite: .Some(invite.clone()) })?
+            assert drip.engine.EventStore.lookup_idem(who, "k")? == .Some(idem.record) && drip.engine.EventStore.invites()? == [invite.clone()]
+            (next + 3, good[2].event.hash)
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            assert eng.seq() == seq && eng.head() == head && eng.verify_log()?.len == seq
+        }
+    }
+}
+
+test "an empty log starts at event zero only" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let all = provide { drip.engine.EventStore.Memory } {
+            let eng = drip.engine.Engine.open()?
+            let _ = one_node(mut eng)?
+            eng.events()?
+        }
+        let second = drip.engine.Entry { event: all[1].clone(), text: "" }
+        assert (try drip.engine.EventStore.commit(drip.engine.Batch { entries: [second.clone()], idem: .None, invite: .None })).is_err()
+        assert rows()? == [0, 0, 0, 0]
+        drip.engine.EventStore.commit(drip.engine.Batch { entries: [drip.engine.Entry { event: all[0].clone(), text: "" }, second], idem: .None, invite: .None })?
+        assert verify_events()? == 2
+    }
+}
+
+/// How many events there are, once their chain has been verified.
+priv fn verify_events() -> u64 needs { drip.engine.EventStore } fails { drip.engine.StoreError, drip.event.ChainError } {
+    drip.event.verify_chain(drip.engine.EventStore.events()?)?.len
+}
+
+// ---------------------------------------------------------------------------------------------
+// DRIP-43: a backup appears whole, and replaces nothing
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Mishap {
+    /// None, but `dest` must be free right up to its publication.
+    Watch
+    /// Another process creates `dest` just before it is published.
+    Race
+    /// The directory of `dest` cannot be synced.
+    NoSync
+    /// The file system refuses to publish the file.
+    NoPublish
+}
+
+/// The real file system, where `mishap` befalls the publication of the backup `dest` in `vault`.
+priv layer std.sys.Fs.Mishaps(vault: str, dest: str, mishap: Mishap): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        publishing(dest, mishap)?
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == dest { publishing(dest, mishap)? }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if mishap == Mishap.NoSync && dir.display_safe() == vault { fail std.sys.IoError { kind: .Other { code: 5 }, path: vault.clone() } }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn publishing(dest: str, mishap: Mishap) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match mishap {
+        .Watch => { if std.sys.Fs.exists(dest)? { fail std.sys.IoError { kind: .Invalid, path: "taken too early" } } },
+        .Race => std.sys.Fs.write(dest, std.bytes.of_str("theirs"))?,
+        .NoSync => {},
+        .NoPublish => fail std.sys.IoError { kind: .Denied, path: dest.clone() },
+    }
+}
+
+test "a backup is published whole, over nobody's file, and never taken back" {
+    for mishap in [Mishap.Watch, Mishap.Race, Mishap.NoSync, Mishap.NoPublish] {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let dir = std.r#test.TempDir.with_prefix("drip-store")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let top = std.r#test.TempDir.path(dir)
+            let vault = std.path.join(top, "vault")
+            std.sys.Fs.make_dir_all(vault)?
+            let dest = std.path.join(vault, "b.db")
+            provide { sql.sqlite.Memory, SqliteStore } {
+                let eng = drip.engine.Engine.open()?
+                let _ = one_node(mut eng)?
+                let done = provide { std.sys.Fs.Mishaps(vault, dest, mishap) } { try backup_to(dest) }
+                match mishap {
+                    .Watch => { assert done is .Ok(r) && r.events == eng.seq() },
+                    .Race => { assert done is .Err(e) && e.why == "${dest} already exists" },
+                    .NoSync => { assert done is .Err(e) && e.why.contains("is complete") },
+                    .NoPublish => { assert done.is_err() },
+                }
+                // Nothing is left of the unpublished copy either.
+                let left: Vec<str> = if mishap == Mishap.NoPublish { [] } else { ["b.db"] }
+                assert names(vault)? == left
+                if mishap == Mishap.Race {
+                    assert std.sys.Fs.read_text(dest)? == "theirs"
+                } else if mishap != Mishap.NoPublish {
+                    assert permissions(dest)? == 384 && copied_events(dest, top)? == eng.seq()
+                }
+            }
+        }
+    }
+}
+
+test "a backup leaves whatever is already at its destination alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = std.r#test.TempDir.path(dir)
+        let (empty, text, link) = (std.path.join(top, "empty"), std.path.join(top, "text"), std.path.join(top, "link"))
+        std.sys.Fs.write(empty, [])?
+        std.sys.Fs.write(text, std.bytes.of_str("mine"))?
+        // A link to nowhere is something, too.
+        std.sys.Fs.symlink(std.path.join(top, "nowhere"), link)?
+        for dest in [empty.clone(), text.clone(), link] { assert (try backup_to(dest)) is .Err(e) && e.why == "${dest} already exists" }
+        assert names(top)? == ["empty", "link", "text"]
+        assert std.sys.Fs.read(empty)?.is_empty() && std.sys.Fs.read_text(text)? == "mine"
+    }
+}
