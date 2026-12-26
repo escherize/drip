@@ -94,6 +94,15 @@ Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id`
 
 `drip run KEY [--ttl DURATION] [--done] [--result TEXT] -- CMD...` claims KEY, runs CMD with `DRIP_NODE` and `DRIP_FENCE` set, renews the lease while CMD runs, and releases it when CMD ends. It exits with CMD's status. `--done` marks the issue done if CMD exits 0, and `--result` records text first; both are for whoever may close the issue. With `--fence N` it uses the lease you already hold and keeps it afterwards.
 
+## Look back in time
+
+`drip log --node KEY` lists each event about an issue: leases, links, and the revocation that ended a lease. To see the whole workspace as it was just after an event, ask the server, with your token as `Authorization: Bearer`:
+
+- `GET /api/v1/replay?marks=1000` lists the events you may see, each with its `seq`, `at`, `kind` and `node`.
+- `GET /api/v1/replay?at=SEQ&stream=KEY` answers with `dag.nodes`, `dag.ready`, `claims` and `agents` as they were. Compare `at=N-1` with `at=N` to see what event N changed.
+
+The graph, the agents page and saved views take the same `?at=SEQ` in the browser. What needs a person and who works on what right now is at `/control`; `GET /api/v1/pulse` answers the same as JSON, and `GET /pulse/stream` sends each change as it happens. All of them show only what your scope reaches.
+
 ## Backups
 
 `drip backup DEST [--db PATH]` copies a local database, also while a server is using it, replays the copy, and prints its event count, size, head, and Merkle root. It never replaces an existing file. `drip log --verify --db DEST` and `drip dag --db DEST` read any database without writing to it, so a backup can be kept read-only (`chmod 0444`).

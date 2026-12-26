@@ -36,6 +36,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Skill => return skill(inv, as_json)?,
         .SiteExport => return site_export(inv, as_json)?,
         .Login => return login(inv, as_json)?,
+        .Spawn => if inv.value("--save-profile") is .Some(name) { return spawn_saved(inv, name, as_json)? },
         .Profile => return profile(inv, as_json)?,
         .Stream => return stream(inv, as_json)?,
         .View => return view_command(inv, as_json)?,
@@ -74,7 +75,21 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
 // ---------------------------------------------------------------------------------------------
 
 /// An issue key, in either case: `eng-1` can only mean `ENG-1`.
-priv fn node_key(raw: str) -> drip.domain.NodeKey fails { CliError } { drip.domain.NodeKey.parse(std.text.ascii_upper_str(raw)) catch { e => fail bad_value(e) } }
+/// The most of a mistyped value that its refusal repeats, in bytes.
+priv const MAX_ECHO: u64 = 40
+
+/// What was typed, in quotes: short, printable and without a token.
+priv fn echoed(raw: str) -> str {
+    if without_tokens(raw) != raw { return "'[hidden]'" }
+    let cut = raw.floor_char_boundary(std.num.min(raw.len(), MAX_ECHO))
+    "'${terminal_text(raw[0..cut])}${if cut < raw.len() { "..." } else { "" }}'"
+}
+
+priv fn node_key(raw: str) -> drip.domain.NodeKey fails { CliError } {
+    drip.domain.NodeKey.parse(std.text.ascii_upper_str(raw)) catch {
+        _ => fail CliError.usage("${echoed(raw)} is not an issue key; one is STREAM-NUMBER, such as ENG-42"),
+    }
+}
 
 priv fn stream_key(raw: str) -> drip.domain.StreamKey fails { CliError } { drip.domain.StreamKey.parse(raw) catch { e => fail bad_value(e) } }
 
@@ -229,8 +244,7 @@ priv fn label_notes(labels: Map<str, str>) -> Vec<Note> {
 
 /// Epoch seconds as RFC 3339, or as the bare number past what that can say.
 priv fn when(at: u64) -> str {
-    if at > 9_000_000_000 { return "${at}" }
-    std.time.format_rfc3339(std.time.Timestamp { ns: at.to_i64() * 1_000_000_000 })
+    drip.domain.utc(at)
 }
 
 priv fn expiry(at: Option<u64>) -> str {
@@ -481,7 +495,9 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
         if !text.is_empty() { node.body = .Some(text.clone()) }
     }
     let stream = stream_or_default(s, named)?
-    let doc = create_node(s, stream, node, idem)?
+    let doc = create_node(s, stream, node, idem) catch {
+        e => fail if e.code == "out_of_scope" && within is .None { e.hinted(.Some("a credential limited to one issue creates only below it: name an issue you reach with --parent KEY; 'drip whoami' shows your scope")) } else { e.clone() },
+    }
     let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", doc.node ?? ""))
     for n in label_notes(labels) { r.notes.push(n.clone()) }
     r
@@ -502,36 +518,73 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     // A server older than this option sends every block.
     let blocks = [b.clone() for b in decoded<Vec<drip.server.BlockDoc>>(s.get(path)?)? if !(after is .Some(a) && b.seq <= a)]
     if as_json { return json_reply<IssueDoc>(IssueDoc { node: n, blocks }) }
-    let text = node_facts(n)
+    let names = names_of(s)
+    let text = node_facts(n, around(s, n), names)
     let newest = after
     for b in blocks { newest = .Some(std.num.max(newest ?? 0, b.seq)) }
-    text.push(blocks_text(blocks))
+    text.push(blocks_text(blocks, names))
     if blocks.is_empty() && after is .Some(a) { text.push("\n(no new blocks after seq=${a})\n") }
     if newest is .Some(seq) { text.push("\nnext: drip show ${key} --after ${seq}\n") }
     reply(text)
 }
 
+/// The name of every person and bot the caller may see, by ID. Names only help to read an answer, so
+/// failing to get them leaves the IDs as they are.
+priv fn names_of(s: Server) -> Map<str, str> needs { http.Call } {
+    let out: Map<str, str> = Map.new()
+    let rows = try { decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)? } catch { CliError { .. } => [] }
+    for a in rows { out.insert(a.principal.clone(), a.display.clone()) }
+    out
+}
+
+/// `id`, with the name of whoever it stands for if that is known.
+priv fn named(id: str, names: Map<str, str>) -> str {
+    match names.get_view(id) {
+        .Some(name) => "${id} (${terminal_text(name)})",
+        .None => id.clone(),
+    }
+}
+
+/// What the document of an issue does not say about its neighbours.
+priv struct Around {
+    /// The blockers that are still open.
+    open: Vec<str>
+    /// How many children are closed, where that could be read.
+    closed_children: Option<u64>
+}
+
+priv fn around(s: Server, n: drip.server.NodeDoc) -> Around needs { http.Call } {
+    let out = Around { open: s.open_blockers(n), closed_children: .None }
+    if n.children.is_empty() { return out }
+    let all = try { decoded<Vec<drip.server.NodeDoc>>(s.get("/streams/${node_key(n.key)?.stream().as_str()}/nodes")?)? } catch { CliError { .. } => return out }
+    out.closed_children = .Some([d.key.clone() for d in all if n.children.contains(d.key) && drip.state.is_closed_status(d.status)].len())
+    out
+}
+
 /// What `show` says about an issue before its blocks.
-priv fn node_facts(n: drip.server.NodeDoc) -> str {
+priv fn node_facts(n: drip.server.NodeDoc, near: Around, names: Map<str, str>) -> str {
     let text = "${n.key}  ${terminal_text(n.title)}\n"
     text.push("status      ${terminal_text(n.status)}${if n.ready { " [READY]" } else { "" }}\n")
     for k in n.labels.keys() {
         if k != "status" { text.push("label       ${terminal_text(k)}=${terminal_text(n.labels.get_cloned(k) ?? "")}\n") }
     }
     if n.parent is .Some(p) { text.push("parent      ${p}\n") }
-    for row in [("children  ", n.children.clone()), ("blocked by", n.blocked_by.clone()), ("blocks    ", n.blocks.clone())] {
-        if !row.1.is_empty() { text.push("${row.0}  ${std.text.join(row.1, ", ")}\n") }
-    }
-    if n.claim is .Some(c) { text.push("claimed by  ${c.holder} fence=${c.fence} until ${when(c.expires_at)}\n") }
+    let done: str = if near.closed_children is .Some(k) { " (${k}/${n.children.len()} closed${if k == n.children.len() && !drip.state.is_closed_status(n.status) { "; to close this too: drip done ${n.key}" } else { "" }})" } else { "" }
+    if !n.children.is_empty() { text.push("children    ${std.text.join(n.children, ", ")}${done}\n") }
+    let closed = [b.clone() for b in n.blocked_by if !near.open.any({ o => o.starts_with(b) && (o.len() == b.len() || o.byte(b.len()) == ' ') })]
+    if !near.open.is_empty() { text.push("blocked by  ${std.text.join(near.open, ", ")}\n") }
+    if !closed.is_empty() { text.push("came after  ${std.text.join(closed, ", ")} (closed)\n") }
+    if !n.blocks.is_empty() { text.push("blocks      ${std.text.join(n.blocks, ", ")}\n") }
+    if n.claim is .Some(c) { text.push("claimed by  ${named(c.holder, names)} fence=${c.fence} until ${when(c.expires_at)}\n") }
     text.push("seq         ${n.updated_seq}\n")
     text
 }
 
 /// Each block in full, after an empty line.
-priv fn blocks_text(blocks: Vec<drip.server.BlockDoc>) -> str {
+priv fn blocks_text(blocks: Vec<drip.server.BlockDoc>, names: Map<str, str>) -> str {
     let text = ""
     for b in blocks {
-        text.push("\n${b.schema}  ${b.author}  ${when(b.at)}  seq=${b.seq}\n")
+        text.push("\n${b.schema}  ${named(b.author, names)}  ${when(b.at)}  seq=${b.seq}\n")
         text.push("payload ${b.payload}\n")
         if b.redacted {
             text.push("    (redacted)\n")
@@ -583,7 +636,11 @@ priv fn edge(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Re
         k => fail CliError.usage("--kind must be parent or blocks, not '${k}'"),
     }
     let adding = inv.op == Op.Link
-    let doc = s.write(if adding { .Post } else { .Delete }, "/nodes/${from}/edges", edge_body(kind, to), idem)?
+    let doc = s.write(if adding { .Post } else { .Delete }, "/nodes/${from}/edges", edge_body(kind, to), idem) catch {
+        e => fail if !adding && e.exit == Exit.NotFound && inv.value("--kind") is .None {
+            e.hinted(.Some("this looked for '${from} blocks ${to}'; to take ${to} out of its parent ${from}, add --kind parent"))
+        } else { e.clone() },
+    }
     either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, if adding { "added" } else { "removed" }, "${from} ${kind} ${to}"))
 }
 
@@ -857,20 +914,52 @@ priv fn shell_word(text: str) -> str {
 /// Whom `token` signs in as on the same server.
 priv fn holder_of(s: Server, token: str) -> drip.server.WhoamiDoc needs { http.Call } fails { CliError } { whoami_doc(Server.at(s.url, .Some(token.clone()))?)? }
 
+/// What a replayed `spawn` says, since nothing can show the token again.
+priv fn token_gone(ids: str) -> str { "this --idem key already spawned ${ids}, whose token was shown once; if it is lost, run 'drip revoke' on that bot and spawn another with a new key" }
+
+/// `spawn --save-profile`: the token goes from the answer into the config, and is shown nowhere.
+priv fn spawn_saved(inv: Invocation, raw: str, as_json: bool) -> Reply needs { http.Call, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let name = ProfileName.parse(raw)?.as_str()
+    if inv.has("--env") { fail CliError.usage("--env prints the token and --save-profile keeps it from view; give one") }
+    let body = grant_body(inv)?
+    let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
+        .Some(k) => .Some(stream_key(k)?),
+        .None => .None,
+    }
+    // Whatever can fail locally fails before there is a bot.
+    let path = need_config_path()?
+    let c = load_config()?
+    if c.profiles.contains(name) { fail CliError.of(.Conflict, "already_exists", "profile ${name} already exists").hinted(.Some("choose another name, or forget that one with: drip profile --rm ${name}")) }
+    make_config_dir(path)?
+    let s = connection(inv)?
+    let doc = s.write(.Post, "/bots", body, idem_key(inv.value("--idem"))?)?
+    let ids = "${doc.principal ?? ""} ${doc.cap ?? ""}"
+    let .Some(token) = doc.token else { fail CliError.of(.Conflict, "token_already_shown", token_gone(ids)) }
+    let saved = checked_and_saved(s.url, token, name, stream, false, path, mut c) catch {
+        e => fail e.retold("spawned ${ids}, but could not save its token, which is lost: ${e.message}; run 'drip revoke' on that bot and spawn another"),
+    }
+    doc.token = .None
+    either<drip.server.AppliedDoc>(as_json, doc, "${outcome(doc, "spawned", ids)}saved profile ${name} (${who(saved)}); act as this bot with --profile ${name}\n")
+}
+
 priv fn bot_spawn(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let as_env = inv.has("--env")
     if as_env && as_json { fail CliError.usage("--env and --json both decide what stdout holds; give one") }
     let doc = s.write(.Post, "/bots", grant_body(inv)?, idem)?
     let ids = "${doc.principal ?? ""} ${doc.cap ?? ""}"
     if as_env {
-        let .Some(token) = doc.token else { fail CliError.of(.Conflict, "token_already_shown", "this --idem key already spawned ${ids}, whose token was shown once; revoke it and spawn again") }
+        let .Some(token) = doc.token else { fail CliError.of(.Conflict, "token_already_shown", token_gone(ids)) }
         let r = reply("unset DRIP_PROFILE; export DRIP_URL=${shell_word(s.url)} DRIP_TOKEN=${shell_word(token)}\n")
         r.notes.push(Note.of("spawned", "spawned ${ids}; stdout holds its token, which is not shown again"))
         return r
     }
-    if as_json { return json_reply<drip.server.AppliedDoc>(doc) }
+    if as_json {
+        let r = json_reply<drip.server.AppliedDoc>(doc)
+        if doc.token is .None { r.notes.push(Note.of("token_already_shown", token_gone(ids))) }
+        return r
+    }
     let text = outcome(doc, "spawned", ids)
-    let .Some(t) = doc.token else { return reply("${text}its token was shown once, when it was spawned\n") }
+    let .Some(t) = doc.token else { return reply("${text}${token_gone(ids)}\n") }
     // The new token itself says what was granted, defaults included. The token is printed even if
     // this fails, because nothing can show it again.
     if (try holder_of(s, t)) is .Ok(d) {
@@ -880,7 +969,7 @@ priv fn bot_spawn(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) 
         text.push("expires        ${expiry(d.expires_at)}\n")
     }
     text.push("token (shown once): ${t}\n")
-    text.push("With --env, spawn prints shell exports of the address and token instead.\n")
+    text.push("With --save-profile NAME, spawn saves the token instead of showing it; with --env it prints shell exports.\n")
     reply(text)
 }
 
@@ -999,7 +1088,7 @@ priv fn view_run(s: Server, slug: drip.domain.ViewSlug, as_json: bool) -> Reply 
         for n in g.nodes { text.push("  ${node_line(n)}") }
     }
     text.push(agents_text(d.agents))
-    text.push(events_text(d.events))
+    text.push(events_text(d.events, names_of(s)))
     either<drip.server.ViewRunDoc>(as_json, d, text)
 }
 
@@ -1029,9 +1118,13 @@ priv fn view_save(s: Server, given: str, idem: Option<str>, as_json: bool) -> Re
 // Event log
 // ---------------------------------------------------------------------------------------------
 
-priv fn events_text(events: Vec<drip.server.EventDoc>) -> str {
+/// The hash of no text, which events without any carry.
+priv const NO_PAYLOAD: str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+/// One line an event: seq, time, kind, issue, who, what about, and the hash of its text.
+priv fn events_text(events: Vec<drip.server.EventDoc>, names: Map<str, str>) -> str {
     let text = ""
-    for e in events { text.push("${e.seq}  ${when(e.at)}  ${e.kind}  ${e.node ?? "-"}  ${e.actor}  ${e.payload_hash}\n") }
+    for e in events { text.push("${e.seq}  ${when(e.at)}  ${e.kind}  ${e.node ?? "-"}  ${named(e.actor, names)}  ${terminal_text(e.about ?? "-")}  ${if e.payload_hash == NO_PAYLOAD { "-" } else { e.payload_hash }}\n") }
     text
 }
 
@@ -1077,19 +1170,70 @@ priv fn log(inv: Invocation, as_json: bool) -> Reply needs { http.Call, std.sys.
 /// stops moving. An empty page does not end the log: the cursor also passes events the caller may not see.
 priv fn events_after(s: Server, from: Option<u64>, node: Option<str>) -> drip.server.EventsDoc needs { http.Call } fails { CliError } {
     let after = from
+    let revoked = false
     let kept: Vec<drip.server.EventDoc> = []
     loop {
         let path = "/events"
         if after is .Some(n) { path.push("?after=${n}") }
         let page = decoded<drip.server.EventsDoc>(s.get(path)?)?
         for e in page.events {
-            if node is .None || e.node == node { kept.push(e.clone()) }
+            if e.kind.ends_with("Revoked") { revoked = true }
+            if node is .None || e.node == node || e.kind.ends_with("Revoked") { kept.push(e.clone()) }
         }
         let .Some(next) = page.next_after else { break }
         if after is .Some(n) && next <= n { break }
         after = .Some(next)
     }
-    drip.server.EventsDoc { events: kept, next_after: after }
+    if node is .None || !revoked { return drip.server.EventsDoc { events: kept, next_after: after } }
+    // Whether a revocation ended a lease on the issue depends on who held it, which may be older news.
+    if from is .Some(n) {
+        let whole = events_after(s, .None, node)?.events
+        return drip.server.EventsDoc { events: [e.clone() for e in whole if e.seq > n], next_after: after }
+    }
+    let agents = decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)?
+    drip.server.EventsDoc { events: lease_story(kept, agents), next_after: after }
+}
+
+/// Of the events about one issue and every revocation, those about the issue and the revocations that
+/// ended a lease on it. `agents` says which capability was granted from which, and who holds each.
+priv fn lease_story(events: Vec<drip.server.EventDoc>, agents: Vec<drip.server.AgentDoc>) -> Vec<drip.server.EventDoc> {
+    let parents: Map<str, str> = Map.new()
+    let holders: Map<str, str> = Map.new()
+    let handles: Map<str, str> = Map.new()
+    for a in agents {
+        handles.insert(a.principal.clone(), a.display.clone())
+        for c in a.caps {
+            holders.insert(c.cap.clone(), a.principal.clone())
+            if c.parent is .Some(p) { parents.insert(c.cap.clone(), p.clone()) }
+        }
+    }
+    let out: Vec<drip.server.EventDoc> = []
+    // What the live lease hangs from: its capability, all those above that, and who holds each.
+    let roots: Vec<str> = []
+    let holder = ""
+    for e in events {
+        match e.kind {
+            "ClaimAcquired" => {
+                roots = [e.actor.clone()]
+                holder = "${named(e.actor, handles)} fence=${e.seq}"
+                let cap = e.cap.clone()
+                while cap is .Some(c) {
+                    roots.push(c.clone())
+                    if holders.get_cloned(c) is .Some(p) { roots.push(p) }
+                    cap = parents.get_cloned(c)
+                }
+            },
+            "ClaimReleased" => roots = [],
+            "CapabilityRevoked" | "PrincipalRevoked" => {
+                if !(e.about is .Some(id) && roots.contains(id)) { continue }
+                roots = []
+            },
+            _ => {},
+        }
+        let ended = e.kind == "CapabilityRevoked" || e.kind == "PrincipalRevoked"
+        out.push(if ended { drip.server.EventDoc { about: .Some("${e.about ?? "-"}, which ended the lease of ${holder}"), ..e.clone() } } else { e.clone() })
+    }
+    out
 }
 
 priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKey>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
@@ -1099,13 +1243,14 @@ priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKe
     }
     let found = events_after(s, from, node)?
     let after = found.next_after
-    let text = events_text(found.events)
+    if as_json { return json_reply<drip.server.EventsDoc>(found) }
+    let text = events_text(found.events, names_of(s))
     if after is .Some(n) {
         text.push("next: drip log --after ${n}")
         if node is .Some(k) { text.push(" --node ${k}") }
         text.push("\n")
     }
-    either<drip.server.EventsDoc>(as_json, found, text)
+    reply(text)
 }
 
 priv fn redact(s: Server, hash: str, reason: str, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
@@ -1142,8 +1287,17 @@ priv fn skill(inv: Invocation, as_json: bool) -> Reply needs { std.sys.Fs } fail
     if inv.has("--install") { return skill_install(operand ?? SKILL_DIR, as_json)? }
     match operand {
         .Some(name) => skill_get(name, as_json)?,
-        .None => either<Vec<str>>(as_json, skill_names(), "${std.text.join(skill_names(), "\n")}\n"),
+        .None => either<Vec<str>>(as_json, skill_names(), std.text.join(["${name}  ${skill_about(name)}\n" for name in skill_names()], "")),
     }
+}
+
+/// What the front matter of skill `name` says it is for.
+priv fn skill_about(name: str) -> str {
+    let start = "description: "
+    for line in std.text.lines(skill_content(name) ?? "") {
+        if line.starts_with(start) { return line[start.len()..].clone() }
+    }
+    ""
 }
 
 priv fn skill_get(name: str, as_json: bool) -> Reply fails { CliError } {

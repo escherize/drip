@@ -206,8 +206,8 @@ priv fn lease_schema() -> str {
 priv struct ShowAnswer {
     node: drip.server.NodeDoc
     body: Option<str>
-    blocks: Vec<drip.server.BlockDoc>
-    blocks_total: u64
+    notes: Vec<drip.server.BlockDoc>
+    notes_total: u64
 }
 
 priv fn show_schema() -> str {
@@ -218,7 +218,7 @@ priv fn show_schema() -> str {
         ("labels", "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}", "Its labels"),
         ("parent", STR_OR_NULL, "Key of the issue it is part of"),
         ("children", STRS, "Keys of its parts"),
-        ("blocked_by", STRS, "Keys of issues that must close first"),
+        ("blocked_by", STRS, "Keys of issues that must close first, closed ones too: ready says whether nothing is in the way"),
         ("blocks", STRS, "Keys of issues that wait for it"),
         ("ready", BOOL, "Whether it is open, unblocked and unclaimed"),
         ("claim", "{\"type\":[\"object\",\"null\"]", "The live lease, if any: node, holder, cap, lease, fence and expires_at"),
@@ -239,8 +239,8 @@ priv fn show_schema() -> str {
     object_schema([
         ("node", node[0..node.len() - 1].clone(), "The issue"),
         ("body", STR_OR_NULL, "Its description, the newest body@1 note"),
-        ("blocks", "{\"type\":\"array\",\"items\":${block}", "Its newest notes, oldest first"),
-        ("blocks_total", INT, "How many notes it has, shown or not"),
+        ("notes", "{\"type\":\"array\",\"items\":${block}", "Its newest notes, oldest first"),
+        ("notes_total", INT, "How many notes it has, shown or not"),
     ])
 }
 
@@ -369,7 +369,7 @@ priv fn mcp_tools() -> Vec<Tool> {
             op: .ClaimReady,
             name: "drip_claim_ready",
             title: "Claim the next ready issue",
-            description: "Take a lease on the most urgent ready issue, in one step that no other worker can get between. With ready false there was none: call again to keep waiting. The lease is never renewed for you, so that work whose worker is stuck becomes free again; call drip_renew before expires_at. Next: drip_show. ${WHEN_IDEM}",
+            description: "Take a lease on the most urgent ready issue, in one step that no other worker can get between. With ready false there was none: an issue that someone holds is offered once that lease ends, so call again with wait_seconds to wait for it. The lease is never renewed for you, so that work whose worker is stuck becomes free again; call drip_renew before expires_at. Next: drip_show. ${WHEN_IDEM}",
             args: claim_search,
             example: "{\"under\":\"ENG-1\",\"ttl\":3600,\"wait_seconds\":20,\"idem\":\"take-1\"}",
             output_schema: claim_ready_schema(),
@@ -392,8 +392,8 @@ priv fn mcp_tools() -> Vec<Tool> {
             name: "drip_show",
             title: "Read an issue",
             description: "Read an issue: its description, status, links, lease and newest notes. Next: drip_claim if it is ready, or drip_note to record what you learn.",
-            args: [node_arg(), optional("blocks", .Count { min: 0, max: MOST_SHOWN }, "Most notes to return, newest kept; ${SHOWN_BLOCKS} unless you say")],
-            example: "{\"node\":\"ENG-42\",\"blocks\":10}",
+            args: [node_arg(), optional("notes", .Count { min: 0, max: MOST_SHOWN }, "Most notes to return, newest kept; ${SHOWN_BLOCKS} unless you say")],
+            example: "{\"node\":\"ENG-42\",\"notes\":10}",
             output_schema: show_schema(),
             annotations: READS,
             right: .Some(.Read),
@@ -415,7 +415,7 @@ priv fn mcp_tools() -> Vec<Tool> {
             title: "Add a note",
             description: "Add a note to an issue. While the issue is claimed only its holder may, with the fence, except for comment@1 and decision@1. For test results call drip_submit_proof instead. ${WHEN_IDEM}",
             args: [
-                node_arg(), arg("schema", .Text, "What kind of note: comment@1, finding@1, decision@1, handoff@1 or any name@version"),
+                node_arg(), arg("schema", .Text, "What kind of note: comment@1 for progress or a question, finding@1 for what you learned, decision@1 for what was settled and why, handoff@1 for whoever takes over, or any name@version"),
                 arg("body", .Text, "The text, as Markdown or JSON"), optional("fence", .Count { min: 0, max: std.u64.MAX }, "The fence that claiming returned, if you hold the lease"), idem_arg(),
             ],
             example: "{\"node\":\"ENG-42\",\"schema\":\"finding@1\",\"body\":\"The parser drops the last line.\",\"fence\":17,\"idem\":\"finding-1\"}",
@@ -429,7 +429,7 @@ priv fn mcp_tools() -> Vec<Tool> {
             title: "Submit proof of work",
             description: "Record as proof@1 what you checked and how it went, failures included. Next: drip_complete to close the issue, or drip_release to hand it on. ${WHEN_IDEM}",
             args: [
-                node_arg(), fence_arg(), arg("summary", .Text, "What was done, in a sentence or two"), arg("checks", .Checks, "Each check that was run"),
+                node_arg(), fence_arg(), optional("summary", .Text, "What was done, in a sentence or two; the commands and their results unless you say"), arg("checks", .Checks, "Each check that was run"),
                 optional("commit", .Text, "The revision that was checked"), idem_arg(),
             ],
             example: "{\"node\":\"ENG-42\",\"fence\":17,\"summary\":\"The parser keeps the last line.\",\"checks\":[{\"command\":\"make test\",\"result\":\"exit 0\",\"evidence\":\"212 passed\"}],\"commit\":\"0a1b2c3\",\"idem\":\"proof-1\"}",
@@ -626,8 +626,38 @@ priv struct Given {
 priv fn check_arguments(t: Tool, args: Option<std.json.Value>) -> Given fails { jsonrpc.RpcError } {
     let value = args ?? (std.json.Value.parse("{}") ?? .Null)
     if !value.is_object() { fail jsonrpc.RpcError.invalid_params("'arguments' must be an object") }
-    check_object(t.name, t.args, value)?
-    Given { value: value.clone() }
+    let named = with_own_names(t, value)
+    check_object(t.name, t.args, named) catch {
+        e => fail if t.args.is_empty() { e.clone() } else { jsonrpc.RpcError.invalid_params("${e.message}. A call takes, for example: ${t.example}") },
+    }
+    Given { value: named.clone() }
+}
+
+/// Names that clients try for an argument, each with its own. A proof's `body` is its summary: that is
+/// what `drip_note` calls the text of a note.
+priv const GUESSED_NAMES: [(str, str); 5] = [("key", "node"), ("id", "node"), ("issue", "node"), ("body", "summary"), ("text", "summary")]
+
+/// `v` with each guessed name replaced by the argument of `t` it stands for. A name that `t` has
+/// itself stays, and so does a guess for something that `v` also gives by its own name.
+priv fn with_own_names(t: Tool, v: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let taken = [a.name.clone() for a in t.args if v.get_view(a.name) is .Some(_)]
+    let members: Vec<str> = []
+    let renamed = false
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        if !t.args.any({ a => a.name == name }) {
+            for (guess, own) in GUESSED_NAMES {
+                if name != guess || taken.contains(own) || !t.args.any({ a => a.name == own }) { continue }
+                name = own.clone()
+                taken.push(own.clone())
+                renamed = true
+                break
+            }
+        }
+        members.push("${std.json.encode<str>(name)}:${values[i]}")
+    }
+    if renamed { std.json.Value.parse("{${std.text.join(members, ",")}}") ?? v.clone() } else { v.clone() }
 }
 
 /// Refuses `v` unless it has the members `args` asks for and no others. `what` names it.
@@ -749,12 +779,10 @@ priv fn run_op(s: Server, op: ToolOp, g: Given) -> ToolAnswer needs { http.Call,
     match op {
         .Whoami => {
             let d = whoami_doc(s)?
-            ToolAnswer {
-                data: std.json.encode<WhoamiAnswer>(WhoamiAnswer {
-                    principal: d.principal, display: d.display, is_bot: d.is_bot, owner: d.owner, depth: d.depth,
-                    cap: d.cap, scope: d.scope, rights: d.rights, max_bot_depth: d.max_bot_depth, expires_at: d.expires_at,
-                }),
-            }
+            tool_answer<WhoamiAnswer>(whoami_line(d), WhoamiAnswer {
+                principal: d.principal, display: d.display, is_bot: d.is_bot, owner: d.owner, depth: d.depth,
+                cap: d.cap, scope: d.scope, rights: d.rights, max_bot_depth: d.max_bot_depth, expires_at: d.expires_at,
+            })
         },
         .Ready => tool_ready(s, g)?,
         .ClaimReady => tool_claim_ready(s, g)?,
@@ -904,7 +932,7 @@ priv fn tool_claim_ready(s: Server, g: Given) -> ToolAnswer needs { http.Call } 
         look = look_for_ready(s, query, count_of(g, "wait_seconds") ?? 0)?
         if !look.found { break }
     }
-    tool_answer<ClaimReadyAnswer>("Nothing is ready. To wait for work, call drip_claim_ready again with wait_seconds.", ClaimReadyAnswer { ready: false, cursor: look.cursor })
+    tool_answer<ClaimReadyAnswer>("Nothing is ready: what is left is closed, blocked or held. drip_show says which, and until when. To wait for work, call drip_claim_ready again with wait_seconds.", ClaimReadyAnswer { ready: false, cursor: look.cursor })
 }
 
 priv fn claimed_ready(s: Server, doc: drip.server.AppliedDoc) -> ToolAnswer needs { http.Call } fails { CliError } {
@@ -932,12 +960,20 @@ priv fn tool_claim(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails 
     tool_answer<LeaseAnswer>("Claimed ${leased(node, doc)}. ${next}.", LeaseAnswer { node: c.node, fence: c.fence, expires_at: c.expires_at, replayed: doc.replayed, warning })
 }
 
+/// `drip_whoami` in one line, with a time to read. It leaves out the name, which someone chose.
+priv fn whoami_line(d: drip.server.WhoamiDoc) -> str {
+    "You are a ${if d.is_bot { "bot" } else { "person" }} with ${std.text.join(d.rights, ", ")} on ${d.scope}, ${if d.expires_at is .Some(t) { "until ${when(t)}" } else { "which does not expire" }}."
+}
+
 priv fn tool_show(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
     let IssueDoc { node, blocks } = issue_doc(s, given_node(g)?)?
     let total = blocks.len()
-    let kept = std.num.min(total, count_of(g, "blocks") ?? SHOWN_BLOCKS)
+    let kept = std.num.min(total, count_of(g, "notes") ?? SHOWN_BLOCKS)
+    // `status` says it already.
+    let _ = node.labels.shift_remove("status")
     let next: str = if node.ready { " It is ready. Next: drip_claim." } else { "" }
-    tool_answer<ShowAnswer>("${node.key} with ${kept} of ${total} notes.${next}", ShowAnswer { body: description_in(blocks), blocks: blocks.slice(total - kept, total), blocks_total: total, node: node.clone() })
+    if node.claim is .Some(c) { next = " ${c.holder} holds it until ${when(c.expires_at)}." }
+    tool_answer<ShowAnswer>("${node.key} with ${kept} of ${total} notes.${next}", ShowAnswer { body: description_in(blocks), notes: blocks.slice(total - kept, total), notes_total: total, node: node.clone() })
 }
 
 /// Adds `text` as a `schema` block to the issue of `g`, under its fence if there is one.
@@ -969,7 +1005,7 @@ priv struct ProofText {
 priv fn proof_text(g: Given) -> str fails { CliError } {
     let .Some(list) = g.value.get_view("checks") else { fail CliError.usage("'checks' is missing") }
     let checks = std.json.decode<Vec<ProofCheck>>(list.encode()) catch { e => fail CliError.usage("'checks' cannot be read: ${e}") }
-    let text = std.json.encode<ProofText>(ProofText { summary: needed_text(g, "summary")?, commit: text_of(g, "commit"), checks })
+    let text = std.json.encode<ProofText>(ProofText { summary: text_of(g, "summary") ?? std.text.join(["${c.command}: ${c.result}" for c in checks], "; "), commit: text_of(g, "commit"), checks })
     note_text("checks", std.json.format_pretty(text) ?? text)?
 }
 
