@@ -1,9 +1,387 @@
 namespace drip.web
 
 // Gates: the decisions an issue waits for.
+//
+// The panel answers three questions on one phone screen: what is being approved, on what evidence,
+// and what happens next. It decides only through a `POST` form, never through a link, so that no
+// preview or prefetch can approve anything.
 
-/// The gate section in the side column of the page of `n`. A form in it needs `grant_of`, which
-/// is `.None` on a replayed page.
-priv fn gate_panel(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, n: drip.state.Node, now: u64) {}
+/// How many pieces of evidence start unfolded.
+priv const EVIDENCE_OPEN: u64 = 3
 
-pub fn gates_css() -> str { "" }
+/// How many pieces of evidence the panel holds.
+priv const EVIDENCE_MAX: u64 = 40
+
+/// Bytes of rendered evidence the panel holds, give or take the last piece. See `MAX_BLOCKS_HTML`.
+priv const EVIDENCE_HTML_MAX: u64 = 1_048_576
+
+/// How many issues each list of the panel names.
+priv const GATE_LIST_MAX: u64 = 20
+
+/// What the panel says about a gate: a badge of one of the `badge--` colours, always with the
+/// words that mean the same, and a sentence.
+priv struct GateSays {
+    tone: str
+    word: str
+    line: str
+}
+
+/// The gate panel on the page of `n`; nothing when `n` is no gate. `events` tell who asked. A form
+/// in it needs `grant_of`, which is `.None` on a replayed page.
+priv fn gate_panel(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], v: Viewer, n: drip.state.Node, now: u64) {
+    let .Some(g) = st.gate(n.key) else { return }
+    let waits = gate_waits(st, n.key)
+    let says = gate_says(st, n, g, waits.len())
+    let refusal = gate_refusal(st, v, n, waits.len())
+    b.open("section")
+    b.attr("class", "panel panel-pad gate-panel")
+    b.attr("id", "gate")
+    b.attr("aria-labelledby", "gate-head")
+    b.open("div")
+    b.attr("class", "panel-head")
+    b.open("h2")
+    b.attr("class", "gate-head")
+    b.attr("id", "gate-head")
+    b.text("Decision")
+    b.close("h2")
+    b.elem("span", "badge ${says.tone}", says.word)
+    b.close("div")
+    b.elem("p", "gate-title", n.title)
+    b.elem("p", "gate-line", says.line)
+    let (asker, asked_at) = gate_asker(events, n)
+    b.open("dl")
+    b.attr("class", "kv")
+    b.elem("dt", "", "Asked by")
+    gate_who(mut b, st, asker, .Some(asked_at), now)
+    if g.decision is .Some(d) { gate_decision(mut b, st, blobs, n.key, d, now) }
+    b.close("dl")
+    if !n.is_closed() && !waits.is_empty() {
+        b.elem("h3", "panel-head", "Waiting for (${waits.len()})")
+        gate_links(mut b, st, waits)
+    }
+    gate_unlocks(mut b, st, v, n)
+    gate_evidence(mut b, st, blobs, v, n.key, g, now)
+    match refusal {
+        .Some(why) => b.elem("p", "callout gate-refusal", why),
+        .None => gate_form(mut b, v, n.key, g),
+    }
+    b.close("section")
+}
+
+/// The open blockers and children of `k`: what has to close before it can be decided.
+priv fn gate_waits(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for near in [st.dag().blockers(k), st.dag().children(k)] {
+        for x in near {
+            if st.node(x) is .Some(m) && !m.is_closed() && !out.contains(x) { out.push(x.clone()) }
+        }
+    }
+    out
+}
+
+priv fn gate_says(st: drip.state.WorldState, n: drip.state.Node, g: drip.state.Gate, waits: u64) -> GateSays {
+    let was: str = if g.decision is .Some(d) && d.approved { "approved" } else { "rejected" }
+    let (tone, word, line) = match st.gate_standing(n.key) {
+        .Approved { .. } => ("badge--green", "Approved", "The approval stands."),
+        .Rejected => ("badge--red", "Rejected", "The gate stays open and goes on blocking. It can be decided again."),
+        .Changed => ("badge--amber", "Changed since the decision", "This was ${was}, but the gate has changed since. That decision no longer stands."),
+        .Used => ("badge--violet", "Approval used", "The approval has been acted on. It does not stand for anything else."),
+        .ApproverRevoked => ("badge--red", "Approval void", "This was approved, but the approver's access has been revoked since. The approval no longer stands."),
+        .Pending => if n.is_closed() {
+            ("", "Closed undecided", "The gate is closed, and nobody has decided it.")
+        } else if waits > 0 {
+            ("", "Not ready to decide", "Nobody has decided yet. It opens for a decision once what it waits for is closed.")
+        } else {
+            ("badge--amber", "Waiting for a decision", "Nobody has decided yet.")
+        },
+    }
+    GateSays { tone: tone.clone(), word: word.clone(), line: line.clone() }
+}
+
+/// Why the viewer cannot decide the gate now, if they cannot. What they are comes before how the
+/// gate is: that will not change by waiting.
+priv fn gate_refusal(st: drip.state.WorldState, v: Viewer, n: drip.state.Node, waits: u64) -> Option<str> {
+    if v.replay is .Some(_) { return .Some("This page shows a past moment. Decide on the live page.") }
+    if st.principal(v.principal) is .Some(p) && p.is_bot() { return .Some("You are signed in as a bot. Only a person can decide a gate.") }
+    if !allows(grant_of(st, v), .Write) { return .Some("You cannot decide this gate: your capability lacks the write right.") }
+    if n.is_closed() { return .Some("The gate is closed, so there is nothing to decide. Reopen it to ask again.") }
+    if waits > 0 { return .Some("You can decide once everything the gate waits for is closed.") }
+    .None
+}
+
+/// Who made `n` the gate it is, and when: of the events that set its `kind`, the first since it was
+/// last something else. Without any in `events`, whoever created it.
+priv fn gate_asker(events: [drip.event.LogEvent], n: drip.state.Node) -> (drip.domain.PrincipalId, u64) {
+    let out: Option<(drip.domain.PrincipalId, u64)> = .None
+    for e in events {
+        // What an update clears, it clears even if it also sets it.
+        let kind: Option<str> = match e.kind {
+            .NodeCreated { node, labels, .. } => if node == n.key { gate_kind_in(labels) } else { .None },
+            .NodeUpdated { node, set, clear, .. } => if node != n.key { .None } else if clear.contains("kind") { .Some("") } else { gate_kind_in(set) },
+            _ => .None,
+        }
+        let .Some(k) = kind else { continue }
+        if k != drip.state.GATE_KIND { out = .None } else if out is .None { out = .Some((e.actor.clone(), e.at)) }
+    }
+    out ?? (n.created_by.clone(), n.created_at)
+}
+
+/// The `kind` that `labels` set. As in a merge, the last one counts.
+priv fn gate_kind_in(labels: Vec<drip.event.Label>) -> Option<str> {
+    let out: Option<str> = .None
+    for l in labels { if l.key == "kind" { out = .Some(l.value.clone()) } }
+    out
+}
+
+/// A `dd` with a principal and, when known, the moment they acted.
+priv fn gate_who(mut b: HtmlBuf, st: drip.state.WorldState, who: drip.domain.PrincipalId, at: Option<u64>, now: u64) {
+    b.open("dd")
+    b.attr("class", "gate-who")
+    principal_pill(mut b, st, who)
+    if at is .Some(t) { b.elem("span", "", "${fmt_rel(t, now)} (${fmt_time(t)})") }
+    b.close("dd")
+}
+
+/// The latest decision: who, when, its comment and its event. The `approval@1` block written with
+/// it holds the last two of what the state does not.
+priv fn gate_decision(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, d: drip.state.GateDecision, now: u64) {
+    let note: Option<drip.state.Block> = .None
+    for bl in st.blocks_of(k) {
+        if note is .None && bl.seq > d.seq && bl.schema.as_str() == drip.state.APPROVAL_SCHEMA { note = .Some(bl.clone()) }
+    }
+    let at: Option<u64> = match note {
+        .Some(bl) => .Some(bl.at),
+        .None => .None,
+    }
+    b.elem("dt", "", if d.approved { "Approved by" } else { "Rejected by" })
+    gate_who(mut b, st, d.by, at, now)
+    b.elem("dt", "", "Event")
+    b.elem("dd", "mono", "seq ${d.seq}")
+    b.elem("dt", "", "Comment")
+    b.open("dd")
+    b.attr("class", "prose gate-comment")
+    match note {
+        .Some(bl) => {
+            if st.is_redacted(bl.payload) {
+                b.elem("span", "badge badge--red", "redacted")
+            } else {
+                let said: str = gate_comment(blobs.text(bl.payload) ?? "")
+                if said.is_empty() { b.elem("span", "muted", "None") } else { block_text_html(mut b, said, []) }
+            }
+        },
+        .None => b.elem("span", "muted", "None"),
+    }
+    b.close("dd")
+}
+
+/// The comment in the body of an `approval@1`, which `Engine.decide_gate` puts below a line of its
+/// own.
+priv fn gate_comment(body: str) -> str {
+    let at: u64 = body.find("\n\n") ?? return ""
+    body[at + 2..].trim()
+}
+
+/// A list of issues, cut at `GATE_LIST_MAX`.
+priv fn gate_links(mut b: HtmlBuf, st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>) {
+    b.open("ul")
+    b.attr("class", "nav-list")
+    for i in 0..std.num.min(keys.len(), GATE_LIST_MAX) {
+        b.open("li")
+        node_link(mut b, st, keys[i])
+        b.close("li")
+    }
+    b.close("ul")
+    if keys.len() > GATE_LIST_MAX { b.elem("p", "hint", "And ${keys.len() - GATE_LIST_MAX} more.") }
+}
+
+/// What waits for the gate: the issues it blocks, and its parent, which waits for its children.
+/// Each says whether anything else holds it, when the viewer can see that far.
+priv fn gate_unlocks(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node) {
+    let next = st.dag().blocking(n.key)
+    if st.dag().parent_of(n.key) is .Some(p) && !next.contains(p) { next.push(p.clone()) }
+    b.elem("h3", "panel-head", "${if n.is_closed() { "Waited for this" } else { "An approval unlocks" }} (${next.len()})")
+    if next.is_empty() { return b.elem("p", "hint", "No issue waits for this gate.") }
+    let seen = (try drip.ocap.resolve(st, v.cap, 0)).ok()
+    b.open("ul")
+    b.attr("class", "nav-list")
+    for i in 0..std.num.min(next.len(), GATE_LIST_MAX) {
+        b.open("li")
+        node_link(mut b, st, next[i])
+        let more: u64 = 0
+        for w in gate_waits(st, next[i]) { if w != n.key { more += 1 } }
+        let clear: bool = seen is .Some(e) && drip.ocap.covers(st, e.scope, .Node(next[i].clone()))
+        if st.node(next[i]) is .Some(m) && m.is_closed() {
+            b.elem("p", "hint", "Already closed")
+        } else if more > 0 {
+            b.elem("p", "hint", "Also waits for ${more} other open ${if more == 1 { "issue" } else { "issues" }}")
+        } else if clear {
+            b.elem("p", "hint", "Waits for nothing else")
+        }
+        b.close("li")
+    }
+    b.close("ul")
+    if next.len() > GATE_LIST_MAX { b.elem("p", "hint", "And ${next.len() - GATE_LIST_MAX} more.") }
+}
+
+priv fn is_evidence(schema: str) -> bool { schema == "proof@1" || schema == "review@1" || schema == "diff@1" }
+
+/// The evidence for gate `k`, newest first: the proofs, reviews and diffs on the gate itself and on
+/// everything in the subtrees of its children and blockers.
+priv fn evidence_of(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Vec<drip.state.Block> {
+    let from: Vec<drip.domain.NodeKey> = [k.clone()]
+    let seen: Set<drip.domain.NodeKey> = []
+    seen.insert(k.clone())
+    for near in [st.dag().children(k), st.dag().blockers(k)] {
+        for top in near {
+            if seen.contains(top) { continue }
+            for x in st.dag().subtree(top) { if seen.insert(x.clone()) { from.push(x.clone()) } }
+        }
+    }
+    let out: Vec<drip.state.Block> = []
+    for x in from {
+        for bl in st.blocks_of(x) { if is_evidence(bl.schema.as_str()) { out.push(bl.clone()) } }
+    }
+    out.sort_by { a, b => b.seq.cmp(a.seq) }
+    out
+}
+
+/// The evidence, folded past the first `EVIDENCE_OPEN`. What came after the last decision is marked
+/// as new.
+priv fn gate_evidence(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, k: drip.domain.NodeKey, g: drip.state.Gate, now: u64) {
+    let all = evidence_of(st, k)
+    let linked: Vec<str> = [s.key.as_str() for s in reachable_streams(st, grant_of(st, v))]
+    b.elem("h3", "panel-head", "Evidence (${all.len()})")
+    if all.is_empty() { return b.elem("p", "hint", "No proof, review or diff is attached to this gate or to what it waits for.") }
+    let shown: u64 = 0
+    let size: u64 = 0
+    while shown < std.num.min(all.len(), EVIDENCE_MAX) && size < EVIDENCE_HTML_MAX {
+        let one: HtmlBuf = HtmlBuf.new()
+        let fresh: bool = g.decision is .Some(d) && all[shown].seq > d.seq
+        gate_exhibit(mut one, st, blobs, all[shown], shown < EVIDENCE_OPEN, fresh, linked, now)
+        let html = one.finish()
+        size += html.len()
+        shown += 1
+        b.html(html)
+    }
+    if shown < all.len() { b.elem("p", "hint", "The ${all.len() - shown} oldest are not shown here. Read them on the issues they belong to.") }
+}
+
+/// One piece of evidence, which folds without a script.
+priv fn gate_exhibit(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, bl: drip.state.Block, unfolded: bool, fresh: bool, linked: Vec<str>, now: u64) {
+    b.open("details")
+    b.attr("class", if fresh { "gate-exhibit is-new" } else { "gate-exhibit" })
+    if unfolded { b.flag("open") }
+    b.open("summary")
+    b.elem("span", "badge", bl.schema.as_str())
+    if fresh { b.elem("span", "badge badge--amber", "New since the decision") }
+    b.elem("span", "issue-key", bl.node.as_str())
+    b.elem("span", "gate-when", fmt_rel(bl.at, now))
+    b.close("summary")
+    b.open("p")
+    b.attr("class", "gate-source")
+    principal_pill(mut b, st, bl.author)
+    b.open("a")
+    b.attr("href", "${node_path(bl.node)}#block-${bl.seq}")
+    b.text("Open on ${bl.node.as_str()}")
+    b.close("a")
+    b.close("p")
+    b.open("div")
+    b.attr("class", "prose")
+    match blobs.text(bl.payload) {
+        .Some(t) => if st.is_redacted(bl.payload) { b.elem("span", "badge badge--red", "redacted") } else { block_text_html(mut b, t, linked) },
+        .None => b.elem("span", "muted", "Payload missing from the blob store."),
+    }
+    b.close("div")
+    b.close("details")
+}
+
+/// The one form that decides. Both buttons send the same comment, which the browser asks for on a
+/// rejection and `formnovalidate` waives on an approval.
+priv fn gate_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, g: drip.state.Gate) {
+    form_open(mut b, gate_action(k), v, "form gate-form")
+    hidden_field(mut b, "subject_seq", "${g.subject_seq}")
+    area_field(mut b, fld("gate-comment", "comment", "Comment (needed to reject)"), "", "", true)
+    b.open("div")
+    b.attr("class", "gate-actions")
+    gate_button(mut b, "true", "Approve", "gate-yes", true)
+    gate_button(mut b, "false", "Reject", "gate-no", false)
+    b.close("div")
+    b.close("form")
+    b.open("script")
+    b.raw_trusted(gate_script())
+    b.close("script")
+}
+
+priv fn gate_button(mut b: HtmlBuf, value: str, label: str, cls: str, bare: bool) {
+    b.open("button")
+    b.attr("class", "btn ${cls}")
+    b.attr("type", "submit")
+    b.attr("name", "approve")
+    b.attr("value", value)
+    if bare { b.flag("formnovalidate") }
+    b.text(label)
+    b.close("button")
+}
+
+/// Shows that a decision is on its way and holds back a second one. The buttons are not disabled,
+/// since a disabled button would not send its value.
+priv fn gate_script() -> str {
+    r##"(function(){
+var form=document.querySelector('.gate-form');if(!form)return;
+var buttons=form.querySelectorAll('.gate-actions button'),sent=null,label='';
+form.addEventListener('submit',function(e){
+  if(sent){e.preventDefault();return;}
+  sent=e.submitter||buttons[0];label=sent.textContent;
+  sent.textContent=sent.value==='true'?'Approving...':'Rejecting...';
+  form.setAttribute('aria-busy','true');
+  buttons.forEach(function(x){x.setAttribute('aria-disabled','true');});
+});
+window.addEventListener('pageshow',function(){
+  if(!sent)return;
+  sent.textContent=label;sent=null;
+  form.removeAttribute('aria-busy');
+  buttons.forEach(function(x){x.removeAttribute('aria-disabled');});
+});
+})();
+"##
+}
+
+/// The panel leads the side column and, where the columns stack, the page. On a phone its buttons
+/// stay above the bottom bar, which is 56px high.
+pub fn gates_css() -> str {
+    r##".side>.gate-panel{order:-1}
+.gate-panel{min-width:0;border-color:var(--line-3)}
+.gate-head{font:inherit}
+.gate-panel .badge{height:auto;min-height:20px;padding:3px 7px;white-space:normal}
+.gate-title{font:600 var(--fs-4)/1.3 var(--sans);letter-spacing:-.012em;overflow-wrap:anywhere}
+.gate-line{margin:var(--s-2) 0 var(--s-4);color:var(--text-2)}
+.gate-who{display:flex;flex-wrap:wrap;align-items:center;gap:4px var(--s-2);min-width:0;color:var(--text-2)}
+.gate-comment{min-width:0}
+.gate-panel .nav-list .hint{margin:2px 0 0 20px}
+.gate-panel .nav-list a{overflow-wrap:anywhere}
+.gate-exhibit{border:var(--hair-2);border-radius:var(--r-2);background:var(--bg-1)}
+.gate-exhibit+.gate-exhibit{margin-top:var(--s-2)}
+.gate-exhibit.is-new{border-color:var(--amber)}
+.gate-exhibit summary{display:flex;flex-wrap:wrap;align-items:center;gap:6px var(--s-2);min-height:44px;padding:var(--s-2) var(--s-3);cursor:pointer}
+.gate-exhibit summary::before{content:"+";width:10px;font:600 var(--fs-3)/1 var(--mono);color:var(--muted)}
+.gate-exhibit[open] summary::before{content:"-"}
+.gate-exhibit summary::-webkit-details-marker{display:none}
+.gate-when{margin-left:auto;font:500 var(--fs-0)/1 var(--mono);color:var(--muted)}
+.gate-source{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2);padding:0 var(--s-3)}
+.gate-exhibit .prose{padding:var(--s-3)}
+.gate-panel .md-code pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.gate-form,.gate-refusal{margin-top:var(--s-4)}
+.gate-actions{display:flex;flex-direction:column;gap:12px}
+.gate-actions .btn{justify-content:center;width:100%;height:auto;min-height:48px;font-size:var(--fs-3);font-weight:600}
+.gate-yes,.gate-yes:hover{border-color:var(--green);background:var(--green);color:#04231a}
+.gate-no{border-color:var(--red);color:var(--red)}
+.gate-no:hover{border-color:var(--red);background:var(--red-wash)}
+.gate-form[aria-busy="true"] .btn{opacity:.75;cursor:progress}
+@media (max-width:1080px){.split:has(>.side>.gate-panel)>.side{display:contents}
+  .split>.side>.gate-panel{order:-1}}
+@media (max-width:720px){.gate-actions{position:fixed;left:0;right:0;bottom:calc(56px + env(safe-area-inset-bottom,0px));z-index:10;
+  padding:12px max(12px,env(safe-area-inset-right,0px)) 12px max(12px,env(safe-area-inset-left,0px));border-top:var(--hair-2);background:var(--bg-1)}
+  .gate-form .textarea{font-size:16px;scroll-margin:64px 0 220px}
+  .content:has(.gate-actions){padding-bottom:calc(220px + env(safe-area-inset-bottom,0px))}}
+"##
+}
