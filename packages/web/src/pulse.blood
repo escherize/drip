@@ -2,9 +2,9 @@ namespace drip.web
 
 // The pulse: draws new events onto an open page as they happen.
 
-/// Appended to `app_script` on every app page. It holds the tab's one connection to
-/// `/pulse/stream`, from `data-live-seq` on, and passes each server-sent event to the rest of the
-/// page as a `drip:pulse` event on `window`, whose `detail` is:
+/// Appended to `app_script` on every app page. It follows `/pulse/stream` from `data-live-seq` on
+/// and passes each server-sent event to the rest of the page as a `drip:pulse` event on `window`,
+/// whose `detail` is:
 ///
 /// - `type`: `snapshot`, `pulse` or `refused`, the three the server sends;
 /// - `data`: its JSON, a `PulseDoc` or a `PulseFrame` of `drip.server`;
@@ -14,6 +14,17 @@ namespace drip.web
 ///
 /// How the connection fares goes out as `drip:pulse-link`. A replayed page has no `data-live-seq`,
 /// and there the script does nothing, nor does it on the event log, which has a tail of its own.
+///
+/// A browser opens at most six HTTP/1.1 connections to a server, for all its tabs together, so the
+/// tabs of one session share one stream. One tab leads: it holds the `EventSource` and passes every
+/// frame to the others over `BroadcastChannel`. They are elected there and by a lease in
+/// `localStorage`, not by `navigator.locks`, which a page served over plain HTTP does not have. A
+/// leader that closes, or that the browser freezes, resigns and another tab takes over; one that is
+/// gone without a word is missed when its lease runs out. A tab that opens later, or missed frames,
+/// asks the leader for them, and gets a new snapshot from `/api/v1/pulse` with them, just as the
+/// stream would have sent it. Without `BroadcastChannel` each tab has a stream of its own, but only
+/// while it is on show. When another session signs in, the pages of the old one stop following and
+/// offer the refresh button.
 ///
 /// It is the first listener itself. On a page with a graph it keeps the cards, the roster, the
 /// milestone strip and the Ready Frontier list current through `dripGraph` of `dag_script`: states,
@@ -34,37 +45,202 @@ window.__dripPulseOwned=true;
 
 // ---- the connection
 
-var seq=Number(app.getAttribute('data-live-seq')||-1),src=null,lost=0;
-function link(name,label){window.dispatchEvent(new CustomEvent('drip:pulse-link',{detail:{name:name,label:label}}));}
-function hear(ev){
-  var d={type:ev.type,data:null,id:ev.lastEventId||null,gap:false,refresh:false,handled:false};
-  try{d.data=JSON.parse(ev.data);}catch(x){return;}
-  // The browser repeats the last id on an event that has none of its own.
-  if(ev.type!=='pulse'||d.data.seq===null){d.id=null;}
-  if(ev.type==='snapshot'){d.gap=seq>=0&&d.data.cursor!==seq;seq=d.data.cursor;}
-  else if(d.id){seq=Number(d.id);}
-  window.dispatchEvent(new CustomEvent('drip:pulse',{detail:d}));
-  if(ev.type==='refused'){offline();}
+var pulse=(function(){
+var CHANNEL='drip-pulse',LEASE='drip-pulse.lease',VIEWER='drip-pulse.viewer';
+var BEAT=1500,STALE=5000,SETTLE=150,PATIENT=1000,KEEP=500;
+// `seq` is the last event this page shows. `log` holds every frame since `floor`, for tabs that are behind.
+var seq=Number(app.getAttribute('data-live-seq')||-1),floor=seq,log=[];
+var src=null,lost=0,last=null;
+var me=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2),who=session();
+var on=false,bus=null,boss='',gone='',term=0,leading=false,synced=false;
+var claim='',claimed=0,settling=0,beat=0,asked=null,asking=false;
+
+function link(name,label){last=[name,label];window.dispatchEvent(new CustomEvent('drip:pulse-link',{detail:{name:name,label:label}}));}
+function hand(type,data,id,gap){
+  window.dispatchEvent(new CustomEvent('drip:pulse',{detail:{type:type,data:data,id:id,gap:gap,refresh:false,handled:false}}));
 }
-function offline(){
-  if(src){src.close();}
-  link('off','Offline');clearTimeout(lost);lost=setTimeout(connect,15000);
+function begin(data,cursor,gap){
+  if(gap||seq<0){seq=floor=cursor;log=[];}
+  data.cursor=seq;hand('snapshot',data,null,gap);
+}
+function play(f){
+  if(f.id&&Number(f.id)<=seq)return;
+  log.push(f);
+  if(f.id){seq=Number(f.id);}
+  while(log.length>KEEP){var old=log.shift();if(old.id){floor=Number(old.id);}}
+  hand('pulse',f.data,f.id,false);
+}
+
+// The stream itself, which only the leader opens, or a tab that cannot reach the others.
+function say(name,label){post({t:'link',link:[name,label]});link(name,label);}
+function drop(){clearTimeout(lost);lost=0;if(src){src.close();src=null;}}
+function offline(){drop();say('off','Offline');lost=setTimeout(connect,15000);}
+function hear(ev){
+  var data;
+  try{data=JSON.parse(ev.data);}catch(x){return;}
+  if(ev.type==='snapshot'){
+    var gap=seq>=0&&data.cursor!==seq;
+    post({t:'snapshot',data:data,gap:gap});begin(data,data.cursor,gap);
+  }else if(ev.type==='pulse'){
+    // The browser repeats the last id on an event that has none of its own.
+    var f={data:data,id:data.seq===null?null:ev.lastEventId||null};
+    post({t:'pulse',f:f});play(f);
+  }else{post({t:'refused',data:data});hand('refused',data,null,false);offline();}
 }
 function connect(){
-  clearTimeout(lost);lost=0;
-  if(src){src.close();}
+  drop();
   src=new EventSource('/pulse/stream'+(seq>=0?'?after='+seq:''));
   ['snapshot','pulse','refused'].forEach(function(name){src.addEventListener(name,hear);});
-  src.onopen=function(){clearTimeout(lost);lost=0;link('live','Live');};
+  src.onopen=function(){clearTimeout(lost);lost=0;say('live','Live');};
   src.onerror=function(){
     if(src.readyState===2){offline();}
-    else if(!lost){lost=setTimeout(function(){lost=0;link('wait','Reconnecting');},5000);}
+    else if(!lost){lost=setTimeout(function(){lost=0;say('wait','Reconnecting');},5000);}
   };
 }
-window.addEventListener('pagehide',function(){clearTimeout(lost);lost=0;if(src){src.close();}rest();});
-window.addEventListener('pageshow',function(e){if(e.persisted){connect();wake();}});
-// A refused stream may be welcome again once the reader has signed in on another tab.
-document.addEventListener('visibilitychange',function(){if(!document.hidden&&src.readyState===2){connect();}});
+
+// Who leads. The lease says that somebody does; the channel says who, and settles every dispute.
+function read(key){try{return window.localStorage.getItem(key);}catch(x){return null;}}
+function write(key,text){try{if(text===null){window.localStorage.removeItem(key);}else{window.localStorage.setItem(key,text);}}catch(x){}}
+function lease(){try{return JSON.parse(read(LEASE))||null;}catch(x){return null;}}
+function taken(){var l=lease();return !!l&&l.id!==me&&l.id!==gone&&Math.abs(Date.now()-l.at)<STALE;}
+function sign(){write(LEASE,JSON.stringify({id:me,term:term,at:Date.now()}));}
+function post(m){if(bus){m.from=me;m.who=who;m.term=term;bus.postMessage(m);}}
+function here(){post({t:'here',link:last});}
+function withdraw(){clearTimeout(settling);settling=0;claim='';}
+function stand(){
+  if(!on||leading||settling)return;
+  // A tab on show wins over a hidden one, which the browser may slow down or freeze.
+  claim=(document.hidden?'1':'0')+me;claimed=Date.now();
+  post({t:'claim',claim:claim});
+  settling=setTimeout(lead,taken()?PATIENT:SETTLE);
+}
+function lead(){
+  var l=lease();
+  withdraw();
+  // Signed since: whoever leads was only slow to answer. `tend` asks again.
+  if(taken()&&l.at>claimed)return;
+  term=Math.max(term,l&&Number(l.term)||0)+1;
+  leading=true;synced=true;boss=me;
+  sign();post({t:'lead'});tend();connect();
+}
+// A hidden follower rests: it hears a leader resign, and looks again once it is on show.
+function tend(){
+  clearTimeout(beat);
+  if(!on||!bus||(document.hidden&&!leading))return;
+  beat=setTimeout(tend,BEAT);
+  if(leading){sign();}
+  else if(!boss||!taken()){stand();}
+  else if(!synced){post({t:'hello',seq:seq});}
+}
+// Sends the tabs that asked the state as it is now, and the frames each may have missed.
+function welcome(id,from){
+  if(!last||last[0]!=='live'){here();return;}
+  asked=asked||{};asked[id]=from;
+  if(asking)return;
+  var to=asked,low=Math.min.apply(null,Object.keys(to).map(function(k){return to[k];}));
+  asked=null;asking=true;
+  fetch('/api/v1/pulse',{credentials:'same-origin',cache:'no-store'}).then(function(r){
+    if(!r.ok)throw new Error(String(r.status));
+    return r.json();
+  }).then(function(data){
+    if(!leading)return;
+    var at=0;
+    log.forEach(function(f,i){if(f.id&&Number(f.id)<=low){at=i+1;}});
+    post({t:'sync',to:to,data:data,floor:floor,seq:seq,log:log.slice(at),link:last});
+  }).catch(function(){}).then(function(){
+    asking=false;
+    var more=asked;asked=null;
+    if(more&&leading){Object.keys(more).forEach(function(k){welcome(k,more[k]);});}
+  });
+}
+function listen(e){
+  var m=e.data,rival=leading?me:boss;
+  if(!on||!m||m.who!==who||m.from===me)return;
+  if(m.t==='claim'){
+    if(leading){sign();here();}else if(claim&&m.claim<claim){withdraw();}
+    return;
+  }
+  if(m.t==='hello'){if(leading){welcome(m.from,m.seq);}return;}
+  if(m.t==='retry'){if(leading&&!src){connect();}return;}
+  if(m.t==='resign'){
+    if(!leading&&(!boss||m.from===boss)){boss='';gone=m.from;withdraw();stand();}
+    return;
+  }
+  // The rest comes from a leader. Of two, the later one stays.
+  if(rival&&m.from!==rival&&(m.term<term||(m.term===term&&m.from>rival))){if(leading){here();}return;}
+  if(m.from!==boss){
+    if(leading){leading=false;synced=false;drop();}
+    boss=m.from;synced=synced&&m.t==='lead';
+  }
+  term=m.term;withdraw();
+  if(m.link){link(m.link[0],m.link[1]);}
+  if(m.t==='here'){if(!synced){post({t:'hello',seq:seq});}}
+  else if(m.t==='snapshot'){
+    // It starts after what this page shows, so the leader is asked for what lies between.
+    if(!m.gap&&seq>=0&&m.data.cursor>seq){synced=false;post({t:'hello',seq:seq});return;}
+    synced=true;begin(m.data,m.data.cursor,m.gap&&m.data.cursor!==seq);
+  }
+  else if(m.t==='pulse'){if(synced){play(m.f);}}
+  else if(m.t==='refused'){hand('refused',m.data,null,false);}
+  else if(m.t==='sync'&&!synced&&me in m.to){
+    synced=true;
+    begin(m.data,m.seq,seq>=0&&(seq<m.floor||m.data.cursor<seq));
+    m.log.forEach(play);
+  }
+}
+
+// Tells sessions apart by a hash of the form token, which itself stays on the page.
+function session(){
+  var field=document.querySelector('input[name=_csrf]'),text=field?field.value:'',h=5381;
+  for(var i=0;i<text.length;i++){h=(Math.imul(h,33)^text.charCodeAt(i))>>>0;}
+  return h.toString(36);
+}
+// Another account signed in: what the cookie opens now is not for this page.
+function outdated(){
+  stop();link('off','Session changed');
+  document.querySelector('[data-live-refresh]').hidden=false;
+}
+function start(){
+  if(on)return;
+  var now=read(VIEWER);
+  if(now&&now!==who){outdated();return;}
+  on=true;synced=false;
+  try{bus=new BroadcastChannel(CHANNEL);bus.onmessage=listen;}catch(x){bus=null;}
+  if(bus){stand();tend();}else if(!document.hidden){connect();}
+}
+function stop(){
+  var had=leading||claim;
+  on=leading=false;
+  drop();withdraw();clearTimeout(beat);
+  if(had){
+    var l=lease();
+    if(l&&l.id===me){write(LEASE,null);}
+    post({t:'resign'});
+  }
+  if(bus){bus.close();bus=null;}
+  boss='';
+}
+window.addEventListener('storage',function(e){
+  if(e.key!==VIEWER||!e.newValue)return;
+  if(e.newValue===who){start();}else if(on){outdated();}
+});
+document.addEventListener('visibilitychange',function(){
+  if(!on)return;
+  // Alone, a hidden tab gives its connection back, and catches up when it is on show again.
+  if(!bus){if(document.hidden){drop();}else if(!src){connect();}return;}
+  if(document.hidden)return;
+  // A refused stream may be welcome again once the reader has signed in on another tab.
+  if(leading){if(!src){connect();}}else if(last&&last[0]==='off'){post({t:'retry'});}
+  tend();
+});
+// The browser may freeze a hidden tab: another one has to lead then.
+document.addEventListener('freeze',stop);
+document.addEventListener('resume',start);
+write(VIEWER,who);
+return {start:start,stop:stop};
+})();
+window.addEventListener('pagehide',function(){pulse.stop();rest();});
+window.addEventListener('pageshow',function(e){if(e.persisted){pulse.start();wake();}});
 
 // ---- the graphs of the page
 
@@ -272,7 +448,7 @@ function speak(){
 }
 
 clocks();
-connect();
+pulse.start();
 })();
 "##
 }
