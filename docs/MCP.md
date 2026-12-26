@@ -120,7 +120,7 @@ drip spawn planner --stream CORE --rights read,write,claim,spawn_issue,spawn_bot
 
 ## Ask a person to approve
 
-Before something that cannot be undone, call `drip_request_approval` with the issue, a question and the evidence. It creates a gate and returns its `url`. A person decides there, in the control room at `/control`, or with `drip gate KEY --approve`. No tool approves anything.
+Before something that cannot be undone, call `drip_request_approval` with the issue as `node`, the question as `title` and the `evidence`. It creates a gate and returns its `url`. A person decides there, in the control room at `/control`, or with `drip gate KEY --approve`. No tool approves anything.
 
 Right before acting, call `drip_check_gate`. Go on only if `approved` is true. An approval stops standing when the gate changes or the approver is revoked.
 
