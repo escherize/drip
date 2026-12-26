@@ -1,19 +1,242 @@
 /// drip.server — The workspace as it was: `GET /api/v1/replay`, and any page asked for with `?at=`.
+///
+/// Who is asking is settled against the live state, before any history is read: a revoked reader
+/// is refused at every seq, also those at which they were live. What they may see of the past is
+/// what they may see today (`drip.state.Moment.for_reader`), and an event out of their sight
+/// answers exactly as one that never happened.
+///
+/// `guarded` marks every answer `no-store`, so no cache keeps text that is redacted later.
 namespace drip.server
 
 /// What replays keep between requests.
-@derive(Copy)
-pub struct ReplayState {}
+pub struct ReplayState {
+    /// Keyframes over `ServerState.event_log`.
+    pub timeline: drip.state.Timeline
+}
 
-pub fn ReplayState.new() -> ReplayState { ReplayState {} }
+pub fn ReplayState.new() -> ReplayState { ReplayState { timeline: drip.state.Timeline.new() } }
 
-/// `GET /api/v1/replay`.
-pub fn ServerState.replay_doc(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
-    let _ = s.authenticate(req)?
-    fail ApiError.of(501, "not_implemented", "replaying the log is not available yet")
+/// The most ticks one `?marks=` answer carries.
+pub const MAX_MARKS: u64 = 1000
+
+/// The workspace just after event `seq`, as the caller may see it.
+@derive(std.Json)
+pub struct ReplayDoc {
+    pub seq: u64
+    /// The newest event the caller may see.
+    pub last: u64
+    /// The time of the moment, by which leases and expiries below are judged.
+    pub at: u64
+    /// The Merkle root of the log at `seq`.
+    pub root: str
+    /// Whether the events up to `seq`, folded again, reach the root the log committed to.
+    pub root_ok: bool
+    /// The graph of `?stream=`, or of the one stream a scoped caller has. `null` without either.
+    pub dag: Option<DagDoc>
+    /// Every claim that was live, in any stream.
+    pub claims: Vec<ClaimDoc>
+    pub agents: Vec<AgentDoc>
+}
+
+/// One tick of a scrubber.
+@derive(std.Json)
+pub struct MarkDoc {
+    pub seq: u64
+    pub at: u64
+    pub kind: str
+    pub node: Option<str>
+}
+
+@derive(std.Json)
+pub struct MarksDoc {
+    /// The newest event the caller may see.
+    pub last: u64
+    pub marks: Vec<MarkDoc>
+}
+
+/// A moment of the log as one caller may see it.
+priv struct Past {
+    moment: drip.state.Moment
+    last: u64
+    root_ok: bool
+    /// What the caller reaches today.
+    reach: drip.state.Reach
+}
+
+/// `GET /api/v1/replay`: `?at=` a moment (with `?stream=` for its graph), or `?marks=N` ticks.
+pub fn ServerState.replay_doc(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    let marks = http.Form.get_cloned(q, "marks")
+    let .Some(at) = http.Form.get_cloned(q, "at") else {
+        let .Some(n) = marks else { fail ApiError.of(501, "not_implemented", "replaying the whole log at once is not available yet; ask for ?at=SEQ or ?marks=N") }
+        return json<MarksDoc>(200, s.marks_doc(c, number("marks", n)?)?)
+    }
+    if marks is .Some(_) { fail ApiError.bad("give 'at' or 'marks', not both") }
+    // Streams are never deleted, so one that is unknown today never was.
+    let stream = s.place(c, value_of(q, "stream"), .None)?.stream
+    if stream is .None { stream = c.eff.scope.stream.clone() }
+    let past = s.past(c, at)?
+    let m = past.moment
+    let dag: Option<DagDoc> = match stream {
+        .Some(k) => .Some(past_dag(past, k)?),
+        .None => .None,
+    }
+    json<ReplayDoc>(200, ReplayDoc {
+        seq: m.seq,
+        last: past.last,
+        at: m.at,
+        root: m.root.to_hex(),
+        root_ok: past.root_ok,
+        dag,
+        claims: [claim_doc(x) for x in m.state.live_claims(m.at)],
+        agents: read_agent_docs(m.state, m.at, false),
+    })
 }
 
 /// Page `op` as it was at `?at=`. `ServerState.show` has already checked that the caller may read.
-pub fn ServerState.show_at(_s: ServerState, _c: Caller, _op: PageOp, _req: http.Request) -> http.Response fails { ApiError } {
-    fail ApiError.of(501, "not_implemented", "pages of the past are not available yet")
+pub fn ServerState.show_at(mut s: ServerState, c: Caller, op: PageOp, req: http.Request) -> http.Response needs { drip.engine.EventStore } fails { ApiError } {
+    let q = query_of(req)?
+    let at = http.Form.get_cloned(q, "at") ?? ""
+    match op {
+        .Dag | .DagFocus => {
+            let .Some(k) = s.place(c, .Some(segment(req, 0)), .None)?.stream else { fail ApiError.not_found("stream") }
+            let focus = c.eff.scope.subtree.clone()
+            let base = drip.web.dag_path(k)
+            if op is .DagFocus {
+                let n = node_key(segment(req, 1))?
+                s.reach(c, n)?
+                if n.stream() != k { fail ApiError.not_found("${n.as_str()} in stream ${k.as_str()}") }
+                base = drip.web.dag_focus_path(n)
+                focus = .Some(n)
+            }
+            let past = s.past(c, at)?
+            let m = past.moment
+            if m.state.stream(k) is .None { fail not_yet(k.as_str(), m.seq) }
+            if focus is .Some(n) && m.state.node(n) is .None { fail not_yet(n.as_str(), m.seq) }
+            html(200, drip.web.render_dag_view_with(m.state, past.viewer(c, base), k, focus, lens_of(q), m.at))
+        },
+        .Agents => {
+            let past = s.past(c, at)?
+            html(200, drip.web.render_agents_view(past.moment.state, past.viewer(c, drip.web.AGENTS_PATH), wants_revoked(req)?, past.moment.at))
+        },
+        .View => {
+            let slug = view_slug(segment(req, 0))?
+            let past = s.past(c, at)?
+            let m = past.moment
+            let spec = read_view(m.state, s.engine.blobs(), c.eff.scope, slug)?
+            let whole = read_unscoped(c.eff.scope)
+            let events: Vec<drip.event.LogEvent> = if spec.layout is .Log {
+                [e.clone() for e in s.event_log[0..m.seq + 1] if whole || past.reach.sees_event(s.engine.state(), s.engine.blobs(), e)]
+            } else { [] }
+            let v = past.viewer(c, drip.web.view_path(slug))
+            html(200, drip.web.render_saved_view_with(m.state, events, v, spec, value_of(q, "layout"), lens_of(q), wants_revoked(req)?, m.at))
+        },
+        _ => fail ApiError.of(501, "not_implemented", "only the graph, the people and bots page and saved views can be shown as they were; others are not available yet"),
+    }
+}
+
+/// The moment `asked` names, seen by `c`.
+priv fn ServerState.past(mut s: ServerState, c: Caller, asked: str) -> Past needs { drip.engine.EventStore } fails { ApiError } {
+    s.sync_events()?
+    let reach = drip.state.Reach.of(s.engine.state(), c.eff)
+    let seen = s.seqs_seen(reach)
+    let last = newest(seen)?
+    let seq = find_seq(s.event_log, seen, last, asked)?
+    let m = s.replay.timeline.at(s.event_log, s.engine.blobs(), seq) catch { e => fail ApiError.of(500, "log_corrupt", "replaying the log failed: ${e}") }
+    let root_ok = m.root == s.event_log[seq].root
+    Past { moment: m.for_reader(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE), last, root_ok, reach }
+}
+
+/// Every event a caller with `reach` may see, oldest first. `s.event_log` must be up to date.
+priv fn ServerState.seqs_seen(s: ServerState, reach: drip.state.Reach) -> Vec<u64> {
+    if read_unscoped(reach.scope) { return [i for i in 0..s.event_log.len()] }
+    [e.seq for e in s.event_log if reach.sees_event(s.engine.state(), s.engine.blobs(), e)]
+}
+
+priv fn newest(seen: [u64]) -> u64 fails { ApiError } {
+    if seen.len() == 0 { fail ApiError.of(404, "not_found", "there are no events yet") }
+    seen[seen.len() - 1]
+}
+
+/// The seq `asked` names, among those in `seen`: a seq as it is, or a time as the last event at
+/// or before it.
+priv fn find_seq(events: [drip.event.LogEvent], seen: [u64], last: u64, asked: str) -> u64 fails { ApiError } {
+    let t = asked.trim()
+    if is_digits(t) {
+        let seq = number("at", t)?
+        for x in seen { if x == seq { return seq } }
+        fail ApiError.of(404, "not_found", "event ${seq} not found; the last one is ${last}")
+    }
+    let when = std.time.parse_rfc3339(t) catch { _ => fail ApiError.bad("at must be the seq of an event or a time such as 2026-12-25T09:30:00Z") }
+    // Events carry whole seconds. A clock that was set back does not take the log back with it: as
+    // for `Moment.at`, the time of an event is the newest one up to it.
+    let found: Option<u64> = .None
+    if when.ns >= 0 {
+        let limit = (when.ns / 1_000_000_000).to_u64()
+        let next: u64 = 0
+        for e in events {
+            if e.at > limit { break }
+            if next < seen.len() && seen[next] == e.seq {
+                found = .Some(e.seq)
+                next += 1
+            }
+        }
+    }
+    let .Some(seq) = found else { fail ApiError.of(404, "not_found", "there is no event at or before ${t}; the last one is ${last}") }
+    seq
+}
+
+priv fn is_digits(t: str) -> bool {
+    for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return false } }
+    !t.is_empty()
+}
+
+/// The refusal for something in reach today that did not exist at `seq`.
+priv fn not_yet(what: str, seq: u64) -> ApiError { ApiError.of(404, "not_found", "${what} did not exist yet at event ${seq}") }
+
+/// `c` looking at this moment on the page at `base`. Such a page has no forms, so it gets no
+/// anti-forgery token.
+priv fn Past.viewer(p: Past, c: Caller, base: str) -> drip.web.Viewer {
+    let m = p.moment
+    drip.web.Viewer {
+        principal: c.eff.holder.clone(),
+        cap: c.eff.cap.clone(),
+        csrf: "",
+        replay: .Some(drip.web.ReplayStamp { seq: m.seq, last: p.last, at: m.at, root: m.root.to_hex(), base: base.clone() }),
+    }
+}
+
+/// The graph of stream `k`. Its members are the nodes in reach today: the containment of the time
+/// must neither hide one of them nor list one that has since moved out.
+priv fn past_dag(p: Past, k: drip.domain.StreamKey) -> DagDoc fails { ApiError } {
+    let m = p.moment
+    if m.state.stream(k) is .None { fail not_yet(k.as_str(), m.seq) }
+    let doc = read_dag_doc(m.state, drip.ocap.CapScope.stream_only(k), m.at, k)?
+    if read_unscoped(p.reach.scope) { return doc }
+    let mine: Set<str> = []
+    for n in p.reach.nodes.items_view() { mine.insert(n.as_str()) }
+    let layers: Vec<Vec<str>> = []
+    for l in doc.layers {
+        let row: Vec<str> = [x.clone() for x in l if mine.contains(x)]
+        if !row.is_empty() { layers.push(row) }
+    }
+    DagDoc {
+        nodes: [n.clone() for n in doc.nodes if mine.contains(n.key)],
+        edges: [e.clone() for e in doc.edges if mine.contains(e.from) || mine.contains(e.to)],
+        layers,
+        ready: [x.clone() for x in doc.ready if mine.contains(x)],
+    }
+}
+
+/// At most `limit` ticks (and never more than `MAX_MARKS`) over what `c` may see.
+priv fn ServerState.marks_doc(mut s: ServerState, c: Caller, limit: u64) -> MarksDoc needs { drip.engine.EventStore } fails { ApiError } {
+    s.sync_events()?
+    let reach = drip.state.Reach.of(s.engine.state(), c.eff)
+    let marks = s.replay.timeline.marks(s.event_log, reach, std.num.min(limit, MAX_MARKS))
+    MarksDoc {
+        last: newest(s.seqs_seen(reach))?,
+        marks: [MarkDoc { seq: m.seq, at: m.at, kind: m.kind.clone(), node: opt_node(m.node) } for m in marks],
+    }
 }
