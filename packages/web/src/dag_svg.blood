@@ -117,6 +117,8 @@ pub struct DagScope {
     pub focus: Option<drip.domain.NodeKey>
     /// The recency pill the figure opens on.
     pub window: Option<Window> = .None
+    /// The descriptions the inspector shows (`graph_notes`).
+    pub about: Map<drip.domain.NodeKey, str> = Map.new()
 }
 
 /// Every node of `stream`, in creation order.
@@ -154,6 +156,79 @@ pub fn subtree_scope(st: drip.state.WorldState, root: drip.domain.NodeKey) -> Da
         if seen.contains(k) { ctx.push(k.clone()) }
     }
     DagScope { keys: ordered, context: ctx, focus: .Some(root.clone()) }
+}
+
+/// The longest description the inspector shows, in bytes. The issue's own page has all of it.
+priv const ABOUT_BYTES: u64 = 1600
+
+/// The description of every issue a graph may draw: those under `focus` and what they are tied to,
+/// or else all of `stream`, or of every stream. A redacted one reads as its tombstone, and an issue
+/// without a description has no entry. `st` is what the reader may see at the moment shown.
+pub fn graph_notes(st: drip.state.WorldState, blobs: drip.event.BlobStore, stream: Option<drip.domain.StreamKey>, focus: Option<drip.domain.NodeKey>) -> Map<drip.domain.NodeKey, str> {
+    let keys: Vec<drip.domain.NodeKey> = match focus {
+        .Some(f) => subtree_scope(st, f).keys,
+        .None => [k.clone() for k in st.dag().nodes() if stream is .None || stream == .Some(k.stream())],
+    }
+    let out: Map<drip.domain.NodeKey, str> = Map.new()
+    for k in keys {
+        // The store answers for today, so what is redacted since is gone from the past as well.
+        let .Some(text) = node_body(st, blobs, k) else { continue }
+        let about: str = about_text(text)
+        if !about.is_empty() { out.insert(k.clone(), about) }
+    }
+    out
+}
+
+/// Markdown `text` as plain text for a narrow column: a paragraph wrapped by hand becomes one line,
+/// the marks of headings, emphasis and code go, and what is over `ABOUT_BYTES` is cut between words.
+priv fn about_text(text: str) -> str {
+    let head: u64 = text.floor_char_boundary(std.num.min(text.len(), 4 * ABOUT_BYTES))
+    let out: str = ""
+    let fence: u64 = 0
+    // Whether the next line may go on where the last one ended, and whether a blank line came between.
+    let joins: bool = false
+    let gap: bool = false
+    // Whether the last item started was numbered, so that any number starts the next one.
+    let numbered: bool = false
+    for line in text_lines(text[0..head].clone()) {
+        if fence > 0 && fence_closes(line, fence) {
+            fence = 0
+            joins = false
+            continue
+        }
+        if fence == 0 && fence_open(line) > 0 {
+            fence = fence_open(line)
+            joins = false
+            continue
+        }
+        if is_blank(line) {
+            gap = true
+            joins = false
+            continue
+        }
+        let level: u64 = if fence > 0 { 0 } else { heading_level(line) }
+        let mark = if fence > 0 { Option<ListMark>.None } else { list_mark(line) }
+        let more: bool = joins && !interrupts(line) && !(numbered && mark is .Some(_))
+        if more { out.push(" ") } else if !out.is_empty() { out.push(if gap { "\n\n" } else { "\n" }) }
+        out.push(if fence > 0 { line.clone() } else if more || level > 0 { unmarked(line[level..].trim()) } else { unmarked(line) })
+        if !more { numbered = mark is .Some(m) && m.ordered }
+        joins = fence == 0 && level == 0
+        gap = false
+    }
+    out = out.trim()
+    if head == text.len() && out.len() <= ABOUT_BYTES { return out }
+    let cut: u64 = out.floor_char_boundary(std.num.min(out.len(), ABOUT_BYTES))
+    let end: u64 = cut
+    while end > cut / 2 && out.byte(end - 1) != ' ' && out.byte(end - 1) != '\n' { end -= 1 }
+    "${out[0..if end > cut / 2 { end } else { cut }].trim()}..."
+}
+
+/// `line` without its backticks, and without `**` where that is emphasis and not code.
+priv fn unmarked(line: str) -> str {
+    let parts: Vec<str> = line.split("`")
+    let out: str = ""
+    for i in 0..parts.len() { out.push(if i % 2 == 0 { parts[i].replace("**", "") } else { parts[i].clone() }) }
+    out
 }
 
 /// The Ready Frontier among `keys` at `now`, in the order given.
@@ -1277,6 +1352,7 @@ priv fn draw_node(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, tr
     ] {
         if !x.1.is_empty() { b.attr(x.0, x.1) }
     }
+    if scope.about.get_view(k) is .Some(about) { b.attr("data-about", about) }
     b.open("span")
     b.attr("class", "dag-top")
     b.elem("span", "k", k.as_str())
@@ -1562,6 +1638,7 @@ priv fn inspector(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, ho
     b.close("button")
     di_slot(mut b, "code", "cli")
     b.close("div")
+    if home == .App { about_slot(mut b) }
     for rel in [("parent", "Parent"), ("needs", "Blocked by"), ("frees", "Blocks"), ("kids", "Children")] {
         b.open("div")
         b.attr("class", "di-rel di-rel--${rel.0}")
@@ -1574,6 +1651,25 @@ priv fn inspector(mut b: HtmlBuf, st: drip.state.WorldState, scope: DagScope, ho
     }
     b.close("div")
     b.close("aside")
+}
+
+/// Where the script puts the description of an issue that has one. A long one opens clamped.
+priv fn about_slot(mut b: HtmlBuf) {
+    b.open("div")
+    b.attr("class", "di-about")
+    b.attr("data-di", "about")
+    b.flag("hidden")
+    b.elem("p", "di-label", "Description")
+    di_slot(mut b, "p", "text")
+    b.open("button")
+    b.attr("class", "di-more")
+    b.attr("type", "button")
+    b.attr("aria-expanded", "false")
+    b.attr("data-di", "more")
+    b.flag("hidden")
+    b.text("Show more")
+    b.close("button")
+    b.close("div")
 }
 
 /// An empty element the script fills with one fact.
