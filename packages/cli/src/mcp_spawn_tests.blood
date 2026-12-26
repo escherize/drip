@@ -1,0 +1,372 @@
+/// Tests for the tools of `drip mcp` that hand on work. A planner and its workers each run as they
+/// would for real, over a config file of their own, against the real application over a loopback.
+namespace drip.cli
+
+/// A token as a server makes them, that no server made.
+priv fn fake_token() -> str { "drip_${std.text.repeat("0123456789abcdef", 4)}" }
+
+/// Whether `text` holds anything of the form `drip_[0-9a-f]{64}`. It does not use the code under test.
+priv fn shows_token(text: str) -> bool {
+    for part in std.text.split(text, "drip_") {
+        let n: u64 = 0
+        while n < part.len() && "0123456789abcdef".contains(part[n..n + 1]) {
+            n += 1
+            if n == 64 { return true }
+        }
+    }
+    false
+}
+
+/// The result of one tool call by `drip mcp` run with `args` and the config at `path`. Neither stream
+/// may show a token.
+priv fn call_with(path: str, args: Vec<str>, name: str, given: str) -> std.json.Value
+    needs {
+        http.Call, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad, std.NotFound } {
+    std.sys.Stdio.Capture.feed_text("${modern(1, "tools/call", ",\"name\":\"${name}\",\"arguments\":${given}")}\n")
+    let r = cli_env([("DRIP_CONFIG", path.clone())], plus(["mcp"], args))?
+    assert r.status == 0 && !shows_token(r.out) && !shows_token(r.err)
+    at(r.out.trim(), ["result"])?
+}
+
+priv fn by_token(token: str) -> Vec<str> { ["--url", "http://local", "--token", token.clone()] }
+
+priv fn by_profile(name: str) -> Vec<str> { ["--profile", name.clone()] }
+
+/// The data of a call that must work, which must fit the published schema.
+priv fn done_with(path: str, args: Vec<str>, name: str, given: str) -> std.json.Value
+    needs {
+        http.Call, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad, std.NotFound } {
+    let r = call_with(path, args, name, given)?
+    assert r.get("isError")?.as_bool() == .Some(false)
+    let doc = r.get("structuredContent")?
+    let .Some(t) = find_tool(name) else { fail std.NotFound {} }
+    assert misfit(std.json.Value.parse(t.output_schema)?, doc) == ""
+    doc
+}
+
+/// The refusal of a call that must not work.
+priv fn no_with(path: str, args: Vec<str>, name: str, given: str) -> ToolRefusal
+    needs {
+        http.Call, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad, std.NotFound } {
+    let r = call_with(path, args, name, given)?
+    assert r.get("isError")?.as_bool() == .Some(true)
+    std.json.decode<ToolRefusal>(r.get("content")?.at(0)?.get("text")?.as_str() ?? "")?
+}
+
+/// A stream ENG with ENG-1, its part ENG-2, and ENG-3 beside them.
+priv fn plant_work(root: str)
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    let lines: Vec<Vec<str>> = [["stream", "ENG", "Engineering"], ["new", "Goal"], ["new", "Part", "--parent", "ENG-1"], ["new", "Other"]]
+    for line in lines { assert cli_as(root, line)?.status == 0 }
+}
+
+/// The token of a planner limited to ENG-1, with `more` options.
+priv fn planner(root: str, more: Vec<str>) -> str
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad } {
+    applied(cli_as(root, plus(["spawn", "planner", "--under", "ENG-1", "--rights", "read,write,claim,spawn_issue,spawn_bot", "--depth", "2", "--json"], more))?)?.token ?? ""
+}
+
+priv fn agent_count(root: str) -> u64 needs { http.Call } fails { CliError } { agent_docs(Server.at("http://local", .Some(root.clone()))?)?.len() }
+
+/// Sends a decision on `gate`, as the web page or any HTTP client would.
+priv fn decided_by(token: str, gate: str, verdict: str) -> str needs { http.Call } fails { CliError } {
+    let req = http.ClientRequest.post("http://local/api/v1/gates/${gate}/decide").with_bearer(token) catch { _ => fail CliError.usage("token") }
+    exchange(req.with_json_body(verdict))?
+}
+
+/// Whether the capability `cap` is live.
+priv fn is_live(root: str, cap: str) -> bool needs { http.Call } fails { CliError } {
+    for a in agent_docs(Server.at("http://local", .Some(root.clone()))?)? {
+        for c in a.caps { if c.cap == cap { return c.live } }
+    }
+    false
+}
+
+test "a planner spawns a worker that works in its subtree only, and dies when it is revoked" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-spawn")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "a/config.json")
+                plant_work(root)?
+                let boss = by_token(planner(root, [])?)
+
+                let bot = done_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w1\",\"idem\":\"s1\"}")?
+                let (name, cap) = (text_in(bot, "profile")?, text_in(bot, "cap")?)
+                assert text_in(bot, "scope")? == "subtree:ENG-1" && number_in(bot, "expires_at")? == drip.engine.MANUAL_EPOCH + 3600
+                assert bot.get("mcp")?.encode() == "{\"command\":\"drip\",\"args\":[\"mcp\",\"--profile\",\"${name}\"]}"
+                // The file holds the token, is private, and names no default.
+                let kept = std.json.decode<StoredConfig>(std.sys.Fs.read_text(path)?)?
+                assert kept.default is .None && kept.profiles.len() == 1 && shows_token(saved_profile(kept, name)?.token)
+                assert std.sys.Fs.lstat(path)?.mode & 511 == CONFIG_MODE.to_u16()
+
+                // The least that works.
+                let me = done_with(path, by_profile(name), "drip_whoami", "{}")?
+                assert me.get("rights")?.encode() == "[\"read\",\"write\",\"claim\"]" && number_in(me, "max_bot_depth")? == 0
+                assert text_in(done_with(path, by_profile(name), "drip_claim", "{\"node\":\"ENG-2\"}")?, "node")? == "ENG-2"
+                assert no_with(path, by_profile(name), "drip_claim", "{\"node\":\"ENG-3\"}")?.code == "out_of_scope"
+
+                // A retry spawns nothing, and neither loses the profile nor writes another.
+                let again = done_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w1\",\"idem\":\"s1\"}")?
+                assert again.get("replayed")?.as_bool() == .Some(true) && text_in(again, "profile")? == name && text_in(again, "scope")? == "subtree:ENG-1"
+                assert std.json.decode<StoredConfig>(std.sys.Fs.read_text(path)?)?.profiles.len() == 1
+
+                let gone = done_with(path, boss, "drip_revoke_worker", "{\"cap\":\"${cap}\",\"idem\":\"r1\"}")?
+                assert gone.get("died")?.len() == 1 && text_in(gone.get("died")?.at(0)?, "cap")? == cap && text_in(gone.get("died")?.at(0)?, "display")? == "w1"
+                assert gone.get("profiles_removed")?.encode() == "[\"${name}\"]"
+                assert std.json.decode<StoredConfig>(std.sys.Fs.read_text(path)?)?.profiles.len() == 0
+                // An agent that is still running holds the token, and is told that it is dead.
+                let token = saved_profile(kept, name)?.token
+                assert no_with(path, by_token(token), "drip_claim", "{\"node\":\"ENG-2\"}")?.code == "capability_revoked"
+                // Retries: of the revocation, and of a spawn whose bot is dead.
+                assert done_with(path, boss, "drip_revoke_worker", "{\"cap\":\"${cap}\",\"idem\":\"r1\"}")?.get("died")?.len() == 1
+                assert no_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w1\",\"idem\":\"s1\"}")?.code == "worker_dead"
+            }
+        }
+    }
+}
+
+test "revoking a worker takes the bots below it along, and nothing else" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-spawn")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                plant_work(root)?
+                // The person's own profile is the default, and stays it.
+                assert cli_env([("DRIP_CONFIG", path.clone())], ["login", "--url", "http://local", "--token", root.clone()])?.status == 0
+                let boss = by_token(planner(root, [])?)
+                let mid = done_with(path, boss, "drip_spawn_worker", "{\"handle\":\"mid\",\"rights\":[\"read\",\"spawn_bot\"],\"depth\":1}")?
+                let low = done_with(path, by_profile(text_in(mid, "profile")?), "drip_spawn_worker", "{\"handle\":\"low\",\"under\":\"eng-2\",\"rights\":[\"read\"]}")?
+                let side = done_with(path, boss, "drip_spawn_worker", "{\"handle\":\"low\"}")?
+                assert text_in(low, "scope")? == "subtree:ENG-2" && text_in(low, "profile")? != text_in(side, "profile")?
+
+                // Nobody revokes a stranger's bot, the one above them, or themselves.
+                let mid_cap = text_in(mid, "cap")?
+                assert no_with(path, by_profile(text_in(mid, "profile")?), "drip_revoke_worker", "{\"cap\":\"${text_in(side, "cap")?}\"}")?.message.contains("was not granted through")
+                assert no_with(path, by_profile(text_in(mid, "profile")?), "drip_revoke_worker", "{\"cap\":\"${mid_cap}\"}")?.code == "usage"
+                assert no_with(path, by_profile("default"), "drip_revoke_worker", "{\"cap\":\"${text_in(done_with(path, by_profile("default"), "drip_whoami", "{}")?, "cap")?}\"}")?.code == "usage"
+
+                let gone = done_with(path, boss, "drip_revoke_worker", "{\"cap\":\"${mid_cap}\"}")?
+                assert gone.get("died")?.len() == 2 && gone.get("profiles_removed")?.len() == 2
+                assert !is_live(root, text_in(low, "cap")?)? && is_live(root, text_in(side, "cap")?)?
+                let left = std.json.decode<StoredConfig>(std.sys.Fs.read_text(path)?)?
+                assert left.default == .Some("default") && left.profiles.keys() == ["default", text_in(side, "profile")?]
+            }
+        }
+    }
+}
+
+test "spawning wider than the caller is refused with the kernel's reason, and spawns nothing" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-spawn")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                plant_work(root)?
+                let boss = by_token(planner(root, ["--ttl", "600"])?)
+                let before = agent_count(root)?
+                for (more, why) in [
+                    ("\"under\":\"ENG-3\"", "scope"), ("\"rights\":[\"read\",\"redact\"]", "rights read,redact exceed"), ("\"depth\":2", "bot depth 2 must be below 2"),
+                    ("\"ttl\":601", "expiry must not outlive the parent"),
+                ] {
+                    let no = no_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w\",${more}}")?
+                    assert (no.code == "escalation" || no.code == "out_of_scope") && no.message.contains(why)
+                }
+                assert no_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w\",\"rights\":[\"fly\"]}")?.message.contains("fly")
+                // Whoever has no subtree of their own has to name one.
+                assert no_with(path, by_token(root), "drip_spawn_worker", "{\"handle\":\"w\"}")?.message.starts_with("'under' is missing")
+                assert agent_count(root)? == before && !std.sys.Fs.exists(path)?
+
+                // The default hour is cut to what the caller has left, also when retried.
+                for replayed in [false, true] {
+                    let short = done_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w\",\"idem\":\"k\"}")?
+                    assert number_in(short, "expires_at")? == drip.engine.MANUAL_EPOCH + 600 && short.get("replayed")?.as_bool() == .Some(replayed)
+                }
+                assert agent_count(root)? == before + 1
+            }
+        }
+    }
+}
+
+test "a bot whose token cannot be saved is revoked, and the token is not told" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-spawn")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                plant_work(root)?
+                let boss = by_token(planner(root, [])?)
+                // A config that is broken, with a token where it breaks.
+                let broken = "{\"default\":null,\"profiles\":{\"${fake_token()}\":\"${fake_token()}\"}}"
+                std.sys.write_text(path, broken)?
+                let no = no_with(path, boss, "drip_spawn_worker", "{\"handle\":\"w\"}")?
+                assert no.code == "bad_config" && no.message.contains("was revoked again")
+                assert std.sys.Fs.read_text(path)? == broken
+                let live = false
+                for a in agent_docs(Server.at("http://local", .Some(root.clone()))?)? {
+                    if a.display == "w" { for c in a.caps { if c.live { live = true } } }
+                }
+                assert !live
+            }
+        }
+    }
+}
+
+test "the sink saves only new names, never a default, and removes only its own server's" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-sink")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+        let token = drip.domain.RawToken.parse(fake_token())?
+        let (a, b) = (ProfileName.parse("a")?, ProfileName.parse("b")?)
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_CONFIG", path.clone())])?), ProfileSink.Live } {
+            assert !ProfileSink.save(a, "http://x", .None)? && !std.sys.Fs.exists(path)?
+            assert ProfileSink.save(a, "http://x", .Some(token.clone()))? && ProfileSink.save(b, "http://x", .Some(token.clone()))?
+            let before = std.sys.Fs.read_text(path)?
+            let taken = try ProfileSink.save(a, "http://y", .Some(token.clone()))
+            assert taken is .Err(e) && e.code == "already_exists" && !shows_token(e.message)
+            assert !ProfileSink.save(a, "http://y", .None)? && std.sys.Fs.read_text(path)? == before
+            assert load_config()?.default is .None
+            assert ProfileSink.save(a, "http://x", .None)? && load_config()?.profiles.keys() == ["b"]
+        }
+        provide { std.sys.Env.Empty, ProfileSink.Live } { assert (try ProfileSink.save(a, "http://x", .Some(token.clone()))) is .Err(e) && e.code == "usage" }
+    }
+}
+
+test "profile names follow from the bot and its capability" {
+    assert worker_profile("w1", "cap_0a1b2c3d4e5f6a7b8c9d") is .Some(p) && p.as_str() == "w1-0a1b2c3d4e5f6a7b8c9d"
+    let long = std.text.repeat("x", MAX_PROFILE_NAME)
+    assert worker_profile(long, "cap_0a1b2c3d4e5f6a7b8c9d") is .Some(p) && p.as_str().len() == MAX_PROFILE_NAME && p.as_str().ends_with("x-0a1b2c3d4e5f6a7b8c9d")
+    assert worker_profile("Bob (@bob)", "cap_1") is .None && worker_profile("é", "cap_1") is .None
+}
+
+test "tokens are blotted out of whatever is written" {
+    let t = fake_token()
+    assert without_tokens("a ${t} b ${t}") == "a drip_[hidden] b drip_[hidden]" && without_tokens("drip_${t}") == "drip_drip_[hidden]"
+    for same in ["", "drip_", "drip_whoami é", t[0..t.len() - 1].clone()] { assert without_tokens(same) == same }
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                // One that a person wrote down, one sent as a tool's name, one as a handle, and one as
+                // the client's name.
+                assert cli_as(root, ["new", "Key ${t}", "--body", "Use ${t}"])?.status == 0
+                let path = "/nonexistent/config.json"
+                assert text_in(done_with(path, by_token(root), "drip_show", "{\"node\":\"ENG-1\"}")?, "body")? == "Use drip_[hidden]"
+                assert no_with(path, by_token(root), "drip_spawn_worker", "{\"handle\":\"${t}\"}")?.code == "usage"
+                let r = mcp_raw(root, "${hello("2025-11-25").replace("old-client", t)}\n${older(1, "tools/call", "{\"name\":\"${t}\"}")}\n")?
+                assert r.out.contains("Unknown tool: drip_[hidden]") && !shows_token(r.out)
+                assert r.err.contains("drip_[hidden]") && !shows_token(r.err)
+            }
+        }
+    }
+}
+
+test "an issue is created with its links, and a bad one leaves nothing behind" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                plant_work(root)?
+                let boss = planner(root, [])?
+                assert cli_as(root, ["new", "Last", "--parent", "ENG-1"])?.status == 0
+                let args = "{\"title\":\"New\",\"body\":\"Why\",\"parent\":\"eng-1\",\"needs\":[\"ENG-2\"],\"blocks\":[\"ENG-4\"],\"labels\":[\"priority=1\"],\"idem\":\"n\"}"
+                for _ in 0..2 {
+                    let made = tool(boss, "drip_create_issue", args)?
+                    assert text_in(made, "node")? == "ENG-5" && text_in(made, "parent")? == "ENG-1" && made.get("links")?.len() == 2
+                }
+                let doc = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-5", "--json"])?.out)?
+                assert doc.node.blocked_by == ["ENG-2"] && doc.node.blocks == ["ENG-4"] && doc.node.parent == .Some("ENG-1") && !doc.node.ready
+                assert doc.node.labels.get_cloned("priority") == .Some("1") && description_in(doc.blocks) == .Some("Why")
+
+                for (bad, code) in [
+                    ("\"parent\":\"ENG-1\",\"blocks\":[\"ENG-1\"]", "usage"), ("\"parent\":\"ENG-1\",\"needs\":[\"ENG-4\"],\"blocks\":[\"ENG-2\"]", "usage"),
+                    ("\"parent\":\"ENG-1\",\"needs\":[\"ENG-3\"]", "out_of_scope"), ("\"parent\":\"ENG-1\",\"needs\":[\"ENG-99\"]", "out_of_scope"),
+                    ("\"parent\":\"ENG-3\"", "out_of_scope"), ("\"labels\":[\"x\"]", "usage"),
+                ] { assert refused_tool(boss, "drip_create_issue", "{\"title\":\"Bad\",${bad}}")?.code == code }
+                // One who may create but not link is told so before anything is made.
+                let half = applied(cli_as(root, ["spawn", "half", "--under", "ENG-1", "--rights", "read,spawn_issue", "--json"])?)?.token ?? ""
+                assert refused_tool(half, "drip_create_issue", "{\"title\":\"Bad\",\"parent\":\"ENG-1\",\"needs\":[\"ENG-2\"]}")?.code == "missing_right"
+                assert std.json.decode<Vec<drip.server.NodeDoc>>(cli_as(root, ["ls", "ENG", "--json"])?.out)?.len() == 5
+                assert text_in(tool(half, "drip_create_issue", "{\"title\":\"Plain\",\"parent\":\"ENG-1\"}")?, "node")? == "ENG-6"
+            }
+        }
+    }
+}
+
+test "a bot asks for approval and cannot decide, a person does, and only then does the gate check true" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                plant_work(root)?
+                let bot = planner(root, [])?
+                // ENG-2 has a neighbour's place for the gate. ENG-1 is as high as the bot reaches.
+                let cases: Vec<(str, str, Vec<str>)> = [("ENG-2", "ENG-1", ["ENG-2"]), ("ENG-1", "ENG-1", [])]
+                for (issue, parent, waits) in cases {
+                    let args = "{\"node\":\"${issue}\",\"title\":\"Ship?\",\"evidence\":\"All green.\",\"idem\":\"${issue}\"}"
+                    let asked = tool(bot, "drip_request_approval", args)?
+                    let gate = text_in(asked, "gate")?
+                    assert text_in(tool(bot, "drip_request_approval", args)?, "gate")? == gate
+                    assert text_in(asked, "url")? == "http://local/n/${gate}"
+                    let doc = std.json.decode<IssueDoc>(cli_as(root, ["show", gate.clone(), "--json"])?.out)?
+                    assert doc.node.labels.get_cloned("kind") == .Some("gate") && doc.node.parent == .Some(parent.clone()) && doc.node.blocks == waits
+                    assert description_in(doc.blocks) == .Some("All green.")
+
+                    let check = "{\"gate\":\"${gate}\"}"
+                    let waiting = tool(bot, "drip_check_gate", check)?
+                    assert waiting.get("approved")?.as_bool() == .Some(false) && text_in(waiting, "standing")? == "gate_pending"
+                    let gates = std.json.decode<Vec<drip.server.GateDoc>>(Server.at("http://local", .Some(root.clone()))?.get("/gates")?)?
+                    assert gates.len() == 1 && gates[0].key == gate
+                    let yes = "{\"approve\":true,\"subject_seq\":${gates[0].subject_seq}}"
+                    let own = try decided_by(bot, gate, yes)
+                    assert own is .Err(e) && e.code == "gate"
+                    assert tool(bot, "drip_check_gate", check)?.get("approved")?.as_bool() == .Some(false)
+                    let _ = decided_by(root, gate, yes)?
+                    let ok = tool(bot, "drip_check_gate", check)?
+                    assert ok.get("approved")?.as_bool() == .Some(true) && text_in(ok, "by")?.starts_with("p_")
+                }
+                assert refused_tool(bot, "drip_check_gate", "{\"gate\":\"ENG-2\"}")?.code == "gate"
+                assert refused_tool(bot, "drip_request_approval", "{\"node\":\"ENG-3\",\"title\":\"Ship?\",\"evidence\":\"x\"}")?.code == "out_of_scope"
+            }
+        }
+    }
+}
+
+test "the tools that hand on work are listed by right, and none approves" {
+    let all = mcp_tools()
+    for t in all { assert !t.name.contains("approve") && !t.name.contains("decide") }
+    let names = [t.name.clone() for t in allowed_tools(all, ["spawn_issue"])]
+    assert names.contains("drip_create_issue") && !names.contains("drip_request_approval") && !names.contains("drip_spawn_worker") && !names.contains("drip_check_gate")
+    assert [t.name.clone() for t in allowed_tools(all, ["spawn_issue", "write"])].contains("drip_request_approval")
+    assert [t.name.clone() for t in allowed_tools(all, ["spawn_bot"])] == ["drip_whoami", "drip_spawn_worker", "drip_revoke_worker"]
+}
