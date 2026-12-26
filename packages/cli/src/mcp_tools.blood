@@ -9,6 +9,38 @@ namespace drip.cli
 @derive(Copy, Eq, Show)
 priv enum ToolOp {
     Whoami
+    Ready
+    ClaimReady
+    Claim
+    Show
+    Renew
+    Note
+    SubmitProof
+    Complete
+    Release
+    CheckAccess
+    Inbox
+}
+
+/// What an argument may be. `arg_schema` tells clients and `check_value` enforces the same.
+@derive(Copy, Eq, Show)
+priv enum ArgKind {
+    /// Text that is not empty.
+    Text
+    /// A whole number, bounds included.
+    Count { min: u64, max: u64 }
+    /// A list of `Text`.
+    Texts
+    /// One or more objects with the members `check_args` lists.
+    Checks
+}
+
+/// One argument of a tool.
+priv struct Arg {
+    name: str
+    kind: ArgKind
+    required: bool
+    about: str
 }
 
 /// One tool as a client sees it, and the right it takes to be worth showing.
@@ -17,8 +49,10 @@ priv struct Tool {
     name: str
     title: str
     description: str
-    /// JSON Schema 2020-12, as JSON text, for the arguments and for the structured answer.
-    input_schema: str
+    args: Vec<Arg>
+    /// Arguments of a typical call, as a JSON object. The input schema shows it.
+    example: str
+    /// JSON Schema 2020-12, as JSON text, for the structured answer.
     output_schema: str
     annotations: ToolAnnotations
     /// The right without which every call is refused; `.None` when any live capability will do.
@@ -33,9 +67,6 @@ priv struct ToolAnnotations {
     @std.Json(rename: "idempotentHint") idempotent: bool
     @std.Json(rename: "openWorldHint") open_world: bool
 }
-
-/// The schema of a tool that takes no arguments.
-priv const NO_ARGUMENTS: str = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
 /// What `drip_whoami` answers.
 @derive(std.Json)
@@ -67,25 +98,411 @@ priv fn whoami_schema() -> str {
         ("max_bot_depth", "{\"type\":\"integer\",\"minimum\":0", "Levels of bots it can still spawn below it"),
         ("expires_at", "{\"type\":[\"integer\",\"null\"]", "Unix time when it ends, or null for never"),
     ]
+    object_schema(fields)
+}
+
+/// The schema of an object that has every one of `fields` and no other. Each is a name, a schema that
+/// lacks its closing brace, and a description.
+priv fn object_schema(fields: Vec<(str, str, str)>) -> str {
     let properties = std.text.join(["\"${f.0}\":${f.1},\"description\":${std.json.encode<str>(f.2)}}" for f in fields], ",")
     let required = std.json.encode<Vec<str>>([f.0.clone() for f in fields])
     "{\"type\":\"object\",\"properties\":{${properties}},\"required\":${required},\"additionalProperties\":false}"
 }
 
+// ---------------------------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------------------------
+
+// The start of a field's schema, for `object_schema`.
+priv const STR: str = "{\"type\":\"string\""
+priv const STR_OR_NULL: str = "{\"type\":[\"string\",\"null\"]"
+priv const STRS: str = "{\"type\":\"array\",\"items\":{\"type\":\"string\"}"
+priv const INT: str = "{\"type\":\"integer\",\"minimum\":0"
+priv const INT_OR_NULL: str = "{\"type\":[\"integer\",\"null\"]"
+priv const BOOL: str = "{\"type\":\"boolean\""
+
+/// An issue in a list of ready ones.
+@derive(std.Json)
+priv struct ReadyIssue {
+    node: str
+    title: str
+    status: str
+    labels: Map<str, str>
+    parent: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReadyAnswer {
+    issues: Vec<ReadyIssue>
+    total: u64
+}
+
+priv fn ready_schema() -> str {
+    let issue = object_schema([
+        ("node", STR, "Issue key"),
+        ("title", STR, "Its title"),
+        ("status", STR, "Its status"),
+        ("labels", "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}", "Its labels"),
+        ("parent", STR_OR_NULL, "Key of the issue it is part of"),
+    ])
+    object_schema([("issues", "{\"type\":\"array\",\"items\":${issue}", "Ready issues, most urgent first"), ("total", INT, "How many are ready, listed or not")])
+}
+
+/// What `drip_claim_ready` answers. All but `ready`, `replayed` and `cursor` are null without a claim.
+@derive(std.Json)
+priv struct ClaimReadyAnswer {
+    ready: bool
+    node: Option<str> = .None
+    fence: Option<u64> = .None
+    expires_at: Option<u64> = .None
+    title: Option<str> = .None
+    body: Option<str> = .None
+    replayed: bool = false
+    cursor: Option<u64> = .None
+}
+
+priv fn claim_ready_schema() -> str {
+    object_schema([
+        ("ready", BOOL, "Whether an issue was claimed; the fields about one are null when not"),
+        ("node", STR_OR_NULL, "Key of the claimed issue"),
+        ("fence", INT_OR_NULL, "Number that proves you hold the lease; later calls need it"),
+        ("expires_at", INT_OR_NULL, "Unix time when the lease ends"),
+        ("title", STR_OR_NULL, "Title of the issue, or null if it could not be read"),
+        ("body", STR_OR_NULL, "Its description, or null if it has none or could not be read"),
+        ("replayed", BOOL, "Whether an earlier call with this idem made the claim"),
+        ("cursor", INT_OR_NULL, "Newest event looked at when nothing was ready, if known"),
+    ])
+}
+
+/// A lease, taken or renewed.
+@derive(std.Json)
+priv struct LeaseAnswer {
+    node: str
+    fence: u64
+    expires_at: u64
+    replayed: bool
+    warning: Option<str>
+}
+
+priv fn lease_schema() -> str {
+    object_schema([
+        ("node", STR, "Issue key"),
+        ("fence", INT, "Number that proves you hold the lease; later calls need it"),
+        ("expires_at", INT, "Unix time when the lease ends"),
+        ("replayed", BOOL, "Whether an earlier call with this idem did it"),
+        ("warning", STR_OR_NULL, "Open issues that block this one, if any"),
+    ])
+}
+
+@derive(std.Json)
+priv struct ShowAnswer {
+    node: drip.server.NodeDoc
+    body: Option<str>
+    blocks: Vec<drip.server.BlockDoc>
+    blocks_total: u64
+}
+
+priv fn show_schema() -> str {
+    let node = object_schema([
+        ("key", STR, "Issue key"),
+        ("title", STR, "Its title"),
+        ("status", STR, "Its status"),
+        ("labels", "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}", "Its labels"),
+        ("parent", STR_OR_NULL, "Key of the issue it is part of"),
+        ("children", STRS, "Keys of its parts"),
+        ("blocked_by", STRS, "Keys of issues that must close first"),
+        ("blocks", STRS, "Keys of issues that wait for it"),
+        ("ready", BOOL, "Whether it is open, unblocked and unclaimed"),
+        ("claim", "{\"type\":[\"object\",\"null\"]", "The live lease, if any: node, holder, cap, lease, fence and expires_at"),
+        ("updated_seq", INT, "Event that last changed it"),
+        ("created_by", STR, "ID of who created it"),
+        ("created_at", INT, "Unix time"),
+        ("updated_at", INT, "Unix time"),
+    ])
+    let block = object_schema([
+        ("seq", INT, "Event that added it"),
+        ("schema", STR, "What kind of note it is, such as finding@1"),
+        ("author", STR, "ID of who wrote it"),
+        ("at", INT, "Unix time"),
+        ("payload", STR, "Hash of the text"),
+        ("redacted", BOOL, "Whether the text was removed"),
+        ("body", STR_OR_NULL, "The text"),
+    ])
+    object_schema([
+        ("node", node[0..node.len() - 1].clone(), "The issue"),
+        ("body", STR_OR_NULL, "Its description, the newest body@1 note"),
+        ("blocks", "{\"type\":\"array\",\"items\":${block}", "Its newest notes, oldest first"),
+        ("blocks_total", INT, "How many notes it has, shown or not"),
+    ])
+}
+
+/// What a write that takes no lease did.
+@derive(std.Json)
+priv struct WriteAnswer {
+    node: str
+    seq: u64
+    replayed: bool
+}
+
+priv fn write_schema() -> str {
+    object_schema([("node", STR, "Issue key"), ("seq", INT, "Event that recorded it"), ("replayed", BOOL, "Whether an earlier call with this idem did it")])
+}
+
+priv fn access_schema() -> str {
+    object_schema([
+        ("target", STR, "What was asked about"),
+        ("in_scope", BOOL, "Whether your capability reaches it"),
+        ("scope", STR, "What your capability reaches"),
+        ("allowed_rights", STRS, "What you may do there"),
+        ("denied_rights", STRS, "What you may not"),
+        ("summary", STR, "The same in one line"),
+        ("cap", STR, "ID of your capability"),
+        ("claim_note", STR_OR_NULL, "Who holds the live lease, if there is one you may see"),
+    ])
+}
+
+priv fn inbox_schema() -> str {
+    let item = object_schema([
+        ("node", STR, "Issue key"),
+        ("title", STR, "Its title"),
+        ("reasons", STRS, "MENTION, STEERING_NOTE, REVIEW or READY"),
+        ("latest_seq", INT, "Newest event behind the reasons"),
+        ("latest_at", INT, "Its Unix time"),
+        ("snippet", STR, "Start of the note behind it, or empty"),
+        ("status", STR, "Status of the issue"),
+        ("ready", BOOL, "Whether it can be claimed"),
+        ("claimed_by", STR_OR_NULL, "ID of who holds the lease"),
+    ])
+    object_schema([
+        ("items", "{\"type\":\"array\",\"items\":${item}", "Issues that want your attention"),
+        ("cursor", INT, "Pass as after next time"),
+        ("at", INT_OR_NULL, "Pass as at next time, unless null"),
+        ("total", INT, "How many items there are"),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------------------------
+
+priv fn arg(name: str, kind: ArgKind, about: str) -> Arg { Arg { name: name.clone(), kind, required: true, about: about.clone() } }
+
+priv fn optional(name: str, kind: ArgKind, about: str) -> Arg { Arg { required: false, ..arg(name, kind, about) } }
+
+priv fn node_arg() -> Arg { arg("node", .Text, "Issue key, such as ENG-42") }
+
+priv fn fence_arg() -> Arg { arg("fence", .Count { min: 0, max: std.u64.MAX }, "The fence that claiming returned") }
+
+priv fn ttl_arg() -> Arg { optional("ttl", .Count { min: 1, max: drip.engine.MAX_CLAIM_TTL }, "Seconds the lease lasts from now; an hour unless you say") }
+
+priv fn idem_arg() -> Arg { optional("idem", .Text, "Any key of up to ${MAX_IDEM} printable characters without spaces, new for each write") }
+
+/// Where to look for ready work.
+priv fn place_args() -> Vec<Arg> {
+    [
+        optional("stream", .Text, "Only in this stream, such as ENG. Without stream and under, the default stream of the profile in use, or else all you can reach"),
+        optional("under", .Text, "Only this issue and all below it"),
+        optional("labels", .Texts, "Only issues with every one of these, each key=value or key=a|b"),
+    ]
+}
+
+/// What each check of a proof holds.
+priv fn check_args() -> Vec<Arg> {
+    [arg("command", .Text, "What was run"), arg("result", .Text, "How it ended, such as exit 0"), arg("evidence", .Text, "What shows that: output, a path or a link")]
+}
+
+/// The longest `drip_claim_ready` may wait, in seconds. Nothing else is answered meanwhile, not even
+/// a cancellation.
+priv const MAX_TOOL_WAIT: u64 = 25
+
+/// How many notes `drip_show` returns, and how many issues `drip_ready` does, unless told.
+priv const SHOWN_BLOCKS: u64 = 20
+priv const SHOWN_ISSUES: u64 = 20
+priv const MOST_SHOWN: u64 = 200
+
+/// When to pass `idem`, as the description of each tool that writes ends.
+priv const WHEN_IDEM: str = "Pass idem if you may have to retry: repeating a call with the same idem and arguments after a lost answer does nothing twice."
+
+priv const READS: ToolAnnotations = ToolAnnotations { read_only: true, destructive: false, idempotent: true, open_world: false }
+priv const WRITES: ToolAnnotations = ToolAnnotations { read_only: false, destructive: false, idempotent: false, open_world: false }
+
 /// Every tool, in the order a client sees them.
 priv fn mcp_tools() -> Vec<Tool> {
+    let search = place_args()
+    let claim_search = place_args()
+    search.push(optional("limit", .Count { min: 1, max: MOST_SHOWN }, "Most issues to list; ${SHOWN_ISSUES} unless you say"))
+    claim_search.push(ttl_arg())
+    claim_search.push(optional("wait_seconds", .Count { min: 0, max: MAX_TOOL_WAIT }, "How long to wait for work when there is none; 0 unless you say"))
+    claim_search.push(idem_arg())
     [
         Tool {
             op: .Whoami,
             name: "drip_whoami",
             title: "Who am I in drip",
             description: "Show the drip identity you act as, and the scope, rights and expiry of your capability. Call it first, to learn which issues you may read and change.",
-            input_schema: NO_ARGUMENTS,
+            args: [],
+            example: "{}",
             output_schema: whoami_schema(),
-            annotations: ToolAnnotations { read_only: true, destructive: false, idempotent: true, open_world: false },
+            annotations: READS,
             right: .None,
         },
+        Tool {
+            op: .Ready,
+            name: "drip_ready",
+            title: "List ready work",
+            description: "List issues that are open, unblocked and unclaimed. To take one, call drip_claim_ready, or drip_claim with its key.",
+            args: search,
+            example: "{\"stream\":\"ENG\",\"labels\":[\"area=api|web\"],\"limit\":5}",
+            output_schema: ready_schema(),
+            annotations: READS,
+            right: .Some(.Read),
+        },
+        Tool {
+            op: .ClaimReady,
+            name: "drip_claim_ready",
+            title: "Claim the next ready issue",
+            description: "Take a lease on the most urgent ready issue, in one step that no other worker can get between. With ready false there was none: call again to keep waiting. The lease is never renewed for you, so that work whose worker is stuck becomes free again; call drip_renew before expires_at. Next: drip_show. ${WHEN_IDEM}",
+            args: claim_search,
+            example: "{\"under\":\"ENG-1\",\"ttl\":3600,\"wait_seconds\":20,\"idem\":\"take-1\"}",
+            output_schema: claim_ready_schema(),
+            annotations: WRITES,
+            right: .Some(.Claim),
+        },
+        Tool {
+            op: .Claim,
+            name: "drip_claim",
+            title: "Claim an issue",
+            description: "Take a lease on one issue. If warning says that it is blocked, call drip_release. The lease is never renewed for you; call drip_renew before expires_at. Next: drip_show. ${WHEN_IDEM}",
+            args: [node_arg(), ttl_arg(), idem_arg()],
+            example: "{\"node\":\"ENG-42\",\"ttl\":3600,\"idem\":\"claim-ENG-42\"}",
+            output_schema: lease_schema(),
+            annotations: WRITES,
+            right: .Some(.Claim),
+        },
+        Tool {
+            op: .Show,
+            name: "drip_show",
+            title: "Read an issue",
+            description: "Read an issue: its description, status, links, lease and newest notes. Next: drip_claim if it is ready, or drip_note to record what you learn.",
+            args: [node_arg(), optional("blocks", .Count { min: 0, max: MOST_SHOWN }, "Most notes to return, newest kept; ${SHOWN_BLOCKS} unless you say")],
+            example: "{\"node\":\"ENG-42\",\"blocks\":10}",
+            output_schema: show_schema(),
+            annotations: READS,
+            right: .Some(.Read),
+        },
+        Tool {
+            op: .Renew,
+            name: "drip_renew",
+            title: "Renew a lease",
+            description: "Extend a lease you hold, while you are still working. If it is refused, the lease is lost: stop, and call drip_show to see who holds it. ${WHEN_IDEM}",
+            args: [node_arg(), fence_arg(), ttl_arg(), idem_arg()],
+            example: "{\"node\":\"ENG-42\",\"fence\":17,\"ttl\":3600}",
+            output_schema: lease_schema(),
+            annotations: WRITES,
+            right: .Some(.Claim),
+        },
+        Tool {
+            op: .Note,
+            name: "drip_note",
+            title: "Add a note",
+            description: "Add a note to an issue. While the issue is claimed only its holder may, with the fence, except for comment@1 and decision@1. For test results call drip_submit_proof instead. ${WHEN_IDEM}",
+            args: [
+                node_arg(), arg("schema", .Text, "What kind of note: comment@1, finding@1, decision@1, handoff@1 or any name@version"),
+                arg("body", .Text, "The text, as Markdown or JSON"), optional("fence", .Count { min: 0, max: std.u64.MAX }, "The fence that claiming returned, if you hold the lease"), idem_arg(),
+            ],
+            example: "{\"node\":\"ENG-42\",\"schema\":\"finding@1\",\"body\":\"The parser drops the last line.\",\"fence\":17,\"idem\":\"finding-1\"}",
+            output_schema: write_schema(),
+            annotations: WRITES,
+            right: .Some(.Write),
+        },
+        Tool {
+            op: .SubmitProof,
+            name: "drip_submit_proof",
+            title: "Submit proof of work",
+            description: "Record as proof@1 what you checked and how it went, failures included. Next: drip_complete to close the issue, or drip_release to hand it on. ${WHEN_IDEM}",
+            args: [
+                node_arg(), fence_arg(), arg("summary", .Text, "What was done, in a sentence or two"), arg("checks", .Checks, "Each check that was run"),
+                optional("commit", .Text, "The revision that was checked"), idem_arg(),
+            ],
+            example: "{\"node\":\"ENG-42\",\"fence\":17,\"summary\":\"The parser keeps the last line.\",\"checks\":[{\"command\":\"make test\",\"result\":\"exit 0\",\"evidence\":\"212 passed\"}],\"commit\":\"0a1b2c3\",\"idem\":\"proof-1\"}",
+            output_schema: write_schema(),
+            annotations: WRITES,
+            right: .Some(.Write),
+        },
+        Tool {
+            op: .Complete,
+            name: "drip_complete",
+            title: "Complete an issue",
+            description: "Mark an issue you hold as done, which ends the lease and unblocks what waits for it. Call drip_submit_proof first. If someone else is to review the work, call drip_release instead. Next: drip_claim_ready. ${WHEN_IDEM}",
+            args: [node_arg(), fence_arg(), idem_arg()],
+            example: "{\"node\":\"ENG-42\",\"fence\":17,\"idem\":\"done-ENG-42\"}",
+            output_schema: write_schema(),
+            annotations: WRITES,
+            right: .Some(.Claim),
+        },
+        Tool {
+            op: .Release,
+            name: "drip_release",
+            title: "Release a lease",
+            description: "Give back an issue you hold without closing it. Pass handoff to first record, as handoff@1, what is done and what is left; that takes the write right. Next: drip_claim_ready. ${WHEN_IDEM}",
+            args: [node_arg(), fence_arg(), optional("handoff", .Text, "What the next worker or reviewer needs to know"), idem_arg()],
+            example: "{\"node\":\"ENG-42\",\"fence\":17,\"handoff\":\"Parser fixed; the docs are left.\",\"idem\":\"release-ENG-42\"}",
+            output_schema: write_schema(),
+            annotations: WRITES,
+            right: .Some(.Claim),
+        },
+        Tool {
+            op: .CheckAccess,
+            name: "drip_check_access",
+            title: "Check access",
+            description: "Explain what you may do to one issue or stream, and who holds its lease. Call it before writing where you are unsure, or after a refusal.",
+            args: [arg("target", .Text, "An issue key such as ENG-42, or a stream key such as ENG")],
+            example: "{\"target\":\"ENG-42\"}",
+            output_schema: access_schema(),
+            annotations: READS,
+            right: .Some(.Read),
+        },
+        Tool {
+            op: .Inbox,
+            name: "drip_inbox",
+            title: "Read the inbox",
+            description: "List issues that want your attention: mentions, steering notes, reviews and ready work. Call it again with the returned cursor as after to see only what is newer. Next: drip_show.",
+            args: [
+                optional("after", .Count { min: 0, max: std.u64.MAX }, "The cursor of the last answer"),
+                optional("at", .Count { min: 0, max: std.u64.MAX }, "The at of the last answer, if it was not null"),
+            ],
+            example: "{\"after\":120}",
+            output_schema: inbox_schema(),
+            annotations: READS,
+            right: .Some(.Read),
+        },
     ]
+}
+
+/// The JSON Schema of the arguments of `t`.
+priv fn input_schema(t: Tool) -> str {
+    let schema = args_schema(t.args)
+    if t.args.is_empty() { return schema }
+    "${schema[0..schema.len() - 1]},\"examples\":[${t.example}]}"
+}
+
+/// The schema of an object with the members `args` and no others.
+priv fn args_schema(args: Vec<Arg>) -> str {
+    let properties = std.text.join(["\"${a.name}\":${arg_schema(a)}" for a in args], ",")
+    let required: Vec<str> = [a.name.clone() for a in args if a.required]
+    let needs: str = if required.is_empty() { "" } else { ",\"required\":${std.json.encode<Vec<str>>(required)}" }
+    "{\"type\":\"object\",\"properties\":{${properties}}${needs},\"additionalProperties\":false}"
+}
+
+priv fn arg_schema(a: Arg) -> str {
+    let kind: str = match a.kind {
+        .Text => "\"type\":\"string\",\"minLength\":1",
+        // The largest number a client could send is no bound worth telling it.
+        .Count { min, max } => if max == std.u64.MAX { "\"type\":\"integer\",\"minimum\":${min}" } else { "\"type\":\"integer\",\"minimum\":${min},\"maximum\":${max}" },
+        .Texts => "\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":1}",
+        .Checks => "\"type\":\"array\",\"minItems\":1,\"items\":${args_schema(check_args())}",
+    }
+    "{${kind},\"description\":${std.json.encode<str>(a.about)}}"
 }
 
 /// Those of `tools` worth showing to the holder of `rights`, in the same order. This is a convenience:
@@ -106,7 +523,7 @@ priv fn allowed_tools(tools: Vec<Tool>, rights: Vec<str>) -> Vec<Tool> {
 priv fn listing(t: Tool) -> str {
     let (name, title) = (std.json.encode<str>(t.name), std.json.encode<str>(t.title))
     let out = "{\"name\":${name},\"title\":${title},\"description\":${std.json.encode<str>(t.description)}"
-    out.push(",\"inputSchema\":${t.input_schema},\"outputSchema\":${t.output_schema}")
+    out.push(",\"inputSchema\":${input_schema(t)},\"outputSchema\":${t.output_schema}")
     out.push(",\"annotations\":${std.json.encode<ToolAnnotations>(t.annotations)}}")
     out
 }
@@ -118,24 +535,382 @@ priv fn find_tool(name: str) -> Option<Tool> {
     .None
 }
 
-/// Refuses arguments that `t` does not take. `.None` stands for a call that sent none.
-priv fn check_arguments(t: Tool, args: Option<std.json.Value>) fails { jsonrpc.RpcError } {
-    let .Some(a) = args else { return }
-    if !(a is .Object { .. }) { fail jsonrpc.RpcError.invalid_params("'arguments' must be an object") }
-    match t.op {
-        .Whoami => if a.len() > 0 { fail jsonrpc.RpcError.invalid_params("${t.name} takes no arguments") },
+// ---------------------------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------------------------
+
+/// The arguments of a call that `check_arguments` accepted.
+priv struct Given {
+    value: std.json.Value
+}
+
+/// Refuses arguments that break the input schema of `t`. `.None` stands for a call that sent none.
+priv fn check_arguments(t: Tool, args: Option<std.json.Value>) -> Given fails { jsonrpc.RpcError } {
+    let value = args ?? (std.json.Value.parse("{}") ?? .Null)
+    if !value.is_object() { fail jsonrpc.RpcError.invalid_params("'arguments' must be an object") }
+    check_object(t.name, t.args, value)?
+    Given { value: value.clone() }
+}
+
+/// Refuses `v` unless it has the members `args` asks for and no others. `what` names it.
+priv fn check_object(what: str, args: Vec<Arg>, v: std.json.Value) fails { jsonrpc.RpcError } {
+    let .Object { keys, values } = v else { fail jsonrpc.RpcError.invalid_params("${what} must be an object") }
+    if args.is_empty() && keys.len() > 0 { fail jsonrpc.RpcError.invalid_params("${what} takes no arguments") }
+    for i in 0..keys.len() {
+        let known = false
+        for a in args {
+            if a.name == keys[i] {
+                known = true
+                check_value(a, values[i])?
+            }
+        }
+        if !known { fail jsonrpc.RpcError.invalid_params("${what} does not take '${keys[i]}'; it takes ${std.text.join([a.name.clone() for a in args], ", ")}") }
+    }
+    for a in args {
+        if a.required && v.get_view(a.name) is .None { fail jsonrpc.RpcError.invalid_params("${what} needs '${a.name}'") }
     }
 }
 
-/// Runs `op` as the holder of `s`'s token and returns its structured answer as JSON.
-priv fn call_tool(s: Server, op: ToolOp) -> str needs { http.Call } fails { CliError } {
+priv fn is_text(v: std.json.Value) -> bool { v.as_str() is .Some(s) && !s.is_empty() }
+
+priv fn check_value(a: Arg, v: std.json.Value) fails { jsonrpc.RpcError } {
+    match a.kind {
+        .Text => if !is_text(v) { fail jsonrpc.RpcError.invalid_params("'${a.name}' must be a string that is not empty") },
+        .Count { min, max } => if !(v.as_u64() is .Some(n) && n >= min && n <= max) {
+            fail jsonrpc.RpcError.invalid_params(if max == std.u64.MAX { "'${a.name}' must be an integer of at least ${min}" } else { "'${a.name}' must be an integer from ${min} to ${max}" })
+        },
+        .Texts => {
+            let ok = v.is_array()
+            for i in 0..v.len() {
+                if !(v.at_view(i) is .Some(x) && is_text(x)) { ok = false }
+            }
+            if !ok { fail jsonrpc.RpcError.invalid_params("'${a.name}' must be a list of strings that are not empty") }
+        },
+        .Checks => {
+            if !v.is_array() || v.len() == 0 { fail jsonrpc.RpcError.invalid_params("'${a.name}' must be a list of at least one check") }
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(x) { check_object("a check", check_args(), x)? }
+            }
+        },
+    }
+}
+
+/// The argument `key`, if it was given.
+priv fn text_of(g: Given, key: str) -> Option<str> {
+    let .Some(v) = g.value.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn count_of(g: Given, key: str) -> Option<u64> {
+    let .Some(v) = g.value.get_view(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn needed_text(g: Given, key: str) -> str fails { CliError } {
+    let .Some(t) = text_of(g, key) else { fail CliError.usage("'${key}' is missing") }
+    t
+}
+
+/// The issue `node` names, in either case as everywhere else.
+priv fn given_node(g: Given) -> str fails { CliError } { node_key(needed_text(g, "node")?)?.as_str() }
+
+priv fn given_fence(g: Given) -> u64 fails { CliError } {
+    let .Some(f) = count_of(g, "fence") else { fail CliError.usage("'fence' is missing") }
+    f
+}
+
+priv fn given_idem(g: Given) -> Option<str> fails { CliError } { idem_key(text_of(g, "idem"))? }
+
+/// Text for a note, which must fit and say something.
+priv fn note_text(name: str, text: str) -> str fails { CliError } {
+    if text.trim().is_empty() { fail CliError.usage("'${name}' must not be blank") }
+    check_block(text)?
+    text.clone()
+}
+
+/// Where to look for work. Without a place, the profile's stream, as for `drip claim --ready`.
+priv fn given_search(s: Server, g: Given) -> Search fails { CliError } {
+    let out = Search { stream: .None, under: .None, labels: [] }
+    if text_of(g, "stream") is .Some(t) { out.stream = .Some(stream_key(t)?.as_str()) }
+    if text_of(g, "under") is .Some(t) { out.under = .Some(node_key(t)?.as_str()) }
+    if out.stream is .None && out.under is .None && s.stream is .Some(k) { out.stream = .Some(k.as_str()) }
+    if g.value.get_view("labels") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) && v.as_str() is .Some(l) { out.labels.push(l) }
+        }
+    }
+    let _ = drip.server.wanted_labels(out.labels) catch { e => fail bad_input(e) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------------------------
+
+/// What a tool answers.
+priv struct ToolAnswer {
+    /// A line about it, for a tool whose data does not speak for itself. It never repeats what
+    /// people wrote, such as titles and notes, so that nobody can pass theirs off as drip's.
+    told: Option<str> = .None
+    /// The structured answer, as JSON.
+    data: str
+}
+
+priv fn tool_answer<T: std.Json>(told: str, doc: T) -> ToolAnswer { ToolAnswer { told: .Some(told.clone()), data: std.json.encode<T>(doc) } }
+
+/// Runs `op` as the holder of `s`'s token.
+priv fn call_tool(s: Server, op: ToolOp, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    match try run_op(s, op, g) {
+        .Ok(a) => a.clone(),
+        // Some refusals name the options of the command line, which here are arguments.
+        .Err(e) => fail e.retold(e.message.replace("--idem", "idem").replace("--fence", "fence")),
+    }
+}
+
+priv fn run_op(s: Server, op: ToolOp, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
     match op {
         .Whoami => {
             let d = whoami_doc(s)?
-            std.json.encode<WhoamiAnswer>(WhoamiAnswer {
-                principal: d.principal, display: d.display, is_bot: d.is_bot, owner: d.owner, depth: d.depth,
-                cap: d.cap, scope: d.scope, rights: d.rights, max_bot_depth: d.max_bot_depth, expires_at: d.expires_at,
-            })
+            ToolAnswer {
+                data: std.json.encode<WhoamiAnswer>(WhoamiAnswer {
+                    principal: d.principal, display: d.display, is_bot: d.is_bot, owner: d.owner, depth: d.depth,
+                    cap: d.cap, scope: d.scope, rights: d.rights, max_bot_depth: d.max_bot_depth, expires_at: d.expires_at,
+                }),
+            }
+        },
+        .Ready => tool_ready(s, g)?,
+        .ClaimReady => tool_claim_ready(s, g)?,
+        .Claim => tool_claim(s, g)?,
+        .Show => tool_show(s, g)?,
+        .Renew => {
+            let node = given_node(g)?
+            let doc = s.write(.Post, "/nodes/${node}/renew", lease_body(count_of(g, "ttl"), .Some(given_fence(g)?)), given_idem(g)?)?
+            still_leased(s, doc)?
+            let c = lease_in(doc)?
+            tool_answer<LeaseAnswer>("Renewed ${leased(node, doc)}.", LeaseAnswer { node: c.node, fence: c.fence, expires_at: c.expires_at, replayed: doc.replayed, warning: .None })
+        },
+        .Note => {
+            let tag = needed_text(g, "schema")?
+            let schema = drip.domain.SchemaTag.parse(tag) catch { e => fail bad_value(e) }
+            tool_block(s, g, schema.as_str(), note_text("body", needed_text(g, "body")?)?, "")?
+        },
+        .SubmitProof => tool_block(s, g, PROOF, proof_text(g)?, " Next: drip_complete to close the issue, or drip_release to hand it on.")?,
+        .Complete => {
+            let node = given_node(g)?
+            let doc = finish(s, node, given_fence(g)?, "", given_idem(g)?)?
+            written(node, doc, "Completed ${node}. Next: drip_claim_ready.")
+        },
+        .Release => tool_release(s, g)?,
+        .CheckAccess => tool_check_access(s, needed_text(g, "target")?)?,
+        .Inbox => {
+            let doc = decoded<drip.server.InboxDoc>(s.get("/inbox?after=${count_of(g, "after") ?? 0}${seen(count_of(g, "at"))}")?)?
+            let again: str = if doc.at is .Some(t) { "after ${doc.cursor} and at ${t}" } else { "after ${doc.cursor}" }
+            tool_answer<drip.server.InboxDoc>("${doc.items.len()} in the inbox. For what is newer, call drip_inbox with ${again}.", doc)
         },
     }
+}
+
+priv fn written(node: str, doc: drip.server.AppliedDoc, told: str) -> ToolAnswer {
+    tool_answer<WriteAnswer>(told, WriteAnswer { node: node.clone(), seq: doc.seq, replayed: doc.replayed })
+}
+
+/// The lease a claim or a renewal granted.
+priv fn lease_in(doc: drip.server.AppliedDoc) -> drip.server.ClaimDoc fails { CliError } {
+    let .Some(c) = doc.claim else { fail CliError.of(.Failed, "bad_response", "the server's answer names no lease") }
+    c.clone()
+}
+
+/// An issue and its notes.
+priv fn issue_doc(s: Server, node: str) -> IssueDoc needs { http.Call } fails { CliError } {
+    IssueDoc { node: node_doc_of(s, node)?, blocks: decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${node}/blocks")?)? }
+}
+
+/// The newest description among `blocks`.
+priv fn description_in(blocks: Vec<drip.server.BlockDoc>) -> Option<str> {
+    let out: Option<str> = .None
+    for b in blocks {
+        if b.schema == BODY && b.body is .Some(_) { out = b.body.clone() }
+    }
+    out
+}
+
+/// The place of `n` in the order `claim-ready` takes issues: 1 to 4 by priority, then the rest.
+priv fn urgency(n: drip.server.NodeDoc) -> u64 {
+    match n.labels.get_cloned("priority") ?? "" {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        _ => 5,
+    }
+}
+
+priv fn tool_ready(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let search = given_search(s, g)?
+    let query = "?ready=1"
+    let streams: Vec<str> = []
+    if search.under is .Some(k) {
+        query.push("&under=${k}")
+        streams = [node_key(k)?.stream().as_str()]
+    }
+    if search.stream is .Some(k) { streams = [k.clone()] }
+    if streams.is_empty() { streams = [d.key.clone() for d in stream_docs(s)?] }
+    for l in search.labels {
+        query.push("&f=")
+        std.enc.push_percent(mut query, l, .Component)
+    }
+    let found: Vec<drip.server.NodeDoc> = []
+    for k in streams { found.append_move(decoded<Vec<drip.server.NodeDoc>>(s.get("/streams/${k}/nodes${query}")?)?) }
+    let limit = count_of(g, "limit") ?? SHOWN_ISSUES
+    let issues: Vec<ReadyIssue> = []
+    for rank in 1..=5 {
+        for n in found {
+            if urgency(n) != rank || issues.len() >= limit { continue }
+            issues.push(ReadyIssue { node: n.key.clone(), title: n.title.clone(), status: n.status.clone(), labels: n.labels.clone(), parent: n.parent.clone() })
+        }
+    }
+    let next: str = if found.is_empty() { "drip_claim_ready with wait_seconds waits for one" } else { "drip_claim_ready, or drip_claim with a key" }
+    tool_answer<ReadyAnswer>("${found.len()} ready, ${issues.len()} listed. Next: ${next}.", ReadyAnswer { issues, total: found.len() })
+}
+
+/// What a wait for ready work saw.
+@derive(Copy)
+priv struct ReadyLook {
+    found: bool = false
+    cursor: Option<u64> = .None
+}
+
+/// Asks the server once whether anything `query` describes is ready, giving it `secs` to become so.
+/// An answer that was cut off counts as nothing.
+priv fn look_for_ready(s: Server, query: str, secs: u64) -> ReadyLook needs { http.Call } fails { CliError } {
+    let bytes = std.bytes.of_str(s.hold("/wait?mode=ready${query}&timeout=${secs}", secs)?)
+    let p = http.SseParser.new()
+    let at: u64 = 0
+    loop {
+        let next = p.step(bytes, mut at) catch { _ => fail CliError.of(.Failed, "bad_response", "the server's answer is not an event stream") }
+        let .Some(e) = next else { return ReadyLook {} }
+        match e.event {
+            "match" | "timeout" => return ReadyLook { found: e.event == "match", cursor: .Some(decoded<drip.server.WaitDoc>(e.data)?.cursor) },
+            "refused" => fail refused(decoded<drip.server.ErrorDoc>(e.data)?),
+            _ => {},
+        }
+    }
+}
+
+/// Claims whatever is ready, waiting at most once for something to be. If another worker takes what
+/// the wait found, this says that nothing is ready rather than wait past the time it was given.
+priv fn tool_claim_ready(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let (search, idem) = (given_search(s, g)?, given_idem(g)?)
+    let body = std.json.encode<drip.server.ClaimReadyBody>(drip.server.ClaimReadyBody {
+        stream: search.stream.clone(), under: search.under.clone(), labels: search.labels.clone(), ttl: count_of(g, "ttl"),
+    })
+    let query = ""
+    if search.stream is .Some(k) { query.push("&stream=${k}") }
+    if search.under is .Some(k) { query.push("&under=${k}") }
+    for l in search.labels {
+        query.push("&label=")
+        std.enc.push_percent(mut query, l, .Component)
+    }
+    let look = ReadyLook {}
+    for last in [false, true] {
+        match try s.write(.Post, "/claim-ready", body, idem) {
+            .Ok(doc) => return claimed_ready(s, doc)?,
+            .Err(e) => if !is_none_ready(e) { fail e.clone() },
+        }
+        if last { break }
+        look = look_for_ready(s, query, count_of(g, "wait_seconds") ?? 0)?
+        if !look.found { break }
+    }
+    tool_answer<ClaimReadyAnswer>("Nothing is ready. To wait for work, call drip_claim_ready again with wait_seconds.", ClaimReadyAnswer { ready: false, cursor: look.cursor })
+}
+
+priv fn claimed_ready(s: Server, doc: drip.server.AppliedDoc) -> ToolAnswer needs { http.Call } fails { CliError } {
+    still_leased(s, doc)?
+    let c = lease_in(doc)?
+    let out = ClaimReadyAnswer { ready: true, node: .Some(c.node.clone()), fence: .Some(c.fence), expires_at: .Some(c.expires_at), replayed: doc.replayed }
+    // The lease is taken, so failing to read the issue must not hide its fence.
+    if (try issue_doc(s, c.node)) is .Ok(issue) {
+        out.title = .Some(issue.node.title.clone())
+        out.body = description_in(issue.blocks)
+    }
+    tool_answer<ClaimReadyAnswer>("Claimed ${leased(c.node, doc)}. Next: drip_show for its notes; drip_renew before the lease ends.", out)
+}
+
+priv fn tool_claim(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let (node, idem) = (given_node(g)?, given_idem(g)?)
+    // Read first, because a claimed issue is never ready. Failing to read it does not stop the claim.
+    let before = (try node_doc_of(s, node)).ok()
+    let doc = s.write(.Post, "/nodes/${node}/claim", lease_body(count_of(g, "ttl"), .None), idem)?
+    still_leased(s, doc)?
+    let c = lease_in(doc)?
+    let warning: Option<str> = .None
+    if before is .Some(n) && blocked_note(s, n) is .Some(why) { warning = .Some(why.message.clone()) }
+    let next: str = if warning is .Some(w) { "${w}, so call drip_release unless you were told to go on" } else { "Next: drip_show; drip_renew before the lease ends" }
+    tool_answer<LeaseAnswer>("Claimed ${leased(node, doc)}. ${next}.", LeaseAnswer { node: c.node, fence: c.fence, expires_at: c.expires_at, replayed: doc.replayed, warning })
+}
+
+priv fn tool_show(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let IssueDoc { node, blocks } = issue_doc(s, given_node(g)?)?
+    let total = blocks.len()
+    let kept = std.num.min(total, count_of(g, "blocks") ?? SHOWN_BLOCKS)
+    let next: str = if node.ready { " It is ready. Next: drip_claim." } else { "" }
+    tool_answer<ShowAnswer>("${node.key} with ${kept} of ${total} notes.${next}", ShowAnswer { body: description_in(blocks), blocks: blocks.slice(total - kept, total), blocks_total: total, node: node.clone() })
+}
+
+/// Adds `text` as a `schema` block to the issue of `g`, under its fence if there is one.
+priv fn tool_block(s: Server, g: Given, schema: str, text: str, next: str) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let node = given_node(g)?
+    let doc = s.write(.Post, "/nodes/${node}/blocks", block_body(schema, text, .None, count_of(g, "fence")), given_idem(g)?)?
+    written(node, doc, "Added ${schema} to ${node}.${next}")
+}
+
+priv const PROOF: str = "proof@1"
+priv const HANDOFF: str = "handoff@1"
+
+/// What was run, how it ended, and what shows that.
+@derive(std.Json)
+priv struct ProofCheck {
+    command: str
+    result: str
+    evidence: str
+}
+
+/// The text of a `proof@1` that `drip_submit_proof` writes, as JSON.
+@derive(std.Json)
+priv struct ProofText {
+    summary: str
+    commit: Option<str>
+    checks: Vec<ProofCheck>
+}
+
+priv fn proof_text(g: Given) -> str fails { CliError } {
+    let .Some(list) = g.value.get_view("checks") else { fail CliError.usage("'checks' is missing") }
+    let checks = std.json.decode<Vec<ProofCheck>>(list.encode()) catch { e => fail CliError.usage("'checks' cannot be read: ${e}") }
+    let text = std.json.encode<ProofText>(ProofText { summary: needed_text(g, "summary")?, commit: text_of(g, "commit"), checks })
+    note_text("checks", std.json.format_pretty(text) ?? text)?
+}
+
+/// Gives a lease back, after recording the handoff if there is one.
+priv fn tool_release(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let (node, fence, idem) = (given_node(g)?, given_fence(g)?, given_idem(g)?)
+    let handoff = text_of(g, "handoff")
+    if handoff is .Some(t) {
+        // Under the fence, so nobody can hand on work they no longer hold.
+        let _ = s.write(.Post, "/nodes/${node}/blocks", block_body(HANDOFF, note_text("handoff", t)?, .None, .Some(fence)), second_key(idem))?
+    }
+    let doc = s.write(.Post, "/nodes/${node}/release", lease_body(.None, .Some(fence)), idem) catch {
+        e => fail if handoff is .None { e.clone() } else { e.retold("the handoff was recorded, but ${node} was not released: ${e.message}") },
+    }
+    written(node, doc, "Released ${node}. Next: drip_claim_ready.")
+}
+
+priv fn tool_check_access(s: Server, raw: str) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let target = match try node_key(raw) {
+        .Ok(k) => drip.ocap.AccessTarget.Node(k.clone()),
+        .Err(_) => drip.ocap.AccessTarget.parse(raw) catch { e => fail bad_value(e) },
+    }
+    let doc = decoded<drip.server.WhoamiDoc>(s.get("/whoami?check=${target.as_str()}")?)?
+    let .Some(report) = doc.check else { fail CliError.of(.Failed, "bad_response", "the server is too old to explain access") }
+    let verdict: str = if !report.in_scope { "is out of your reach" } else { "allows you ${or_none(report.allowed_rights)}" }
+    tool_answer<drip.ocap.AccessReport>("${report.target} ${verdict}.", report)
 }
