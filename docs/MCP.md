@@ -15,7 +15,7 @@ drip spawn worker-1 --under CORE-2 --rights read,write,claim --ttl 2h --json |
 drip whoami --profile worker-1    # scope subtree:CORE-2
 ```
 
-If the server is not at `http://127.0.0.1:4747`, add `--url` to `drip login`. The profile remembers it.
+`drip login` uses the server of your own default profile, the one `drip spawn` just asked. For another server add `--url`. The profile remembers it.
 
 ## 2. Configure your client
 
