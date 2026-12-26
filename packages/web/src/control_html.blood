@@ -1,7 +1,8 @@
 namespace drip.web
 
 // The control room at `CONTROL_PATH`: what waits for a person, most urgent first, who is working on
-// what, and what has just become ready.
+// what, what can be taken next, and what was finished lately. An issue is in one of the last three at
+// most: a live lease makes it work, and only what is open and free is ready.
 //
 // `control_of` decides all of it from the state, the events the reader may see and the time. The
 // page draws its answer, and the script asks for the page again when the pulse says that something
@@ -10,8 +11,11 @@ namespace drip.web
 /// How long before its end a lease counts as ending.
 pub const LEASE_ENDING: u64 = 300
 
-/// How long an unlocked issue stays on the page.
-pub const UNLOCKED_FOR: u64 = 3600
+/// How long an issue counts as just unlocked, or as recently finished.
+pub const RECENT_FOR: u64 = 3600
+
+/// How many ready and how many finished issues the page lists before it only counts the rest.
+pub const CONTROL_LISTED: u64 = 12
 
 /// How many pieces of evidence a decision names before it points at the gate.
 priv const CONTROL_EVIDENCE: u64 = 3
@@ -60,12 +64,27 @@ pub struct Working {
     pub did_at: u64
 }
 
-/// An open issue that waits for nothing any more.
-pub struct Unlocked {
-    pub key: drip.domain.NodeKey
+/// How an issue came to wait for nothing any more.
+pub struct Unlock {
     pub at: u64
     /// The issue whose closing did it; `.None` when a link was removed.
     pub cause: Option<drip.domain.NodeKey>
+}
+
+/// An issue on the Ready Frontier: open, unblocked and held by nobody.
+pub struct Ready {
+    pub key: drip.domain.NodeKey
+    /// `1` (urgent) to `4` (low), then `5` for none.
+    pub rank: u64
+    /// What unlocked it, if that was within the last hour.
+    pub unlock: Option<Unlock>
+}
+
+/// An issue that is `done` since less than an hour ago, and who made it so.
+pub struct Finished {
+    pub key: drip.domain.NodeKey
+    pub who: drip.domain.PrincipalId
+    pub at: u64
 }
 
 /// What the control room shows.
@@ -74,8 +93,10 @@ pub struct Control {
     pub needs: Vec<Need>
     /// Longest held first.
     pub working: Vec<Working>
+    /// In the order in which `drip claim --ready` takes them: the most urgent first, then the oldest.
+    pub ready: Vec<Ready>
     /// Newest first.
-    pub unlocked: Vec<Unlocked>
+    pub finished: Vec<Finished>
     /// The next moment at which this changes although nothing happens.
     pub next: Option<u64>
 }
@@ -84,6 +105,8 @@ pub struct Control {
 priv struct Trail {
     /// Since when each closed issue is closed.
     closed: Map<drip.domain.NodeKey, u64>
+    /// Who made each `done` issue so, and when. Not those that were cancelled.
+    done: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)>
     /// Who made each gate one, and when.
     asked: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)>
     /// When the lease on each issue was last granted or renewed.
@@ -94,8 +117,8 @@ priv struct Trail {
     did: Map<drip.domain.NodeKey, (str, u64)>
 }
 
-/// What needs a person, who is working and what was unlocked, at `now`. Only issues that `scope`
-/// covers count: a scoped state also holds stubs of others. `events` are those the reader may see,
+/// What needs a person, who is working, what is ready and what was finished, at `now`. Only issues
+/// that `scope` covers count: a scoped state also holds stubs of others. `events` are those the reader may see,
 /// oldest first.
 pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scope: drip.ocap.CapScope, now: u64) -> Control {
     let leases: Map<drip.domain.NodeKey, drip.state.Claim> = Map.new()
@@ -106,7 +129,8 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
     let next: u64 = std.u64.MAX
     let needs: Vec<Need> = []
     let working: Vec<Working> = []
-    let unlocked: Vec<Unlocked> = []
+    let ready: Vec<Ready> = []
+    let finished: Vec<Finished> = []
     for k in st.undecided_gates() {
         if !control_covers(st, scope, k) { continue }
         if st.node(k) is .Some(n) { needs.push(decision_need(st, events, scope, log, n)) }
@@ -124,17 +148,30 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
         }
     }
     for n in st.nodes() {
-        if n.is_closed() || n.is_gate() || !control_covers(st, scope, n.key) { continue }
+        if !control_covers(st, scope, n.key) { continue }
+        // Under a lease that outlives it, a done issue is still among the running work.
+        if n.is_closed() {
+            if !leases.contains(n.key) && log.done.get_cloned(n.key) is .Some((who, at)) && now < at + RECENT_FOR {
+                next = std.num.min(next, at + RECENT_FOR)
+                finished.push(Finished { key: n.key.clone(), who, at })
+            }
+            continue
+        }
+        if n.is_gate() { continue }
         if drip.state.is_review_status(n.status()) {
             if !leases.contains(n.key) && newest_proof(st, n.key) is .Some(p) {
                 needs.push(Need { key: n.key.clone(), reason: .Review, since: p.at, who: p.author.clone(), proof: .Some(p.seq) })
             }
             continue
         }
-        if unlock_of(st, log, n) is .Some(u) && now < u.at + UNLOCKED_FOR {
-            next = std.num.min(next, u.at + UNLOCKED_FOR)
-            unlocked.push(u.clone())
+        if !st.is_ready(n.key, now) { continue }
+        let unlock: Option<Unlock> = .None
+        if unlock_of(st, log, n) is .Some(u) && now < u.at + RECENT_FOR {
+            next = std.num.min(next, u.at + RECENT_FOR)
+            unlock = .Some(u.clone())
         }
+        let priority: u64 = priority_of(n.labels)
+        ready.push(Ready { key: n.key.clone(), rank: if priority == 0 { 5 } else { priority }, unlock })
     }
     needs.sort_by { a, b =>
         let by_rank = a.reason.rank().cmp(b.reason.rank())
@@ -143,8 +180,10 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
         if by_time != Ordering.Equal { by_time } else { a.key.as_str().cmp(b.key.as_str()) }
     }
     working.sort_by { a, b => a.claim.fence.cmp(b.claim.fence) }
-    unlocked.sort_by { a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.key.as_str().cmp(b.key.as_str()) } }
-    Control { needs, working, unlocked, next: if next == std.u64.MAX { .None } else { .Some(next) } }
+    // Issues come oldest first, and the sort keeps that among equals.
+    ready.sort_by { a, b => a.rank.cmp(b.rank) }
+    finished.sort_by { a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.key.as_str().cmp(b.key.as_str()) } }
+    Control { needs, working, ready, finished, next: if next == std.u64.MAX { .None } else { .Some(next) } }
 }
 
 /// The part of `c` about one stream.
@@ -152,7 +191,8 @@ pub fn Control.only(c: Control, stream: drip.domain.StreamKey) -> Control {
     Control {
         needs: [x.clone() for x in c.needs if x.key.stream() == stream],
         working: [x.clone() for x in c.working if x.claim.node.stream() == stream],
-        unlocked: [x.clone() for x in c.unlocked if x.key.stream() == stream],
+        ready: [x.clone() for x in c.ready if x.key.stream() == stream],
+        finished: [x.clone() for x in c.finished if x.key.stream() == stream],
         next: c.next,
     }
 }
@@ -167,7 +207,7 @@ priv fn ending_at(from: u64, end: u64) -> u64 {
 }
 
 priv fn trail_of(events: [drip.event.LogEvent], leases: Map<drip.domain.NodeKey, drip.state.Claim>) -> Trail {
-    let t = Trail { closed: Map.new(), asked: Map.new(), granted: Map.new(), unlinked: Map.new(), did: Map.new() }
+    let t = Trail { closed: Map.new(), done: Map.new(), asked: Map.new(), granted: Map.new(), unlinked: Map.new(), did: Map.new() }
     for e in events {
         match e.kind {
             .NodeCreated { node, labels, .. } => note_labels(mut t, e, node, labels, []),
@@ -194,6 +234,7 @@ priv fn note_labels(mut t: Trail, e: drip.event.LogEvent, k: drip.domain.NodeKey
     }
     if status is .Some(s) {
         if !drip.state.is_closed_status(s) { let _ = t.closed.remove(k) } else if !t.closed.contains(k) { t.closed.insert(k.clone(), e.at) }
+        if s != "done" { let _ = t.done.remove(k) } else if !t.done.contains(k) { t.done.insert(k.clone(), (e.actor.clone(), e.at)) }
     }
     if kind is .Some(x) {
         if x != drip.state.GATE_KIND { let _ = t.asked.remove(k) } else if !t.asked.contains(k) { t.asked.insert(k.clone(), (e.actor.clone(), e.at)) }
@@ -258,10 +299,10 @@ priv fn freed_at(st: drip.state.WorldState, log: Trail, k: drip.domain.NodeKey) 
 }
 
 /// How open issue `n` came to wait for nothing; `.None` if it still waits, or never did.
-priv fn unlock_of(st: drip.state.WorldState, log: Trail, n: drip.state.Node) -> Option<Unlocked> {
+priv fn unlock_of(st: drip.state.WorldState, log: Trail, n: drip.state.Node) -> Option<Unlock> {
     let .Some((at, cause)) = freed_at(st, log, n.key) else { return .None }
     if at < n.created_at || !gate_waits(st, n.key).is_empty() { return .None }
-    .Some(Unlocked { key: n.key.clone(), at, cause: cause.clone() })
+    .Some(Unlock { at, cause: cause.clone() })
 }
 
 // ---------------------------------------------------------------- the page
@@ -272,7 +313,7 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     let seen = (try drip.ocap.resolve(st, v.cap, 0)).ok()
     let all: Control = match seen {
         .Some(e) => control_of(st, events, e.scope, now),
-        .None => Control { needs: [], working: [], unlocked: [], next: .None },
+        .None => Control { needs: [], working: [], ready: [], finished: [], next: .None },
     }
     let c: Control = match stream {
         .Some(s) => all.only(s),
@@ -289,14 +330,17 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     if c.next is .Some(t) { b.attr("data-next", "${t}") }
     control_open(mut b, "needs", "Needs you", c.needs.len(), "Nothing needs you.")
     for x in c.needs { need_item(mut b, st, blobs, v, x, now) }
-    control_close(mut b)
+    control_close(mut b, 0)
     control_open(mut b, "working", "Happening now", c.working.len(), "Nobody is working right now.")
     let notes = held_notes(st, blobs, now)
     for x in c.working { working_item(mut b, st, notes, x, now) }
-    control_close(mut b)
-    control_open(mut b, "unlocked", "Unlocked just now", c.unlocked.len(), "Nothing was unlocked in the last hour.")
-    for x in c.unlocked { unlocked_item(mut b, st, x, now) }
-    control_close(mut b)
+    control_close(mut b, 0)
+    control_open(mut b, "ready", "Ready next", c.ready.len(), "Nothing is ready to be claimed.")
+    for i in 0..std.num.min(c.ready.len(), CONTROL_LISTED) { ready_item(mut b, st, c.ready[i], now) }
+    control_close(mut b, c.ready.len())
+    control_open(mut b, "finished", "Recently finished", c.finished.len(), "Nothing was finished in the last hour.")
+    for i in 0..std.num.min(c.finished.len(), CONTROL_LISTED) { finished_item(mut b, st, c.finished[i], now) }
+    control_close(mut b, c.finished.len())
     b.close("div")
     if v.replay is .None {
         b.open("p")
@@ -335,7 +379,7 @@ priv fn control_chip(mut b: HtmlBuf, href: str, label: str, on: bool) {
     b.close("a")
 }
 
-/// Opens one of the three lists. Its line for when it is empty is always there, for the script.
+/// Opens one of the four lists. Its line for when it is empty is always there, for the script.
 priv fn control_open(mut b: HtmlBuf, id: str, title: str, n: u64, empty: str) {
     b.open("section")
     b.attr("class", "ctl-part ctl-part--${id}")
@@ -363,8 +407,17 @@ priv fn control_open(mut b: HtmlBuf, id: str, title: str, n: u64, empty: str) {
     b.attr("class", "ctl-list")
 }
 
-priv fn control_close(mut b: HtmlBuf) {
+/// Closes a list of `n` issues, and counts those past `CONTROL_LISTED`; `0` for a list that has them
+/// all. That line is always there too.
+priv fn control_close(mut b: HtmlBuf, n: u64) {
     b.close("ul")
+    let more: u64 = if n > CONTROL_LISTED { n - CONTROL_LISTED } else { 0 }
+    b.open("p")
+    b.attr("class", "ctl-more")
+    b.attr("data-ctl-more", "1")
+    if more == 0 { b.flag("hidden") }
+    b.text("And ${more} more.")
+    b.close("p")
     b.close("section")
 }
 
@@ -513,23 +566,38 @@ priv fn working_item(mut b: HtmlBuf, st: drip.state.WorldState, notes: Map<drip.
     b.close("li")
 }
 
-priv fn unlocked_item(mut b: HtmlBuf, st: drip.state.WorldState, x: Unlocked, now: u64) {
+priv fn ready_item(mut b: HtmlBuf, st: drip.state.WorldState, x: Ready, now: u64) {
     b.open("li")
     b.attr("class", "ctl-item")
-    b.attr("data-ctl-id", "free:${x.key.as_str()}:${x.at}")
+    b.attr("data-ctl-id", "ready:${x.key.as_str()}")
+    control_link_open(mut b, st, x.key, node_path(x.key))
+    b.close("a")
+    if x.unlock is .Some(u) {
+        b.open("p")
+        b.attr("class", "ctl-why")
+        b.open("span")
+        b.text(match u.cause {
+            .Some(k) => "unlocked by ${k.as_str()} ",
+            .None => "unlocked by removing a link ",
+        })
+        control_time(mut b, "ago", u.at, now)
+        b.close("span")
+        b.close("p")
+    }
+    b.close("li")
+}
+
+priv fn finished_item(mut b: HtmlBuf, st: drip.state.WorldState, x: Finished, now: u64) {
+    b.open("li")
+    b.attr("class", "ctl-item")
+    b.attr("data-ctl-id", "done:${x.key.as_str()}:${x.at}")
     control_link_open(mut b, st, x.key, node_path(x.key))
     b.close("a")
     b.open("p")
     b.attr("class", "ctl-why")
-    match st.live_claim(x.key, now) {
-        .Some(c) => principal_pill(mut b, st, c.holder),
-        .None => ready_pill(mut b),
-    }
+    principal_pill(mut b, st, x.who)
     b.open("span")
-    b.text(match x.cause {
-        .Some(k) => "${k.as_str()} closed ",
-        .None => "a link was removed ",
-    })
+    b.text("finished it ")
     control_time(mut b, "ago", x.at, now)
     b.close("span")
     b.close("p")
@@ -635,7 +703,7 @@ function carry(old,el){
 }
 function merge(part,fresh){
   var list=part.querySelector('.ctl-list'),have=new Map(),on=document.activeElement,lost=false;
-  ['[data-ctl-count]','[data-ctl-empty]'].forEach(function(sel){
+  ['[data-ctl-count]','[data-ctl-empty]','[data-ctl-more]'].forEach(function(sel){
     var a=part.querySelector(sel),b=fresh.querySelector(sel);put(a,b.textContent);a.hidden=b.hidden;
   });
   all('[data-ctl-id]',list).forEach(function(el){have.set(idOf(el),el);});
@@ -727,15 +795,17 @@ pub fn control_css() -> str {
 .rail-control .glyph{color:var(--cyan)}
 .rail-count{flex:none;min-width:20px;margin-left:auto;padding:4px 6px;border-radius:999px;background:var(--amber);color:var(--amber-ink);text-align:center;font:700 var(--fs-0)/1 var(--mono)}
 .rail-count[hidden]{display:none}
-.ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto 1fr;gap:var(--s-5)}
+.ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto auto 1fr;gap:var(--s-5)}
 .ctl-part{min-width:0}
-.ctl-part--needs{grid-row:1/3}
+.ctl-part--needs{grid-row:1/4}
 .ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--needs{grid-row:auto;grid-column:1/-1}
+@media (min-width:1081px){.ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--working{grid-row:2/4}}
 .ctl-head{display:flex;align-items:center;gap:var(--s-2);min-height:20px;margin-bottom:var(--s-3);font:600 var(--fs-3)/1.2 var(--sans)}
 .ctl-head:focus{outline:0}
-.ctl-head .badge[hidden],.ctl-empty[hidden]{display:none}
+.ctl-head .badge[hidden],.ctl-empty[hidden],.ctl-more[hidden]{display:none}
 .ctl-part--needs .ctl-head .badge{border-color:rgba(255,178,36,.28);background:var(--amber-wash);color:var(--amber)}
-.ctl-empty{color:var(--muted)}
+.ctl-empty,.ctl-more{color:var(--muted)}
+.ctl-more{margin-top:var(--s-2)}
 .ctl-list{display:flex;flex-direction:column;gap:var(--s-2);margin:0;padding:0;list-style:none}
 .ctl-item{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-2);min-width:0;padding:var(--s-3) var(--s-4);border:var(--hair-2);border-radius:var(--r-2);background:var(--panel)}
 .ctl-item:hover{border-color:var(--line-3)}
@@ -744,7 +814,7 @@ pub fn control_css() -> str {
 .ctl-link .issue-title{flex:1;min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere;font:500 var(--fs-3)/1.35 var(--sans)}
 .ctl-left{flex:none;font:600 var(--fs-1)/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--amber);white-space:nowrap}
 .ctl-left.is-low{color:var(--red)}
-.ctl-why{display:flex;flex-wrap:wrap;align-items:center;gap:6px var(--s-2);min-width:0;color:var(--text-2)}
+.ctl-why{display:flex;flex-wrap:wrap;align-items:center;gap:6px var(--s-2);width:100%;min-width:0;color:var(--text-2)}
 .ctl-why>span:last-child{flex:1 1 180px;min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .ctl-note{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .ctl-decide{width:100%}
