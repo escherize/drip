@@ -1,0 +1,413 @@
+/// drip.cli — The tools of `drip mcp` with which a planner hands on work: bots to do it, issues that
+/// describe it, and approvals to ask a person for.
+///
+/// A new bot's token never reaches the model. It goes straight from the server's answer into a saved
+/// profile, through `ProfileSink`, and the answer names only that profile. There is no tool that
+/// approves anything: a bot may ask, and only a person decides.
+namespace drip.cli
+
+/// All that `drip mcp` may change on this machine.
+pub service ProfileSink {
+    /// With a token, saves it for the server at `url` as the new profile `name`; a name that is taken
+    /// is refused, and the default profile stays what it is. Without one, removes the profile `name`
+    /// if it is for that server. Says whether anything changed.
+    fn save(name: ProfileName, url: str, token: Option<drip.domain.RawToken>) -> bool fails { CliError };
+}
+
+/// How long a bot lives unless told, in seconds.
+priv const WORKER_TTL: u64 = 3600
+
+/// How much of a capability's id a profile's name ends with: all of one that a server makes up.
+priv const PROFILE_ID_BYTES: u64 = 20
+
+// ---------------------------------------------------------------------------------------------
+// Tokens in what is said
+// ---------------------------------------------------------------------------------------------
+
+priv const TOKEN_START: str = "drip_"
+priv const TOKEN_HEX: u64 = 64
+
+/// `text` with every token in it blotted out. All that `drip mcp` writes goes through this, because
+/// what people wrote, or a client sent, may hold a token too.
+priv fn without_tokens(text: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let from: u64 = 0
+    while (try text.find_from(TOKEN_START, from)).ok() is .Some(at) {
+        let start = at + TOKEN_START.len()
+        let end = start
+        while end < text.len() && is_token_hex(text.byte(end)) { end += 1 }
+        if end - start >= TOKEN_HEX {
+            out.push(text[kept..start])
+            out.push("[hidden]")
+            kept = end
+        }
+        // Not past what follows the prefix, whose hex digits may begin another.
+        from = if kept == end { end } else { start }
+    }
+    if kept == 0 { return text.clone() }
+    out.push(text[kept..])
+    out
+}
+
+priv fn is_token_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }
+
+// ---------------------------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------------------------
+
+/// An MCP client's entry for a server that acts as the new bot.
+@derive(std.Json)
+priv struct McpEntry {
+    command: str
+    args: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SpawnAnswer {
+    profile: str
+    principal: str
+    cap: str
+    scope: Option<str>
+    expires_at: Option<u64>
+    mcp: McpEntry
+    replayed: bool
+}
+
+priv fn spawn_schema() -> str {
+    let entry = object_schema([("command", STR, "The program to run"), ("args", STRS, "Its arguments")])
+    object_schema([
+        ("profile", STR, "Name of the saved profile that holds its token"),
+        ("principal", STR, "ID of the bot"),
+        ("cap", STR, "ID of its capability, for drip_revoke_worker"),
+        ("scope", STR_OR_NULL, "What it reaches, or null if that could not be read"),
+        ("expires_at", INT_OR_NULL, "Unix time when it ends; null for never, or if scope is null"),
+        ("mcp", entry[0..entry.len() - 1].clone(), "MCP server entry with which an agent acts as the bot"),
+        ("replayed", BOOL, "Whether an earlier call with this idem spawned it"),
+    ])
+}
+
+/// A capability that no longer works, and whose it was.
+@derive(std.Json)
+priv struct DeadCap {
+    cap: str
+    principal: str
+    display: str
+}
+
+@derive(std.Json)
+priv struct RevokeAnswer {
+    cap: str
+    died: Vec<DeadCap>
+    profiles_removed: Vec<str>
+    replayed: bool
+}
+
+priv fn revoke_schema() -> str {
+    let dead = object_schema([("cap", STR, "ID of the capability"), ("principal", STR, "ID of who held it"), ("display", STR, "Their name")])
+    object_schema([
+        ("cap", STR, "ID of the revoked capability"),
+        ("died", "{\"type\":\"array\",\"items\":${dead}", "Every capability that ended with it, itself included; empty if that could not be read"),
+        ("profiles_removed", STRS, "Saved profiles removed from this machine"),
+        ("replayed", BOOL, "Whether an earlier call with this idem did it"),
+    ])
+}
+
+/// One issue blocks another.
+@derive(std.Json)
+priv struct BlockingLink {
+    from: str
+    to: str
+}
+
+@derive(std.Json)
+priv struct CreateAnswer {
+    node: str
+    parent: Option<str>
+    links: Vec<BlockingLink>
+}
+
+priv fn create_schema() -> str {
+    let link = object_schema([("from", STR, "Key of the issue that must close first"), ("to", STR, "Key of the issue that waits for it")])
+    object_schema([
+        ("node", STR, "Key of the new issue"),
+        ("parent", STR_OR_NULL, "Key of the issue it is part of"),
+        ("links", "{\"type\":\"array\",\"items\":${link}", "The links made"),
+    ])
+}
+
+@derive(std.Json)
+priv struct ApprovalAnswer {
+    gate: str
+    node: str
+    url: str
+}
+
+priv fn approval_schema() -> str {
+    object_schema([
+        ("gate", STR, "Key of the gate, for drip_check_gate"),
+        ("node", STR, "Key of the issue that waits for it"),
+        ("url", STR, "Page where a person decides"),
+    ])
+}
+
+@derive(std.Json)
+priv struct GateAnswer {
+    gate: str
+    approved: bool
+    standing: str
+    by: Option<str>
+    at: Option<u64>
+}
+
+priv fn gate_schema() -> str {
+    object_schema([
+        ("gate", STR, "Key of the gate"),
+        ("approved", BOOL, "Whether an approval stands right now"),
+        ("standing", STR, "approved, gate_pending, gate_rejected, gate_changed, gate_used or approver_revoked"),
+        ("by", STR_OR_NULL, "ID of the person who approved it"),
+        ("at", INT_OR_NULL, "Unix time of the approval"),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bots
+// ---------------------------------------------------------------------------------------------
+
+/// The texts of argument `key`; none if it was not given.
+priv fn texts_of(g: Given, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.value.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(v) && v.as_str() is .Some(t) { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn agent_docs(s: Server) -> Vec<drip.server.AgentDoc> needs { http.Call } fails { CliError } { decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)? }
+
+/// The profile for the bot `handle` that holds `cap`, or nothing if `handle` is not one that
+/// `drip_spawn_worker` takes. It follows from the two alone, so that revoking finds it again from any
+/// process, and no two capabilities share one.
+priv fn worker_profile(handle: str, cap: str) -> Option<ProfileName> {
+    if (try ProfileName.parse(handle)).is_err() { return .None }
+    let id = std.text.strip_prefix(cap, "cap_") ?? cap
+    if id.len() > PROFILE_ID_BYTES { id = id[id.len() - PROFILE_ID_BYTES..].clone() }
+    let room = std.num.min(handle.len(), MAX_PROFILE_NAME - 1 - id.len())
+    (try ProfileName.parse("${handle[0..room]}-${id}")).ok()
+}
+
+/// The scope to ask for: the subtree of `under`, else the caller's own if that is a subtree. A wider
+/// one is never handed on just because nobody named a smaller.
+priv fn worker_scope(s: Server, g: Given) -> str needs { http.Call } fails { CliError } {
+    if text_of(g, "under") is .Some(raw) { return "subtree:${node_key(raw)?.as_str()}" }
+    let own = whoami_doc(s)?.scope
+    if !own.starts_with("subtree:") { fail CliError.usage("'under' is missing: you are not limited to one issue and what is below it, so name the issue the bot is to be limited to") }
+    own
+}
+
+/// Asks for the bot. A caller with less than the default time left gives the bot what there is.
+priv fn ask_for_bot(s: Server, ask: drip.server.GrantBody, chosen: bool, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
+    match try s.write(.Post, "/bots", std.json.encode<drip.server.GrantBody>(ask), idem) {
+        .Ok(doc) => doc.clone(),
+        .Err(e) => {
+            if chosen || e.code != "escalation" { fail e.clone() }
+            // Without a time the bot ends with its creator. If time was not the matter, this is
+            // refused for the same reason.
+            let rest = drip.server.GrantBody { ttl: .None, ..ask.clone() }
+            s.write(.Post, "/bots", std.json.encode<drip.server.GrantBody>(rest), step_key(idem, "rest"))?
+        },
+    }
+}
+
+/// Saves the token of the new bot, or revokes the bot, since nothing can show its token again.
+priv fn keep_token(s: Server, profile: ProfileName, cap: str, raw: str) needs { http.Call, ProfileSink } fails { CliError } {
+    let saved: Result<bool, CliError> = try {
+        let token = drip.domain.RawToken.parse(raw) catch { _ => fail CliError.of(.Failed, "bad_response", "the server's answer holds no usable token") }
+        ProfileSink.save(profile, s.url, .Some(token))?
+    }
+    if saved is .Err(e) {
+        let undone: str = match try s.write(.Post, "/caps/${cap}/revoke", "", .None) {
+            .Ok(_) => "so ${cap} was revoked again; to retry, use a new idem",
+            .Err(_) => "and ${cap} could not be revoked: call drip_revoke_worker",
+        }
+        fail e.retold("the bot's token was not saved: ${e.message}; ${undone}")
+    }
+}
+
+priv fn tool_spawn_worker(s: Server, g: Given) -> ToolAnswer needs { http.Call, ProfileSink } fails { CliError } {
+    // Not repeated in the refusal, in case it is a secret put in the wrong place.
+    let parsed = ProfileName.parse(needed_text(g, "handle")?) catch {
+        _ => fail CliError.usage("'handle' must be 1 to ${MAX_PROFILE_NAME} letters, digits, '.', '_' or '-', starting with a letter or digit"),
+    }
+    let handle = parsed.as_str()
+    let idem = given_idem(g)?
+    let rights = texts_of(g, "rights")
+    if rights.is_empty() { rights = std.text.split(DEFAULT_RIGHTS, ",") }
+    let _ = drip.server.rights_of(rights) catch { e => fail bad_input(e) }
+    let ttl = count_of(g, "ttl")
+    let ask = drip.server.GrantBody {
+        display: handle.clone(), scope: .Some(worker_scope(s, g)?), rights, max_bot_depth: (count_of(g, "depth") ?? 0).to_u8(), ttl: .Some(ttl ?? WORKER_TTL),
+    }
+    let doc = ask_for_bot(s, ask, ttl is .Some(_), idem)?
+    let (cap, principal) = (doc.cap ?? "", doc.principal ?? "")
+    let .Some(profile) = worker_profile(handle, cap) else { fail CliError.of(.Failed, "bad_response", "the server did not name the bot's capability") }
+    let out = SpawnAnswer {
+        profile: profile.as_str(), principal, cap: cap.clone(), scope: .None, expires_at: .None,
+        mcp: McpEntry { command: "drip", args: ["mcp", "--profile", profile.as_str()] }, replayed: doc.replayed,
+    }
+    if doc.token is .Some(raw) {
+        keep_token(s, profile, cap, raw)?
+        if (try holder_of(s, raw)) is .Ok(d) {
+            out.scope = .Some(d.scope.clone())
+            out.expires_at = d.expires_at
+        }
+        return tool_answer<SpawnAnswer>("Spawned ${cap}; its token is in profile ${profile.as_str()}. Start its agent with the mcp entry. When its work is done, call drip_revoke_worker.", out)
+    }
+    if (try agent_docs(s)) is .Ok(rows) {
+        for a in rows {
+            for c in a.caps {
+                if c.cap != cap { continue }
+                if !c.live { fail CliError.of(.Conflict, "worker_dead", "this idem spawned ${cap}, which has been revoked or has expired; to spawn another, use a new idem") }
+                out.scope = .Some(c.scope.clone())
+                out.expires_at = c.expires_at
+            }
+        }
+    }
+    tool_answer<SpawnAnswer>("An earlier call spawned ${cap}. If drip does not find profile ${profile.as_str()}, its token was lost: call drip_revoke_worker, then spawn again with a new idem.", out)
+}
+
+/// Every capability in `rows` that is `cap` or was granted through it, each with whose it is and
+/// whether it is live.
+priv fn granted_through(rows: Vec<drip.server.AgentDoc>, cap: str) -> Vec<(DeadCap, bool)> {
+    let above: Map<str, str> = Map.new()
+    for a in rows {
+        for c in a.caps {
+            if c.parent is .Some(p) { above.insert(c.cap.clone(), p.clone()) }
+        }
+    }
+    let out: Vec<(DeadCap, bool)> = []
+    for a in rows {
+        for c in a.caps {
+            let at: Option<str> = .Some(c.cap.clone())
+            while at is .Some(k) && k != cap { at = above.get_cloned(k) }
+            if at is .Some(_) { out.push((DeadCap { cap: c.cap.clone(), principal: a.principal.clone(), display: a.display.clone() }, c.live)) }
+        }
+    }
+    out
+}
+
+priv fn tool_revoke_worker(s: Server, g: Given) -> ToolAnswer needs { http.Call, ProfileSink } fails { CliError } {
+    let typed = needed_text(g, "cap")?
+    let named = drip.domain.CapId.parse(typed) catch { e => fail bad_value(e) }
+    let cap = named.as_str()
+    let idem = given_idem(g)?
+    if whoami_doc(s)?.cap == cap { fail CliError.usage("${cap} is your own capability; name one that was granted through it") }
+    // Read first, while it can still be told what is live. Failing to read must not keep a bot alive.
+    let seen = try agent_docs(s)
+    let doc = s.write(.Post, "/caps/${cap}/revoke", "", idem)?
+    let out = RevokeAnswer { cap: cap.clone(), died: [], profiles_removed: [], replayed: doc.replayed }
+    let .Ok(rows) = seen else {
+        return tool_answer<RevokeAnswer>("Revoked ${cap} and all granted through it. What that was could not be read, so saved profiles were left; 'drip profile --rm NAME' removes one.", out)
+    }
+    for (dead, live) in granted_through(rows, cap) {
+        // A retry reports what the first call did.
+        if live || doc.replayed { out.died.push(dead.clone()) }
+        let .Some(profile) = worker_profile(dead.display, dead.cap) else { continue }
+        let name = profile.as_str()
+        let gone = ProfileSink.save(profile, s.url, .None) catch {
+            e => fail e.retold("${cap} was revoked, but its saved profile ${name} was not removed: ${e.message}; 'drip profile --rm ${name}' removes it"),
+        }
+        if gone { out.profiles_removed.push(name) }
+    }
+    tool_answer<RevokeAnswer>("Revoked ${cap}: ${counted(out.died.len(), "grant")} ended, ${counted(out.profiles_removed.len(), "saved profile")} removed.", out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Issues and approvals
+// ---------------------------------------------------------------------------------------------
+
+/// Creates one issue with its links, all checked before anything is written.
+priv fn create_linked(s: Server, node: PlanNode, idem: Option<str>) -> PlanResult needs { http.Call } fails { CliError } {
+    let parent: Option<drip.domain.NodeKey> = match node.parent {
+        .Some(k) => .Some(node_key(k)?),
+        .None => .None,
+    }
+    let plan = plan_of([node.clone()], .None)?
+    let stream = stream_or_default(s, named_stream(.None, "parent", parent)?)?
+    // Creating takes another right than linking, so an issue could be left without its links.
+    if !plan.edges.is_empty() && !whoami_doc(s)?.rights.contains("write") { fail CliError.of(.Conflict, "missing_right", "linking issues takes the write right, so nothing was created") }
+    check_against(s, plan, stream)?
+    write_plan(s, plan, stream, idem)?
+}
+
+/// The key of the only issue `done` made.
+priv fn made_key(done: PlanResult) -> str fails { CliError } {
+    let .Some(c) = done.created.get_view(0) else { fail CliError.of(.Failed, "bad_response", "the server did not name the issue it created") }
+    c.key.clone()
+}
+
+/// The issue keys in argument `key`, in the form the server uses.
+priv fn keys_in(g: Given, key: str) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    for t in texts_of(g, key) { out.push(node_key(t)?.as_str()) }
+    out
+}
+
+priv fn tool_create_issue(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let parent: Option<str> = match text_of(g, "parent") {
+        .Some(raw) => .Some(node_key(raw)?.as_str()),
+        .None => .None,
+    }
+    let body: Option<str> = match text_of(g, "body") {
+        .Some(t) => .Some(note_text("body", t)?),
+        .None => .None,
+    }
+    let node = PlanNode { id: "new issue", title: needed_text(g, "title")?, body, labels: texts_of(g, "labels"), parent, blocks: keys_in(g, "blocks")?, needs: keys_in(g, "needs")? }
+    let done = create_linked(s, node, given_idem(g)?)?
+    let key = made_key(done)?
+    let links = [BlockingLink { from: e.from.clone(), to: e.to.clone() } for e in done.edges]
+    tool_answer<CreateAnswer>("Created ${key} with ${counted(links.len(), "link")}. Next: drip_spawn_worker with under ${key} to hand it on, or drip_claim to do it yourself.", CreateAnswer { node: key, parent: node.parent, links })
+}
+
+/// Where the gate for `issue` goes. It cannot be a part of the issue and block it as well, so it goes
+/// beside it. A caller who reaches nothing beside it puts it below, where it holds the issue up too,
+/// since an issue waits for its parts.
+priv fn tool_request_approval(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let (issue, idem) = (given_node(g)?, given_idem(g)?)
+    let evidence = note_text("evidence", needed_text(g, "evidence")?)?
+    let gate = PlanNode { id: "gate", title: needed_text(g, "title")?, body: .Some(evidence), labels: ["kind=${drip.state.GATE_KIND}"] }
+    let about = node_doc_of(s, issue)?
+    if drip.state.is_closed_status(about.status) { fail CliError.of(.Conflict, "conflict", "${issue} is closed, so nothing waits for an approval") }
+    if whoami_doc(s)?.scope == "subtree:${issue}" {
+        gate.parent = .Some(issue.clone())
+    } else {
+        gate.parent = about.parent.clone()
+        gate.blocks = [issue.clone()]
+    }
+    let key = made_key(create_linked(s, gate, idem)?)?
+    let url = "${s.url}${drip.web.node_path(node_key(key)?)}"
+    tool_answer<ApprovalAnswer>("${issue} now waits for gate ${key}. Only a person can decide it, at ${url}: ask one to. Next: drip_check_gate, right before you act.", ApprovalAnswer { gate: key, node: issue, url })
+}
+
+/// Whether an approval stands. That none does is an answer, not a failure.
+priv fn tool_check_gate(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let gate = node_key(needed_text(g, "gate")?)?.as_str()
+    match try s.get("/gates/${gate}/check") {
+        .Ok(text) => {
+            let d = decoded<drip.server.GateCheckDoc>(text)?
+            tool_answer<GateAnswer>("${gate} is approved right now.", GateAnswer { gate, approved: d.ok, standing: "approved", by: .Some(d.by), at: .Some(d.at) })
+        },
+        .Err(e) => {
+            let next = match e.code {
+                "gate_pending" => "Wait for a person to decide it.",
+                "gate_rejected" => "Read why with drip_show, and do not go on.",
+                "gate_changed" | "approver_revoked" => "A person has to decide it again.",
+                "gate_used" => "To act again, call drip_request_approval again.",
+                _ => fail e.clone(),
+            }
+            tool_answer<GateAnswer>("Not approved: ${e.message}. ${next}", GateAnswer { gate, approved: false, standing: e.code.clone(), by: .None, at: .None })
+        },
+    }
+}
