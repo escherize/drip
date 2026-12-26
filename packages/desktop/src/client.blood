@@ -1,0 +1,605 @@
+/// drip.desktop — Live `drip` JSON API client, profile resolver, and local session scanner.
+///
+/// Resolves server URL and Bearer capability token with the same precedence as `drip` CLI
+/// (CLI flags -> `DRIP_URL`/`DRIP_TOKEN` env -> saved profiles in `config.json`/`profiles.json`),
+/// fetches tasks/inbox/blocks from `/api/v1/*`, joins live local `drip.session.SessionRecord`s,
+/// and executes Control Room side effects (`CompleteTask`, `ReleaseTask`, `AppendNote`,
+/// `RevokeAndStop`, `DispatchTask`).
+namespace drip.desktop
+
+/// Default local `drip` server URL when none is configured.
+pub const DEFAULT_SERVER_URL: str = "http://127.0.0.1:4747"
+
+/// Short HTTP timeout so offline/unreachable servers never freeze the desktop UI.
+priv const API_TIMEOUT_MS: u64 = 2_500u64
+
+/// Runtime configuration parsed from CLI flags for `drip-desktop`.
+@derive(Eq, Show)
+pub struct DesktopConfig {
+    pub url: Option<str> = .None
+    pub token: Option<str> = .None
+    pub profile: Option<str> = .None
+    pub session_dir: Option<str> = .None
+    pub drip_bin: str = "drip"
+    pub initial_task: Option<str> = .None
+    pub demo: bool = false
+    pub headless_check: bool = false
+}
+
+/// Validated `drip` server endpoint and optional parsed Bearer token.
+pub struct ApiTarget {
+    pub url: str
+    pub token: Option<drip.domain.RawToken>
+}
+
+/// Unified snapshot returned by `fetch_snapshot` for `Msg.SyncSnapshot` and `PtyBridge`.
+pub struct SnapshotResult {
+    pub tasks: Vec<TaskCard>
+    pub active_blocks: Vec<TaskBlockView>
+    pub whoami: str
+    pub connected: bool
+    pub records: Map<str, drip.session.SessionRecord>
+}
+
+/// Client-side error raised by API or process side-effect executors.
+@derive(Eq, Show)
+pub enum ClientError {
+    Unconfigured { message: str }
+    InvalidInput { message: str }
+    Http { message: str }
+    Process { message: str }
+}
+
+/// Saved profile format matching `packages/cli/src/profiles.blood`.
+@derive(std.Json)
+priv struct StoredProfile {
+    url: str
+    token: str
+    principal: Option<str> = .None
+    display: Option<str> = .None
+    stream: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct StoredConfig {
+    default: Option<str> = .None
+    profiles: Map<str, StoredProfile> = Map.new()
+}
+
+/// HTTP transport policy permitting plain HTTP and loopback/LAN `drip` servers.
+pub fn api_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+}
+
+priv fn normalize_server_url(raw: str) -> Option<str> {
+    let base = raw.trim()
+    while base.ends_with("/") {
+        base = base[0u64..base.len() - 1u64].clone()
+    }
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return .None
+    }
+    if base.contains("?") || base.contains("#") || base.contains("@") {
+        return .None
+    }
+    if (try http.parse_url("${base}/")).is_err() {
+        return .None
+    }
+    .Some(base)
+}
+
+priv fn parse_opt_token(raw: Option<str>) -> Option<drip.domain.RawToken> {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    (try drip.domain.RawToken.parse(t)).ok()
+}
+
+priv fn config_candidates() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var_non_empty("DRIP_CONFIG") is .Some(p) {
+        out.push(p)
+        return out
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) {
+        out.push(std.path.join(dir, "drip/config.json"))
+        out.push(std.path.join(dir, "drip/profiles.json"))
+        return out
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        out.push(std.path.join(home, ".config/drip/config.json"))
+        out.push(std.path.join(home, ".config/drip/profiles.json"))
+    }
+    out
+}
+
+priv fn load_stored_config() -> StoredConfig needs { std.sys.Env, std.sys.Fs } {
+    for path in config_candidates() {
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(text) = raw_opt else { continue }
+        if (try std.json.decode<StoredConfig>(text)).ok() is .Some(cfg) {
+            return cfg
+        }
+    }
+    StoredConfig {}
+}
+
+priv fn target_from_profile(p: StoredProfile, url_override: Option<str>, tok_override: Option<str>) -> Option<ApiTarget> {
+    let chosen_url = normalize_server_url(url_override ?? p.url)?
+    let prof_url = normalize_server_url(p.url) ?? p.url.clone()
+    let chosen_tok = if tok_override is .None && chosen_url == prof_url {
+        parse_opt_token(.Some(p.token.clone()))
+    } else {
+        parse_opt_token(tok_override)
+    }
+    .Some(ApiTarget { url: chosen_url, token: chosen_tok })
+}
+
+/// Resolves the `drip` server URL and optional Bearer token from CLI flags -> env -> saved profile.
+pub fn resolve_api_target(cfg: DesktopConfig) -> Option<ApiTarget> needs { std.sys.Env, std.sys.Fs } {
+    let env_url = std.sys.Env.var_non_empty("DRIP_URL")
+    let env_tok = std.sys.Env.var("DRIP_TOKEN")
+
+    // Named profile via `--profile` or `DRIP_PROFILE` (unless `DRIP_TOKEN` is set without `--profile`).
+    let asked_profile: Option<str> = match cfg.profile {
+        .Some(name) => .Some(name.clone()),
+        .None => if env_tok is .Some(_) { .None } else { std.sys.Env.var_non_empty("DRIP_PROFILE") },
+    }
+    if asked_profile is .Some(name) {
+        let stored = load_stored_config()
+        if stored.profiles.get_view(name) is .Some(p) {
+            let prof = StoredProfile {
+                url: p.url.clone(),
+                token: p.token.clone(),
+                principal: p.principal.clone(),
+                display: p.display.clone(),
+                stream: p.stream.clone(),
+            }
+            return target_from_profile(prof, cfg.url, cfg.token)
+        }
+    }
+
+    let complete = cfg.token is .Some(_) && (cfg.url is .Some(_) || env_url is .Some(_))
+    if env_tok is .None && !complete {
+        let stored = load_stored_config()
+        if stored.default is .Some(def_name) && stored.profiles.get_view(def_name) is .Some(p) {
+            let prof = StoredProfile {
+                url: p.url.clone(),
+                token: p.token.clone(),
+                principal: p.principal.clone(),
+                display: p.display.clone(),
+                stream: p.stream.clone(),
+            }
+            let url_ov = if cfg.url is .Some(_) { cfg.url } else { env_url }
+            return target_from_profile(prof, url_ov, cfg.token)
+        }
+    }
+
+    let raw_url = cfg.url ?? (env_url ?? DEFAULT_SERVER_URL)
+    let url = normalize_server_url(raw_url)?
+    let raw_tok = if cfg.token is .Some(_) { cfg.token } else { env_tok }
+    let tok = parse_opt_token(raw_tok)
+    .Some(ApiTarget { url, token: tok })
+}
+
+/// Resolves the local PTY `SessionDir` from `cfg.session_dir` or `drip.session.SessionDir.resolve()`.
+pub fn resolve_session_dir(cfg: DesktopConfig) -> drip.session.SessionDir
+    needs { std.sys.Env } fails { drip.session.SessionError } {
+    match cfg.session_dir {
+        .Some(raw) => drip.session.SessionDir.parse(raw)?,
+        .None => drip.session.SessionDir.resolve()?,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP JSON helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn api_request(target: ApiTarget, method: http.Method, path: str, body: str) -> http.ClientRequest
+    fails { ClientError } {
+    let .Some(tok) = target.token else {
+        fail .Unconfigured { message: "no drip capability token configured" }
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: API_TIMEOUT_MS,
+        headers_ms: API_TIMEOUT_MS,
+        total_ms: API_TIMEOUT_MS,
+        idle_ms: API_TIMEOUT_MS,
+    }
+    let req = http.ClientRequest.new(method, "${target.url}/api/v1${path}")
+        .with_timeout(timeout)
+        .with_bearer(tok.reveal()) catch {
+            e => fail .InvalidInput { message: "invalid bearer header: ${e}" },
+        }
+    if !body.is_empty() {
+        req = req.with_json_body(body)
+    }
+    req
+}
+
+priv fn api_exchange(req: http.ClientRequest) -> str needs { http.Call } fails { ClientError } {
+    let resp = http.Call.execute(req) catch {
+        e => fail .Http { message: "drip api unreachable: ${e}" },
+    }
+    let text = resp.text() catch {
+        e => fail .Http { message: "drip api response decode failed: ${e}" },
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return text
+    }
+    match try std.json.decode<drip.server.ErrorDoc>(text) {
+        .Ok(doc) => fail .Http { message: "HTTP ${resp.status} (${doc.error.code}): ${doc.error.message}" },
+        .Err(_) => fail .Http { message: "HTTP ${resp.status} from drip api" },
+    }
+}
+
+priv fn api_get_json<T: std.Json>(target: ApiTarget, path: str) -> T needs { http.Call } fails { ClientError } {
+    let req = api_request(target, .Get, path, "")?
+    let text = api_exchange(req)?
+    std.json.decode<T>(text) catch {
+        e => fail .Http { message: "invalid JSON from ${path}: ${e}" },
+    }
+}
+
+priv fn api_post_json(target: ApiTarget, path: str, body: str) -> str needs { http.Call } fails { ClientError } {
+    let req = api_request(target, .Post, path, body)?
+    api_exchange(req)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot fetching & session joining
+// ---------------------------------------------------------------------------------------------
+
+priv fn attention_from_inbox(item: drip.inbox.InboxItem) -> AttentionKind {
+    if item.reasons.contains(drip.inbox.MENTION) { return .Mention }
+    if item.reasons.contains(drip.inbox.APPROVAL) || item.reasons.contains(drip.inbox.STEERING_NOTE) {
+        return .SteeringNote
+    }
+    if item.reasons.contains(drip.inbox.REVIEW) { return .Review }
+    if item.reasons.contains(drip.inbox.READY) { return .Ready }
+    .None
+}
+
+priv fn card_from_node(
+    n: drip.server.NodeDoc,
+    inbox_map: Map<str, drip.inbox.InboxItem>,
+    records: Map<str, drip.session.SessionRecord>,
+) -> TaskCard {
+    let attention: AttentionKind = if n.ready { .Ready } else { .None }
+    let snippet = ""
+    if inbox_map.get_view(n.key) is .Some(inb) {
+        let from_inb = attention_from_inbox(inb)
+        if from_inb != .None { attention = from_inb }
+        snippet = inb.snippet.clone()
+    }
+    let session: Option<drip.session.SessionSummary> = match records.get_view(n.key) {
+        .Some(rec) => .Some(rec.to_summary()),
+        .None => .None,
+    }
+    let claimed_by: Option<str> = .None
+    let claim_cap: Option<str> = .None
+    let claim_fence: Option<u64> = .None
+    let claim_expires_at: Option<u64> = .None
+    if n.claim is .Some(c) {
+        claimed_by = .Some(c.holder.clone())
+        claim_cap = .Some(c.cap.clone())
+        claim_fence = .Some(c.fence)
+        claim_expires_at = .Some(c.expires_at)
+    }
+    TaskCard {
+        node: n.key.clone(),
+        title: n.title.clone(),
+        status: n.status.clone(),
+        labels: n.labels.clone(),
+        ready: n.ready,
+        claimed_by,
+        claim_cap,
+        claim_fence,
+        claim_expires_at,
+        parent: n.parent.clone(),
+        blocked_by: n.blocked_by.clone(),
+        blocks: n.blocks.clone(),
+        attention,
+        inbox_snippet: snippet,
+        session,
+        idle_ms: 0u64,
+        has_bell: false,
+        last_output_preview: "",
+    }
+}
+
+priv fn card_from_local_record(rec: drip.session.SessionRecord) -> TaskCard {
+    let title = if rec.command.is_empty() {
+        "Local PTY session"
+    } else {
+        std.text.join(rec.command, " ")
+    }
+    let status = if rec.state == "running" { "in-progress" } else { rec.state.clone() }
+    TaskCard {
+        node: rec.node.clone(),
+        title,
+        status,
+        labels: Map.new(),
+        ready: false,
+        claimed_by: .Some("local-pty"),
+        claim_cap: .None,
+        claim_fence: if rec.fence > 0u64 { .Some(rec.fence) } else { .None },
+        claim_expires_at: .None,
+        parent: .None,
+        blocked_by: [],
+        blocks: [],
+        attention: .None,
+        inbox_snippet: "",
+        session: .Some(rec.to_summary()),
+        idle_ms: 0u64,
+        has_bell: false,
+        last_output_preview: "",
+    }
+}
+
+priv fn fetch_all_nodes(target: ApiTarget) -> Vec<drip.server.NodeDoc> needs { http.Call } {
+    // Primary: `/api/v1/views/list` returns every reachable node across streams in one round-trip.
+    if (try api_get_json<drip.server.ViewRunDoc>(target, "/views/list")).ok() is .Some(view_doc) {
+        let out: Vec<drip.server.NodeDoc> = []
+        let seen: Set<str> = Set.new()
+        for g in view_doc.groups {
+            for n in g.nodes {
+                if seen.insert(n.key.clone()) {
+                    out.push(n.clone())
+                }
+            }
+        }
+        return out
+    }
+    // Fallback: enumerate `/api/v1/streams` and `/api/v1/streams/<key>/nodes`.
+    let out: Vec<drip.server.NodeDoc> = []
+    let seen: Set<str> = Set.new()
+    let .Some(streams) = (try api_get_json<Vec<drip.server.StreamDoc>>(target, "/streams")).ok() else {
+        return out
+    }
+    for st in streams {
+        if (try api_get_json<Vec<drip.server.NodeDoc>>(target, "/streams/${st.key}/nodes")).ok() is .Some(nodes) {
+            for n in nodes {
+                if seen.insert(n.key.clone()) {
+                    out.push(n.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fetches a fresh Control Room snapshot from the live `drip` API (if reachable and configured)
+/// joined with all live local PTY sessions in `session_dir`. Even if the `drip` server is
+/// offline or unconfigured, local live PTY sessions still appear as teleportable `TaskCard`s.
+pub fn fetch_snapshot(
+    cfg: DesktopConfig,
+    session_dir: drip.session.SessionDir,
+    selected: Option<str>,
+) -> SnapshotResult needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // 1. Always scan & prune the local PTY session registry (missing dir is normal on first run).
+    let _ = drip.session.prune_stale(session_dir) catch {
+        drip.session.SessionError.NotFound { .. }
+        | drip.session.SessionError.Io { .. }
+        | drip.session.SessionError.InvalidDir { .. }
+        | drip.session.SessionError.InvalidRecord { .. }
+        | drip.session.SessionError.InvalidToken { .. }
+        | drip.session.SessionError.Unauthorized { .. }
+        | drip.session.SessionError.SpawnFailed { .. }
+        | drip.session.SessionError.BindFailed { .. }
+        | drip.session.SessionError.Protocol { .. } => 0u64,
+    }
+    let local_records = (try drip.session.list_records(session_dir)).ok() ?? []
+    let records: Map<str, drip.session.SessionRecord> = Map.new()
+    for rec in local_records {
+        records.insert(rec.node.clone(), rec.clone())
+    }
+
+    let tasks: Vec<TaskCard> = []
+    let seen_nodes: Set<str> = Set.new()
+    let active_blocks: Vec<TaskBlockView> = []
+    let whoami = ""
+    let connected = false
+
+    // 2. Query the drip API if URL + token are available.
+    if resolve_api_target(cfg) is .Some(target) && target.token is .Some(_) {
+        if (try api_get_json<drip.server.WhoamiDoc>(target, "/whoami")).ok() is .Some(who) {
+            connected = true
+            whoami = if who.display.is_empty() || who.display == who.principal {
+                who.principal.clone()
+            } else {
+                "${who.display} (${who.principal})"
+            }
+        }
+        if connected {
+            let inbox_map: Map<str, drip.inbox.InboxItem> = Map.new()
+            if (try api_get_json<drip.server.InboxDoc>(target, "/inbox")).ok() is .Some(inb_doc) {
+                for item in inb_doc.items {
+                    inbox_map.insert(item.node.clone(), item.clone())
+                }
+            }
+            let nodes = fetch_all_nodes(target)
+            for n in nodes {
+                if seen_nodes.insert(n.key.clone()) {
+                    tasks.push(card_from_node(n, inbox_map, records))
+                }
+            }
+            if selected is .Some(sel) && (try drip.domain.NodeKey.parse(sel)).is_ok() {
+                if !seen_nodes.contains(sel) {
+                    if (try api_get_json<drip.server.NodeDoc>(target, "/nodes/${sel}")).ok() is .Some(extra) {
+                        if seen_nodes.insert(extra.key.clone()) {
+                            tasks.push(card_from_node(extra, inbox_map, records))
+                        }
+                    }
+                }
+                if (try api_get_json<Vec<drip.server.BlockDoc>>(target, "/nodes/${sel}/blocks")).ok() is .Some(bdocs) {
+                    for b in bdocs {
+                        active_blocks.push(TaskBlockView {
+                            seq: b.seq,
+                            schema: b.schema.clone(),
+                            author: b.author.clone(),
+                            created_at: b.at,
+                            body: if b.redacted { "[redacted]" } else { b.body.clone() ?? "" },
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Always surface live local PTY sessions even when the drip server is offline or scoped.
+    for rec in local_records {
+        if seen_nodes.insert(rec.node.clone()) {
+            tasks.push(card_from_local_record(rec))
+        }
+    }
+
+    if !connected {
+        whoami = if local_records.is_empty() {
+            "offline"
+        } else {
+            "local (${local_records.len()} PTY)"
+        }
+    }
+
+    SnapshotResult {
+        tasks,
+        active_blocks,
+        whoami,
+        connected,
+        records,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Side-effect executors
+// ---------------------------------------------------------------------------------------------
+
+priv fn parse_node_path(node: str) -> str fails { ClientError } {
+    let key = drip.domain.NodeKey.parse(node) catch {
+        e => fail .InvalidInput { message: "invalid node key '${node}': ${e.why}" },
+    }
+    key.as_str()
+}
+
+/// Marks `node` complete using its fencing token (`POST /api/v1/nodes/<node>/complete`).
+pub fn complete_task(target: ApiTarget, node: str, fence: u64) needs { http.Call } fails { ClientError } {
+    let key = parse_node_path(node)?
+    let body = std.json.encode<drip.server.LeaseBody>(drip.server.LeaseBody { ttl: .None, fence: .Some(fence) })
+    let _ = api_post_json(target, "/nodes/${key}/complete", body)?
+}
+
+/// Releases the active claim on `node` (`POST /api/v1/nodes/<node>/release`).
+pub fn release_task(target: ApiTarget, node: str, fence: u64) needs { http.Call } fails { ClientError } {
+    let key = parse_node_path(node)?
+    let body = std.json.encode<drip.server.LeaseBody>(drip.server.LeaseBody { ttl: .None, fence: .Some(fence) })
+    let _ = api_post_json(target, "/nodes/${key}/release", body)?
+}
+
+/// Appends a schema block to `node` (`POST /api/v1/nodes/<node>/blocks`).
+pub fn append_note(target: ApiTarget, node: str, schema: str, body_text: str) needs { http.Call } fails { ClientError } {
+    let key = parse_node_path(node)?
+    let tag = drip.domain.SchemaTag.parse(schema) catch {
+        e => fail .InvalidInput { message: "invalid schema '${schema}': ${e.why}" },
+    }
+    let body = std.json.encode<drip.server.BlockBody>(drip.server.BlockBody {
+        schema: tag.as_str(),
+        body: body_text.clone(),
+        expected_node_seq: .None,
+        fence: .None,
+    })
+    let _ = api_post_json(target, "/nodes/${key}/blocks", body)?
+}
+
+/// Revokes a capability (`POST /api/v1/caps/<cap>/revoke`).
+pub fn revoke_capability(target: ApiTarget, cap: str) needs { http.Call } fails { ClientError } {
+    let id = drip.domain.CapId.parse(cap) catch {
+        e => fail .InvalidInput { message: "invalid capability id '${cap}': ${e.why}" },
+    }
+    let _ = api_post_json(target, "/caps/${id.as_str()}/revoke", "{}")?
+}
+
+/// Sends `SIGTERM` to a live local PTY session (if any) AND revokes the claim capability (if any).
+pub fn revoke_and_stop(
+    target: Option<ApiTarget>,
+    records: Map<str, drip.session.SessionRecord>,
+    node: str,
+    cap: Option<str>,
+) needs { http.Call, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+  fails { ClientError } {
+    let first_err: Option<ClientError> = .None
+    if records.get_view(node) is .Some(rec) {
+        let sig_res = try PtyBridge.send_signal(rec, "term")
+        if sig_res is .Err(e) {
+            first_err = .Some(.Http { message: "signal failed: ${e}" })
+        }
+    }
+    if cap is .Some(cap_id) && target is .Some(t) && t.token is .Some(_) {
+        let rev_res = try revoke_capability(t, cap_id)
+        if rev_res is .Err(e) && first_err is .None {
+            first_err = .Some(e)
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Spawns `<drip_bin> run --pty --detach --session-dir <dir> <node> -- <command...>` detached.
+pub fn dispatch_task(
+    cfg: DesktopConfig,
+    session_dir: drip.session.SessionDir,
+    node: str,
+    command: [str],
+) -> u32 needs { std.sys.Process } fails { ClientError } {
+    let key = parse_node_path(node)?
+    if command.len == 0u64 || command[0u64].trim().is_empty() {
+        fail .InvalidInput { message: "dispatch command cannot be empty" }
+    }
+    let args: Vec<str> = ["run", "--pty", "--detach", "--session-dir", session_dir.as_str()]
+    if cfg.url is .Some(u) && !u.trim().is_empty() {
+        args.push("--url")
+        args.push(u.clone())
+    }
+    if cfg.token is .Some(t) && !t.trim().is_empty() {
+        args.push("--token")
+        args.push(t.clone())
+    }
+    if cfg.profile is .Some(p) && !p.trim().is_empty() {
+        args.push("--profile")
+        args.push(p.clone())
+    }
+    args.push(key)
+    args.push("--")
+    for part in command {
+        args.push(part.clone())
+    }
+    let cmd = std.sys.command(cfg.drip_bin)
+    cmd.args = move args
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail .Process { message: "failed to spawn '${cfg.drip_bin}': ${e.kind}" },
+    }
+    match child.detach() {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child: leaked, error }) => {
+            leaked.abort()
+            fail .Process { message: "failed to detach '${cfg.drip_bin}': ${error.kind}" }
+        },
+    }
+}
