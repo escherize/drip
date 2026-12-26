@@ -1,0 +1,211 @@
+/// drip.cli — `drip gate`: decisions that only a person can make.
+///
+/// A decision names the version of the gate it was made on (`subject_seq`). It is the one this
+/// command showed, or the one given to `--expected-seq`, so nobody approves what they have not seen.
+namespace drip.cli
+
+/// What `drip gate --help` says beyond its first line.
+priv const GATE_HELP: str = """
+    A gate is an issue labelled kind=gate, which only a person's decision closes. Without KEY this lists
+    the gates that await one: in STREAM, else your profile's stream, else all you may see. With KEY it
+    shows the evidence, and with --approve or --reject it then decides on exactly what it showed. If that
+    has changed meanwhile, it decides nothing, says what is new and exits 4. A bot may look and check,
+    but not decide. To look first and decide later:
+      drip gate DRIP-9
+      drip gate DRIP-9 --approve --expected-seq 41 --comment "Tested on staging"
+    To act only on an approval that stands, ask right before acting:
+      drip gate DRIP-9 --check && ./deploy.sh
+    """
+
+/// The most bytes of a new block that the refusal of an outdated decision quotes.
+priv const MAX_QUOTE: u64 = 200
+
+/// What `drip gate` was asked to do.
+priv enum GateAct {
+    List(Option<drip.domain.StreamKey>)
+    Show(drip.domain.NodeKey)
+    Check(drip.domain.NodeKey)
+    Decide { gate: drip.domain.NodeKey, approve: bool, expected: Option<u64> }
+}
+
+/// A gate with all there is to judge it by and, once it is made, the decision.
+@derive(std.Json)
+priv struct GateReview {
+    gate: drip.server.GateDoc
+    node: drip.server.NodeDoc
+    blocks: Vec<drip.server.BlockDoc>
+    decision: Option<drip.server.GateDecidedDoc> = .None
+}
+
+/// The gate that `what`, such as `gate --check`, is about.
+priv fn gate_key(inv: Invocation, what: str) -> drip.domain.NodeKey fails { CliError } {
+    let .Some(raw) = inv.operands.get_view(0) else { fail CliError.usage("missing KEY; usage: drip gate KEY${what[4..]}") }
+    if (try node_key(raw)).is_err() && (try stream_key(raw)) is .Ok(k) {
+        fail CliError.usage("${k.as_str()} is a stream, and '${what}' needs one gate; 'drip gate ${k.as_str()}' lists those that await a decision")
+    }
+    node_key(raw)?
+}
+
+priv fn gate_act(inv: Invocation) -> GateAct fails { CliError } {
+    let (approve, reject) = (inv.has("--approve"), inv.has("--reject"))
+    if approve && reject { fail CliError.usage("--approve and --reject exclude each other; give one") }
+    if approve || reject {
+        let what = if approve { "gate --approve" } else { "gate --reject" }
+        only(inv, what, 1, [if approve { "--approve" } else { "--reject" }, "--comment", "--expected-seq", "--idem"])?
+        return .Decide { gate: gate_key(inv, what)?, approve, expected: number_option(inv, "--expected-seq")? }
+    }
+    if inv.has("--check") {
+        only(inv, "gate --check", 1, ["--check"])?
+        return .Check(gate_key(inv, "gate --check")?)
+    }
+    for f in ["--comment", "--expected-seq"] { if inv.has(f) { fail CliError.usage("${f} goes with --approve or --reject") } }
+    only(inv, "gate", 1, [])?
+    let .Some(raw) = inv.operands.get_view(0) else { return .List(.None) }
+    match try node_key(raw) {
+        .Ok(k) => .Show(k),
+        .Err(_) => .List(.Some(stream_key(raw)?)),
+    }
+}
+
+priv fn gate_command(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+    match gate_act(inv)? {
+        .List(named) => gate_list(s, if named is .Some(_) { named.clone() } else { s.stream.clone() }, as_json)?,
+        .Show(k) => {
+            let r = gate_review(s, k.as_str())?
+            either<GateReview>(as_json, r, "${review_text(r)}${next_step(r)}")
+        },
+        .Check(k) => {
+            // Whatever is refused here fails, so what follows `&&` runs only on a standing approval.
+            let d = decoded<drip.server.GateCheckDoc>(s.get("/gates/${k.as_str()}/check")?)?
+            either<drip.server.GateCheckDoc>(as_json, d, "${k.as_str()} approved by ${d.by} at ${when(d.at)} (seq=${d.seq})\n")
+        },
+        .Decide { gate, approve, expected } => {
+            let comment = decision_comment(inv)?
+            let r = gate_review(s, gate.as_str())?
+            let d = gate_decide(s, gate.as_str(), approve, expected ?? r.gate.subject_seq, comment, idem)?
+            r.decision = .Some(d.clone())
+            either<GateReview>(as_json, r, "${review_text(r)}\n${decision_text(r.gate, d)}")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Looking
+// ---------------------------------------------------------------------------------------------
+
+priv fn gate_list(s: Server, stream: Option<drip.domain.StreamKey>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let path = "/gates"
+    if stream is .Some(k) { path.push("?stream=${k.as_str()}") }
+    let docs = decoded<Vec<drip.server.GateDoc>>(s.get(path)?)?
+    let text = if docs.is_empty() { "no gate awaits a decision\n" } else { "" }
+    for g in docs {
+        text.push("${g.key}  [${g.standing}]  ${terminal_text(g.title)}")
+        if !g.blocks.is_empty() { text.push("  (blocks: ${std.text.join(g.blocks, ", ")})") }
+        text.push("\n")
+    }
+    if docs.get_view(0) is .Some(g) { text.push("next: drip gate ${g.key}\n") }
+    either<Vec<drip.server.GateDoc>>(as_json, docs, text)
+}
+
+/// Gate `key` and its evidence. The version is read first: what changes while the rest is read makes a
+/// decision on that version fail, rather than cover something unseen.
+priv fn gate_review(s: Server, key: str) -> GateReview needs { http.Call } fails { CliError } {
+    let found: Option<drip.server.GateDoc> = .None
+    for g in decoded<Vec<drip.server.GateDoc>>(s.get("/gates?state=all&under=${key}")?)? {
+        if g.key == key { found = .Some(g.clone()) }
+    }
+    let node = node_doc_of(s, key)?
+    let .Some(gate) = found else {
+        fail CliError.of(.Conflict, "gate", "${key} is not a gate").hinted(.Some("To make it one: drip edit ${key} --label ${KIND_LABEL}=${drip.state.GATE_KIND}"))
+    }
+    GateReview { gate, node, blocks: decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key}/blocks")?)? }
+}
+
+priv fn review_text(r: GateReview) -> str {
+    let g = r.gate.clone()
+    let text = node_facts(r.node)
+    text.push("asked by    ${g.asked_by} ${when(g.asked_at)}\n")
+    text.push("standing    ${g.standing}${if g.awaiting { "" } else { " (not awaiting a decision)" }}\n")
+    text.push("subject     seq=${g.subject_seq}\n")
+    text.push(blocks_text(r.blocks))
+    text
+}
+
+/// The commands that decide on exactly what was shown, if it can be decided.
+priv fn next_step(r: GateReview) -> str {
+    if !r.gate.awaiting { return "" }
+    let seen = "--expected-seq ${r.gate.subject_seq}"
+    "\nto reject it: drip gate ${r.gate.key} --reject ${seen}\nnext: drip gate ${r.gate.key} --approve ${seen}\n"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deciding
+// ---------------------------------------------------------------------------------------------
+
+/// The text of `--comment`, read from stdin when it is `-`; empty when it was not given.
+priv fn decision_comment(inv: Invocation) -> str needs { std.sys.Stdio } fails { CliError } {
+    let .Some(given) = inv.value("--comment") else { return "" }
+    let text = if given == "-" { body_from_stdin()? } else { given.clone() }
+    if text.trim().is_empty() { fail CliError.usage("--comment must not be empty; leave it out to give no reason") }
+    check_block(text)?
+    text
+}
+
+/// Decides on version `subject` of gate `key`. If the gate has moved on, the refusal says how.
+priv fn gate_decide(s: Server, key: str, approve: bool, subject: u64, comment: str, idem: Option<str>) -> drip.server.GateDecidedDoc
+    needs { http.Call } fails { CliError } {
+    let body = drip.server.GateDecideBody { approve: .Some(approve), subject_seq: .Some(subject), comment: comment.clone() }
+    let doc = s.write(.Post, "/gates/${key}/decide", std.json.encode<drip.server.GateDecideBody>(body), idem) catch {
+        e => fail if e.code == "gate_changed" { outdated(s, key, subject, e) } else { e.clone() },
+    }
+    drip.server.GateDecidedDoc { gate: key.clone(), approved: approve, subject_seq: subject, seq: doc.seq, replayed: doc.replayed }
+}
+
+priv fn decision_text(g: drip.server.GateDoc, d: drip.server.GateDecidedDoc) -> str {
+    let verb = if d.approved { "approved" } else { "rejected" }
+    let text = "${if d.replayed { "already " } else { "" }}${verb} ${d.gate} subject=${d.subject_seq} seq=${d.seq}${if d.replayed { " (replayed)" } else { "" }}\n"
+    if !d.approved && !g.blocks.is_empty() { text.push("it stays open and goes on blocking ${std.text.join(g.blocks, ", ")}\n") }
+    text
+}
+
+/// Refusal `e` of a decision on version `subject`, with what has changed since. Failing to read that
+/// leaves the refusal as it is.
+priv fn outdated(s: Server, key: str, subject: u64, e: CliError) -> CliError needs { http.Call } {
+    match try changes_since(s, key, subject) {
+        .Ok(news) => if news.is_empty() { e.clone() } else { e.retold("${e.message}; new since then: ${std.text.join(news, "; ")}") },
+        .Err(_) => e.clone(),
+    }
+}
+
+/// What has changed about gate `key` after event `subject`, each kind of change once. Comments and
+/// decisions change nothing that is judged.
+priv fn changes_since(s: Server, key: str, subject: u64) -> Vec<str> needs { http.Call } fails { CliError } {
+    let n = node_doc_of(s, key)?
+    let blocks: Map<u64, drip.server.BlockDoc> = Map.new()
+    for b in decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key}/blocks?after=${subject}")?)? { blocks.insert(b.seq, b.clone()) }
+    let out: Set<str> = []
+    for e in events_after(s, .Some(subject), .Some(key.clone()))?.events {
+        match e.kind {
+            "BlockAppended" => if blocks.get_view(e.seq) is .Some(b) && b.schema != COMMENT && b.schema != drip.state.APPROVAL_SCHEMA {
+                out.insert("${b.schema} by ${b.author} (seq=${b.seq}): ${quoted(b)}")
+            },
+            "NodeUpdated" => {
+                let labels = std.text.join(["${k}=${n.labels.get_cloned(k) ?? ""}" for k in n.labels.keys()], ", ")
+                out.insert("title or labels, now '${n.title}' [${labels}]")
+            },
+            "EdgeAdded" | "EdgeRemoved" => {
+                out.insert("links, now blocked by ${or_none(n.blocked_by)} and part of ${n.parent ?? "none"}")
+            },
+            _ => {},
+        }
+    }
+    out.items()
+}
+
+/// The start of a block's text, on one line.
+priv fn quoted(b: drip.server.BlockDoc) -> str {
+    if b.redacted { return "(redacted)" }
+    let text = std.text.join(std.text.split_whitespace(b.body ?? ""), " ")
+    if text.len() <= MAX_QUOTE { return text }
+    "${text[0..text.floor_char_boundary(MAX_QUOTE)]}..."
+}

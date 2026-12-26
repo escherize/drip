@@ -1,0 +1,187 @@
+/// Tests for `drip gate`, and for how gates show in `ls`, `dag` and plans. The harness is in
+/// `cli_tests.blood`.
+namespace drip.cli
+
+/// Plants `ENG-1`, which waits for gate `ENG-2`, and returns the evidence's `seq`, the gate's subject.
+priv fn plant_gate(root: str) -> u64
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.json.Bad } {
+    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Deploy"])?.status == 0
+    assert cli_as(root, ["new", "Ship it?", "--label", "kind=gate"])?.status == 0 && cli_as(root, ["link", "ENG-2", "ENG-1"])?.status == 0
+    applied(cli_as(root, ["note", "ENG-2", "proof@1", "all green", "--json"])?)?.seq
+}
+
+/// `gate_act`'s refusal of `args`, or `accepted`.
+priv fn gate_refusal(args: Vec<str>) -> str {
+    match try { gate_act(invocation(args)?)? } {
+        .Ok(_) => "accepted",
+        .Err(e) => if e.exit == Exit.Usage { e.message } else { "not a usage error: ${e.message}" },
+    }
+}
+
+test "a gate command says one thing, about one gate" {
+    let bad: Vec<(Vec<str>, str)> = [
+        (["gate", "ENG-1", "--approve", "--reject"], "exclude each other"), (["gate", "ENG-1", "--approve", "--check"], "'gate --approve' does not take --check"),
+        (["gate", "--approve"], "missing KEY; usage: drip gate KEY --approve"), (["gate", "--check"], "missing KEY; usage: drip gate KEY --check"),
+        (["gate", "ENG", "--reject"], "ENG is a stream"), (["gate", "ENG", "--check"], "ENG is a stream"),
+        (["gate", "ENG-1", "--comment", "x"], "--comment goes with"), (["gate", "ENG-1", "--expected-seq", "1"], "--expected-seq goes with"),
+        (["gate", "ENG-1", "--check", "--comment", "x"], "does not take --comment"), (["gate", "ENG-1", "--approve", "--expected-seq", "x"], "--expected-seq must be"),
+        (["gate", "ENG-1", "--idem", "k"], "'gate' does not take --idem"),
+    ]
+    for b in bad { assert gate_refusal(b.0).contains(b.1) }
+    for ok in ["ENG", "ENG-1", "eng-1"] { assert gate_refusal(["gate", ok.clone()]) == "accepted" }
+    let help = help_text("gate")
+    assert help.contains("drip gate DRIP-9 --check && ./deploy.sh\n") && help.contains("--json")
+    assert parse_refusal(["approve"]).contains("'drip gate KEY --approve'") && parse_refusal(["reject"]).contains("'drip gate KEY --reject'")
+}
+
+test "a person lists, reviews and approves a gate, and --check says whether that stands" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let seen = plant_gate(root)?
+                let lists: Vec<Vec<str>> = [["gate"], ["gate", "ENG"]]
+                for args in lists {
+                    assert cli_as(root, args)?.out == "ENG-2  [pending]  Ship it?  (blocks: ENG-1)\nnext: drip gate ENG-2\n"
+                }
+                let docs = std.json.decode<Vec<drip.server.GateDoc>>(cli_as(root, ["gate", "--json"])?.out)?
+                assert docs.len() == 1 && docs[0].key == "ENG-2" && docs[0].subject_seq == seen
+                assert cli_as(root, ["gate", "NONE"])?.status == 3 && cli_as(root, ["gate", "ENG-9"])?.status == 3
+                let plain = refusal(cli_as(root, ["gate", "ENG-1", "--approve", "--json-errors"])?)?
+                assert plain.exit == 4 && plain.message == "ENG-1 is not a gate"
+
+                // Looking decides nothing.
+                let look = cli_as(root, ["gate", "eng-2"])?
+                assert look.status == 0 && look.out.starts_with("ENG-2  Ship it?\n") && look.out.contains("standing    pending\n") && look.out.contains("    all green\n")
+                assert last_line(look) == "next: drip gate ENG-2 --approve --expected-seq ${seen}" && look.out.contains("--reject --expected-seq ${seen}\n")
+                let none = refusal(cli_as(root, ["gate", "ENG-2", "--check", "--json-errors"])?)?
+                assert none.exit == 4 && none.code == "gate_pending"
+
+                let yes = cli_as(root, ["gate", "ENG-2", "--approve", "--comment", "read it", "--idem", "k"])?
+                assert yes.status == 0 && yes.err == "" && yes.out.contains("    all green\n") && last_line(yes).starts_with("approved ENG-2 subject=${seen} seq=")
+                assert last_line(cli_as(root, ["gate", "ENG-2", "--approve", "--comment", "read it", "--idem", "k"])?).ends_with(" (replayed)")
+                let ok = cli_as(root, ["gate", "ENG-2", "--check"])?
+                assert ok.status == 0 && ok.out.starts_with("ENG-2 approved by p_")
+                assert std.json.decode<drip.server.GateCheckDoc>(cli_as(root, ["gate", "ENG-2", "--check", "--json"])?.out)?.ok
+                assert cli_as(root, ["show", "ENG-2"])?.out.contains("read it") && cli_as(root, ["ls", "--ready"])?.out.starts_with("ENG-1")
+                assert cli_as(root, ["gate"])?.out == "no gate awaits a decision\n" && cli_as(root, ["gate", "--json"])?.out == "[]\n"
+                // It is closed, so there is nothing left to decide.
+                assert cli_as(root, ["gate", "ENG-2", "--reject"])?.status == 4 && !cli_as(root, ["gate", "ENG-2"])?.out.contains("next:")
+
+                // Evidence that comes later was not approved.
+                assert cli_as(root, ["note", "ENG-2", "finding@1", "it broke"])?.status == 0
+                let stale = refusal(cli_as(root, ["gate", "ENG-2", "--check", "--json-errors"])?)?
+                assert stale.exit == 4 && stale.code == "gate_changed"
+                assert refusal(cli_as("drip_unknownunknownunknownunknown", ["gate", "ENG-2", "--check", "--json-errors"])?)?.exit == 6
+            }
+        }
+    }
+}
+
+test "a rejected gate goes on blocking, and the JSON answer holds the evidence and the decision" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let seen = plant_gate(root)?
+                assert std.json.decode<GateReview>(cli_as(root, ["gate", "ENG-2", "--json"])?.out)?.decision is .None
+                std.sys.Stdio.Capture.feed_text("not yet\n")
+                let r = std.json.decode<GateReview>(cli_as(root, ["gate", "ENG-2", "--reject", "--comment", "-", "--json"])?.out)?
+                assert r.gate.key == "ENG-2" && r.node.title == "Ship it?" && [b.body.clone() ?? "" for b in r.blocks] == ["all green"]
+                assert r.decision is .Some(d) && !d.approved && d.subject_seq == seen && !d.replayed
+                assert cli_as(root, ["show", "ENG-2"])?.out.contains("    not yet\n")
+                assert refusal(cli_as(root, ["gate", "ENG-2", "--check", "--json-errors"])?)?.code == "gate_rejected"
+                assert cli_as(root, ["ls", "--ready"])?.out == ""
+                assert last_line(cli_as(root, ["gate", "ENG-2", "--reject"])?) == "it stays open and goes on blocking ENG-1"
+                assert cli_as(root, ["gate", "ENG-2", "--approve", "--comment", " "])?.status == 2
+            }
+        }
+    }
+}
+
+test "a decision on evidence that has changed is refused, decides nothing and says what is new" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let seen = plant_gate(root)?
+                let s = Server.at("http://local", .Some(root.clone()))?
+                // Between the look and the decision of one run.
+                let shown = gate_review(s, "ENG-2")?
+                assert shown.gate.subject_seq == seen
+                assert cli_as(root, ["note", "ENG-2", "just talk"])?.status == 0
+                assert cli_as(root, ["note", "ENG-2", "finding@1", "it\nbroke"])?.status == 0
+                let late = try gate_decide(s, "ENG-2", true, shown.gate.subject_seq, "", .None)
+                assert late is .Err(e) && e.exit == Exit.Conflict && e.code == "gate_changed" && e.message.contains("finding@1 by p_") && e.message.contains(": it broke") && !e.message.contains("just talk")
+
+                // Between two runs, with every kind of change.
+                assert cli_as(root, ["edit", "ENG-2", "--title", "Ship half?", "--label", "risk=high"])?.status == 0
+                assert cli_as(root, ["new", "Audit"])?.status == 0 && cli_as(root, ["link", "ENG-3", "ENG-2"])?.status == 0
+                let before = event_count(root)?
+                for flag in ["--approve", "--reject"] {
+                    let r = refusal(cli_as(root, ["gate", "ENG-2", flag.clone(), "--expected-seq", "${seen}", "--json-errors"])?)?
+                    assert r.exit == 4 && r.code == "gate_changed"
+                    for part in ["it broke", "now 'Ship half?'", "risk=high", "blocked by ENG-3"] { assert r.message.contains(part) }
+                }
+                let text = cli_as(root, ["gate", "ENG-2", "--approve", "--expected-seq", "${seen}"])?
+                assert text.status == 4 && text.out == "" && text.err.contains("it broke") && text.err.contains("\nhint: See what is new with: drip show ENG-2 --after ${seen}\n")
+                assert event_count(root)? == before
+                // Current, but it waits for ENG-3 now.
+                assert cli_as(root, ["gate", "ENG-2", "--approve"])?.status == 4 && cli_as(root, ["edit", "ENG-3", "--status", "done"])?.status == 0
+                let now = gate_review(s, "ENG-2")?.gate.subject_seq
+                assert cli_as(root, ["gate", "ENG-2", "--approve", "--expected-seq", "${now}"])?.status == 0 && cli_as(root, ["gate", "ENG-2", "--check"])?.status == 0
+            }
+        }
+    }
+}
+
+test "a long or redacted block is quoted safely" {
+    let b = drip.server.BlockDoc { seq: 1, schema: "finding@1", author: "p", at: 0, payload: "", redacted: false, body: .Some("é".repeat(MAX_QUOTE)) }
+    assert quoted(b) == "${"é".repeat(MAX_QUOTE / 2)}..."
+    b.redacted = true
+    assert quoted(b) == "(redacted)"
+}
+
+test "a bot lists, reviews and checks gates, and is told to ask a person when it decides" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let seen = plant_gate(root)?
+                let bot = bot_token(root, "w")?
+                assert cli_as(bot, ["gate"])?.out.starts_with("ENG-2  [pending]") && cli_as(bot, ["gate", "ENG-2"])?.status == 0 && cli_as(bot, ["gate", "ENG-2", "--check"])?.status == 4
+                let before = event_count(root)?
+                for flag in ["--approve", "--reject"] {
+                    for expected in [seen, 0] {
+                        let r = cli_as(bot, ["gate", "ENG-2", flag.clone(), "--expected-seq", "${expected}", "--json-errors"])?
+                        assert refusal(r)?.exit == 4 && hint_of(r)? is .Some(hint) && hint.starts_with("Ask a person")
+                    }
+                }
+                assert cli_as(bot, ["gate", "ENG-2", "--approve"])?.err.contains("\nhint: Ask a person") && event_count(root)? == before
+            }
+        }
+    }
+}
+
+test "ls and dag mark gates, and only gates" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let _ = plant_gate(root)?
+                assert cli_as(root, ["ls"])?.out == "ENG-1  [backlog]  Deploy\nENG-2  [backlog]  [GATE]  Ship it?\n"
+                assert cli_as(root, ["dag"])?.out == "ENG-1 Deploy [backlog] (blocked by: ENG-2)\nENG-2 Ship it? [backlog] [GATE]\nReady Frontier (0)\n"
+                let nodes = std.json.decode<Vec<drip.server.NodeDoc>>(cli_as(root, ["ls", "--json"])?.out)?
+                assert [is_gate(n) for n in nodes] == [false, true]
+            }
+        }
+    }
+}
