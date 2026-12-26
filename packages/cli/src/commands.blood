@@ -58,6 +58,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Claim | .Release => if inv.has("--ready") { claim_ready(s, inv, idem, as_json)? } else { lease(s, inv, idem, as_json)? },
         .Wait => wait(s, inv, as_json)?,
         .Inbox => inbox(s, inv, as_json)?,
+        .Gate => gate_command(s, inv, idem, as_json)?,
         .Done => complete(s, inv, idem, as_json)?,
         .Dag => dag(s, inv, as_json)?,
         .Spawn => bot_spawn(s, inv, idem, as_json)?,
@@ -149,12 +150,12 @@ priv fn labels_of(inv: Invocation) -> Map<str, str> fails { CliError } {
         if s.trim().is_empty() { fail CliError.usage("--status must not be empty") }
         pairs.push("status=${s}")
     }
-    label_map(pairs, inv.has("--milestone"), "--")?
+    label_map(pairs, if inv.has("--milestone") { .Some(MILESTONE.clone()) } else { .None }, "--")?
 }
 
-/// The labels of `pairs`, each written `key=value`, and of a milestone if it is one. `dashes` leads
-/// the names `label` and `milestone` in a refusal.
-priv fn label_map(pairs: Vec<str>, milestone: bool, dashes: str) -> Map<str, str> fails { CliError } {
+/// The labels of `pairs`, each written `key=value`, and `kind=${switch}` for the switch, if any, that
+/// says what the issue is. `dashes` leads the names of options in a refusal.
+priv fn label_map(pairs: Vec<str>, switch: Option<str>, dashes: str) -> Map<str, str> fails { CliError } {
     let out: Map<str, str> = Map.new()
     for p in pairs {
         let kv = std.text.splitn(p, "=", 2)
@@ -163,11 +164,11 @@ priv fn label_map(pairs: Vec<str>, milestone: bool, dashes: str) -> Map<str, str
         if out.contains(l.key) { fail CliError.usage("label '${l.key}' is set twice") }
         out.insert(l.key.clone(), l.value.clone())
     }
-    if milestone {
-        if out.get_view(KIND_LABEL) is .Some(kind) && kind != MILESTONE {
-            fail CliError.usage("${dashes}milestone sets label ${KIND_LABEL}=${MILESTONE}, which conflicts with ${dashes}label ${KIND_LABEL}=${kind}")
+    if switch is .Some(to) {
+        if out.get_view(KIND_LABEL) is .Some(kind) && kind != to {
+            fail CliError.usage("${dashes}${to} sets label ${KIND_LABEL}=${to}, which conflicts with ${dashes}label ${KIND_LABEL}=${kind}")
         }
-        out.insert(KIND_LABEL.clone(), MILESTONE.clone())
+        out.insert(KIND_LABEL.clone(), to.clone())
     }
     out
 }
@@ -375,10 +376,11 @@ priv fn check_accent(raw: str) fails { CliError } {
 // Issues
 // ---------------------------------------------------------------------------------------------
 
-/// `DRIP-2  [todo]  [P1]  [READY]  Title`.
+/// `DRIP-2  [todo]  [P1]  [READY]  Title`, with `[GATE]` for a gate, which is never ready.
 priv fn node_line(n: drip.server.NodeDoc) -> str {
     let out = "${n.key}  [${terminal_text(n.status)}]"
     if n.labels.get_view("priority") is .Some(p) { out.push("  [P${terminal_text(p)}]") }
+    if is_gate(n) { out.push("  [GATE]") }
     if n.ready { out.push("  [READY]") }
     if n.claim is .Some(c) { out.push("  [CLAIMED ${c.holder} fence=${c.fence}]") }
     out.push("  ${terminal_text(n.title)}\n")
@@ -500,6 +502,17 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     // A server older than this option sends every block.
     let blocks = [b.clone() for b in decoded<Vec<drip.server.BlockDoc>>(s.get(path)?)? if !(after is .Some(a) && b.seq <= a)]
     if as_json { return json_reply<IssueDoc>(IssueDoc { node: n, blocks }) }
+    let text = node_facts(n)
+    let newest = after
+    for b in blocks { newest = .Some(std.num.max(newest ?? 0, b.seq)) }
+    text.push(blocks_text(blocks))
+    if blocks.is_empty() && after is .Some(a) { text.push("\n(no new blocks after seq=${a})\n") }
+    if newest is .Some(seq) { text.push("\nnext: drip show ${key} --after ${seq}\n") }
+    reply(text)
+}
+
+/// What `show` says about an issue before its blocks.
+priv fn node_facts(n: drip.server.NodeDoc) -> str {
     let text = "${n.key}  ${terminal_text(n.title)}\n"
     text.push("status      ${terminal_text(n.status)}${if n.ready { " [READY]" } else { "" }}\n")
     for k in n.labels.keys() {
@@ -511,9 +524,13 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     }
     if n.claim is .Some(c) { text.push("claimed by  ${c.holder} fence=${c.fence} until ${when(c.expires_at)}\n") }
     text.push("seq         ${n.updated_seq}\n")
-    let newest = after
+    text
+}
+
+/// Each block in full, after an empty line.
+priv fn blocks_text(blocks: Vec<drip.server.BlockDoc>) -> str {
+    let text = ""
     for b in blocks {
-        newest = .Some(std.num.max(newest ?? 0, b.seq))
         text.push("\n${b.schema}  ${b.author}  ${when(b.at)}  seq=${b.seq}\n")
         text.push("payload ${b.payload}\n")
         if b.redacted {
@@ -522,9 +539,7 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
             for line in std.text.split(b.body ?? "", "\n") { text.push("    ${terminal_text(line)}\n") }
         }
     }
-    if blocks.is_empty() && after is .Some(a) { text.push("\n(no new blocks after seq=${a})\n") }
-    if newest is .Some(seq) { text.push("\nnext: drip show ${key} --after ${seq}\n") }
-    reply(text)
+    text
 }
 
 /// `seq=N`, the version to pass as `--expected-seq`.
@@ -1058,13 +1073,9 @@ priv fn log(inv: Invocation, as_json: bool) -> Reply needs { http.Call, std.sys.
     }
 }
 
-/// Every event after `from`, read page by page until the server's cursor stops moving. An empty page
-/// does not end the log: the cursor also passes events the caller may not see.
-priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKey>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
-    let node: Option<str> = match about {
-        .Some(k) => .Some(k.as_str()),
-        .None => .None,
-    }
+/// Every event after `from`, about `node` if one is named, read page by page until the server's cursor
+/// stops moving. An empty page does not end the log: the cursor also passes events the caller may not see.
+priv fn events_after(s: Server, from: Option<u64>, node: Option<str>) -> drip.server.EventsDoc needs { http.Call } fails { CliError } {
     let after = from
     let kept: Vec<drip.server.EventDoc> = []
     loop {
@@ -1078,13 +1089,23 @@ priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKe
         if after is .Some(n) && next <= n { break }
         after = .Some(next)
     }
-    let text = events_text(kept)
+    drip.server.EventsDoc { events: kept, next_after: after }
+}
+
+priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKey>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let node: Option<str> = match about {
+        .Some(k) => .Some(k.as_str()),
+        .None => .None,
+    }
+    let found = events_after(s, from, node)?
+    let after = found.next_after
+    let text = events_text(found.events)
     if after is .Some(n) {
         text.push("next: drip log --after ${n}")
         if node is .Some(k) { text.push(" --node ${k}") }
         text.push("\n")
     }
-    either<drip.server.EventsDoc>(as_json, drip.server.EventsDoc { events: kept, next_after: after }, text)
+    either<drip.server.EventsDoc>(as_json, found, text)
 }
 
 priv fn redact(s: Server, hash: str, reason: str, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
