@@ -901,7 +901,7 @@ class Swarm:
                 continue
             node, fence = got["node"], got["fence"]
             seen = client.call("drip_show", node=node)
-            for block in seen["blocks"]:
+            for block in seen["notes"]:
                 if block["schema"] == "handoff@1":
                     self.handoffs[node] = (client.name, block["body"])
             time.sleep(chance.uniform(0.01, 0.08))
