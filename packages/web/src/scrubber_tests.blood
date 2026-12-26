@@ -1,0 +1,117 @@
+namespace drip.web
+
+// Render tests of the time scrubber. How it drags, plays and keeps the reader's place is checked
+// in a browser against a running server.
+
+/// The moment `seq` of 980 on the graph of DRIP: event 412 was at 2026-12-25 14:03:22 UTC.
+priv fn stamp_at(seq: u64) -> ReplayStamp {
+    ReplayStamp { seq, last: 980, at: 1798207402 - 412 + seq, root: "0123456789abcdef0123456789abcdef", base: "/s/DRIP/dag" }
+}
+
+priv fn bar_of(v: Viewer) -> str {
+    let b: HtmlBuf = HtmlBuf.new()
+    scrubber_bar(mut b, v)
+    b.finish().as_str()
+}
+
+/// The bar on a page that shows `replay`, without its script. Its markup is sound.
+priv fn bar_html(replay: Option<ReplayStamp>) -> str fails { drip.domain.DomainError } {
+    let v = Viewer { principal: drip.domain.PrincipalId.parse("p_1")?, cap: drip.domain.CapId.parse("cap_1")?, csrf: "secret" }
+    v.replay = replay.clone()
+    let html = bar_of(v)
+    assert check_balanced(html) && check_tags_allowed(html) && check_no_dashes(html)
+    without_scripts(html)
+}
+
+/// The tag of the step labelled `n`.
+priv fn step_tag(html: str, n: str) -> str {
+    for part in html.split("<a ") {
+        if part.contains("data-scrub-step=\"${n}\"") { return part.split(">")[0].clone() }
+    }
+    ""
+}
+
+test "a live page offers one Replay button, and a plain form while no script runs" {
+    let html = bar_html(.None)?
+    assert hits(html, "data-scrub-open=\"1\" hidden") == 1 && hits(html, "<form") == 1
+    let form = cut_out(html, "<form", "</form>")
+    // It asks for the page it is on, and it changes nothing, so it carries no token.
+    assert form.contains("method=\"get\"") && !form.contains("action=") && !html.contains("secret")
+    assert form.contains("name=\"at\" type=\"number\" min=\"0\"") && form.contains("<label class=\"label\" for=\"scrub-at\">")
+    assert !html.contains("scrub-band") && !html.contains("type=\"range\"") && !html.contains("is-replay")
+}
+
+test "a replay says which moment it shows and has no form" {
+    let html = bar_html(.Some(stamp_at(412)))?
+    assert html.contains("class=\"scrub is-replay\"") && html.contains(">Replay, seq 412 of 980, 14:03:22</strong>") && html.contains(">2026-12-25 UTC<")
+    assert !html.contains("<form") && !html.contains("secret")
+    assert html.contains("href=\"/s/DRIP/dag\" data-scrub-live=\"1\">Back to live</a>")
+    assert html.contains("title=\"0123456789abcdef0123456789abcdef\" data-scrub-root=\"1\">0123456789ab</code>")
+    // The page cannot know whether the log reaches the root, so it does not say so.
+    assert !html.contains("verified")
+    for x in ["1x", "4x", "16x"] { assert html.contains(">${x}</button>") }
+}
+
+test "the slider has a name and says its moment in words" {
+    let html = bar_html(.Some(stamp_at(412)))?
+    let range = cut_out(html, "<input class=\"scrub-range\"", ">")
+    assert range.contains("type=\"range\" min=\"0\" max=\"980\" step=\"1\" value=\"412\"")
+    assert range.contains("aria-label=\"Moment in the event log\"") && range.contains("aria-valuetext=\"Event 412 of 980, 2026-12-25 14:03:22 UTC\"")
+}
+
+test "steps are links that stop at the first and the last event" {
+    let mid = bar_html(.Some(stamp_at(412)))?
+    for (n, to) in [("-10", "402"), ("-1", "411"), ("+1", "413"), ("+10", "422")] {
+        assert step_tag(mid, n).contains("href=\"/s/DRIP/dag?at=${to}\"")
+    }
+    let near = bar_html(.Some(stamp_at(3)))?
+    assert step_tag(near, "-10").contains("href=\"/s/DRIP/dag?at=0\"")
+    let first = bar_html(.Some(stamp_at(0)))?
+    assert first.contains("Replay, seq 0 of 980") && first.contains("value=\"0\"")
+    let last = bar_html(.Some(stamp_at(980)))?
+    assert last.contains("Replay, seq 980 of 980") && last.contains("value=\"980\"")
+    for (html, ends, goes) in [(first, "-", "+"), (last, "+", "-")] {
+        for n in ["1", "10"] {
+            assert step_tag(html, "${ends}${n}").contains("aria-disabled=\"true\"") && !step_tag(html, "${ends}${n}").contains("href=")
+            assert step_tag(html, "${goes}${n}").contains("href=")
+        }
+    }
+    // A log of one event has nowhere to go.
+    let one = bar_html(.Some(ReplayStamp { seq: 0, last: 0, at: 0, root: "", base: AGENTS_PATH }))?
+    assert !one.contains("?at=") && one.contains("max=\"0\"")
+}
+
+test "a replayed page measures expiry against its own moment" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let v = founder_viewer(fx)
+        let then = drip.engine.MANUAL_EPOCH
+        // Grace's invitation runs for a day.
+        for (at, left) in [(then, "expires in 1d 0h"), (then + 3600, "expires in 23h 0m")] {
+            v.replay = .Some(ReplayStamp { seq: 9, last: 20, at, root: "00", base: AGENTS_PATH })
+            let page = render_agents_view(fx.eng.state(), v, false, at).as_str()
+            assert check_page(page) && page.contains(left) && hits(page, "data-scrub=\"1\"") == 1
+        }
+    }
+}
+
+test "the shortcuts sheet lists the keys of a replay" {
+    let html = render_agents_view(drip.state.WorldState.new(), Viewer { principal: drip.domain.PrincipalId.parse("p_1")?, cap: drip.domain.CapId.parse("cap_1")?, csrf: "" }, false, 0).as_str()
+    for what in ["one event back or forward", "ten events back or forward", "play or pause", "back to live"] { assert hits(html, "In a replay: ${what}") == 1 }
+}
+
+test "the scrubber script writes no markup and its styles name only tokens" {
+    let js = scrubber_script()
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "</", "<!"] { assert !js.contains(bad) }
+    let css = scrubber_css()
+    assert css.contains("prefers-reduced-motion") && !css.contains("rgba(") && !css.contains("rgb(")
+    let tokens = tokens_css()
+    for part in css.split("var(")[1..] {
+        let inside: str = part.split(")")[0].clone()
+        let name: str = inside.split(",")[0].clone()
+        // The script measures this one.
+        assert name == "--scrub-h" || tokens.contains("${name}:")
+    }
+    // A colour written as a hex number would follow a colon or a space.
+    assert !css.contains(":#") && !css.contains(" #")
+}
