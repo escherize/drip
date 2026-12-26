@@ -1,0 +1,272 @@
+/// `drip mcp` tests. Each transcript goes in through stdin and `entry`, as a client would send it, and
+/// the replies are compared whole. The server behind it is the real application over a loopback.
+namespace drip.cli
+
+/// The `_meta` of a 2026-07-28 request.
+priv const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"new-client\",\"version\":\"3.1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+/// What closes every modern result.
+priv fn signed() -> str { "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"drip\",\"version\":\"${drip.core.version()}\"}}}" }
+
+/// A modern request with `more` after its metadata.
+priv fn modern(id: u64, method: str, more: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":{${META}${more}}}" }
+
+/// An `initialize` that asks for `version`.
+priv fn hello(version: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${version}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"old-client\",\"version\":\"1.0\"}}}"
+}
+
+/// A request from after `initialize`, or from a client that forgot it.
+priv fn older(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}" }
+
+priv const INITIALIZED: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+priv const CALL_WHOAMI: str = "{\"name\":\"drip_whoami\",\"arguments\":{}}"
+
+/// Runs `drip mcp` as the holder of `token` on exactly `input`.
+priv fn mcp_raw(token: str, input: str) -> Ran
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    std.sys.Stdio.Capture.feed_text(input)
+    let r = cli_as(token, ["mcp"])?
+    // Whatever was said, the credential was not.
+    assert !r.out.contains(token) && !r.err.contains(token)
+    r
+}
+
+/// The replies to `lines`, sent as one session that ends well.
+priv fn mcp(token: str, lines: Vec<str>) -> Vec<str>
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    let r = mcp_raw(token, "${std.text.join(lines, "\n")}\n")?
+    assert r.status == 0 && (r.out.is_empty() || r.out.ends_with("\n"))
+    std.text.lines(r.out)
+}
+
+priv fn error_reply(id: str, code: str, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":${code},\"message\":\"${message}\"},\"id\":${id}}" }
+
+priv fn result_reply(id: u64, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"result\":${result},\"id\":${id}}" }
+
+/// The JSON at `path` in `reply`.
+priv fn at(reply: str, path: Vec<str>) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let v = std.json.Value.parse(reply)?
+    for key in path { v = v.get(key)? }
+    v
+}
+
+/// The one listing `tools/list` answers with today, as it must appear on the wire.
+priv fn whoami_listing() -> str {
+    "{\"name\":\"drip_whoami\",\"title\":\"Who am I in drip\",\"description\":\"Show the drip identity you act as, and the scope, rights and expiry of your capability. Call it first, to learn which issues you may read and change.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"outputSchema\":${whoami_schema()},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}"
+}
+
+test "a 2026-07-28 session needs no handshake, and every result says it is complete" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let me = std.json.encode<WhoamiAnswer>(std.json.decode<WhoamiAnswer>(cli_as(root, ["whoami", "--json"])?.out)?)
+                let out = mcp(root, [
+                    modern(1, "server/discover", ""), modern(2, "tools/list", ""), modern(3, "tools/call", ",\"name\":\"drip_whoami\",\"arguments\":{}"), modern(4, "tools/call", ",\"name\":\"drip_whoami\""),
+                ])?
+                let structured = "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(me)}}],\"structuredContent\":${me},\"isError\":false,${signed()}"
+                let about = "\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\"],\"capabilities\":{\"tools\":{}},\"instructions\":${std.json.encode<str>(MCP_INSTRUCTIONS)}"
+                assert out == [
+                    result_reply(1, "{\"resultType\":\"complete\",${about},\"ttlMs\":3600000,\"cacheScope\":\"private\",${signed()}"),
+                    result_reply(2, "{\"resultType\":\"complete\",\"tools\":[${whoami_listing()}],\"ttlMs\":60000,\"cacheScope\":\"private\",${signed()}"),
+                    result_reply(3, structured),
+                    result_reply(4, structured),
+                ]
+                assert std.sys.Stdio.Capture.stderr_text()? == "drip: new-client 3.1 speaks MCP 2026-07-28\n"
+            }
+        }
+    }
+}
+
+test "an older session starts with initialize and gets no fields it does not know" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let me = std.json.encode<WhoamiAnswer>(std.json.decode<WhoamiAnswer>(cli_as(root, ["whoami", "--json"])?.out)?)
+                // A version that is not served gets the newest that starts this way.
+                for (asked, given) in [("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"), ("2025-03-26", "2025-03-26"), ("2024-11-05", "2025-11-25"), ("2026-07-28", "2025-11-25")] {
+                    let out = mcp(root, [hello(asked), INITIALIZED, older(1, "ping", "{}"), older(2, "tools/list", "{}"), older(3, "tools/call", CALL_WHOAMI), older(4, "server/discover", "{}")])?
+                    assert out == [
+                        result_reply(0, "{\"protocolVersion\":\"${given}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"drip\",\"version\":\"${drip.core.version()}\"},\"instructions\":${std.json.encode<str>(MCP_INSTRUCTIONS)}}"),
+                        result_reply(1, "{}"),
+                        result_reply(2, "{\"tools\":[${whoami_listing()}]}"),
+                        result_reply(3, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(me)}}],\"structuredContent\":${me},\"isError\":false}"),
+                        error_reply("4", "-32601", "Method not found: server/discover"),
+                    ]
+                    assert std.sys.Stdio.Capture.stderr_text()? == "drip: old-client 1.0 speaks MCP ${given}\n"
+                }
+            }
+        }
+    }
+}
+
+test "a request that breaks the protocol gets a JSON-RPC error and the session goes on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let unsupported = "\"data\":{\"supported\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\"],\"requested\":"
+                let version = "\"io.modelcontextprotocol/protocolVersion\""
+                let out = mcp(root, [
+                    older(1, "tools/list", "{\"_meta\":{${version}:\"1900-01-01\"}}"),
+                    older(2, "tools/list", "{\"_meta\":{${version}:\"2025-11-25\"}}"),
+                    older(3, "tools/list", "{\"_meta\":{${version}:7}}"),
+                    older(4, "tools/list", "{\"_meta\":{${version}:\"2026-07-28\"}}"),
+                    older(5, "tools/list", "{}"),
+                    older(6, "server/discover", "{}"),
+                ])?
+                assert out[0] == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",${unsupported}\"1900-01-01\"}},\"id\":1}"
+                assert out[1] == "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32022,\"message\":\"Protocol version 2025-11-25 starts with 'initialize'\",${unsupported}\"2025-11-25\"}},\"id\":2}"
+                assert out.len() == 6
+                for i in 2..6 { assert at(out[i], ["error", "code"])?.as_i64() == .Some(-32602) }
+
+                let calls = mcp(root, [
+                    modern(1, "tools/call", ",\"name\":\"drip_shell\",\"arguments\":{}"), modern(2, "tools/call", ",\"name\":\"drip_whoami\",\"arguments\":{\"cmd\":\"ls\"}"),
+                    modern(3, "tools/call", ",\"name\":\"drip_whoami\",\"arguments\":[]"), modern(4, "tools/call", ""), modern(5, "tools/list", ",\"cursor\":\"x\""),
+                    modern(6, "ping", ""), modern(7, "resources/list", ""), older(8, "initialize", "{}"),
+                ])?
+                assert calls == [
+                    error_reply("1", "-32602", "Unknown tool: drip_shell"), error_reply("2", "-32602", "drip_whoami takes no arguments"),
+                    error_reply("3", "-32602", "'arguments' must be an object"), error_reply("4", "-32602", "'name' must be a string"), error_reply("5", "-32602", "unknown cursor"),
+                    error_reply("6", "-32601", "Method not found: ping"), error_reply("7", "-32601", "Method not found: resources/list"),
+                    error_reply("8", "-32602", "'protocolVersion' must be a string"),
+                ]
+            }
+        }
+    }
+}
+
+test "lines are split and bounded, and EOF ends the process well" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let ping = older(1, "ping", "{}")
+                let pong = "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":1}\n"
+                let none = mcp_raw(root, "")?
+                assert none.status == 0 && none.out == "" && none.err == ""
+                // Blank lines, CRLF and a last line without its newline.
+                assert mcp_raw(root, "\n\r\n${ping}\r\n${ping}")?.out == "${pong}${pong}"
+                // Notifications are never answered, whatever they say.
+                assert mcp_raw(root, "${INITIALIZED}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")?.out == ""
+                // What cannot be read is refused without an id, and the next line is served.
+                let bad = mcp(root, ["{nope", "7", ping.clone()])?
+                assert bad.len() == 3 && "${bad[2]}\n" == pong
+                for (reply, code) in [(bad[0].clone(), -32700i64), (bad[1].clone(), -32600i64)] {
+                    assert at(reply, ["error", "code"])?.as_i64() == .Some(code) && at(reply, ["id"])?.is_null()
+                }
+                assert mcp(root, ["[${ping},${INITIALIZED},${ping}]"])? == ["[${pong.trim()},${pong.trim()}]"]
+
+                // A line of exactly the limit is read; one byte more is refused once, and what
+                // follows it is served.
+                let pad = std.text.repeat(" ", MAX_LINE - ping.len())
+                assert mcp_raw(root, "${ping}${pad}\n")?.out == pong
+                let long = mcp_raw(root, "${ping}${pad} \n${ping}\n")?
+                assert long.status == 0 && long.out == "${error_reply("null", "-32600", "a message may not be longer than 4194304 bytes")}\n${pong}"
+                // The same without a newline to end it.
+                assert std.text.lines(mcp_raw(root, "${pad}${pad}")?.out).len() == 1
+            }
+        }
+    }
+}
+
+/// Standard input that holds one ping, and a standard output nobody reads.
+priv layer std.sys.Stdio.Unread: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes
+        fail std.sys.IoError { path: "<stdout>", kind: .BrokenPipe }
+    }
+    ..
+}
+
+test "a client that stops reading ends the server quietly" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            std.sys.Stdio.Capture.feed_text("${older(1, "ping", "{}")}\n")
+            let s = Server.at("http://local", .None)?
+            assert provide { std.sys.Stdio.Unread } { mcp_serve(s, false) } == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "tools/list shows only what the rights allow, in a fixed order" {
+    // One tool ships so far and it needs no right, so two made-up ones stand in for those to come.
+    let base = mcp_tools()[0].clone()
+    let table: Vec<Tool> = [Tool { name: "write", right: .Some(.Write), ..base.clone() }, base.clone(), Tool { name: "read", right: .Some(.Read), ..base.clone() }]
+    let names = [t.name.clone() for t in allowed_tools(table, ["read", "write", "claim"])]
+    assert names == ["write", "drip_whoami", "read"]
+    assert [t.name.clone() for t in allowed_tools(table, ["read"])] == ["drip_whoami", "read"]
+    assert [t.name.clone() for t in allowed_tools(table, [])] == ["drip_whoami"]
+}
+
+test "a dead or missing credential is a tool result the model can read" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let bot = applied(cli_as(root, ["spawn", "reader", "--stream", "ENG", "--rights", "read", "--json"])?)?
+                let (token, cap) = (bot.token ?? "", bot.cap ?? "")
+                let call = modern(1, "tools/call", ",\"name\":\"drip_whoami\"")
+                let live = mcp(token, [call.clone()])?
+                assert at(live[0], ["result", "structuredContent", "rights"])? == at(std.json.encode<Vec<str>>(["read"]), [])?
+                assert at(live[0], ["result", "structuredContent", "scope"])?.as_str() == .Some("stream:ENG")
+
+                assert cli_as(root, ["revoke", cap])?.status == 0
+                let dead = mcp(token, [call.clone(), modern(2, "tools/list", "")])?
+                assert at(dead[0], ["result", "isError"])?.as_bool() == .Some(true) && at(dead[0], ["result"])?.get_view("structuredContent") is .None
+                let content = at(dead[0], ["result", "content"])?.at(0)?
+                let why = std.json.decode<ToolRefusal>(content.get("text")?.as_str() ?? "")?
+                assert why.code == refusal(cli_as(token, ["whoami", "--json-errors"])?)?.code && why.message.contains("revoked")
+                // The list still offers the tool that says so, and is not to be kept.
+                assert at(dead[1], ["result", "tools"])?.len() == 1 && at(dead[1], ["result", "ttlMs"])?.as_u64() == .Some(0)
+                let warned = mcp_raw(token, "${modern(2, "tools/list", "")}\n")?
+                assert warned.status == 0 && warned.err.contains("drip: warning: listing only the tools that need no right")
+
+                // Without any token the server still starts, and says what to do.
+                std.sys.Stdio.Capture.feed_text("${call}\n")
+                let bare = cli(["mcp", "--url", "http://local"])?
+                assert bare.status == 0 && bare.out.contains("\"isError\":true") && bare.out.contains("drip login")
+            }
+        }
+    }
+}
+
+test "the schemas describe what the tools take and answer" {
+    let answer = std.json.encode<WhoamiAnswer>(WhoamiAnswer {
+        principal: "p_1", display: "Ada", is_bot: false, owner: "p_1", depth: 0, cap: "cap_1", scope: "*", rights: ["read"], max_bot_depth: 3, expires_at: .None,
+    })
+    let (doc, schema) = (at(answer, [])?, at(whoami_schema(), [])?)
+    // All fields are required and no others are allowed, so the two must name the same ones. That
+    // includes expires_at, which is null rather than left out.
+    let required = schema.get("required")?
+    assert doc.len() == required.len() && schema.get("properties")?.len() == required.len()
+    for i in 0..required.len() { assert doc.get_view(required.at(i)?.as_str() ?? "") is .Some(_) }
+    for t in mcp_tools() {
+        let shown = at(listing(t), [])?
+        assert shown.get("inputSchema")?.get("type")?.as_str() == .Some("object") && shown.get("outputSchema")?.get("type")?.as_str() == .Some("object")
+    }
+}
+
+test "drip mcp owns stdout, so --json is refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            assert refusal(cli(["mcp", "--json", "--json-errors"])?)?.exit == 2
+            assert parse_status(["mcp", "extra"]) == 2
+        }
+    }
+}

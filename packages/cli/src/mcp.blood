@@ -1,0 +1,313 @@
+/// drip.cli — `drip mcp`: a Model Context Protocol server on stdin and stdout.
+///
+/// It serves two eras of the protocol. Since 2026-07-28 there is no handshake, and each request names
+/// its version in `_meta`. Before that, `initialize` settled the version for the whole session. A
+/// request that names a version is always answered the new way; one that does not needs an
+/// `initialize` before it.
+///
+/// `mcp_serve` and all it calls may use only `http.Call` and `std.sys.Stdio`, which the compiler
+/// checks: no tool can start a process or open a file.
+namespace drip.cli
+
+/// What `drip mcp --help` says after its first line.
+priv const MCP_HELP: str = """
+    An MCP client starts it, for example: claude mcp add drip -- drip mcp
+    It acts with the credential any other command would use, reads one JSON-RPC message per line from
+    stdin, and answers on stdout until stdin ends. Notes go to stderr.
+    """
+
+/// The version whose requests each carry their own metadata.
+priv const MODERN: str = "2026-07-28"
+
+/// The versions that start with `initialize`, newest first.
+priv const LEGACY: [str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"]
+
+/// The longest line read, in bytes. The rest of a longer one is dropped as it arrives.
+priv const MAX_LINE: u64 = 4_194_304
+
+/// How much to read at a time.
+priv const READ_CHUNK: u64 = 65_536
+
+/// How long a client may keep the list of tools, in milliseconds. What a capability allows is fixed,
+/// but it can be revoked at any time.
+priv const TOOLS_TTL_MS: u64 = 60_000
+
+/// How long it may keep what `server/discover` says, which only a new drip changes.
+priv const DISCOVER_TTL_MS: u64 = 3_600_000
+
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+
+/// The protocol's own error code for a version the server does not speak.
+priv const ERR_UNSUPPORTED_VERSION: i32 = -32022
+
+priv const MCP_INSTRUCTIONS: str = "drip tracks work as a causal graph of issues, with leases and scoped credentials. Start with drip_whoami, which says who you act as and what you may do. A refused call says why, and often what to do instead."
+
+/// What the process remembers between messages.
+@derive(Copy)
+priv struct McpSession {
+    /// Whether `initialize` has been answered, so that requests without metadata are in order.
+    initialized: bool = false
+    /// Whether stderr has said who the client is.
+    greeted: bool = false
+}
+
+/// How to shape an answer.
+@derive(Copy, Eq, Show)
+priv enum Era {
+    Modern
+    Legacy
+}
+
+@derive(std.Json)
+priv struct UnsupportedVersion {
+    supported: Vec<str>
+    requested: str
+}
+
+/// A refusal from drip, as the text of a tool result.
+@derive(std.Json)
+priv struct ToolRefusal {
+    code: str
+    message: str
+    hint: Option<str>
+}
+
+/// Every version served, newest first.
+priv fn versions() -> Vec<str> {
+    let out: Vec<str> = [MODERN]
+    for v in LEGACY { out.push(v.clone()) }
+    out
+}
+
+/// Answers messages from stdin until it ends, and returns the exit status.
+pub fn mcp_serve(s: Server, json_errors: bool) -> u8 needs { http.Call, std.sys.Stdio } {
+    match try serve_lines(s, json_errors) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            // A client that closed the pipe is done with this server.
+            if e.kind is .BrokenPipe { return 0 }
+            std.sys.Stdio.eprintln(error_line(CliError.of(.Failed, "io_error", "cannot talk to the MCP client: ${e.kind}"), json_errors))
+            Exit.Failed.status()
+        },
+    }
+}
+
+/// Splits stdin into lines and answers each. It never holds more than one line and one chunk.
+priv fn serve_lines(s: Server, json_errors: bool) needs { http.Call, std.sys.Stdio } fails { std.sys.IoError } {
+    let session = McpSession {}
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    // Inside a line that was already refused for its length.
+    let dropping = false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk, READ_CHUNK)? == 0 { break }
+        let from: u64 = 0
+        while from < chunk.len() {
+            let end = std.bytes.find_byte(chunk, from, chunk.len(), '\n')
+            if !dropping {
+                if line.len() + (end - from) > MAX_LINE {
+                    dropping = true
+                    line.clear()
+                    let e = jsonrpc.RpcError.invalid_request_msg("a message may not be longer than ${MAX_LINE} bytes")
+                    send(jsonrpc.Incoming.Single { item: .Invalid { id: .Null, error: e } }, s, mut session, json_errors)?
+                } else {
+                    line.push_bytes(chunk.view_of()[from..end])
+                }
+            }
+            if end < chunk.len() {
+                if !dropping { serve_line(line, s, mut session, json_errors)? }
+                dropping = false
+                line.clear()
+            }
+            from = end + 1
+        }
+    }
+    // The last line may lack its newline.
+    if !dropping { serve_line(line, s, mut session, json_errors)? }
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for b in line {
+        if b != ' ' && b != '\t' && b != '\r' { return false }
+    }
+    true
+}
+
+priv fn serve_line(line: std.bytes.Bytes, s: Server, mut session: McpSession, json_errors: bool) needs { http.Call, std.sys.Stdio } fails { std.sys.IoError } {
+    if is_blank(line) { return }
+    let message = match try jsonrpc.parse_incoming_bytes(line) {
+        .Ok(m) => m.clone(),
+        .Err(e) => jsonrpc.Incoming.Single { item: .Invalid { id: .Null, error: jsonrpc.RpcError.new(e.code, e.message.clone()) } },
+    }
+    send(message, s, mut session, json_errors)?
+}
+
+/// Writes the answer to `message` as one line, or nothing if it asks for none.
+priv fn send(message: jsonrpc.Incoming, s: Server, mut session: McpSession, json_errors: bool) needs { http.Call, std.sys.Stdio } fails { std.sys.IoError } {
+    let answers: Vec<str> = []
+    let batch = false
+    match message {
+        .Single { item } => if respond(item, s, mut session, json_errors) is .Some(a) { answers.push(a.clone()) },
+        .Batch { items } => {
+            batch = true
+            for item in items {
+                if respond(item, s, mut session, json_errors) is .Some(a) { answers.push(a.clone()) }
+            }
+        },
+    }
+    if answers.is_empty() { return }
+    let body = std.text.join(answers, ",")
+    std.sys.Stdio.write_out(std.bytes.of_str(if batch { "[${body}]\n" } else { "${body}\n" }))?
+}
+
+/// The response to one message, as JSON. A notification has none, and none of them changes anything
+/// here: each request is finished before the next is read, so there is nothing to cancel.
+priv fn respond(item: jsonrpc.IncomingItem, s: Server, mut session: McpSession, json_errors: bool) -> Option<str> needs { http.Call, std.sys.Stdio } {
+    let r = match item {
+        .Notification { .. } => return .None,
+        .Invalid { id, error } => jsonrpc.Response.err(id.clone(), error.clone()),
+        .Request { request } => match try answer_request(request, s, mut session, json_errors) {
+            .Ok(result) => jsonrpc.Response { id: request.id.clone(), outcome: .Result { raw: result.clone() } },
+            .Err(e) => jsonrpc.Response.err(request.id.clone(), e.clone()),
+        },
+    }
+    // Encoding checks that a result is JSON, which every one built here is.
+    let text = jsonrpc.encode_response(r) catch { e => return .Some(internal_error(r.id, e)) }
+    .Some(text)
+}
+
+priv fn internal_error(id: jsonrpc.Id, e: jsonrpc.Error) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.internal_error("drip built an answer that is not JSON: ${e.message}"), mut out)
+    out.to_str() ?? ""
+}
+
+/// The member `key` of `v`, if `v` is an object that has one.
+priv fn member(v: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let .Some(o) = v else { return .None }
+    match o.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+/// The text at `key` of `v`.
+priv fn text_member(v: Option<std.json.Value>, key: str) -> Option<str> {
+    let .Some(x) = member(v, key) else { return .None }
+    x.as_str()
+}
+
+/// Works out which era `r` belongs to, and refuses it if it breaks the rules of that era.
+priv fn era_of(r: jsonrpc.Request, meta: Option<std.json.Value>, session: McpSession) -> Era fails { jsonrpc.RpcError } {
+    let .Some(named) = member(meta, META_VERSION) else {
+        // Before `initialize`, only a ping is in order.
+        if session.initialized || r.method == "ping" { return .Legacy }
+        fail jsonrpc.RpcError.invalid_params("params._meta must hold '${META_VERSION}'; a client older than ${MODERN} sends 'initialize' first")
+    }
+    let .Some(version) = named.as_str() else { fail jsonrpc.RpcError.invalid_params("'${META_VERSION}' must be a string") }
+    if version != MODERN {
+        let why = if versions().contains(version) { "Protocol version ${version} starts with 'initialize'" } else { "Unsupported protocol version" }
+        fail jsonrpc.RpcError.with_data<UnsupportedVersion>(ERR_UNSUPPORTED_VERSION, why, UnsupportedVersion { supported: versions(), requested: version })
+    }
+    if !(member(meta, META_CAPABILITIES) is .Some(c) && c.is_object()) {
+        fail jsonrpc.RpcError.invalid_params("params._meta must hold '${META_CAPABILITIES}', an object")
+    }
+    .Modern
+}
+
+/// The result of `r`, as JSON.
+priv fn answer_request(r: jsonrpc.Request, s: Server, mut session: McpSession, json_errors: bool) -> str
+    needs { http.Call, std.sys.Stdio } fails { jsonrpc.RpcError } {
+    let params: Option<std.json.Value> = match r.params {
+        .Some(raw) => .Some(std.json.Value.parse(raw) catch { _ => fail jsonrpc.RpcError.invalid_params("invalid params") }),
+        .None => .None,
+    }
+    if r.method == "initialize" { return initialize(params, mut session, json_errors)? }
+    let meta = member(params, "_meta")
+    let era = era_of(r, meta, session)?
+    if era == Era.Modern { greet(mut session, member(meta, META_CLIENT), MODERN, json_errors) }
+    match r.method {
+        "server/discover" if era == Era.Modern => {
+            let about = "\"supportedVersions\":${std.json.encode<Vec<str>>(versions())},\"capabilities\":{\"tools\":{}}"
+            result(era, "${about},\"instructions\":${std.json.encode<str>(MCP_INSTRUCTIONS)}", .Some(DISCOVER_TTL_MS))
+        },
+        "ping" if era == Era.Legacy => "{}",
+        "tools/list" => list_tools(era, params, s, json_errors)?,
+        "tools/call" => run_tool(era, params, s)?,
+        _ => fail jsonrpc.RpcError.method_not_found_name(r.method),
+    }
+}
+
+/// Opens a session with a client older than `MODERN`.
+priv fn initialize(params: Option<std.json.Value>, mut session: McpSession, json_errors: bool) -> str needs { std.sys.Stdio } fails { jsonrpc.RpcError } {
+    let .Some(asked) = text_member(params, "protocolVersion") else { fail jsonrpc.RpcError.invalid_params("'protocolVersion' must be a string") }
+    let version: str = LEGACY[0].clone()
+    for v in LEGACY {
+        if v == asked { version = v.clone() }
+    }
+    session.initialized = true
+    greet(mut session, member(params, "clientInfo"), version, json_errors)
+    "{\"protocolVersion\":${std.json.encode<str>(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":${server_info()},\"instructions\":${std.json.encode<str>(MCP_INSTRUCTIONS)}}"
+}
+
+/// Says on stderr, once, which client this is and what it speaks.
+priv fn greet(mut session: McpSession, client: Option<std.json.Value>, version: str, json_errors: bool) needs { std.sys.Stdio } {
+    if session.greeted { return }
+    session.greeted = true
+    let name = text_member(client, "name") ?? "an unnamed client"
+    let release = text_member(client, "version") ?? "of unknown version"
+    let told = "${terminal_text(name)} ${terminal_text(release)} speaks MCP ${version}"
+    std.sys.Stdio.eprintln(if json_errors { std.json.encode<McpNote>(McpNote { note: Note.of("mcp_client", told) }) } else { "drip: ${told}" })
+}
+
+@derive(std.Json)
+priv struct McpNote {
+    note: Note
+}
+
+priv fn server_info() -> str { "{\"name\":\"drip\",\"version\":${std.json.encode<str>(drip.core.version())}}" }
+
+/// An object with `members`, plus what each result of `era` must have. `ttl_ms` is for the results a
+/// client may keep, and only for itself: what they say depends on its credential.
+priv fn result(era: Era, members: str, ttl_ms: Option<u64>) -> str {
+    if era == Era.Legacy { return "{${members}}" }
+    let kept: str = if ttl_ms is .Some(ms) { ",\"ttlMs\":${ms},\"cacheScope\":\"private\"" } else { "" }
+    "{\"resultType\":\"complete\",${members}${kept},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${server_info()}}}"
+}
+
+/// `tools/list`, for what the credential allows now. Without a live answer it lists the tools that need
+/// no right, one of which says what is wrong.
+priv fn list_tools(era: Era, params: Option<std.json.Value>, s: Server, json_errors: bool) -> str needs { http.Call, std.sys.Stdio } fails { jsonrpc.RpcError } {
+    // Every list fits one page, so no cursor was ever handed out.
+    if member(params, "cursor") is .Some(c) && !c.is_null() { fail jsonrpc.RpcError.invalid_params("unknown cursor") }
+    let rights: Vec<str> = []
+    let ttl = TOOLS_TTL_MS
+    match try whoami_doc(s) {
+        .Ok(d) => rights = d.rights.clone(),
+        .Err(e) => {
+            ttl = 0
+            warn(Note.of("rights_unknown", "listing only the tools that need no right: ${e.message}"), json_errors)
+        },
+    }
+    result(era, "\"tools\":[${std.text.join([listing(t) for t in allowed_tools(mcp_tools(), rights)], ",")}]", .Some(ttl))
+}
+
+/// `tools/call`. A refusal by drip is a result the model can read; only a malformed call is an error.
+priv fn run_tool(era: Era, params: Option<std.json.Value>, s: Server) -> str needs { http.Call } fails { jsonrpc.RpcError } {
+    let .Some(name) = text_member(params, "name") else { fail jsonrpc.RpcError.invalid_params("'name' must be a string") }
+    let .Some(tool) = find_tool(name) else { fail jsonrpc.RpcError.invalid_params("Unknown tool: ${name}") }
+    check_arguments(tool, member(params, "arguments"))?
+    match try call_tool(s, tool.op) {
+        .Ok(answer) => result(era, "${text_content(answer)},\"structuredContent\":${answer},\"isError\":false", .None),
+        .Err(e) => {
+            let why = ToolRefusal { code: e.code.clone(), message: e.message.clone(), hint: e.hint.clone() }
+            result(era, "${text_content(std.json.encode<ToolRefusal>(why))},\"isError\":true", .None)
+        },
+    }
+}
+
+/// The `content` of a tool result that is one piece of text.
+priv fn text_content(text: str) -> str { "\"content\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(text)}}]" }
