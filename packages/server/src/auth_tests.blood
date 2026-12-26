@@ -167,6 +167,76 @@ test "revoking the delegation capability ends every session it minted" {
     }
 }
 
+test "a person whose real grant lasts a day or less can still sign in" {
+    for ttl in [3600u64, BRIDGE_TTL] {
+        provide { drip.engine.TestKernel } {
+            // The delegation capability is also the one the invites come from.
+            let (h, root) = bridged({ _ => () })?
+            defer h.release()
+            provide { DripApp(h), http.Call.Loopback } {
+                let grace = person(root, "Grace (@grace)", "\"read\"", ",\"ttl\":${ttl}")?
+                let end = drip.engine.Clock.now() + ttl
+                let r = tailscale("grace@example.com")?
+                assert admitted(r) && session_of(cookie_of(r))?.expires_at == .Some(end)
+                // Signing in again starts from the invite, not from the first session.
+                drip.engine.ClockControl.advance(600)
+                let again = tailscale("grace@example.com")?
+                assert admitted(again) && session_of(cookie_of(again))?.expires_at == .Some(end)
+                assert api(.Post, "/caps/${grace.cap ?? ""}/revoke", root, "")?.status == 200
+                assert page("/s", cookie_of(again))?.status == 303
+                assert refused(tailscale("grace@example.com")?, 403)
+            }
+        }
+    }
+}
+
+/// Invites a person who may delegate, and returns their token.
+priv fn delegation(root: str, display: str) -> drip.domain.RawToken needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad, drip.domain.DomainError } {
+    let made = person(root, display, "\"read\",\"grant\"", "")?
+    let key = std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", "{\"code\":\"${made.invite ?? ""}\"}")?.text)?.token
+    drip.domain.RawToken.parse(key)?
+}
+
+test "a session from a rotated-out delegation capability backs no new session" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let grace = person(root, "Grace (@grace)", "\"read\"", "")?
+            let first = delegation(root, "One (@one)")?
+            let second = delegation(root, "Two (@two)")?
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.auth = AuthBridge { grantor: .Some(first.clone()), tailscale: true } })
+            let old = cookie_of(tailscale("grace@example.com")?)
+            let old_cap = drip.domain.CapId.parse(session_of(old)?.cap)?
+            assert is_bridged(old_cap) && !is_bridged(drip.domain.CapId.parse(grace.cap ?? "")?)
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.auth.grantor = .Some(second.clone()) })
+            // While Grace's own grant lives, the new delegation signs them in.
+            let new = cookie_of(tailscale("grace@example.com")?)
+            assert page("/s", old)?.status == 200 && page("/s", new)?.status == 200
+            assert api(.Post, "/caps/${grace.cap ?? ""}/revoke", root, "")?.status == 200
+            // The capabilities behind both sessions are still live in the kernel, so only knowing
+            // what they are keeps them from standing in for a grant.
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => (try drip.ocap.resolve(s.engine.state(), old_cap, drip.engine.Clock.now())).is_ok() })
+            let before = log_len(root)?
+            for key in [second.clone(), first.clone()] {
+                Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.auth.grantor = .Some(key.clone()) })
+                assert refused(tailscale("grace@example.com")?, 403)
+            }
+            assert page("/s", old)?.status == 303 && page("/s", new)?.status == 303
+            assert log_len(root)? == before
+        }
+        // Rotation takes a restart, which knows the old sessions only from the log.
+        let restarted = ServerState.new(drip.engine.Engine.open()?)
+        restarted.auth = Shared.with_mutex<ServerState, AuthBridge>(h.state, { mut s: ServerState => s.auth.clone() })
+        let h2 = ServerHandle.new(move restarted)
+        defer h2.release()
+        provide { DripApp(h2), http.Call.Loopback } {
+            assert refused(tailscale("grace@example.com")?, 403)
+            assert admitted(tailscale("one@example.com")?)
+        }
+    }
+}
+
 test "a mapped handle is reached only through its mapping" {
     provide { drip.engine.TestKernel } {
         let (h, root) = bridged({ mut a => a.tailscale_rules = [LoginRule { login: "bryan@example.com", handle: "ada" }] })?
