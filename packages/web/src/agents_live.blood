@@ -1,8 +1,523 @@
 namespace drip.web
 
-// What an agent card says about its agent's activity right now.
+// The live delegation tree: what each agent holds right now, what a revocation would take down, and
+// the script that follows the pulse.
+//
+// Only the server decides who is live and what a revocation ends. It writes both into the page, and
+// the script copies them from there.
+
+// ---------------------------------------------------------------- what a card says
 
 /// Attributes for the card of `row`. The card's element is still open: add attributes only.
-priv fn agent_live_attrs(mut b: HtmlBuf, st: drip.state.WorldState, row: drip.views.AgentRow, now: u64) {}
+/// `works` says whether the principal, or anyone drawn below it, holds a live lease.
+priv fn agent_live_attrs(mut b: HtmlBuf, row: drip.views.AgentRow, works: bool) {
+    if row_live(row) { b.attr("data-live", "1") }
+    if row.is_bot { b.attr("data-bot", "1") }
+    b.attr("data-caps", std.text.join([c.cap.as_str() for c in row.caps if c.live], " "))
+    let from: Vec<str> = []
+    for c in row.caps {
+        if c.live && c.parent is .Some(p) { from.push(p.as_str()) }
+    }
+    b.attr("data-from", std.text.join(from, " "))
+    b.attr("data-holds", std.text.join([k.as_str() for k in row.claims], " "))
+    if works { b.attr("data-working", "1") }
+}
 
-pub fn agents_live_css() -> str { "" }
+/// The longest line kept of a description, in bytes.
+priv const NOTE_BYTES: u64 = 140
+
+/// For every issue under a live lease, what it is about: the first line of its description that is
+/// prose. `st` is what the reader may see, so nothing outside their scope is read.
+pub fn held_notes(st: drip.state.WorldState, blobs: drip.event.BlobStore, now: u64) -> Map<drip.domain.NodeKey, str> {
+    let out: Map<drip.domain.NodeKey, str> = Map.new()
+    for c in st.live_claims(now) {
+        let .Some(bl) = current_body(st.blocks_of(c.node)) else { continue }
+        // Asked of the store: a replayed state may be from before the redaction.
+        if blobs.is_redacted(bl.payload) { continue }
+        let line: str = first_prose(blobs.text(bl.payload) ?? "")
+        if !line.is_empty() { out.insert(c.node.clone(), line) }
+    }
+    out
+}
+
+/// The first line of Markdown `text` that says something: not blank, a heading, a rule, a table or
+/// code. Without its list or quote mark and its emphasis, and cut between words.
+priv fn first_prose(text: str) -> str {
+    let code: bool = false
+    for raw in text.lines() {
+        let line: str = raw.trim()
+        if line.starts_with("```") || line.starts_with("~~~") {
+            code = !code
+            continue
+        }
+        if code || line.starts_with("#") || line.starts_with("|") { continue }
+        for mark in ["> ", "- [ ] ", "- [x] ", "- ", "* ", "+ "] {
+            if line.starts_with(mark) { line = line[mark.len()..].trim() }
+        }
+        line = line.replace("**", "").replace("`", "")
+        if line.replace("-", "").replace("=", "").replace("*", "").replace("_", "").trim().is_empty() { continue }
+        if line.len() <= NOTE_BYTES { return line }
+        let cut: str = line[0..line.floor_char_boundary(NOTE_BYTES)].clone()
+        let end: u64 = cut.len()
+        while end > NOTE_BYTES / 2 && cut.byte(end - 1) != ' ' { end -= 1 }
+        return if end > NOTE_BYTES / 2 { "${cut[0..end].trim()}..." } else { "${cut}..." }
+    }
+    ""
+}
+
+/// How long a lease has left: with its seconds in the last hour, when they count. The script's
+/// `span` says the same.
+priv fn left_text(s: u64) -> str { if s >= 60 && s < 3600 { "${s / 60}m ${s % 60}s left" } else { "${span_text(s)} left" } }
+
+/// One link for each lease the principal of `row` holds: the issue, its title, what it is about
+/// and the time left.
+priv fn holding_lines(mut b: HtmlBuf, st: drip.state.WorldState, row: drip.views.AgentRow, notes: Map<drip.domain.NodeKey, str>, now: u64) {
+    if row.claims.is_empty() { return }
+    b.open("div")
+    b.attr("class", "deleg-meta")
+    for k in row.claims {
+        b.open("a")
+        b.attr("class", "deleg-hold")
+        b.attr("href", node_path(k))
+        b.attr("data-hold", k.as_str())
+        b.elem("span", "chip", "holds ${k.as_str()}")
+        if st.node(k) is .Some(n) { b.elem("span", "deleg-hold-title", n.title) }
+        if st.live_claim(k, now) is .Some(c) {
+            b.open("span")
+            b.attr("class", "deleg-left")
+            b.attr("data-until", "${c.expires_at}")
+            b.text(left_text(c.expires_at - now))
+            b.close("span")
+        }
+        if notes.get_view(k) is .Some(x) { b.elem("span", "deleg-note", x) }
+        b.close("a")
+    }
+    b.close("div")
+}
+
+/// For each of `rows`, whether it or anyone below it in the tree holds a live lease.
+priv fn rows_working(rows: Vec<drip.views.AgentRow>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..rows.len() {
+        let works: bool = !rows[i].claims.is_empty()
+        let j: u64 = i + 1
+        while !works && j < rows.len() && rows[j].indent > rows[i].indent {
+            works = !rows[j].claims.is_empty()
+            j += 1
+        }
+        out.push(works)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- what a revocation ends
+
+/// What the kernel would stop honouring if one capability or principal were revoked.
+priv struct Blast {
+    /// The capability or principal to revoke.
+    target: str
+    caps: Vec<drip.domain.CapId>
+    /// Principals left without a live capability.
+    dead: Vec<drip.domain.PrincipalId>
+    /// How many of `dead` are bots.
+    bots: u64
+    /// Issues whose live leases end.
+    freed: Vec<drip.domain.NodeKey>
+}
+
+/// The capabilities and principals of a state, to try a revocation on before it is made. The rules
+/// it is asked through are the kernel's own.
+priv struct Rehearsal {
+    caps: Map<drip.domain.CapId, drip.ocap.Capability>
+    people: Map<drip.domain.PrincipalId, drip.ocap.Principal>
+}
+
+/// For `chain_unrevoked` and `principal_live`, which look only at capabilities and principals.
+impl drip.ocap.Authority for Rehearsal {
+    fn cap_of(a: Self, id: drip.domain.CapId) -> Option<drip.ocap.Capability> { a.caps.get_cloned(id) }
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> { a.people.get_cloned(id) }
+    fn node_exists(_a: Self, _n: drip.domain.NodeKey) -> bool { false }
+    fn within(_a: Self, _node: drip.domain.NodeKey, _root: drip.domain.NodeKey) -> bool { false }
+}
+
+priv fn rehearse(st: drip.state.WorldState) -> Rehearsal {
+    let r = Rehearsal { caps: Map.new(), people: Map.new() }
+    for c in st.capabilities() { r.caps.insert(c.id.clone(), c.clone()) }
+    for p in st.principals() { r.people.insert(p.id.clone(), p.clone()) }
+    r
+}
+
+/// The blast of `target`, which ends every capability that `ends` says it does.
+priv fn blast_of(target: str, rows: Vec<drip.views.AgentRow>, leases: Vec<drip.state.Claim>, ends: drip.domain.CapId -> bool) -> Blast {
+    let out = Blast { target: target.clone(), caps: [], dead: [], bots: 0, freed: [] }
+    for r in rows {
+        if !row_live(r) { continue }
+        let left: bool = false
+        for c in r.caps {
+            if !c.live { continue }
+            if ends(c.cap) { out.caps.push(c.cap.clone()) } else { left = true }
+        }
+        if left { continue }
+        out.dead.push(r.id.clone())
+        if r.is_bot { out.bots += 1 }
+    }
+    for c in leases {
+        if ends(c.cap) { out.freed.push(c.node.clone()) }
+    }
+    out
+}
+
+/// What revoking capability `cap` ends: itself and everything minted below it.
+priv fn cap_blast(st: drip.state.WorldState, rows: Vec<drip.views.AgentRow>, leases: Vec<drip.state.Claim>, cap: drip.domain.CapId) -> Blast {
+    blast_of(cap.as_str(), rows, leases) { x => st.cap_descends_from(x, cap) }
+}
+
+/// What revoking principal `id` ends: every capability with a link held by someone who is then no
+/// longer live.
+priv fn principal_blast(mut world: Rehearsal, rows: Vec<drip.views.AgentRow>, leases: Vec<drip.state.Claim>, id: drip.domain.PrincipalId) -> Blast {
+    let _ = world.people.modify(id) { mut p => p.revoked = true }
+    let out = blast_of(id.as_str(), rows, leases) { x => !drip.ocap.chain_unrevoked(world, x) }
+    // Only a live principal is ever offered, so this is what it was.
+    let _ = world.people.modify(id) { mut p => p.revoked = false }
+    out
+}
+
+priv fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 ${one}" } else { "${n} ${many}" } }
+
+/// `revokes 4 bots, 2 live leases`. `partial`: the reader sees only a part of the workspace, and
+/// what the rest holds is not theirs to know, so the count says what it covers.
+priv fn Blast.text(x: Blast, partial: bool) -> str {
+    // Its chain is out of order in the present tree, and may come right again.
+    if x.caps.is_empty() && x.freed.is_empty() { return "revokes nothing that is live now" }
+    let parts: Vec<str> = []
+    let persons: u64 = x.dead.len() - x.bots
+    if persons > 0 { parts.push(counted(persons, "person", "people")) }
+    if x.bots > 0 { parts.push(counted(x.bots, "bot", "bots")) }
+    // Its holder has another way in.
+    if x.dead.is_empty() { parts.push("${counted(x.caps.len(), "capability", "capabilities")}, no bots") }
+    parts.push(counted(x.freed.len(), "live lease", "live leases"))
+    let said: str = "revokes ${std.text.join(parts, ", ")}"
+    if partial { said.push(" in your scope; any outside it are hidden and not counted") }
+    said
+}
+
+/// Every blast as data, out of sight, for the script to outline when a revoke button is hovered or
+/// focused. `targets` are what the revoke forms offer.
+priv fn blast_list(mut b: HtmlBuf, blasts: Vec<Blast>, partial: bool) {
+    b.open("ul")
+    b.attr("data-blasts", "1")
+    b.flag("hidden")
+    for x in blasts {
+        b.open("li")
+        b.attr("data-blast", x.target)
+        b.attr("data-ends-caps", std.text.join([c.as_str() for c in x.caps], " "))
+        b.attr("data-ends", std.text.join([p.as_str() for p in x.dead], " "))
+        b.attr("data-frees", std.text.join([k.as_str() for k in x.freed], " "))
+        b.text(x.text(partial))
+        b.close("li")
+    }
+    b.close("ul")
+}
+
+// ---------------------------------------------------------------- the script
+
+/// Runs the delegation tree. Static, authored here; it writes only through `textContent`,
+/// `setAttribute` and new elements, so a name or a title can never become markup.
+///
+/// The filter works on every page. The rest needs a live one: a replayed page has no
+/// `data-live-seq`, follows nothing and offers no revocation.
+///
+/// It listens for `drip:pulse` on the window. A frame about a capability or a lease says that the
+/// tree changed; how it reads now is asked of the server, as this same page, and the difference is
+/// drawn. So a scoped reader gets what a fresh load would show them, and nobody's liveness is
+/// worked out here. Principals who are gone from that page stay, faded, until the next load.
+///
+/// `data-live-patch` on the app and `handled` on a frame tell the page's own live connection that no
+/// refresh is needed for it.
+///
+/// `pulse_script` owns the one stream of a tab and says so in `__dripPulseOwned`. Without it this
+/// opens one and sends its frames out the same way.
+priv fn agents_script() -> str {
+    r##"(function(){
+var content=document.getElementById('content'),app=document.querySelector('.app');
+if(!content||!app||!document.querySelector('[data-people-head]'))return;
+var KEY='drip.working',on=false;
+function pick(sel){return content.querySelector(sel);}
+function all(sel,root){return Array.prototype.slice.call((root||content).querySelectorAll(sel));}
+function words(el,name){return (el.getAttribute(name)||'').split(' ').filter(Boolean);}
+
+// ---- working now
+
+try{on=window.sessionStorage.getItem(KEY)==='1';}catch(x){}
+function sift(){
+  var tree=pick('[data-people-tree]'),b=pick('[data-people-working]'),idle=pick('[data-people-idle]');
+  if(!tree||!b||!idle)return;
+  b.hidden=false;b.setAttribute('aria-pressed',on?'true':'false');b.classList.toggle('is-on',on);
+  tree.classList.toggle('is-sifted',on);
+  idle.hidden=!on||!!tree.querySelector('[data-working]');
+}
+pick('[data-people-head]').addEventListener('click',function(e){
+  if(!e.target.closest('[data-people-working]'))return;
+  on=!on;try{window.sessionStorage.setItem(KEY,on?'1':'0');}catch(x){}
+  sift();
+});
+sift();
+if(!app.hasAttribute('data-live-seq')||!window.fetch||!window.DOMParser||!window.CustomEvent)return;
+
+// ---- what a revocation would end
+
+var over=null,aimed=null;
+var FORM='form[action^="/agents/revoke-"]';
+function idOf(card){return card.getAttribute('data-principal');}
+function trigger(t){return t&&t.closest?t.closest('[data-revoke-card],'+FORM+' button,'+FORM+' select'):null;}
+function blast(target){return all('[data-blast]').find(function(x){return x.getAttribute('data-blast')===target;});}
+function clear(){
+  all('.is-doomed').forEach(function(x){x.classList.remove('is-doomed');});
+  if(aimed){aimed.say.textContent='';aimed=null;}
+}
+function settle(fresh){
+  var el=over&&over.isConnected?over:trigger(document.activeElement);
+  if(!el){clear();return;}
+  var form=el.closest('form'),target=form?form.querySelector('select').value:idOf(el.closest('[data-principal]'));
+  if(aimed&&aimed.el===el&&aimed.target===target&&fresh!==true)return;
+  clear();
+  var x=blast(target),say=form?form.querySelector('[data-blast-say]'):el.parentNode.querySelector('[data-blast-say]');
+  if(!x||!say)return;
+  [['[data-principal]','data-principal','data-ends'],['[data-cap]','data-cap','data-ends-caps'],['[data-hold]','data-hold','data-frees']].forEach(function(k){
+    var ids=new Set(words(x,k[2]));
+    all(k[0]).forEach(function(e){if(ids.has(e.getAttribute(k[1]))){e.classList.add('is-doomed');}});
+  });
+  aimed={el:el,target:target,say:say};say.textContent=x.textContent;
+}
+content.addEventListener('pointerover',function(e){over=trigger(e.target);settle();});
+content.addEventListener('pointerleave',function(){over=null;settle();});
+content.addEventListener('focusin',function(){settle();});
+content.addEventListener('focusout',function(){setTimeout(settle,0);});
+content.addEventListener('change',function(){settle();});
+// A card's own button only fills in the form below: that one asks before it sends.
+content.addEventListener('click',function(e){
+  var b=e.target.closest('[data-revoke-card]'),sel=document.getElementById('revoke-principal');
+  if(!b||!sel||!sel.form)return;
+  sel.value=idOf(b.closest('[data-principal]'));
+  over=null;sel.form.querySelector('button').focus({preventScroll:true});
+  sel.form.scrollIntoView({block:'nearest',behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
+});
+function arm(){
+  all('[data-principal][data-live]').forEach(function(card){
+    var side=card.querySelector('.deleg-side');
+    if(!side||side.querySelector('[data-revoke-card]')||!blast(idOf(card)))return;
+    var b=document.createElement('button'),say=document.createElement('span');
+    b.setAttribute('type','button');b.setAttribute('class','btn btn--sm btn--danger');b.setAttribute('data-revoke-card','1');
+    b.setAttribute('aria-label','Revoke '+card.querySelector('.deleg-name').textContent);b.textContent='Revoke';
+    say.setAttribute('class','deleg-say');say.setAttribute('data-blast-say','1');say.setAttribute('role','status');
+    side.appendChild(b);side.appendChild(say);
+  });
+}
+
+// ---- time left
+
+app.setAttribute('data-live-patch','agents');
+var skew=0;
+function clock(){skew=Number(pick('[data-people-head]').getAttribute('data-now'))-Date.now()/1000;}
+function left(el){return Math.floor(Number(el.getAttribute('data-until'))-Date.now()/1000-skew);}
+function span(s){
+  if(s<60){return s+'s';}
+  if(s<3600){return Math.floor(s/60)+'m '+s%60+'s';}
+  if(s<86400){return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';}
+  return Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h';
+}
+function tick(){
+  all('[data-until]').forEach(function(el){
+    var t=span(Math.max(0,left(el)))+' left';if(el.textContent!==t){el.textContent=t;}
+  });
+}
+
+// ---- drawing the difference
+
+function copy(n){
+  if(n.nodeType===3){return document.createTextNode(n.nodeValue);}
+  if(n.nodeType!==1||n.localName==='script'){return document.createTextNode('');}
+  var el=document.createElementNS(n.namespaceURI,n.localName);
+  dress(el,n);
+  return el;
+}
+function dress(el,n){
+  Array.prototype.forEach.call(n.attributes,function(a){if(!/^on/i.test(a.name)){el.setAttribute(a.name,a.value);}});
+  el.textContent='';
+  Array.prototype.forEach.call(n.childNodes,function(c){el.appendChild(copy(c));});
+}
+function swap(old,n){var el=copy(n);old.parentNode.replaceChild(el,old);return el;}
+function boxOf(card){var x=card.nextElementSibling;return x&&x.classList.contains('deleg-children')?x:null;}
+function above(card){return card.parentNode.classList.contains('deleg-children')?card.parentNode.previousElementSibling:null;}
+function refill(card,n){
+  if(card.dripFrom&&card.dripFrom.isEqualNode(n))return;
+  var open=!!card.querySelector('details[open]');
+  Array.prototype.slice.call(card.attributes).forEach(function(a){card.removeAttribute(a.name);});
+  dress(card,n);card.dripFrom=n;
+  var d=card.querySelector('details');if(d&&open){d.open=true;}
+  if(card.hasAttribute('data-live')){card.dripGone='';}else if(card.dripGone){fade(card);}
+}
+function place(card,parent,tree){
+  var box=tree;
+  if(parent){
+    box=boxOf(parent);
+    if(!box){
+      box=document.createElement('div');box.setAttribute('class','deleg-children');
+      parent.parentNode.insertBefore(box,parent.nextSibling);
+    }
+  }
+  box.appendChild(card);
+}
+function fade(card){
+  var mark=card.querySelector('[data-standing]');
+  card.classList.add('is-gone');
+  mark.setAttribute('class','badge badge--red');mark.textContent=card.dripGone;
+}
+function count(n,one,many){return n?[n+' '+(n===1?one:many)]:[];}
+// `fell`: the cards that went down together, each with the capabilities it lost.
+function bury(fell){
+  var groups=new Map();
+  fell.forEach(function(caps,card){
+    var top=card,up=above(top);
+    while(up&&fell.has(up)){top=up;up=above(top);}
+    if(!groups.has(top)){groups.set(top,{cards:[],cut:false});}
+    var g=groups.get(top);
+    g.cards.push(card);g.cut=g.cut||caps.some(function(c){return died.has(c);});
+  });
+  groups.forEach(function(g,top){
+    var bots=g.cards.filter(function(c){return c.hasAttribute('data-bot');}).length,say=g.cut?'revoked':'no longer live';
+    g.cards.forEach(function(c){c.dripGone=say;});
+    top.dripGone=say+' \u00b7 '+count(g.cards.length-bots,'person','people').concat(count(bots,'bot','bots')).join(', ');
+    g.cards.forEach(fade);
+  });
+}
+function merge(tree,fresh){
+  var have=new Map(),named=new Set(),fell=new Map();
+  all('[data-principal]',tree).forEach(function(c){have.set(idOf(c),c);});
+  all('[data-principal]',fresh).forEach(function(n){
+    var id=idOf(n),card=have.get(id),up=above(n);
+    named.add(id);
+    if(card){
+      var was=card.hasAttribute('data-live'),caps=words(card,'data-caps');
+      refill(card,n);
+      if(was&&!card.hasAttribute('data-live')){fell.set(card,caps);}
+      return;
+    }
+    card=copy(n);card.dripFrom=n;card.classList.add('is-born');
+    place(card,up?have.get(idOf(up)):null,tree);have.set(id,card);
+  });
+  have.forEach(function(card,id){
+    if(named.has(id)||!card.hasAttribute('data-live'))return;
+    fell.set(card,words(card,'data-caps'));
+    ['data-live','data-working','data-holds','data-caps'].forEach(function(a){card.removeAttribute(a);});
+    all('.deleg-caps,.deleg-meta,[data-revoke-card],[data-blast-say]',card).forEach(function(x){x.parentNode.removeChild(x);});
+  });
+  // What is not drawn any more no longer keeps a faded ancestor among the working.
+  all('.is-gone[data-working]',tree).forEach(function(c){c.removeAttribute('data-working');});
+  bury(fell);
+}
+function refit(doc,name){
+  var a=document.getElementById(name),b=doc.getElementById(name);if(!a||!b)return;
+  if(a.disabled||b.disabled){if(a.disabled!==b.disabled){swap(a.closest('.panel'),b.closest('.panel'));}return;}
+  var was=a.value;dress(a,b);a.value=was;if(a.selectedIndex<0){a.value='';}
+}
+function held(){
+  var el=document.activeElement,card=el&&el.closest?el.closest('[data-principal]'):null;if(!card)return null;
+  return {id:idOf(card),tag:el.localName,href:el.getAttribute('href')};
+}
+function regain(was){
+  if(!was||(document.activeElement&&document.activeElement!==document.body))return;
+  var card=all('[data-principal]').find(function(c){return idOf(c)===was.id;});if(!card)return;
+  var el=all(was.tag,card).find(function(x){return x.getAttribute('href')===was.href;});
+  if(el){el.focus({preventScroll:true});}
+}
+function draw(doc){
+  var head=pick('[data-people-head]'),tree=pick('[data-people-tree]'),nextHead=doc.querySelector('[data-people-head]'),fresh=doc.querySelector('[data-people-tree]');
+  if(!nextHead||!fresh)return false;
+  var was=held(),list=pick('[data-blasts]'),nextList=doc.querySelector('[data-blasts]');
+  dress(head,nextHead);clock();
+  if(tree.classList.contains('deleg')&&fresh.classList.contains('deleg')){merge(tree,fresh);}else{swap(tree,fresh);}
+  refit(doc,'revoke-cap');refit(doc,'revoke-principal');
+  if(list&&nextList){swap(list,nextList);}
+  arm();sift();tick();regain(was);settle(true);
+  seen=Math.max(seen,Number(doc.querySelector('.app').getAttribute('data-live-seq')||-1));
+  return true;
+}
+
+// ---- following the pulse
+
+var seen=Number(app.getAttribute('data-live-seq')||-1),since=0,died=new Set(),timer=0,asking=false,again=false,misses=0,src=null,lost=0;
+function due(wait){
+  if(asking){again=true;return;}
+  if(!timer){timer=setTimeout(ask,wait||100);}
+}
+function ask(){
+  timer=0;asking=true;
+  fetch(window.location.pathname+window.location.search,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+    // Signed out, or no longer allowed here: asking again would not help.
+    if(r.redirected||(r.status>=400&&r.status<500)){misses=9;}
+    if(!r.ok||r.redirected){throw new Error(String(r.status));}
+    return r.text();
+  }).then(function(text){draw(new DOMParser().parseFromString(text,'text/html'));misses=0;}).catch(function(){misses++;}).then(function(){
+    asking=false;
+    if(again||(misses&&misses<6)){again=false;due(misses?misses*2000:0);}
+  });
+}
+function hear(p){
+  var d=p&&p.data;if(!d)return;
+  // Frames from before a snapshot follow it. The page asked for here already has what they say.
+  if(p.type==='snapshot'){since=Number(d.now)||0;due();return;}
+  if(p.type!=='pulse')return;
+  if(d.cap||d.lease){p.handled=true;}
+  if(d.cap){(d.cap.died||[]).forEach(function(c){died.add(c);});}
+  if(d.at<since)return;
+  if(d.cap||d.lease||(d.about&&all('[data-hold]').some(function(h){return h.getAttribute('data-hold')===d.about;}))){due();}
+}
+window.addEventListener('drip:pulse',function(e){hear(e.detail);});
+function shut(){clearTimeout(lost);lost=0;if(src){src.close();src=null;}}
+function relay(ev){
+  if(window.__dripPulseOwned){shut();return;}
+  var data=null;try{data=JSON.parse(ev.data);}catch(x){return;}
+  if(ev.type==='refused'){shut();}
+  window.dispatchEvent(new CustomEvent('drip:pulse',{detail:{type:ev.type,data:data,id:ev.lastEventId}}));
+}
+function listen(){
+  if(window.__dripPulseOwned||src||!window.EventSource)return;
+  src=new EventSource('/pulse/stream'+(seen>=0?'?after='+seen:''));
+  ['snapshot','pulse','refused'].forEach(function(name){src.addEventListener(name,relay);});
+  src.onerror=function(){if(src&&src.readyState===2){shut();lost=setTimeout(listen,15000);}};
+}
+// The scripts at the end of the page have their say first.
+function start(){all('[data-principal]').forEach(function(c){c.dripFrom=c.cloneNode(true);});clock();arm();tick();setInterval(tick,1000);setTimeout(listen,0);}
+if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',start);}else{start();}
+window.addEventListener('pagehide',shut);
+window.addEventListener('pageshow',function(e){if(e.persisted){due();listen();}});
+})();"##
+}
+
+pub fn agents_live_css() -> str {
+    r##".deleg-hold{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-1) var(--s-2);width:100%;min-width:0;padding:6px 8px;
+  border:var(--hair-2);border-radius:var(--r-2);background:var(--bg-1);color:var(--text)}
+.deleg-hold:hover{border-color:var(--line-3);background:var(--panel-2);text-decoration:none}
+.deleg-hold-title{min-width:0;overflow-wrap:anywhere;font-weight:500;font-size:var(--fs-2)}
+.deleg-note{flex-basis:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-1);color:var(--text-2)}
+.deleg-left{margin-left:auto;font-variant-numeric:tabular-nums;font:500 var(--fs-0)/1 var(--mono);color:var(--amber);white-space:nowrap}
+.deleg-side{display:flex;flex-direction:column;align-items:flex-end;gap:var(--s-2)}
+.deleg-say{position:absolute;right:var(--s-3);top:calc(100% - 4px);z-index:4;max-width:min(420px,calc(100% - 24px));padding:6px 10px;
+  border:1px solid var(--red);border-radius:var(--r-2);background:var(--panel-3);color:var(--text);font:500 var(--fs-1)/1.4 var(--sans)}
+.deleg-say:empty{display:none}
+.blast-say{min-height:1.5em;color:var(--red)}
+.deleg-card,.deleg-hold,.cap-line .cap-chip{transition:opacity .3s var(--ease),border-color .15s var(--ease),background-color .15s var(--ease)}
+.deleg-card.is-doomed{outline:2px solid var(--red);outline-offset:1px;background:var(--red-wash)}
+.cap-line.is-doomed .cap-chip{border-color:var(--red)}
+.deleg-hold.is-doomed{border:1px dashed var(--red)}
+.cap-chip a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+.deleg-card.is-gone{border-style:dashed;border-color:var(--red);background:transparent}
+.deleg-card.is-gone>:not(.deleg-side){opacity:.55}
+.deleg-card.is-born{animation:deleg-born .5s var(--ease)}
+@keyframes deleg-born{from{opacity:0;transform:translateY(-6px);border-color:var(--cyan)}}
+.is-sifted .deleg-card:not([data-working]),.is-sifted .deleg-children:not(:has([data-working])){display:none}
+@media (max-width:720px){.deleg-card{grid-template-columns:auto minmax(0,1fr)}.deleg-side{grid-column:1/-1;flex-direction:row-reverse;align-items:center}}
+@media (prefers-reduced-motion:reduce){.deleg-card,.deleg-hold,.cap-line .cap-chip{transition:none}.deleg-card.is-born{animation:none}}
+"##
+}

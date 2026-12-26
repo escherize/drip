@@ -1,0 +1,270 @@
+namespace drip.web
+
+// Tests for the live delegation tree. What a revocation is said to end is compared with what the
+// kernel really stops honouring once it is made. How the page follows the pulse is checked in a
+// browser against a running server.
+
+/// A planner under the founder with two workers and a bot below one of them; Grace, a person, with
+/// a bot of hers; and a second way in for one worker, granted by the founder directly.
+priv struct Crew {
+    fx: WebFx
+    planner: drip.engine.Spawned
+    ann: drip.engine.Spawned
+    ben: drip.engine.Spawned
+    kid: drip.engine.Spawned
+    hers: drip.engine.Spawned
+    /// Ben's other capability.
+    spare: drip.engine.Minted
+}
+
+priv fn crew() -> Crew needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let fx = web_setup()?
+    let planner = wspawn(mut fx.eng, fx.root, "planner", "DRIP-1", 3)?
+    let ann = wspawn(mut fx.eng, planner.token, "ann", "DRIP-3", 2)?
+    let ben = wspawn(mut fx.eng, planner.token, "ben", "DRIP-2", 0)?
+    let kid = wspawn(mut fx.eng, ann.token, "kid", "DRIP-4", 0)?
+    // Hers cannot outlive her own grant, which runs for a day.
+    let day = drip.ocap.CapRequest { scope: drip.ocap.CapScope.subtree_of(wnode("DRIP-7")?), rights: wrights(), max_bot_depth: 0, expires_at: .Some(drip.engine.MANUAL_EPOCH + 3600), kind: .BotSpawn }
+    let hers = match fx.eng.run(fx.invite.token, .SpawnBot { display: wtitle("hers")?, request: day })? {
+        .Spawned(s) => s,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a bot" },
+    }
+    let req = drip.ocap.CapRequest { scope: drip.ocap.CapScope.stream_only(fx.stream), rights: wrights(), max_bot_depth: 0, expires_at: .None, kind: .Delegate }
+    let spare = match fx.eng.run(fx.root, .MintCapability { holder: ben.bot.clone(), request: req })? {
+        .Minted(m) => m,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a capability" },
+    }
+    Crew { fx, planner, ann, ben, kid, hers, spare }
+}
+
+/// `crew`, at work: kid holds DRIP-4 and ben holds DRIP-6 through his other capability.
+priv fn busy_crew() -> Crew needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let c = crew()?
+    let _ = c.fx.eng.run(c.kid.token, .AcquireClaim { node: wnode("DRIP-4")?, ttl: 5400 })?
+    let _ = c.fx.eng.run(c.spare.token, .AcquireClaim { node: wnode("DRIP-6")?, ttl: 300 })?
+    c
+}
+
+/// The start tag of the card of `id`.
+priv fn card_tag(html: str, id: drip.domain.PrincipalId) -> str {
+    let at: u64 = html.find("data-principal=\"${id.as_str()}\"") ?? return ""
+    html[at..html.find_from(">", at) ?? html.len()].clone()
+}
+
+/// The words of attribute `name` in `tag`, sorted.
+priv fn words_in(tag: str, name: str) -> Vec<str> {
+    let lead: str = " ${name}=\""
+    let at: u64 = (tag.find(lead) ?? return []) + lead.len()
+    let text: str = tag[at..tag.find_from("\"", at) ?? at].clone()
+    let out: Vec<str> = [w.clone() for w in text.split(" ") if !w.is_empty()]
+    out.sort()
+    out
+}
+
+/// Every blast entry of `html`: its start tag and its text.
+priv fn blast_entries(html: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in html.split("<li data-blast=")[1..] {
+        let end: u64 = part.find(">") ?? 0
+        out.push((" data-blast=${part[0..end]}", part[end + 1..part.find("</li>") ?? end + 1].clone()))
+    }
+    out
+}
+
+/// What the kernel honours now: capabilities that resolve, principals who hold one, and issues
+/// under a live lease.
+priv fn honoured(st: drip.state.WorldState, now: u64) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let caps: Vec<str> = [c.id.as_str() for c in st.capabilities() if (try drip.ocap.resolve(st, c.id, now)).is_ok()]
+    let people: Vec<str> = [p.id.as_str() for p in st.principals() if st.caps_held_by(p.id).any({ c => (try drip.ocap.resolve(st, c.id, now)).is_ok() })]
+    (caps, people, [c.node.as_str() for c in st.live_claims(now)])
+}
+
+/// What of `was` is missing from `is_now`, sorted.
+priv fn lost(was: Vec<str>, is_now: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [x.clone() for x in was if !is_now.contains(x)]
+    out.sort()
+    out
+}
+
+test "every revocation ends exactly what the page says it will" {
+    let some_people: bool = false
+    let some_leases: bool = false
+    let i: u64 = 0
+    let total: u64 = 1
+    while i < total {
+        provide { drip.engine.TestKernel } {
+            // A fresh workspace for each target, since a revocation cannot be taken back.
+            let c = busy_crew()?
+            let now = drip.engine.Clock.now()
+            let html: str = render_agents_view(c.fx.eng.state(), founder_viewer(c.fx), false, now).as_str()
+            let entries = blast_entries(html)
+            total = entries.len()
+            let (tag, said) = entries[i]
+            let target: str = words_in(tag, "data-blast")[0].clone()
+            let (caps, people, leases) = honoured(c.fx.eng.state(), now)
+            if target.starts_with("cap_") {
+                let _ = c.fx.eng.run(c.fx.root, .RevokeCapability { cap: drip.domain.CapId.parse(target)? })?
+            } else {
+                let _ = c.fx.eng.run(c.fx.root, .RevokePrincipal { principal: drip.domain.PrincipalId.parse(target)? })?
+            }
+            let (caps_left, people_left, leases_left) = honoured(c.fx.eng.state(), now)
+            let (gone_caps, gone_people, gone_leases) = (lost(caps, caps_left), lost(people, people_left), lost(leases, leases_left))
+            assert words_in(tag, "data-ends-caps") == gone_caps
+            assert words_in(tag, "data-ends") == gone_people
+            assert words_in(tag, "data-frees") == gone_leases
+            assert !gone_caps.is_empty()
+            assert said.contains(if gone_leases.len() == 1 { "1 live lease" } else { "${gone_leases.len()} live leases" })
+            if gone_people.len() > 1 { some_people = true }
+            if gone_leases.len() > 1 { some_leases = true }
+        }
+        i += 1
+    }
+    // Nine capabilities below the root one, and eight principals beside the founder.
+    assert total == 17 && some_people && some_leases
+}
+
+test "a second way in outlives one capability but not its holder's creator" {
+    provide { drip.engine.TestKernel } {
+        let c = busy_crew()?
+        let html: str = render_agents_view(c.fx.eng.state(), founder_viewer(c.fx), false, drip.engine.Clock.now()).as_str()
+        for (target, says) in [
+            (c.planner.cap.as_str(), "revokes 3 bots, 1 live lease"), (c.planner.bot.as_str(), "revokes 4 bots, 2 live leases"),
+            (c.ben.cap.as_str(), "revokes 1 capability, no bots, 0 live leases"), (c.spare.cap.as_str(), "revokes 1 capability, no bots, 1 live lease"),
+            (c.fx.invite.cap.as_str(), "revokes 1 person, 1 bot, 0 live leases"),
+        ] {
+            let found: Vec<str> = [e.1.clone() for e in blast_entries(html) if words_in(e.0, "data-blast") == [target.clone()]]
+            assert found == [says.clone()]
+        }
+        // Nobody can revoke the founder's own way in, so nothing is said of it.
+        assert !html.contains("data-blast=\"${c.fx.root_cap.as_str()}\"") && !html.contains("data-blast=\"${c.fx.founder.as_str()}\"")
+    }
+}
+
+test "a three-level tree says who holds what, for how long, and who is at work" {
+    provide { drip.engine.TestKernel } {
+        let c = crew()?
+        // The fixture's own bot holds DRIP-5; without it nobody works.
+        let _ = c.fx.eng.run(c.fx.bot.token, .ReleaseClaim { node: wnode("DRIP-5")? })?
+        let now = drip.engine.Clock.now()
+        let idle: str = without_scripts(render_agents_view(c.fx.eng.state(), founder_viewer(c.fx), false, now).as_str())
+        assert !idle.contains("data-working=") && !idle.contains("data-until=") && !idle.contains("data-hold=")
+        assert card_tag(idle, c.kid.bot).contains(" data-holds=\"\"")
+        let _ = c.fx.eng.run(c.kid.token, .AcquireClaim { node: wnode("DRIP-4")?, ttl: 5400 })?
+        let page: str = render_agents_view(c.fx.eng.state(), founder_viewer(c.fx), false, now).as_str()
+        assert check_page(page)
+        let html: str = without_scripts(page)
+        let kid: str = card_tag(html, c.kid.bot)
+        assert kid.contains(" data-live=\"1\"") && kid.contains(" data-bot=\"1\"") && kid.contains(" data-holds=\"DRIP-4\"")
+        assert words_in(kid, "data-caps") == [c.kid.cap.as_str()] && words_in(kid, "data-from") == [c.ann.cap.as_str()]
+        assert words_in(card_tag(html, c.ben.bot), "data-caps").len() == 2
+        let line: str = cut_out(html, "<a class=\"deleg-hold\" href=\"/n/DRIP-4\" data-hold=\"DRIP-4\">", "</a>")
+        assert line.contains(">holds DRIP-4</span>") && line.contains(">SSE tail</span>")
+        assert line.contains("data-until=\"${now + 5400}\">1h 30m left</span>")
+        // The holder and everyone above it, and nobody beside them.
+        for who in [c.fx.founder.clone(), c.planner.bot.clone(), c.ann.bot.clone(), c.kid.bot.clone()] { assert card_tag(html, who).contains(" data-working=\"1\"") }
+        for who in [c.ben.bot.clone(), c.hers.bot.clone(), c.fx.bot.bot.clone(), c.fx.child.bot.clone()] {
+            assert !card_tag(html, who).is_empty() && !card_tag(html, who).contains("data-working=")
+        }
+        // When the lease has run out nobody works, though no event says so.
+        assert !without_scripts(render_agents_view(c.fx.eng.state(), founder_viewer(c.fx), false, now + 5400).as_str()).contains("data-working=")
+    }
+}
+
+test "a held issue says what it is about in one escaped line, and a scope links to its issue" {
+    provide { drip.engine.TestKernel } {
+        let c = busy_crew()?
+        let now = drip.engine.Clock.now()
+        let note = "# Why\n\n- Stream the **log** <img src=x onerror=alert(9)> with `sse`.\nMore."
+        let .Some(held) = c.fx.eng.state().live_claim(wnode("DRIP-4")?, now) else { fail drip.engine.EngineError.Invalid { why: "no lease" } }
+        let _ = c.fx.eng.run(c.kid.token, .AppendBlock { node: wnode("DRIP-4")?, schema: drip.domain.SchemaTag.parse("body@1")?, body: note, fence: .Some(held.fence) })?
+        let v = founder_viewer(c.fx)
+        v.notes = held_notes(c.fx.eng.state(), c.fx.eng.blobs(), now)
+        // DRIP-5 and DRIP-6 are held as well, but have no description.
+        assert v.notes.len() == 1
+        let html: str = render_agents_view(c.fx.eng.state(), v, false, now).as_str()
+        assert check_page(html)
+        assert hits(html, "<span class=\"deleg-note\">Stream the log &lt;img src=x onerror=alert(9)&gt; with sse.</span>") == 1
+        assert html.contains("<a href=\"/n/DRIP-1\" title=\"Ship &lt;b&gt;v1&lt;/b&gt;\">subtree:DRIP-1</a>")
+        // Redacted, it is gone from here too.
+        let earlier = c.fx.eng.events()?
+        let newest = c.fx.eng.state().blocks_of(wnode("DRIP-4")?)
+        let _ = c.fx.eng.run(c.fx.root, .RedactPayload { payload: newest[newest.len() - 1].payload, reason: "leaked" })?
+        assert held_notes(c.fx.eng.state(), c.fx.eng.blobs(), now).is_empty()
+        // As it is from a replay of the moment before.
+        let sound = c.fx.eng.blobs()
+        let past = drip.state.replay_all(earlier, sound)?
+        assert past.live_claims(now).len() == 3 && held_notes(past, sound, now).is_empty()
+    }
+}
+
+test "the line about an issue is its first line of prose, cut between words" {
+    for (text, line) in [
+        ("", ""), ("# Only a heading\n\n## Another", ""), ("---\n\n> Quoted **first**.\nsecond", "Quoted first."),
+        ("```sh\nrm -rf\n```\n| a | b |\n* Item `one`", "Item one"), ("\n\n  Plain text  \n", "Plain text"),
+    ] { assert first_prose(text) == line }
+    let many: Vec<str> = ["élan" for _ in 0..60]
+    let cut: str = first_prose(std.text.join(many, " "))
+    assert cut.len() <= NOTE_BYTES + 3 && cut.ends_with(" élan...")
+    // Without a space there is still no half character.
+    let solid: str = first_prose(std.text.join(many, ""))
+    assert solid.len() <= NOTE_BYTES + 3 && solid.starts_with("élanélan") && solid.ends_with("...")
+    assert left_text(59) == "59s left" && left_text(61) == "1m 1s left" && left_text(3600) == "1h 0m left"
+}
+
+test "a scoped reader is told of what they may see, and that there may be more" {
+    provide { drip.engine.TestKernel } {
+        let c = busy_crew()?
+        let now = drip.engine.Clock.now()
+        let st = c.fx.eng.state()
+        let eff = c.fx.eng.whoami(c.planner.token)?
+        let seen = st.project(c.fx.eng.blobs(), drip.state.Reach.of(st, eff), eff.holder, "Out of scope")
+        let v = Viewer { principal: c.planner.bot.clone(), cap: c.planner.cap.clone(), csrf: "c" }
+        let page: str = render_agents_view(seen, v, false, now).as_str()
+        assert check_page(page)
+        // Grace's bot works outside DRIP-1, and so does ben through his other capability.
+        assert !page.contains(c.hers.bot.as_str()) && !page.contains(c.spare.cap.as_str()) && !page.contains("DRIP-6")
+        let mine: Vec<str> = [c.fx.bot.bot.as_str(), c.fx.child.bot.as_str(), c.planner.bot.as_str(), c.ann.bot.as_str(), c.ben.bot.as_str(), c.kid.bot.as_str()]
+        let entries = blast_entries(page)
+        assert !entries.is_empty()
+        for e in entries {
+            assert e.1.ends_with(" in your scope; any outside it are hidden and not counted")
+            for p in words_in(e.0, "data-ends") { assert mine.contains(p) }
+        }
+        assert [e.1.clone() for e in entries if words_in(e.0, "data-blast") == [c.ann.bot.as_str()]][0].starts_with("revokes 2 bots, 1 live lease in your scope;")
+        let whole: str = render_agents_view(st, founder_viewer(c.fx), false, now).as_str()
+        assert !blast_entries(whole).any({ e => e.1.contains("scope") })
+    }
+}
+
+test "at an earlier event the tree shows the bots that were alive then" {
+    provide { drip.engine.TestKernel } {
+        let c = busy_crew()?
+        let before = c.fx.eng.events()?
+        let _ = c.fx.eng.run(c.fx.root, .RevokePrincipal { principal: c.planner.bot.clone() })?
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(c.fx)
+        let today: str = render_agents_view(c.fx.eng.state(), v, false, now).as_str()
+        for who in [c.planner.bot.clone(), c.ann.bot.clone(), c.ben.bot.clone(), c.kid.bot.clone()] { assert card_tag(today, who).is_empty() }
+        // Neither are their capabilities, dead with them though never revoked themselves, on offer.
+        for cap in [c.planner.cap.clone(), c.kid.cap.clone(), c.spare.cap.clone()] { assert !today.contains("value=\"${cap.as_str()}\"") }
+        v.replay = .Some(ReplayStamp { seq: before.len() - 1, last: before.len(), at: now, root: "00", base: AGENTS_PATH })
+        let past: str = render_agents_view(drip.state.replay_all(before, c.fx.eng.blobs())?, v, false, now).as_str()
+        assert check_page(past)
+        for who in [c.planner.bot.clone(), c.ann.bot.clone(), c.ben.bot.clone(), c.kid.bot.clone()] { assert card_tag(past, who).contains(" data-live=\"1\"") }
+        assert card_tag(past, c.planner.bot).contains(" data-working=\"1\"") && without_scripts(past).contains("data-people-working=\"1\"")
+        // The past cannot be revoked.
+        assert blast_entries(past).is_empty() && !without_scripts(past).contains("data-blast")
+    }
+}
+
+test "the script writes no markup, opens a stream only when nobody else has, and styles use tokens" {
+    let js: str = agents_script()
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "</", "<!", "adoptNode", "importNode"] { assert !js.contains(bad) }
+    assert hits(js, "new EventSource(") == 1 && js.contains("if(window.__dripPulseOwned||src||!window.EventSource)return;")
+    assert js.contains("addEventListener('drip:pulse'")
+    // A replay leaves before it would follow anything.
+    assert (js.find("hasAttribute('data-live-seq')") ?? 0) < (js.find("addEventListener('drip:pulse'") ?? 0)
+    let css: str = agents_live_css()
+    assert css.contains("prefers-reduced-motion") && !css.contains("rgb") && !css.contains(":#") && !css.contains(" #")
+    for part in css.split("var(")[1..] { assert tokens_css().contains("${part.split(")")[0]}:") }
+}
