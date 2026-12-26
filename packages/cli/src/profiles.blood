@@ -101,20 +101,27 @@ priv fn save_config(path: str, c: StoredConfig) needs { std.sys.Fs } fails { Cli
     }
 }
 
-/// Saves into the config file. The lock keeps two servers that save at once from losing a token.
+/// Runs `f` while holding the lock of the config at `path`. Every change to the config is made in
+/// here, from a `load_config` in here too: two commands that save at once would otherwise lose each
+/// other's tokens. So `f` must not wait for the user or the network.
+priv fn locked<R>(path: str, f: () -> R from { f } fails E) -> R needs { std.sys.Fs } fails { CliError, E } {
+    make_config_dir(path)?
+    std.sys.Fs.with_lock("${path}.lock", .Exclusive, f) catch {
+        std.sys.IoError { path: _, kind } => fail CliError.of(.Failed, "io_error", "cannot lock ${path}: ${kind}"),
+        _ => ?,
+    }
+}
+
+/// Saves into the config file.
 pub layer ProfileSink.Live: ProfileSink needs { std.sys.Env, std.sys.Fs } {
     fn save(name: ProfileName, url: str, token: Option<drip.domain.RawToken>) -> bool fails { CliError } {
         let path = need_config_path()?
         if token is .None && !(std.sys.Fs.exists(path) ?? true) { return false }
-        make_config_dir(path)?
-        std.sys.Fs.with_lock("${path}.lock", .Exclusive) { => sink_profile(path, name.as_str(), url, token)? } catch {
-            std.sys.IoError { path: _, kind } => fail CliError.of(.Failed, "io_error", "cannot lock ${path}: ${kind}"),
-            CliError { exit, code, message, hint } => fail CliError { exit, code, message, hint },
-        }
+        locked(path) { => sink_profile(path, name.as_str(), url, token)? }?
     }
 }
 
-/// What `ProfileSink.save` does to the config at `path`.
+/// What `ProfileSink.save` does to the config at `path`, whose lock is held.
 priv fn sink_profile(path: str, name: str, url: str, token: Option<drip.domain.RawToken>) -> bool needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     let c = load_config()?
     let .Some(t) = token else {
@@ -334,8 +341,7 @@ priv fn login(inv: Invocation, as_json: bool) -> Reply
         .None => .None,
     }
     let path = need_config_path()?
-    let c = load_config()?
-    let url = login_url(inv, invite, name, c)?
+    let url = login_url(inv, invite, name, load_config()?)?
     let anonymous = Server.at(url, .None)?
     let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
         .Some(raw) => .Some(stream_key(raw)?),
@@ -351,25 +357,31 @@ priv fn login(inv: Invocation, as_json: bool) -> Reply
         },
     }
     if token.is_empty() { fail CliError.usage("no token given: pass --token or --invite, or write the token to stdin") }
-    let doc = checked_and_saved(url, token, name, stream, inv.has("--default"), path, mut c) catch {
+    let doc = checked_and_saved(url, token, name, stream, inv.has("--default"), path) catch {
         e => fail if invite is .Some(_) { e.retold("the invite was used, but its sign-in was not saved: ${e.message}; ask for a new invite") } else { e.clone() },
     }
     either<ProfileDoc>(as_json, doc, "signed in to ${doc.url} as ${who(doc)}; saved profile ${name}${if doc.is_default { " (default)" } else { "" }}\n")
 }
 
-priv fn checked_and_saved(url: str, token: str, name: str, stream: Option<drip.domain.StreamKey>, make_default: bool, path: str, mut c: StoredConfig) -> ProfileDoc
-    needs { http.Call, std.sys.Fs } fails { CliError } {
+priv fn checked_and_saved(url: str, token: str, name: str, stream: Option<drip.domain.StreamKey>, make_default: bool, path: str) -> ProfileDoc
+    needs { http.Call, std.sys.Env, std.sys.Fs } fails { CliError } {
     let s = Server.at(url, .Some(token.clone()))?
     let .Some(live) = s.token else { fail CliError.usage("no token given") }
     let me = whoami_doc(s)?
+    let fresh = StoredProfile { url: s.url.clone(), token: live.reveal(), principal: .Some(me.principal.clone()), display: .Some(me.display.clone()), stream: .None }
+    locked(path) { => save_login(path, name, fresh, stream, make_default)? }?
+}
+
+/// Saves `fresh` as profile `name` in the config at `path`, whose lock is held.
+priv fn save_login(path: str, name: str, fresh: StoredProfile, stream: Option<drip.domain.StreamKey>, make_default: bool) -> ProfileDoc
+    needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let c = load_config()?
     let kept: Option<str> = match stream {
         .Some(k) => .Some(k.as_str()),
         // Signing in again on the same server, say with a fresh token, keeps the stream.
-        .None => if c.profiles.get_view(name) is .Some(old) && old.url == s.url { old.stream.clone() } else { .None },
+        .None => if c.profiles.get_view(name) is .Some(old) && old.url == fresh.url { old.stream.clone() } else { .None },
     }
-    c.profiles.insert(name.clone(), StoredProfile {
-        url: s.url.clone(), token: live.reveal(), principal: .Some(me.principal.clone()), display: .Some(me.display.clone()), stream: kept,
-    })
+    c.profiles.insert(name.clone(), StoredProfile { stream: kept, ..fresh.clone() })
     if make_default || c.default is .None { c.default = .Some(name.clone()) }
     save_config(path, c)?
     profile_doc(c, name)?
@@ -424,30 +436,42 @@ priv fn profile_stream(inv: Invocation, stream: drip.domain.StreamKey, as_json: 
     if asked is .None && std.sys.Env.var("DRIP_TOKEN") is .Some(_) {
         fail CliError.usage("DRIP_TOKEN is set, so no profile is in use; name one with --profile")
     }
-    let c = load_config()?
+    let known = load_config()?
     let name = match asked {
         .Some(n) => n.as_str(),
-        .None => default_name(c)?,
+        .None => default_name(known)?,
     }
-    let p = saved_profile(c, name)?
     // Checked when the server can be asked; without one the choice is still saved.
-    if is_missing_stream(p, stream) {
+    if is_missing_stream(saved_profile(known, name)?, stream) {
         fail CliError.of(.NotFound, "not_found", "stream ${stream.as_str()} not found, so it was not saved; 'drip stream' lists them")
     }
-    p.stream = .Some(stream.as_str())
-    c.profiles.insert(name.clone(), p)
-    let doc = profile_doc(c, name)?
-    save_config(need_config_path()?, c)?
+    let path = need_config_path()?
+    let doc = locked(path) { =>
+        let c = load_config()?
+        let p = saved_profile(c, name)?
+        p.stream = .Some(stream.as_str())
+        c.profiles.insert(name.clone(), p)
+        save_config(path, c)?
+        profile_doc(c, name)?
+    }?
     either<ProfileDoc>(as_json, doc, "default stream of profile ${name} is now ${stream.as_str()}\n")
 }
 
+priv fn not_saved(name: str) -> CliError { CliError.of(.NotFound, "not_found", "profile ${name} not found") }
+
 priv fn profile_remove(name: ProfileName, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
-    let c = load_config()?
     let gone = name.as_str()
-    if c.profiles.shift_remove(gone) is .None { fail CliError.of(.NotFound, "not_found", "profile ${gone} not found") }
-    if c.default == .Some(gone.clone()) { c.default = .None }
-    save_config(need_config_path()?, c)?
-    either<ProfileRemovedDoc>(as_json, ProfileRemovedDoc { removed: gone.clone(), default: c.default.clone() }, "removed profile ${gone}\n")
+    // Said first where there is no config at all, since that holds no profile either.
+    if !load_config()?.profiles.contains(gone) { fail not_saved(gone) }
+    let path = need_config_path()?
+    let left: Option<str> = locked(path) { =>
+        let c = load_config()?
+        if c.profiles.shift_remove(gone) is .None { fail not_saved(gone) }
+        if c.default == .Some(gone.clone()) { c.default = .None }
+        save_config(path, c)?
+        c.default.clone()
+    }?
+    either<ProfileRemovedDoc>(as_json, ProfileRemovedDoc { removed: gone.clone(), default: left }, "removed profile ${gone}\n")
 }
 
 priv fn profile_list(as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
@@ -465,10 +489,15 @@ priv fn profile_list(as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } f
 
 priv fn profile_use(chosen: ProfileName, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
     let name = chosen.as_str()
-    let c = load_config()?
-    c.default = .Some(name.clone())
-    let doc = profile_doc(c, name)?
-    save_config(need_config_path()?, c)?
+    let _ = saved_profile(load_config()?, name)?
+    let path = need_config_path()?
+    let doc = locked(path) { =>
+        let c = load_config()?
+        c.default = .Some(name.clone())
+        let d = profile_doc(c, name)?
+        save_config(path, c)?
+        d
+    }?
     either<ProfileDoc>(as_json, doc, "default profile is now ${name}\n")
 }
 

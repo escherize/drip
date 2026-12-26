@@ -139,6 +139,99 @@ test "no bot decides, closes, claims, unmakes or unlinks a gate, whatever its ri
     }
 }
 
+/// The refusal's text, for one of kind `Guarded`.
+priv fn guarded_why(r: Result<drip.engine.Outcome, drip.engine.EngineError>) -> str {
+    match r {
+        .Err(.Gate(.Guarded { why, .. })) => why.clone(),
+        _ => "",
+    }
+}
+
+test "no bot claims or closes what waits for an open gate, however far behind it" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        // The gate holds the task, the task a part of the release, and that the release itself.
+        let release = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Release")?
+        let part = mk_node(mut fx.eng, fx.root, fx.stream, .Some(release.clone()), "Announce")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: fx.task.clone(), to: part.clone(), kind: .Blocks })?
+        for rejected in [false, true] {
+            if rejected { decide(mut fx, fx.ann, false, "")? }
+            let before = fx.eng.seq()
+            for k in [fx.task.clone(), part.clone(), release.clone()] {
+                let claim = try fx.eng.run(fx.bot, .AcquireClaim { node: k.clone(), ttl: 60 })
+                assert guarded_why(claim).contains("gate ${fx.gate.as_str()}")
+                for status in ["done", "cancelled"] {
+                    assert gate_refusal(try fx.eng.run(fx.bot, relabel(k, [label("status", status)], []))) == "guarded"
+                }
+                assert gate_refusal(try fx.eng.run(fx.bot, relabel(k, [label("status", "todo"), label("status", "done")], []))) == "guarded"
+            }
+            assert fx.eng.seq() == before && fx.eng.ready_frontier().is_empty()
+        }
+        // Whatever does not close it is still a bot's to write.
+        let _ = fx.eng.run(fx.bot, relabel(fx.task, [label("status", "in-review")], []))?
+        let _ = fx.eng.run(fx.bot, relabel(fx.task, [label("status", "todo")], []))?
+        decide(mut fx, fx.ann, true, "")?
+        for k in [fx.task.clone(), part, release] {
+            let _ = fx.eng.run(fx.bot, .AcquireClaim { node: k.clone(), ttl: 60 })?
+            let _ = fx.eng.run(fx.bot, .CompleteNode { node: k.clone(), fence: .Some(fence_of(fx.eng, k)?) })?
+        }
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a lease from before the gate completes nothing behind it, but can be renewed and given back" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let work = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Work")?
+        let _ = fx.eng.run(fx.bot, .AcquireClaim { node: work.clone(), ttl: 600 })?
+        let fence: Option<u64> = .Some(fence_of(fx.eng, work)?)
+        // As `drip_request_approval` does for a worker confined to its issue.
+        let _ = mk_gate(mut fx.eng, fx.bot, fx.stream, .Some(work.clone()))?
+        assert gate_refusal(try fx.eng.run(fx.bot, .CompleteNode { node: work.clone(), fence })) == "guarded"
+        assert gate_refusal(try fx.eng.run(fx.bot, .UpdateNode { node: work.clone(), title: .None, set: [label("status", "done")], clear: [], fence })) == "guarded"
+        let _ = fx.eng.run(fx.bot, .RenewClaim { node: work.clone(), ttl: 600, fence })?
+        let _ = fx.eng.run(fx.bot, .ReleaseClaim { node: work.clone(), fence })?
+        assert gate_refusal(try fx.eng.run(fx.bot, .AcquireClaim { node: work, ttl: 60 })) == "guarded"
+    }
+}
+
+test "a person may go on without the gate, and what they close lets go what waited for it" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let after = mk_node(mut fx.eng, fx.root, fx.stream, .None, "After")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: fx.task.clone(), to: after.clone(), kind: .Blocks })?
+        let _ = fx.eng.run(fx.ann, .AcquireClaim { node: fx.task.clone(), ttl: 60 })?
+        let _ = fx.eng.run(fx.ann, .CompleteNode { node: fx.task.clone(), fence: .Some(fence_of(fx.eng, fx.task)?) })?
+        assert fx.eng.state().is_awaiting(fx.gate) && fx.eng.ready_frontier() == [after.clone()]
+        // The task is closed, so a bot may edit it, and the gate behind it holds nothing any more.
+        let _ = fx.eng.run(fx.bot, relabel(fx.task, [label("status", "cancelled")], []))?
+        let _ = fx.eng.run(fx.bot, .AcquireClaim { node: after, ttl: 60 })?
+    }
+}
+
+test "an ordinary blocker does not keep a bot from claiming or closing" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let first = mk_node(mut fx.eng, fx.root, fx.stream, .None, "First")?
+        let next = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Next")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: first, to: next.clone(), kind: .Blocks })?
+        let bot = spawn(mut fx.eng, fx.root, "bot", drip.ocap.CapScope.everywhere(), worker_rights(), 0)?
+        let _ = fx.eng.run(bot.token, .AcquireClaim { node: next.clone(), ttl: 60 })?
+        let _ = fx.eng.run(bot.token, .CompleteNode { node: next.clone(), fence: .Some(fence_of(fx.eng, next)?) })?
+    }
+}
+
+test "a bot held back by a gate it cannot see is not told which" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let far = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Far")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: fx.task.clone(), to: far.clone(), kind: .Blocks })?
+        let bot = spawn(mut fx.eng, fx.root, "near", drip.ocap.CapScope.subtree_of(far), worker_rights(), 0)?
+        let why = guarded_why(try fx.eng.run(bot.token, .AcquireClaim { node: far, ttl: 60 }))
+        assert why.contains("a gate outside your scope") && !why.contains(fx.gate.as_str())
+    }
+}
+
 test "a lease from before the node was a gate closes nothing and keeps nobody from deciding" {
     provide { drip.engine.TestKernel } {
         let fx = gate_setup()?

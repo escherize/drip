@@ -59,7 +59,7 @@ drip backup drip-backup.db                       # verified copy of .drip/drip.d
 
 ## Gates
 
-A gate (`kind=gate`, shown as `[GATE]`) is an issue that only a person's decision closes. It cannot be claimed and is never `[READY]`. A bot may ask for one, read it and check it, but never decide it.
+A gate (`kind=gate`, shown as `[GATE]`) is an issue that only a person's decision closes. It cannot be claimed and is never `[READY]`. A bot may ask for one, read it and check it, but never decide it. Until a person approves it, no bot can claim or close what waits for it, directly or through other open issues, or an issue it is part of.
 
 - Ask before anything that cannot be undone: `drip_request_approval`, or `drip new "Deploy?" --parent KEY --label kind=gate --body EVIDENCE` and `drip link GATE ISSUE`. In a plan, use `"gate": true`.
 - Run `drip gate KEY --check && COMMAND` right before acting, even if the gate is closed. An approval stops standing when the gate changes or its approver is revoked. Only a `comment@1` leaves it as it was.

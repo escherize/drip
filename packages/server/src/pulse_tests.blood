@@ -50,10 +50,14 @@ priv fn frontiers(fs: Vec<PulseFrame>) -> Vec<str> {
     out
 }
 
-/// Opens pulse stream `id` as the event loop would.
+/// A capability nobody holds, another for each `n`.
+priv fn lone_cap(n: u64) -> drip.domain.CapId fails { drip.domain.DomainError } { drip.domain.CapId.parse("cap_${100_000_000 + n}")? }
+
+/// Opens pulse stream `id` as the event loop would, but counted against a capability of its own.
 priv fn listen(h: view ServerHandle, id: u64, token: str, after: Option<u64>) fails { drip.domain.DomainError } {
     let who = drip.domain.RawToken.parse(token)?
-    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.pulse.flights.insert(id, PulseFlight { token: who.clone(), session: .None, stream: .None, after }) })
+    let own_cap = lone_cap(id)?
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.pulse.flights.insert(id, PulseFlight { token: who.clone(), cap: own_cap.clone(), session: .None, stream: .None, after }) })
 }
 
 /// Everything stream `id` writes until it waits, and whether it ended.
@@ -329,10 +333,15 @@ priv fn some_command(mut seed: u64, nodes: u64, grants: Vec<AppliedDoc>) -> drip
     if roll(mut seed, 80) == 0 { return .RevokeCapability { cap: cap_id(grants[roll(mut seed, grants.len())].cap ?? "")? } }
     match roll(mut seed, 14) {
         0 => .CreateNode { stream: stream_key("ENG")?, parent: .Some(k), title: title_of("New")?, labels: [] },
-        1 => .CreateNode { stream: stream_key("ENG")?, parent: .Some(k), title: title_of("Gate")?, labels: [label("kind", "gate")?] },
+        // Nobody decides them, and no bot gets work that waits for one: with many, bots would hold nothing.
+        1 => {
+            let kind = if roll(mut seed, 4) == 0 { "gate" } else { "task" }
+            .CreateNode { stream: stream_key("ENG")?, parent: .Some(k), title: title_of("Gate")?, labels: [label("kind", kind)?] }
+        },
         2 | 3 => .AddEdge { from: k, to, kind: .Blocks },
         4 => .RemoveEdge { from: k, to, kind: .Blocks },
-        5 | 6 | 7 => .AcquireClaim { node: k, ttl: 1 + roll(mut seed, 20) },
+        5 | 6 => .AcquireClaim { node: k, ttl: 1 + roll(mut seed, 20) },
+        7 => .ClaimReady { stream: .None, under: .None, ttl: 1 + roll(mut seed, 60) },
         8 => .ReleaseClaim { node: k, fence: .None },
         9 => .AppendBlock { node: k, schema: schema_tag("note@1")?, body: "x", expected_seq: .None, fence: .None },
         _ => .UpdateNode { node: k, title: .None, set: [label("status", statuses[roll(mut seed, statuses.len())])?], clear: [], expected_seq: .None, fence: .None },
@@ -613,6 +622,87 @@ test "at most 200 streams are open, by cookie or by token" {
     }
 }
 
+/// How many waits are open.
+priv fn open_waits(h: view ServerHandle) -> u64 { Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState => s.waits.len() }) }
+
+/// Opens the stream or wait a request asks for, as `DripExchange` does, and leaves it open.
+priv layer StaysOpen(h: view ServerHandle): http.App needs { http.App, drip.engine.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = 1 + open_flights(h) + open_waits(h)
+        if matched(req) is .Some(.Api(.Wait)) {
+            let held = Shared.with_mutex<ServerState, Result<(), ApiError>>(h.state, { mut s: ServerState => try s.open_wait(id, req) })
+            return match held {
+                .Ok(_) => http.Response.bytes(200, []),
+                .Err(e) => error_json(e),
+            }
+        }
+        match move h.open_pulse(http.RequestMeta { request_id: id }, req) {
+            .Some(.Reply(r)) => r,
+            _ => http.Response.bytes(200, []),
+        }
+    }
+}
+
+/// What `path` answers whoever has `token`, or else `cookie`.
+priv fn opened(path: str, token: str, cookie: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    if token.is_empty() { return page(path, cookie)? }
+    Reply.of(http.Call.execute(http.ClientRequest.get("http://local${path}").with_header("Authorization", "Bearer ${token}")?)?)?
+}
+
+/// Has the caller, who sends a token or a cookie, open streams and waits until each is refused, and
+/// checks that somebody else is not.
+priv fn check_quota(token: str, cookie: str, other: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    for (path, most, code) in [("/pulse/stream", MAX_PULSES_EACH, "too_many_streams"), ("/api/v1/wait?mode=ready", MAX_WAITS_EACH, "too_many_waits")] {
+        for _ in 0..most { assert opened(path, token, cookie)?.status == 200 }
+        for _ in 0..3u64 {
+            let full = opened(path, token, cookie)?
+            assert full.status == 429 && full.text.contains(code)
+        }
+        assert opened(path, other, "")?.status == 200
+    }
+}
+
+test "one capability takes only its share of the streams and waits" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h) } {
+            let reader: str = provide { http.Call.Loopback } {
+                plant_tree(root)?
+                bot(root, "reader", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            }
+            provide { StaysOpen(h) } {
+                provide { http.Call.Loopback } {
+                    check_quota(reader, "", root)?
+                    // A place that comes free can be taken again.
+                    h.close_pulse(http.RequestMeta { request_id: 1 })
+                    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.end_wait(MAX_PULSES_EACH + 2) })
+                    // Theirs less the two that ended, and the founder's two.
+                    assert open_flights(h) == MAX_PULSES_EACH && open_waits(h) == MAX_WAITS_EACH
+                }
+            }
+            provide { http.Call.Loopback } {
+                assert page("/pulse/stream", signed_in(reader)?)?.status == 200
+                assert api(.Get, "/wait?mode=ready&timeout=0", reader, "")?.status == 200
+            }
+        }
+    }
+}
+
+test "the visitors of the demo leave the founder their streams and waits" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let made = open_workspace(test_config(true), .None)?
+        let .Some(root) = made.root_token else { fail ApiError.not_found("no root token") }
+        let h = ServerHandle.new(move made.state)
+        defer h.release()
+        provide { DripApp(h) } {
+            let cookie: str = provide { http.Call.Loopback } { cookie_of(page("/demo", "")?) }
+            provide { StaysOpen(h) } { provide { http.Call.Loopback } { check_quota("", cookie, root.reveal())? } }
+        }
+    }
+}
+
 test "a stream opened by cookie ends when its session does" {
     provide { drip.engine.TestKernel } {
         let (h, root) = founded()?
@@ -621,8 +711,9 @@ test "a stream opened by cookie ends when its session does" {
             plant_tree(root)?
             let id = std.text.splitn(signed_in(root)?, "=", 2)[1].clone()
             let who = drip.domain.RawToken.parse(root)?
+            let own_cap = lone_cap(1)?
             Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
-                s.pulse.flights.insert(1, PulseFlight { token: who.clone(), session: .Some(id.clone()), stream: .None, after: .None })
+                s.pulse.flights.insert(1, PulseFlight { token: who.clone(), cap: own_cap.clone(), session: .Some(id.clone()), stream: .None, after: .None })
             })
             assert opening(heard(h, 1)?)?.ready.len() == 2
             Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => let _ = s.sessions.remove(id) })

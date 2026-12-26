@@ -77,6 +77,7 @@ A gate is a node labelled `kind=gate`. It awaits a decision once everything it w
 
 - **Deciding.** `Engine.decide_gate` is the only way to close a gate. It consumes an `ApprovalProof`, which is minted only for a principal that is a `Person`. That is a fact about the principal and not a right, so no capability can pass it to a bot. The fold refuses the same things on replay, so no valid log holds a bot's approval.
 - **No way around.** A bot cannot close a gate, forge an `approval@1` on one, change its kind, or unlink what waits for it.
+- **What waits for it.** While a gate is open, pending or rejected, a bot can neither claim nor close an issue that waits for it: one the gate blocks or is part of, or one that waits for such an issue in turn, as long as every issue in between is open. The refusal is `gate` (409). A lease taken earlier can still be renewed and released. A person may go on without the gate. Like the lease rules, this binds new commands and not the replay of older logs.
 - **What was judged.** Every decision names a `subject_seq`: the newest event that changed the gate's title, labels, incoming edges or blocks, not counting `comment@1` and the `approval@1` of a decision. If the gate has moved on, the decision is refused with `gate_changed`.
 - **What it is worth.** An approval stands while the subject is unchanged and the approver, and everyone they owe their existence to, is live. Closing the gate unblocks its dependents, but the approval can stop standing afterwards. So whoever acts checks right before: `drip gate KEY --check`, `GET /api/v1/gates/{key}/check` or `drip_check_gate`.
 - **Rejecting** leaves the gate open and blocking. It can be decided again.
@@ -125,6 +126,8 @@ The kernel can also spend an approval on a single act (`Engine.use_gate`, event 
 ### Pulse: what is happening now
 
 `GET /pulse/stream` (SSE) opens with a snapshot of leases, ready issues, gates and capabilities, then sends one typed frame per visible event, saying what it changed. `GET /api/v1/pulse` returns the snapshot as JSON. Each frame is cut to its reader's scope when it is sent, and the grant is checked again before every write. A reader more than 500 events behind starts over from a snapshot. The live pages run on this stream.
+
+A server holds at most 200 pulse streams and 1000 waits (`GET /api/v1/wait`), and answers 503 past that. One capability gets at most 16 and 32 of them, and 429 past that, so that no single reader keeps the others out. All visitors of `/demo` share one capability.
 
 ---
 
