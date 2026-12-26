@@ -148,7 +148,7 @@ test "every route refuses a caller without credentials" {
             let checked: u64 = 0
             for r in routes_table() {
                 let path = r.path.clone()
-                for fill in [("{stream}", "ENG"), ("{key}", "ENG-1"), ("{slug}", "board"), ("{id}", "x"), ("{hash}", "x"), ("{code}", "x")] {
+                for fill in [("{stream}", "ENG"), ("{key}", "ENG-1"), ("{slug}", "board"), ("{id}", "x"), ("{hash}", "x"), ("{code}", "x"), ("{card}", "x"), ("*rest", "a/b")] {
                     let (hole, value) = fill
                     path = std.text.replace(path, hole, value)
                 }
@@ -159,7 +159,7 @@ test "every route refuses a caller without credentials" {
                         assert status == 303
                         checked += 1
                     },
-                    .Form(_) | .LogStream => {
+                    .Form(_) | .Feature(_) | .LogStream => {
                         assert status == 401
                         checked += 1
                     },
@@ -172,6 +172,76 @@ test "every route refuses a caller without credentials" {
                 }
             }
             assert checked == routes_table().len() - 15
+        }
+    }
+}
+
+/// Every v0.5 route: its method and a path that matches it.
+priv fn feature_paths() -> Vec<(http.Method, str)> {
+    [
+        (.Get, "/pulse/stream"),
+        (.Get, "/api/v1/pulse"),
+        (.Get, "/api/v1/replay"),
+        (.Get, "/api/v1/gates"),
+        (.Get, "/api/v1/gates/ENG-1/check"),
+        (.Post, "/api/v1/gates/ENG-1/decide"),
+        (.Post, "/n/ENG-1/gate"),
+        (.Post, "/api/v1/caps/x/budget"),
+        (.Post, "/api/v1/spend"),
+        (.Get, "/api/v1/caps/x/spend"),
+        (.Get, "/api/v1/cards"),
+        (.Get, "/card/x/a/b"),
+        (.Post, "/card/x/"),
+        (.Get, "/control"),
+    ]
+}
+
+test "the v0.5 routes say who is asking before they say they are not built" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/views", cookie)?)
+            let features: u64 = 0
+            for r in routes_table() { if r.action is .Feature(_) { features += 1 } }
+            assert features == feature_paths().len()
+            for p in feature_paths() {
+                let (method, path) = p
+                let url = "http://local${path}"
+                let anonymous = Reply.of(http.Call.execute(http.ClientRequest.new(method, url))?)?
+                assert anonymous.status == 401 && !anonymous.text.contains("available")
+                assert Reply.of(http.Call.execute(http.ClientRequest.new(method, url).with_bearer("drip_nonsense")?)?)?.status == 401
+                let known = Reply.of(http.Call.execute(http.ClientRequest.new(method, url).with_bearer(root)?)?)?
+                assert known.status == 501 && known.text.contains("not available yet")
+                if path.starts_with("/api/") || path == "/pulse/stream" { assert known.code() == "not_implemented" }
+                if method is .Post {
+                    // A browser's write needs the page's anti-forgery token as well as its cookie.
+                    let forged = form(path, cookie, "x=1")?
+                    assert forged.status == 403 && !forged.text.contains("available")
+                    let own = http.ClientRequest.post(url).with_header("Cookie", cookie)?.with_header("X-CSRF-Token", csrf)?
+                    let meant = if path.starts_with("/n/") { form(path, cookie, "_csrf=${csrf}")? } else { Reply.of(http.Call.execute(own)?)? }
+                    assert meant.status == 501
+                } else {
+                    assert page(path, cookie)?.status == 501
+                }
+            }
+        }
+    }
+}
+
+test "a page asked for with ?at= goes to replay, once its reader is known" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            for path in ["/s", "/s/ENG/board", "/n/ENG-1", "/log"] {
+                assert page("${path}?at=3", "")?.location == "/signin"
+                assert page("${path}?at=3", cookie)?.status == 501 && page("${path}?at=", cookie)?.status == 501
+                assert page(path, cookie)?.status == 200 && page("${path}?sort=at", cookie)?.status == 200
+            }
         }
     }
 }
@@ -1264,6 +1334,62 @@ test "over real sockets a held wait stalls nobody, and ends on its match or with
             assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.waits.is_empty() })
         }
     }
+}
+
+test "the exchange asks the pulse and the cards about their own flights, and only those" {
+    provide { std.sys.Net.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        let (bound, running) = http.BoundServer.bind(http.ServerConfig {})?
+        defer running.release()
+        defer bound.close()
+        provide { DripApp(h) } {
+            provide { DripExchange(h, running) } {
+                let (pulse, card, other) = (http.RequestMeta { request_id: 7 }, http.RequestMeta { request_id: 8 }, http.RequestMeta { request_id: 9 })
+                let flight = http.FlightId.new(0)
+                Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+                    s.pulse.flights.insert(7, PulseFlight { pending: "data: beat\n\n" })
+                    s.cards.flights.insert(8, CardFlight {})
+                })
+                let out = std.bytes.Bytes.new()
+                assert http.Exchange.pull(pulse, flight, mut out) == .Wait && out.to_str()? == "data: beat\n\n"
+                assert http.Exchange.pull(pulse, flight, mut out) == .Wait && out.to_str()? == "data: beat\n\n"
+                // Nobody's flight: as before, a wait that is over.
+                assert http.Exchange.pull(other, flight, mut std.bytes.Bytes.new()) == .Done
+                let piped = std.bytes.Bytes.new()
+                assert http.Exchange.pipe_chunk(card, flight, std.bytes.of_str("ab"), false, mut piped) == .More
+                assert http.Exchange.pipe_chunk(card, flight, std.bytes.of_str("cde"), true, mut piped) == .Done
+                assert http.Exchange.pipe_chunk(other, flight, std.bytes.of_str("f"), true, mut piped) == .Done
+                assert piped.to_str()? == "abcdef"
+                assert Shared.with_mutex<ServerState, Option<u64>>(h.state, { mut s: ServerState => s.cards.flights.get_cloned(8).map({ move f => f.passed }) }) == .Some(5)
+                let (theirs, plain) = (http.ResponseHead.ok(), http.ResponseHead.ok())
+                http.Exchange.on_send(card, mut theirs)
+                http.Exchange.on_send(other, mut plain)
+                assert theirs.headers.get("cache-control") == .Some("no-store") && plain.headers.get("cache-control") is .None
+                http.Exchange.on_close(other, .PeerClosed)
+                assert open_flights(h) == (1, 1)
+                http.Exchange.on_close(pulse, .PeerClosed)
+                assert open_flights(h) == (0, 1)
+                http.Exchange.on_close(card, .IoError)
+                assert open_flights(h) == (0, 0)
+                // With no stream to open yet, the plain handlers answer.
+                assert http.call_exchange(http.TestReq.get("/pulse/stream")).status == 401
+                assert http.call_exchange(http.TestReq.get("/pulse/stream").bearer(root)).status == 501
+                assert http.call_exchange(http.TestReq.post("/card/x/y").bearer(root)).status == 501
+                assert http.call_exchange(http.TestReq.get("/api/v1/wait?mode=inbox&timeout=0").bearer(root)).status == 200
+                // A stopping server ends every stream it holds.
+                Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.pulse.flights.insert(7, PulseFlight { pending: "late" }) })
+                running.shutdown()
+                let last = std.bytes.Bytes.new()
+                assert http.Exchange.pull(pulse, flight, mut last) == .Done && last.is_empty()
+            }
+        }
+    }
+}
+
+/// How many pulse streams and card pipes are open.
+priv fn open_flights(h: view ServerHandle) -> (u64, u64) {
+    Shared.with_mutex<ServerState, (u64, u64)>(h.state, { mut s: ServerState => (s.pulse.flights.len(), s.cards.flights.len()) })
 }
 
 // ---------------------------------------------------------------------------------------------
