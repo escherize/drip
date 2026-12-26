@@ -1,0 +1,746 @@
+/// Tests for the pulse: what its frames say, to whom, and what holding many streams open costs.
+/// They share the harness of `server_tests.blood`.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------------------------
+
+/// One server-sent event.
+priv struct Sent {
+    event: str
+    id: str
+    data: str
+}
+
+/// The events of `body`; comments and `retry` are left out.
+priv fn sent_in(body: str) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    for part in std.text.split(body, "\n\n") {
+        let x = Sent { event: "", id: "", data: "" }
+        for l in std.text.split(part, "\n") {
+            if l.starts_with("event: ") { x.event = l[7..].clone() }
+            if l.starts_with("id: ") { x.id = l[4..].clone() }
+            if l.starts_with("data: ") { x.data = l[6..].clone() }
+        }
+        if !x.event.is_empty() { out.push(x) }
+    }
+    out
+}
+
+/// The `pulse` frames of `body`.
+priv fn pulses(body: str) -> Vec<PulseFrame> fails { std.json.Bad } {
+    let out: Vec<PulseFrame> = []
+    for x in sent_in(body) { if x.event == "pulse" { out.push(std.json.decode<PulseFrame>(x.data)?) } }
+    out
+}
+
+/// The snapshot that `body` begins with.
+priv fn opening(body: str) -> PulseDoc fails { std.json.Bad } {
+    let all = sent_in(body)
+    assert !all.is_empty() && all[0].event == "snapshot" && all[0].id.is_empty()
+    std.json.decode<PulseDoc>(all[0].data)?
+}
+
+priv fn frontiers(fs: Vec<PulseFrame>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fs {
+        if f.frontier is .Some(x) { out.push("${x.cause ?? "-"} +${std.text.join(x.unlocked, ",")} -${std.text.join(x.locked, ",")}") }
+    }
+    out
+}
+
+/// Opens pulse stream `id` as the event loop would.
+priv fn listen(h: view ServerHandle, id: u64, token: str, after: Option<u64>) fails { drip.domain.DomainError } {
+    let who = drip.domain.RawToken.parse(token)?
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.pulse.flights.insert(id, PulseFlight { token: who.clone(), session: .None, stream: .None, after }) })
+}
+
+/// Everything stream `id` writes until it waits, and whether it ended.
+priv fn hear(h: view ServerHandle, id: u64) -> (bool, str) needs { drip.engine.EventStore, drip.engine.Clock } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let step = http.PullStep.More
+    while step is .More { step = h.pull_pulse(http.RequestMeta { request_id: id }, mut out) ?? .Done }
+    (step is .Done, out.to_str()?)
+}
+
+/// What stream `id`, still open, writes.
+priv fn heard(h: view ServerHandle, id: u64) -> str needs { drip.engine.EventStore, drip.engine.Clock } fails { std.Malformed } {
+    let (over, text) = hear(h, id)?
+    assert !over
+    text
+}
+
+/// Runs `cmd` in the kernel; whether it was accepted.
+priv fn run(h: view ServerHandle, token: drip.domain.RawToken, cmd: drip.engine.Command) -> bool needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => (try s.engine.run(token, cmd)).is_ok() })
+}
+
+priv fn pulse_now(token: str) -> PulseDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/pulse", token, "")?
+    assert r.status == 200 && r.kind == "application/json"
+    std.json.decode<PulseDoc>(r.text)?
+}
+
+priv fn put_status(key: str, token: str, status: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    assert api(.Patch, "/nodes/${key}", token, "{\"labels\":{\"status\":\"${status}\"}}")?.status == 200
+}
+
+/// Makes `from` block `to`.
+priv fn block_on(from: str, to: str, token: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    assert api(.Post, "/nodes/${from}/edges", token, "{\"kind\":\"blocks\",\"to\":\"${to}\"}")?.status < 300
+}
+
+priv const FULL: str = "\"read\",\"write\",\"claim\",\"spawn_issue\",\"spawn_bot\",\"grant\""
+
+// ---------------------------------------------------------------------------------------------
+// What the frames say
+// ---------------------------------------------------------------------------------------------
+
+test "completing a blocker names exactly the dependents it readies" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            // 5 blocks 6, 7 and 8; 8 waits for 4 as well.
+            plant_queue(root)?
+            put_status("ENG-8", root, "todo")?
+            for to in ["ENG-6", "ENG-7", "ENG-8"] { block_on("ENG-5", to, root)? }
+            block_on("ENG-4", "ENG-8", root)?
+            listen(h, 1, root, .None)?
+            let first = opening(heard(h, 1)?)?
+            assert first.ready == ["ENG-3", "ENG-4", "ENG-5"] && first.cursor == log_len(root)? - 1
+            let c = api(.Post, "/nodes/ENG-5/claim", root, "{}")?.applied()?.claim
+            assert c is .Some(_)
+            let fence = if c is .Some(l) { l.fence } else { 0 }
+            let took = pulses(heard(h, 1)?)?
+            assert took.len() == 1 && frontiers(took) == ["ENG-5 + -ENG-5"]
+            assert took[0].lease is .Some(l) && l.state == "acquired" && l.lease.fence == .Some(fence) && l.lease.node == "ENG-5"
+            assert api(.Post, "/nodes/ENG-5/complete", root, "{\"fence\":${fence}}")?.status == 200
+            let text = heard(h, 1)?
+            let done = pulses(text)?
+            assert done.len() == 2 && frontiers(done) == ["ENG-5 +ENG-6,ENG-7 -"]
+            assert done[0].node is .Some(n) && n.node == "ENG-5" && n.status == .Some("done") && n.title is .None
+            assert done[1].lease is .Some(l) && l.state == "released" && l.lease.fence == .Some(fence)
+            assert frame_ids(text) == ["${fence + 1}", "${fence + 2}"]
+            // A comment readies nothing, but its frame still comes.
+            assert api(.Post, "/nodes/ENG-6/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"hi\"}")?.status == 201
+            let note = pulses(heard(h, 1)?)?
+            assert note.len() == 1 && note[0].kind == .Some("BlockAppended") && note[0].about == .Some("ENG-6") && note[0].node is .None && note[0].frontier is .None
+            assert heard(h, 1)? == ""
+        }
+    }
+}
+
+test "revoking a planner lists its whole subtree and the leases it held in one cap frame" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let planner = bot(root, "planner", "stream:ENG", FULL, 2)?
+            let a = bot(planner.token ?? "", "a", "stream:ENG", FULL, 1)?
+            let b = bot(planner.token ?? "", "b", "stream:ENG", "\"read\",\"claim\"", 0)?
+            let leaf = bot(a.token ?? "", "leaf", "subtree:ENG-2", "\"read\",\"claim\"", 0)?
+            let other = bot(root, "other", "stream:ENG", "\"read\"", 0)?
+            let ids: Vec<str> = [(x.cap ?? "").clone() for x in [planner.clone(), a.clone(), b, leaf.clone()]]
+            assert api(.Post, "/nodes/ENG-4/claim", leaf.token ?? "", "{}")?.status == 200
+            listen(h, 1, root, .None)?
+            let first = opening(heard(h, 1)?)?
+            assert first.caps.len() == 6 && first.leases.len() == 1 && first.leases[0].holder == (leaf.principal ?? "")
+            assert api(.Post, "/caps/${planner.cap ?? ""}/revoke", root, "")?.status == 200
+            let fs = pulses(heard(h, 1)?)?
+            assert fs.len() == 1 && fs[0].cap is .Some(x) && x.state == "revoked" && x.cap == .Some(ids[0].clone()) && x.freed == ["ENG-4"]
+            let died: Vec<str> = if fs[0].cap is .Some(x) { x.died.clone() } else { [] }
+            died.sort()
+            ids.sort()
+            assert died == ids && !died.contains(other.cap ?? "")
+            assert frontiers(fs) == ["- +ENG-4 -"]
+            // Revoking what already died takes nobody else along.
+            assert api(.Post, "/caps/${a.cap ?? ""}/revoke", root, "")?.status == 200
+            let again = pulses(heard(h, 1)?)?
+            assert again.len() == 1 && again[0].cap is .Some(x) && x.died.is_empty() && x.freed.is_empty()
+        }
+    }
+}
+
+test "revoking a principal is one cap frame too" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let planner = bot(root, "planner", "stream:ENG", FULL, 2)?
+            let child = bot(planner.token ?? "", "child", "stream:ENG", "\"read\"", 0)?
+            listen(h, 1, root, .None)?
+            let _ = heard(h, 1)?
+            assert api(.Post, "/principals/${planner.principal ?? ""}/revoke", root, "")?.status == 200
+            let fs = pulses(heard(h, 1)?)?
+            assert fs.len() == 1 && fs[0].cap is .Some(x) && x.principal == planner.principal && x.died == [planner.cap ?? "", child.cap ?? ""]
+            let grown = bot(root, "next", "stream:ENG", "\"read\"", 0)?
+            let minted = pulses(heard(h, 1)?)?
+            assert minted.len() == 2 && minted[0].kind == .Some("PrincipalCreated") && minted[0].cap is .None
+            assert minted[1].cap is .Some(x) && x.state == "minted" && x.minted is .Some(m) && m.cap == (grown.cap ?? "") && m.display == "next" && m.scope == "stream:ENG"
+        }
+    }
+}
+
+test "a lease that runs out sends one frame without an id, and keepalives fill the silence" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/nodes/ENG-4/claim", root, "{\"ttl\":10}")?.status == 200
+            listen(h, 1, root, .None)?
+            assert heard(h, 1)?.starts_with("retry: 1000\n\nevent: snapshot\n")
+            drip.engine.ClockControl.advance(9)
+            assert heard(h, 1)? == ""
+            drip.engine.ClockControl.advance(1)
+            let text = heard(h, 1)?
+            let fs = pulses(text)?
+            assert frame_ids(text).is_empty() && fs.len() == 1 && fs[0].seq is .None && fs[0].kind is .None
+            assert fs[0].lease is .Some(l) && l.state == "expired" && l.lease.node == "ENG-4" && frontiers(fs) == ["ENG-4 +ENG-4 -"]
+            drip.engine.ClockControl.advance(14)
+            assert heard(h, 1)? == ""
+            drip.engine.ClockControl.advance(1)
+            assert heard(h, 1)? == ": keepalive\n\n" && heard(h, 1)? == ""
+            // Renewed in time, a lease lives on past its first end.
+            let r = api(.Post, "/nodes/ENG-4/claim", root, "{\"ttl\":10}")?.applied()?
+            let fence = r.seq
+            drip.engine.ClockControl.advance(9)
+            assert api(.Post, "/nodes/ENG-4/renew", root, "{\"ttl\":30,\"fence\":${fence}}")?.status == 200
+            drip.engine.ClockControl.advance(1)
+            let both = pulses(heard(h, 1)?)?
+            assert both.len() == 2 && both[1].lease is .Some(l) && l.state == "renewed" && l.lease.fence == .Some(fence)
+            assert pulse_now(root)?.leases.len() == 1
+        }
+    }
+}
+
+test "a gate is announced when it waits for a person, and when one decided" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Ship?\",\"labels\":{\"kind\":\"gate\"}}")?.status == 201
+            block_on("ENG-4", "ENG-5", root)?
+            block_on("ENG-5", "ENG-3", root)?
+            let who = drip.domain.RawToken.parse(root)?
+            let gate = node_key("ENG-5")?
+            listen(h, 1, root, .None)?
+            assert opening(heard(h, 1)?)?.gates.is_empty()
+            put_status("ENG-4", root, "done")?
+            let waits = pulses(heard(h, 1)?)?
+            assert waits.len() == 1 && waits[0].gate is .Some(g) && g.awaiting == ["ENG-5"] && g.decided is .None && frontiers(waits) == ["ENG-4 +ENG-2 -ENG-4"]
+            put_status("ENG-4", root, "todo")?
+            let off = pulses(heard(h, 1)?)?
+            assert off[0].gate is .Some(g) && g.withdrawn == ["ENG-5"]
+            put_status("ENG-4", root, "done")?
+            let _ = heard(h, 1)?
+            for approved in [false, true] {
+                let subject: u64 = Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState =>
+                    match s.engine.state().gate(gate) {
+                        .Some(g) => g.subject_seq,
+                        .None => 0,
+                    }
+                })
+                assert run(h, who, .DecideGate { gate: gate.clone(), approved, subject_seq: subject, comment: "" })
+                let fs = pulses(heard(h, 1)?)?
+                assert fs[0].gate is .Some(g) && g.withdrawn.is_empty() && g.decided is .Some(v) && v.node == "ENG-5" && v.approved == approved
+                assert frontiers(fs) == (if approved { ["ENG-5 +ENG-3 -"] } else { [] })
+                assert pulse_now(root)?.gates.is_empty()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frames against the state
+// ---------------------------------------------------------------------------------------------
+
+/// What a client knows that has seen one snapshot and then only `pulse` frames.
+priv struct Client {
+    leases: Map<str, str>
+    ready: Set<str>
+    gates: Set<str>
+    caps: Set<str>
+    last: u64
+}
+
+priv fn lease_gist(l: PulseLease) -> str { "${l.node}/${l.holder}/${l.fence ?? 0}/${l.acquired_at ?? 0}/${l.expires_at}" }
+
+priv fn Client.of(d: PulseDoc) -> Client {
+    let c = Client { leases: Map.new(), ready: [], gates: [], caps: [], last: d.cursor }
+    for l in d.leases { c.leases.insert(l.node.clone(), lease_gist(l)) }
+    for k in d.ready { c.ready.insert(k.clone()) }
+    for k in d.gates { c.gates.insert(k.clone()) }
+    for x in d.caps { c.caps.insert(x.cap.clone()) }
+    c
+}
+
+/// Follows `f`; false when it contradicts what the client knew.
+priv fn Client.take(mut c: Client, f: PulseFrame) -> bool {
+    let sound = true
+    if f.seq is .Some(n) {
+        if n <= c.last { sound = false }
+        c.last = n
+    }
+    if f.lease is .Some(l) {
+        if l.state == "acquired" || l.state == "renewed" {
+            c.leases.insert(l.lease.node.clone(), lease_gist(l.lease))
+        } else if c.leases.remove(l.lease.node) is .None { sound = false }
+    }
+    if f.frontier is .Some(x) {
+        for k in x.unlocked { if !c.ready.insert(k.clone()) { sound = false } }
+        for k in x.locked { if !c.ready.remove(k) { sound = false } }
+    }
+    if f.gate is .Some(g) {
+        for k in g.awaiting { if !c.gates.insert(k.clone()) { sound = false } }
+        for k in g.withdrawn { if !c.gates.remove(k) { sound = false } }
+        if g.decided is .Some(v) { let _ = c.gates.remove(v.node) }
+    }
+    if f.cap is .Some(x) {
+        if x.minted is .Some(m) { c.caps.insert(m.cap.clone()) }
+        for k in x.died { if !c.caps.remove(k) { sound = false } }
+        for k in x.freed { if c.leases.remove(k) is .None { sound = false } }
+    }
+    sound
+}
+
+priv fn sorted(move xs: Vec<str>) -> str {
+    xs.sort()
+    std.text.join(xs, " ")
+}
+
+priv fn Client.gist(c: Client) -> str { "L ${sorted(c.leases.values())} R ${sorted(c.ready.items())} G ${sorted(c.gates.items())} C ${sorted(c.caps.items())}" }
+
+/// The next of a fixed sequence of numbers below `n`.
+priv fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 48_271) % 2_147_483_647
+    seed % n
+}
+
+priv fn some_command(mut seed: u64, nodes: u64, grants: Vec<AppliedDoc>) -> drip.engine.Command fails { ApiError } {
+    let k = node_key("ENG-${1 + roll(mut seed, nodes)}")?
+    let to = node_key("ENG-${1 + roll(mut seed, nodes)}")?
+    let statuses: Vec<str> = ["done", "todo", "in-review", "cancelled"]
+    if roll(mut seed, 80) == 0 { return .RevokeCapability { cap: cap_id(grants[roll(mut seed, grants.len())].cap ?? "")? } }
+    match roll(mut seed, 14) {
+        0 => .CreateNode { stream: stream_key("ENG")?, parent: .Some(k), title: title_of("New")?, labels: [] },
+        1 => .CreateNode { stream: stream_key("ENG")?, parent: .Some(k), title: title_of("Gate")?, labels: [label("kind", "gate")?] },
+        2 | 3 => .AddEdge { from: k, to, kind: .Blocks },
+        4 => .RemoveEdge { from: k, to, kind: .Blocks },
+        5 | 6 | 7 => .AcquireClaim { node: k, ttl: 1 + roll(mut seed, 20) },
+        8 => .ReleaseClaim { node: k, fence: .None },
+        9 => .AppendBlock { node: k, schema: schema_tag("note@1")?, body: "x", expected_seq: .None, fence: .None },
+        _ => .UpdateNode { node: k, title: .None, set: [label("status", statuses[roll(mut seed, statuses.len())])?], clear: [], expected_seq: .None, fence: .None },
+    }
+}
+
+/// What `f` reports, by name.
+priv fn tags(f: PulseFrame) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.lease is .Some(l) { out.push(l.state.clone()) }
+    if f.frontier is .Some(x) {
+        if !x.unlocked.is_empty() { out.push("unlocked") }
+        if !x.locked.is_empty() { out.push("locked") }
+    }
+    if f.gate is .Some(g) {
+        if !g.awaiting.is_empty() { out.push("awaiting") }
+        if !g.withdrawn.is_empty() { out.push("withdrawn") }
+    }
+    if f.cap is .Some(c) {
+        if !c.died.is_empty() { out.push("died") }
+        if !c.freed.is_empty() { out.push("freed") }
+    }
+    out
+}
+
+test "a client that only follows frames knows what a fresh snapshot says" {
+    // Everything the frames can say has to come up, or this shows nothing.
+    let met: Set<str> = []
+    for start in 1..=16 {
+        provide { drip.engine.TestKernel } {
+            let (h, root) = founded()?
+            defer h.release()
+            provide { DripApp(h), http.Call.Loopback } {
+                plant_queue(root)?
+                let grants: Vec<AppliedDoc> = []
+                for i in 0..8 { grants.push(bot(root, "bot ${i}", "subtree:ENG-${1 + i % 4}", FULL, 1)?) }
+                // Half of the commands come from the root, the others from a bot each.
+                let hands: Vec<drip.domain.RawToken> = []
+                for g in grants {
+                    hands.push(drip.domain.RawToken.parse(g.token ?? "")?)
+                    hands.push(drip.domain.RawToken.parse(root)?)
+                }
+                // The second reader sees one branch only.
+                let viewer = bot(root, "viewer", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+                let tokens: Vec<str> = [root.clone(), viewer]
+                let clients: Vec<Client> = []
+                for i in 0..2 {
+                    listen(h, i + 1, tokens[i], .None)?
+                    clients.push(Client.of(opening(heard(h, i + 1)?)?))
+                }
+                let seed: u64 = start * 7919
+                let accepted: u64 = 0
+                for _ in 0..150 {
+                    // One to three commits before anybody looks.
+                    for _ in 0..1 + roll(mut seed, 3) {
+                        let nodes: u64 = Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState => s.engine.nodes().len() })
+                        let cmd = some_command(mut seed, nodes, grants)?
+                        if run(h, hands[roll(mut seed, hands.len())], cmd) { accepted += 1 }
+                        drip.engine.ClockControl.advance(roll(mut seed, 3))
+                    }
+                    for i in 0..2 {
+                        for f in pulses(heard(h, i + 1)?)? {
+                            assert clients[i].take(f)
+                            for t in tags(f) { met.insert(t.clone()) }
+                        }
+                        assert clients[i].gist() == Client.of(pulse_now(tokens[i])?).gist()
+                    }
+                }
+                assert accepted > 100
+            }
+        }
+    }
+    assert sorted(met.items()) == "acquired awaiting died expired freed locked released unlocked withdrawn"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who sees what
+// ---------------------------------------------------------------------------------------------
+
+test "a scoped stream never mentions what is outside its scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let me = bot(root, "insider", "subtree:ENG-2", "\"read\"", 0)?
+            let spy = bot(root, "nightjar-bot", "subtree:ENG-3", FULL, 1)?
+            // 3 is outside and blocks 4, which is inside.
+            block_on("ENG-3", "ENG-4", root)?
+            listen(h, 1, me.token ?? "", .None)?
+            let transcript = heard(h, 1)?
+            let first = opening(transcript)?
+            assert first.ready.is_empty() && first.caps.len() == 1 && first.caps[0].cap == (me.cap ?? "") && first.caps[0].parent is .None
+            // Business outside: a lease, a title, a label, a grant, a stream, a new blocker.
+            let c = api(.Post, "/nodes/ENG-3/claim", spy.token ?? "", "{}")?.applied()?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Elsewhere\"}")?.status == 201
+            assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"nightjar plans\"}")?.status == 201
+            let late = bot(spy.token ?? "", "nightjar-child", "subtree:ENG-3", "\"read\"", 0)?
+            assert api(.Post, "/caps/${late.cap ?? ""}/revoke", root, "")?.status == 200
+            assert heard(h, 1)? == ""
+            // Its completion shows only as the unlock inside.
+            assert api(.Post, "/nodes/ENG-3/complete", spy.token ?? "", "{\"fence\":${c.seq}}")?.status == 200
+            let unlocked = heard(h, 1)?
+            let fs = pulses(unlocked)?
+            assert fs.len() == 1 && fs[0].kind is .None && fs[0].actor is .None && fs[0].about is .None && fs[0].node is .None && frontiers(fs) == ["- +ENG-4 -"]
+            transcript.push(unlocked)
+            // One edge, seen from its inner end.
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"nightjar II\"}")?.status == 201
+            block_on("ENG-4", "ENG-5", root)?
+            let edge = heard(h, 1)?
+            let es = pulses(edge)?
+            assert es.len() == 1 && es[0].kind == .Some("EdgeAdded") && es[0].about is .None && es[0].frontier is .None
+            transcript.push(edge)
+            put_status("ENG-4", root, "done")?
+            let done = heard(h, 1)?
+            assert frontiers(pulses(done)?) == ["ENG-4 +ENG-2 -ENG-4"]
+            transcript.push(done)
+            for secret in ["ENG-1\"", "ENG-3", "ENG-5", "OPS", "nightjar", "Secret", "Elsewhere", "@ada", "Ada", spy.principal ?? "", spy.cap ?? "", late.principal ?? "", late.cap ?? "", "\"*\""] {
+                assert !transcript.contains(secret)
+            }
+            // The same lists over the JSON route.
+            let doc = api(.Get, "/pulse", me.token ?? "", "")?
+            assert !doc.text.contains("ENG-3") && !doc.text.contains("nightjar") && !doc.text.contains("ENG-1\"")
+        }
+    }
+}
+
+test "a stream named in the query narrows an unscoped reader, and a foreign one is refused" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Elsewhere\"}")?.status == 201
+            assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"Other\"}")?.status == 201
+            let ready = std.json.decode<PulseDoc>(api(.Get, "/pulse?stream=OPS", root, "")?.text)?.ready
+            assert ready == ["OPS-1"] && pulse_now(root)?.ready.len() == 3
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let foreign = api(.Get, "/pulse?stream=OPS", child, "")?
+            assert foreign.status == 403 && foreign.code() == "out_of_scope"
+            let blind = bot(root, "blind", "stream:ENG", "\"write\"", 0)?.token ?? ""
+            assert api(.Get, "/pulse", blind, "")?.code() == "missing_right"
+        }
+    }
+}
+
+test "a reader whose grant ends gets one refused frame and no other" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let parent = bot(root, "planner", "stream:ENG", FULL, 2)?
+            let me = bot(parent.token ?? "", "watcher", "stream:ENG", "\"read\"", 0)?
+            listen(h, 1, me.token ?? "", .None)?
+            let _ = heard(h, 1)?
+            put_status("ENG-4", root, "done")?
+            assert api(.Post, "/caps/${parent.cap ?? ""}/revoke", root, "")?.status == 200
+            put_status("ENG-3", root, "done")?
+            let (over, bye) = hear(h, 1)?
+            let last = sent_in(bye)
+            assert over && last.len() == 1 && last[0].event == "refused" && last[0].data.contains("capability_revoked") && !bye.contains("ENG-")
+            assert hear(h, 1)? == (true, "")
+            // Time ends a grant without an event: the next beat finds out.
+            let brief = api(.Post, "/bots", root, "{\"display\":\"brief\",\"scope\":\"stream:ENG\",\"rights\":[\"read\"],\"ttl\":10}")?.applied()?
+            listen(h, 2, brief.token ?? "", .None)?
+            let _ = heard(h, 2)?
+            drip.engine.ClockControl.advance(15)
+            let (ended, why) = hear(h, 2)?
+            assert ended && why.contains("event: refused\n") && why.contains("capability_expired") && !why.contains("keepalive")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Coming back
+// ---------------------------------------------------------------------------------------------
+
+/// Adds `n` comments, which are one event each.
+priv fn chatter(root: str, n: u64) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    for _ in 0..n { assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"x\"}")?.status == 201 }
+}
+
+test "a stream that resumes gets every event after its cursor once" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            listen(h, 1, root, .None)?
+            let start = opening(heard(h, 1)?)?.cursor
+            chatter(root, 3)?
+            assert api(.Post, "/nodes/ENG-4/claim", root, "{\"ttl\":5}")?.status == 200
+            assert frame_ids(heard(h, 1)?) == ["${start + 1}", "${start + 2}", "${start + 3}", "${start + 4}"]
+            // While nobody listens a lease runs out and more is written.
+            h.close_pulse(http.RequestMeta { request_id: 1 })
+            drip.engine.ClockControl.advance(5)
+            chatter(root, 2)?
+            for restarted in [false, true] {
+                if restarted { Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.pulse = PulseState.new() }) }
+                for back in 1..=6 {
+                    let req = http.ClientRequest.get("http://local/pulse/stream").with_bearer(root)?.with_header("Last-Event-ID", "${start + back}")?
+                    let r = Reply.of(http.Call.execute(req)?)?
+                    assert r.status == 200 && r.kind == "text/event-stream"
+                    assert opening(r.text)?.cursor == start + back && opening(r.text)?.leases.is_empty()
+                    assert frame_ids(r.text) == ["${n}" for n in start + back + 1..start + 7]
+                }
+            }
+            // A cursor from the future is no cursor.
+            assert pulse_now(root)?.cursor == start + 6
+            listen(h, 2, root, .Some(start + 999))?
+            let odd = heard(h, 2)?
+            assert opening(odd)?.cursor == start + 6 && frame_ids(odd).is_empty()
+        }
+    }
+}
+
+test "a reader more than 500 events behind starts over from a snapshot, and nothing piles up for it" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for id in 1..=2 {
+                listen(h, id, root, .None)?
+                let _ = heard(h, id)?
+            }
+            let start = log_len(root)? - 1
+            for i in 0..PULSE_LAG {
+                chatter(root, 1)?
+                if i % 100 == 0 { h.send_pulse(http.RequestMeta { request_id: 9 }, mut http.ResponseHead.ok()) }
+            }
+            // 500 behind is not too far.
+            let all = heard(h, 1)?
+            assert frame_ids(all) == ["${n}" for n in start + 1..start + 501] && !all.contains("snapshot")
+            chatter(root, 1)?
+            let over = heard(h, 2)?
+            assert opening(over)?.cursor == start + 501 && frame_ids(over).is_empty() && !over.contains("retry")
+            assert frame_ids(heard(h, 1)?) == ["${start + 501}"]
+            chatter(root, 1)?
+            assert frame_ids(heard(h, 2)?) == ["${start + 502}"]
+            assert Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState => s.pulse.beats.len() }) == PULSE_LAG
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Over the exchange and real sockets
+// ---------------------------------------------------------------------------------------------
+
+test "at most 200 streams are open, by cookie or by token" {
+    provide { std.sys.Net.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        let (bound, running) = http.BoundServer.bind(http.ServerConfig {})?
+        defer running.release()
+        defer bound.close()
+        provide { DripApp(h) } {
+            let cookie: str = provide { http.Call.Loopback } { signed_in(root)? }
+            // One-shot calls use low request ids, and close what they opened.
+            let far: u64 = 1000
+            for id in 1..MAX_PULSES { listen(h, far + id, root, .None)? }
+            provide { DripExchange(h, running) } {
+                // The last free place.
+                let one = provide { http.Call.Loopback } { page("/pulse/stream", cookie)? }
+                assert one.status == 200 && one.kind == "text/event-stream" && opening(one.text)?.caps.len() == 1
+                assert http.call_exchange(http.TestReq.get("/pulse/stream?after=x").bearer(root)).status == 400
+                assert http.call_exchange(http.TestReq.get("/pulse/stream?stream=OPS").bearer(root)).status == 404
+                listen(h, far, root, .None)?
+                let full = http.call_exchange(http.TestReq.get("/pulse/stream").bearer(root))
+                assert full.status == 503 && full.body_text()?.contains("too_many_streams")
+                let meta = http.RequestMeta { request_id: far }
+                h.close_pulse(meta)
+                assert provide { http.Call.Loopback } { page("/pulse/stream", cookie)?.status } == 200
+                assert h.pull_pulse(meta, mut std.bytes.Bytes.new()) is .None
+            }
+        }
+    }
+}
+
+test "a stream opened by cookie ends when its session does" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let id = std.text.splitn(signed_in(root)?, "=", 2)[1].clone()
+            let who = drip.domain.RawToken.parse(root)?
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+                s.pulse.flights.insert(1, PulseFlight { token: who.clone(), session: .Some(id.clone()), stream: .None, after: .None })
+            })
+            assert opening(heard(h, 1)?)?.ready.len() == 2
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => let _ = s.sessions.remove(id) })
+            put_status("ENG-4", root, "done")?
+            let (over, why) = hear(h, 1)?
+            assert over && why.contains("event: refused\n") && why.contains("unauthenticated") && !why.contains("ENG-")
+        }
+    }
+}
+
+/// Follows one stream over a socket while others write, then stops the server.
+priv fn follow_live(port: u16, token: str, server: http.ServerHandle) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let held = dial(port, wire("GET /pulse/stream", token, ""))?
+    defer std.sys.Net.close_quiet(move held)
+    let got = std.bytes.Bytes.new()
+    let _ = read_to(held, mut got, "event: snapshot")?
+    let writer = dial(port, wire("PATCH /api/v1/nodes/ENG-4", token, "{\"labels\":{\"status\":\"done\"}}"))?
+    defer std.sys.Net.close_quiet(move writer)
+    let _ = read_to(held, mut got, "\"unlocked\":[\"ENG-2\"]")?
+    server.shutdown()
+    read_to(held, mut got, "")?
+}
+
+test "over real sockets a stream hears of a commit, and ends at once with the server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h) } {
+            provide { http.Call.Loopback } { plant_tree(root)? }
+            // With this drain time and no tick, only a stream that ends by itself ends soon.
+            let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(1000), drain_ms: 20_000 })?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let began = std.sys.Clock.wall().ns
+            let (served, said) = scope {
+                let client = fork {
+                    let r: Option<str> = try follow_live(port, root, theirs)
+                    theirs.shutdown()
+                    r ?? ""
+                }
+                let ok = provide { DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let ran: Option<()> = try bound.run()
+                    ran is .Some(_)
+                }
+                let heard: str = match std.tasks.Task.join(move client) {
+                    .Ok(v) => v,
+                    .Err(_) => "",
+                }
+                (ok, heard)
+            }
+            assert served && said.contains("Content-Type: text/event-stream") && said.contains("Cache-Control: no-store") && said.contains("event: pulse\n")
+            assert said.ends_with("0\r\n\r\n") && !said.contains("event: refused")
+            assert std.sys.Clock.wall().ns - began < 5_000_000_000
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.pulse.flights.is_empty() })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it costs
+// ---------------------------------------------------------------------------------------------
+
+/// Toggles `ENG-4` once, which moves the frontier, up to where the response would go out. Returns how
+/// long that took, in ns.
+priv fn timed_commit(h: view ServerHandle, root: str, i: u64) -> u64
+    needs { http.Call, std.sys.Clock, drip.engine.EventStore, drip.engine.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let start = std.sys.Clock.now()
+    put_status("ENG-4", root, if i % 2 == 0 { "done" } else { "todo" })?
+    h.send_pulse(http.RequestMeta { request_id: 0 }, mut http.ResponseHead.ok())
+    std.sys.Clock.now() - start
+}
+
+priv fn median(move xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+test "100 open streams over 1,000 commits keep nothing but cursors, and slow no commit by a fifth" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let scoped = bot(root, "scoped", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for id in 1..=100 {
+                if id % 4 == 0 { listen(h, id, scoped, .None)? } else { listen(h, id, root, .None)? }
+                let _ = heard(h, id)?
+            }
+            let quiet: Vec<u64> = []
+            let busy: Vec<u64> = []
+            let heard_all: u64 = 0
+            // In turns of 50 with and without streams, so that a slow spell of the machine hits both.
+            for turn in 0..40 {
+                let apart = Map.new<u64, PulseFlight>()
+                let with_streams = turn % 2 == 0
+                if !with_streams { Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => apart = std.mem.take(mut s.pulse.flights) }) }
+                for i in 0..50 {
+                    let ns = timed_commit(h, root, i)?
+                    if !with_streams {
+                        quiet.push(ns)
+                        continue
+                    }
+                    busy.push(ns)
+                    for id in 1..=100 { heard_all += frame_ids(heard(h, id)?).len() }
+                }
+                if !with_streams {
+                    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.pulse.flights = apart.clone() })
+                    // They catch up on what they missed.
+                    for id in 1..=100 { heard_all += frame_ids(heard(h, id)?).len() }
+                }
+            }
+            let (beats, flights) = Shared.with_mutex<ServerState, (u64, u64)>(h.state, { mut s: ServerState => (s.pulse.beats.len(), s.pulse.flights.len()) })
+            assert beats == PULSE_LAG && flights == 100
+            assert busy.len() == 1000 && heard_all == 100 * 2000
+            let (without, with) = (median(quiet), median(busy))
+            assert with * 5 < without * 6
+        }
+    }
+}
