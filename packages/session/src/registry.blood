@@ -1,0 +1,146 @@
+/// Atomic local session registry under `SessionDir`.
+///
+/// Each live session descriptor lives at `<session_dir>/<NODE_KEY>.json` and is written
+/// via `std.sys.Fs.write`, which under `std.sys.SystemFs` delegates to `std.os.save_atomic`:
+/// creating a sibling temporary file with mode `0600` (masked by `umask`), calling `fsync`,
+/// atomically renaming over the target path, and syncing the parent directory.
+namespace drip.session
+
+/// Validates core fields of a `SessionRecord` before persisting or after loading.
+priv fn validate_record(record: SessionRecord) -> drip.domain.NodeKey fails { SessionError } {
+    let key = drip.domain.NodeKey.parse(record.node) catch {
+        e => fail .InvalidRecord { reason: "invalid node key: ${e}" },
+    }
+    let _ = SessionToken.parse(record.token)?
+    let _ = SessionState.parse(record.state)?
+    key
+}
+
+/// Ensures `dir` exists, preferring owner-only `0700` permissions when creating the leaf directory.
+priv fn ensure_session_dir(dir: SessionDir) needs { std.sys.Fs } fails { SessionError } {
+    let path = dir.as_str()
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail .Io { message: "failed to stat session dir ${path}: ${e}" },
+    }
+    if exists { return }
+    let created: Option<std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(path, 448u32)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if created is .Some(err) {
+        if err.kind is .Exists { return }
+        std.sys.Fs.make_dir_all(path) catch {
+            e => fail .Io { message: "failed to create session dir ${path}: ${e}" },
+        }
+    }
+}
+
+/// Atomically writes `record` to `dir.record_path(node)`.
+///
+/// Creates `dir` if needed (`0700` when creating the leaf directory). Uses `std.sys.Fs.write`,
+/// which writes a sibling temporary file with POSIX mode `0600` (masked by `umask`), flushes
+/// via `fsync`, and atomically renames into place.
+pub fn write_record(dir: SessionDir, record: SessionRecord) needs { std.sys.Fs } fails { SessionError } {
+    let node = validate_record(record)?
+    ensure_session_dir(dir)?
+    let path = dir.record_path(node)
+    let encoded = std.json.encode<SessionRecord>(record)
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write(path, bytes) catch {
+        e => fail .Io { message: "failed to write session record ${path}: ${e}" },
+    }
+}
+
+/// Reads and validates the `SessionRecord` for `node` from `dir`.
+pub fn read_record(dir: SessionDir, node: drip.domain.NodeKey) -> SessionRecord needs { std.sys.Fs } fails { SessionError } {
+    let path = dir.record_path(node)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail .NotFound { node: node.as_str() }
+            }
+            fail .Io { message: "failed to read session record ${path}: ${kind}" }
+        },
+        std.Malformed { .. } => fail .InvalidRecord { reason: "session record ${path} is not valid UTF-8" },
+    }
+    let rec = std.json.decode<SessionRecord>(raw) catch {
+        e => fail .InvalidRecord { reason: "malformed session record ${path}: ${e}" },
+    }
+    let parsed_key = validate_record(rec)?
+    if parsed_key != node {
+        fail .InvalidRecord { reason: "session record node mismatch: expected ${node.as_str()}, got ${rec.node}" }
+    }
+    rec
+}
+
+/// Removes the session record for `node` in `dir`. Idempotent: ignores missing files.
+pub fn remove_record(dir: SessionDir, node: drip.domain.NodeKey) needs { std.sys.Fs } {
+    let path = dir.record_path(node)
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Lists all valid `*.json` session records in `dir`, sorted ascending by `node`.
+/// Returns an empty list if `dir` does not yet exist; skips partial/temp/corrupt files gracefully.
+pub fn list_records(dir: SessionDir) -> Vec<SessionRecord> needs { std.sys.Fs } fails { SessionError } {
+    let path = dir.as_str()
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return [] }
+            fail .Io { message: "failed to list session dir ${path}: ${kind}" }
+        },
+    }
+    let out: Vec<SessionRecord> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let name = entry.name
+        if name.starts_with(".") || !name.ends_with(".json") { continue }
+        let full = std.path.join(path, name)
+        let raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(raw) = raw_opt else { continue }
+        let rec_opt: Option<SessionRecord> = match try std.json.decode<SessionRecord>(raw) {
+            .Ok(rec) => match try validate_record(rec) {
+                .Ok(_) => .Some(rec),
+                .Err(_) => .None,
+            },
+            .Err(_) => .None,
+        }
+        if rec_opt is .Some(rec) {
+            out.push(rec)
+        }
+    }
+    out.sort_by { a, b => a.node.cmp(b.node) }
+    out
+}
+
+/// Returns `true` when OS process `pid` currently exists (`kill(pid, 0)` succeeds or fails `EPERM`).
+pub fn is_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    let res: Result<(), std.os.Errno> = try std.sys.Process.kill(pid, 0i32)
+    match res {
+        .Ok(_) => true,
+        .Err(std.os.Errno { code }) => code == std.os.EPERM,
+    }
+}
+
+/// Removes all session records in `dir` whose recorded PID is no longer alive.
+/// Returns the number of pruned records.
+pub fn prune_stale(dir: SessionDir) -> u64 needs { std.sys.Fs, std.sys.Process } fails { SessionError } {
+    let records = list_records(dir)?
+    let pruned: u64 = 0u64
+    for rec in records {
+        if !is_pid_alive(rec.pid) {
+            if (try drip.domain.NodeKey.parse(rec.node)).ok() is .Some(node) {
+                remove_record(dir, node)
+                pruned += 1u64
+            }
+        }
+    }
+    pruned
+}

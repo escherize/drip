@@ -1,0 +1,603 @@
+/// Unit and real loopback PTY + WebSocket integration tests for `drip.session`.
+namespace drip.session
+
+// ---------------------------------------------------------------------------------------------
+// ReplayRing tests
+// ---------------------------------------------------------------------------------------------
+
+test "ReplayRing handles empty, under-cap, exact wrap, multi-wrap, and monotonic end_offset" {
+    let r = ReplayRing.new(4u64)
+    assert r.is_empty()
+    assert r.len() == 0u64
+    assert r.cap() == 4u64
+    assert r.end_offset() == 0u64
+    assert r.snapshot().is_empty()
+
+    // Empty push is a no-op.
+    r.push(b"")
+    assert r.end_offset() == 0u64
+    assert r.snapshot().is_empty()
+
+    // Under-cap push.
+    r.push(b"ab")
+    assert r.len() == 2u64
+    assert r.end_offset() == 2u64
+    assert std.bytes.eq(r.snapshot().view_of(), b"ab")
+
+    // Exact cap fill.
+    r.push(b"cd")
+    assert r.len() == 4u64
+    assert r.end_offset() == 4u64
+    assert std.bytes.eq(r.snapshot().view_of(), b"abcd")
+
+    // Single-byte wrap-around.
+    r.push(b"e")
+    assert r.len() == 4u64
+    assert r.end_offset() == 5u64
+    assert std.bytes.eq(r.snapshot().view_of(), b"bcde")
+
+    // Multi-byte wrap-around spanning boundary.
+    r.push(b"fgh")
+    assert r.len() == 4u64
+    assert r.end_offset() == 8u64
+    assert std.bytes.eq(r.snapshot().view_of(), b"efgh")
+
+    r.push(b"ijk")
+    assert r.len() == 4u64
+    assert r.end_offset() == 11u64
+    assert std.bytes.eq(r.snapshot().view_of(), b"hijk")
+
+    // Oversized single push keeps only tail of size `cap` while advancing `end_offset` by full len.
+    r.push(b"0123456789")
+    assert r.len() == 4u64
+    assert r.end_offset() == 21u64
+    assert std.bytes.eq(r.snapshot().view_of(), b"6789")
+
+    // Zero-cap ring retains nothing but tracks monotonic end_offset.
+    let zero = ReplayRing.new(0u64)
+    zero.push(b"hello")
+    assert zero.len() == 0u64
+    assert zero.end_offset() == 5u64
+    assert zero.snapshot().is_empty()
+
+    // Default cap is 256 KiB.
+    let def = ReplayRing.default()
+    assert def.cap() == 262_144u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token & constant-time equality tests
+// ---------------------------------------------------------------------------------------------
+
+test "SessionToken parse, generate, and constant-time equality" {
+    let tok = SessionToken.parse("abcdefghijklmnop")?
+    assert tok.as_str() == "abcdefghijklmnop"
+    assert tok.equals_ct(SessionToken.parse("abcdefghijklmnop")?)
+    assert !tok.equals_ct(SessionToken.parse("abcdefghijklmnoq")?)
+    assert constant_time_eq_str("same-secret", "same-secret")
+    assert !constant_time_eq_str("same-secret", "same-secreT")
+    assert !constant_time_eq_str("short", "longer")
+
+    // Reject too-short and disallowed characters.
+    assert (try SessionToken.parse("too-short")).is_err()
+    assert (try SessionToken.parse("bad token with space!")).is_err()
+    assert (try SessionToken.parse("bad\r\ninjection-token")).is_err()
+
+    provide { std.sys.Random.Live } {
+        let g1 = SessionToken.generate()?
+        let g2 = SessionToken.generate()?
+        assert g1.as_str().len() == 64u64
+        assert g2.as_str().len() == 64u64
+        assert !g1.equals_ct(g2)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry tests
+// ---------------------------------------------------------------------------------------------
+
+priv fn sample_record(node: str, pid: u64, token: str) -> SessionRecord {
+    SessionRecord {
+        node: node.clone(),
+        pid,
+        fence: 7u64,
+        ws_url: "ws://127.0.0.1:41001/api/pty/${node}/connect",
+        resize_url: "http://127.0.0.1:41001/api/pty/${node}",
+        signal_url: "http://127.0.0.1:41001/api/pty/${node}/signal",
+        status_url: "http://127.0.0.1:41001/api/pty/${node}/status",
+        token: token.clone(),
+        command: ["/bin/sh"],
+        cwd: "/tmp",
+        started_at: 1_700_000_000u64,
+        rows: 30u16,
+        cols: 120u16,
+        state: SessionState.Running.name(),
+        exit_code: .None,
+    }
+}
+
+test "registry write, read, list, remove, 0600 permissions, and prune_stale" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-session-reg-")?
+        defer { let _ = try tmp.close() }
+        let dir = SessionDir.parse(std.path.join(tmp.path(), "sessions"))?
+
+        // Non-existent dir lists cleanly as empty.
+        assert list_records(dir)?.is_empty()
+
+        let k2 = drip.domain.NodeKey.parse("DRIP-20")?
+        let k1 = drip.domain.NodeKey.parse("DRIP-10")?
+        let self_pid = std.sys.Process.pid().to_u64()
+        assert is_pid_alive(self_pid)
+        assert !is_pid_alive(0u64)
+
+        let r2 = sample_record("DRIP-20", self_pid, "token-twenty-0000000001")
+        let r1 = sample_record("DRIP-10", 999_999_999u64, "token-ten-000000000002")
+        write_record(dir, r2)?
+        write_record(dir, r1)?
+
+        // Verify 0600 file permissions on POSIX.
+        if std.os.target_os() < 2u8 {
+            let st = std.sys.Fs.stat(dir.record_path(k2))?
+            assert (st.mode & 511u16) == 384u16
+        }
+
+        // Write a corrupt JSON file and a hidden temp file — list_records must skip both gracefully.
+        std.sys.Fs.write(std.path.join(dir.as_str(), "DRIP-99.json"), std.bytes.of_str("{not valid json"))?
+        std.sys.Fs.write(std.path.join(dir.as_str(), ".DRIP-88.json.tmp"), std.bytes.of_str("{}"))?
+
+        let loaded = read_record(dir, k2)?
+        assert loaded == r2
+
+        // Sorted ascending by node key.
+        let listed = list_records(dir)?
+        assert listed.len() == 2u64
+        assert listed[0].node == "DRIP-10"
+        assert listed[1].node == "DRIP-20"
+
+        // prune_stale removes only the dead-PID record (DRIP-10) and preserves live self_pid (DRIP-20).
+        let pruned = prune_stale(dir)?
+        assert pruned == 1u64
+        assert (try read_record(dir, k1)).is_err()
+        assert read_record(dir, k2)? == r2
+
+        // remove_record is idempotent.
+        remove_record(dir, k2)
+        remove_record(dir, k2)
+        assert (try read_record(dir, k2)).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real loopback PTY + HTTP + WebSocket integration tests
+// ---------------------------------------------------------------------------------------------
+
+priv fn bytes_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    b.into_str_lossy()
+}
+
+priv fn http_fetch_status(url: str, bearer: Option<str>) -> (u16, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError, http.InvalidHeader } {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let req = http.ClientRequest.get(url)
+    if bearer is .Some(tok) {
+        req = req.with_bearer(tok)?
+    }
+    provide { http.ClientFetch(cfg) } {
+        let resp = http.Client.execute(req)?
+        (resp.status, resp.text()?)
+    }
+}
+
+priv fn http_fetch_put_json(url: str, bearer: Option<str>, body: str) -> (u16, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError, http.InvalidHeader } {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let req = http.ClientRequest.put(url).with_json_body(body)
+    if bearer is .Some(tok) {
+        req = req.with_bearer(tok)?
+    }
+    provide { http.ClientFetch(cfg) } {
+        let resp = http.Client.execute(req)?
+        (resp.status, resp.text()?)
+    }
+}
+
+priv fn http_fetch_post_json(url: str, bearer: Option<str>, body: str) -> (u16, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError, http.InvalidHeader } {
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let req = http.ClientRequest.post(url).with_json_body(body)
+    if bearer is .Some(tok) {
+        req = req.with_bearer(tok)?
+    }
+    provide { http.ClientFetch(cfg) } {
+        let resp = http.Client.execute(req)?
+        (resp.status, resp.text()?)
+    }
+}
+
+test "loopback PTY session: auth 401/200, WS replay + live stdin/stdout, resize, clean exit and cleanup" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-session-pty-")?
+        defer { let _ = try tmp.close() }
+        let dir = SessionDir.parse(std.path.join(tmp.path(), "sessions"))?
+        let node = drip.domain.NodeKey.parse("DRIP-94")?
+
+        let cfg = HostConfig {
+            node: node.clone(),
+            fence: 42u64,
+            command: ["/bin/sh", "-c", "printf 'hello-teleport\\n'; IFS= read -r line; printf 'echo:%s\\n' \"$$line\""],
+            cwd: .Some(tmp.path()),
+            env: .None,
+            rows: 30u16,
+            cols: 120u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+        }
+
+        let (host, handle) = start_session(cfg)?
+        defer { let _ = host.close() }
+        let rec = handle.record()
+
+        // Registry record exists on disk while session is active.
+        let reg_ok = read_record(dir, node) catch {
+            e => {
+                handle.release()
+                fail e
+            },
+        }
+        assert reg_ok == rec
+        assert rec.ws_url.starts_with("ws://127.0.0.1:")
+        assert rec.ws_url.ends_with("/api/pty/DRIP-94/connect")
+        assert rec.resize_url.ends_with("/api/pty/DRIP-94")
+        assert rec.signal_url.ends_with("/api/pty/DRIP-94/signal")
+        assert rec.status_url.ends_with("/api/pty/DRIP-94/status")
+
+        let tok = rec.token.clone()
+        let (test_err, final_exit): (str, pty.ExitStatus) = scope {
+            let runner = fork {
+                let h = host.share()
+                let st = h.run()
+                let _ = h.close()
+                st
+            }
+            let err_msg: str = try {
+                // 1. Missing and wrong Authorization must return 401 without echoing token.
+                let (st_no_auth, body_no_auth) = http_fetch_status(rec.status_url, .None)?
+                assert st_no_auth == 401u16
+                assert !body_no_auth.contains(tok)
+
+                let (st_bad_auth, body_bad_auth) = http_fetch_status(rec.status_url, .Some("wrong-token-value-1234567890"))?
+                assert st_bad_auth == 401u16
+                assert !body_bad_auth.contains(tok)
+
+                // 2. Valid Bearer token returns 200 + SessionStatusDoc.
+                let (st_ok, body_ok) = http_fetch_status(rec.status_url, .Some(tok.clone()))?
+                assert st_ok == 200u16
+                let status_doc = std.json.decode<SessionStatusDoc>(body_ok)?
+                assert status_doc.node == "DRIP-94"
+                assert status_doc.running
+                assert status_doc.rows == 30u16
+                assert status_doc.cols == 120u16
+
+                // 3. Resize via PUT /api/pty/DRIP-94 updates rows/cols.
+                let (st_resize, _) = http_fetch_put_json(rec.resize_url, .Some(tok.clone()), "{\"size\":{\"rows\":40,\"cols\":140}}")?
+                assert st_resize == 200u16
+                let (st_after, body_after) = http_fetch_status(rec.status_url, .Some(tok.clone()))?
+                assert st_after == 200u16
+                let status_after = std.json.decode<SessionStatusDoc>(body_after)?
+                assert status_after.rows == 40u16
+                assert status_after.cols == 140u16
+
+                // 4. Connect via http.WsConn with Bearer token, verify replay_complete and output.
+                let ws_cfg = http.WsDialConfig {
+                    allow_insecure: true,
+                    allow_private_ips: true,
+                    connect_timeout_ms: 5_000u64,
+                }
+                let conn = http.WsConn.connect(
+                    rec.ws_url,
+                    [("Authorization", "Bearer ${tok}")],
+                    .None,
+                    ws_cfg,
+                )?
+                defer conn.close(http.WsClose.normal(), 5_000u64)
+
+                let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+                let saw_replay_complete = false
+                let saw_hello = false
+                let output_acc = std.bytes.Bytes.new()
+
+                // Read initial frames until we have both replay_complete and "hello-teleport".
+                for _ in 0u64..32u64 {
+                    let ev_opt = conn.next_event(dl)?
+                    match move ev_opt {
+                        .Some(http.WsEvent.Message(http.WsMessage.Text(txt))) => {
+                            if txt.contains("\"type\":\"replay_complete\"") && txt.contains("\"endOffset\":") {
+                                saw_replay_complete = true
+                            }
+                        },
+                        .Some(http.WsEvent.Message(http.WsMessage.Binary(chunk))) => {
+                            output_acc.push_bytes(chunk.view_of())
+                            if bytes_lossy(output_acc.view_of()).contains("hello-teleport") {
+                                saw_hello = true
+                            }
+                        },
+                        .Some(http.WsEvent.Closed(_)) | .None => break,
+                        _ => (),
+                    }
+                    if saw_replay_complete && saw_hello { break }
+                }
+                assert saw_replay_complete
+                assert saw_hello
+
+                // 5. Send stdin over WebSocket and verify echoed output streams back.
+                conn.send_text("ping-42\n", dl)?
+                let saw_echo = false
+                for _ in 0u64..32u64 {
+                    let ev_opt = conn.next_event(dl)?
+                    match move ev_opt {
+                        .Some(http.WsEvent.Message(http.WsMessage.Binary(chunk))) => {
+                            output_acc.push_bytes(chunk.view_of())
+                            if bytes_lossy(output_acc.view_of()).contains("echo:ping-42") {
+                                saw_echo = true
+                                break
+                            }
+                        },
+                        .Some(http.WsEvent.Closed(_)) | .None => break,
+                        _ => (),
+                    }
+                }
+                assert saw_echo
+                ""
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => "http client error",
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "invalid header",
+                http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => "ws conn error",
+                std.json.Bad { .. } => "json decode error",
+            }
+            if !err_msg.is_empty() {
+                handle.stop()
+            }
+            let st = std.tasks.Task.join_ok(move runner)
+            (err_msg, st)
+        }
+
+        let waited = handle.wait_exit()
+        assert test_err == ""
+        assert final_exit == pty.ExitStatus.Exited(0u32)
+        assert waited == pty.ExitStatus.Exited(0u32)
+        // Session record is cleaned up on child exit.
+        assert (try read_record(dir, node)).is_err()
+    }
+}
+
+test "loopback PTY session: WS client disconnect does not kill PTY; signal endpoint terminates child" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-session-sig-")?
+        defer { let _ = try tmp.close() }
+        let dir = SessionDir.parse(std.path.join(tmp.path(), "sessions"))?
+        let node = drip.domain.NodeKey.parse("DRIP-95")?
+
+        let cfg = HostConfig {
+            node: node.clone(),
+            fence: 9u64,
+            command: ["/bin/sh", "-c", "printf 'ready-sig\\n'; sleep 30"],
+            cwd: .Some(tmp.path()),
+            env: .None,
+            rows: 24u16,
+            cols: 80u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+        }
+
+        let (host, handle) = start_session(cfg)?
+        defer { let _ = host.close() }
+        let rec = handle.record()
+        let tok = rec.token.clone()
+
+        let (test_err, final_exit): (str, pty.ExitStatus) = scope {
+            let runner = fork {
+                let h = host.share()
+                let st = h.run()
+                let _ = h.close()
+                st
+            }
+            let err_msg: str = try {
+                // Connect and immediately disconnect cleanly — PTY must keep running!
+                let ws_cfg = http.WsDialConfig {
+                    allow_insecure: true,
+                    allow_private_ips: true,
+                    connect_timeout_ms: 5_000u64,
+                }
+                let conn = http.WsConn.connect(
+                    rec.ws_url,
+                    [("Authorization", "Bearer ${tok}")],
+                    .None,
+                    ws_cfg,
+                )?
+                conn.close(http.WsClose.normal(), 5_000u64)
+
+                // Status must still show running after WS client closes.
+                let (st_ok, body_ok) = http_fetch_status(rec.status_url, .Some(tok.clone()))?
+                assert st_ok == 200u16
+                let status_doc = std.json.decode<SessionStatusDoc>(body_ok)?
+                assert status_doc.running
+
+                // Send terminate signal via HTTP POST /api/pty/DRIP-95/signal.
+                let (st_sig, _) = http_fetch_post_json(rec.signal_url, .Some(tok.clone()), "{\"signal\":\"term\"}")?
+                assert st_sig == 200u16
+                ""
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => "http client error",
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "invalid header",
+                http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => "ws conn error",
+                std.json.Bad { .. } => "json decode error",
+            }
+            if !err_msg.is_empty() {
+                handle.stop()
+            }
+            let st = std.tasks.Task.join_ok(move runner)
+            (err_msg, st)
+        }
+
+        let waited = handle.wait_exit()
+        assert test_err == ""
+        assert !final_exit.is_success()
+        assert waited == final_exit
+        assert (try read_record(dir, node)).is_err()
+    }
+}
+
+test "loopback PTY session: unauthorized WS rejected, late attach replays ring, ping/pong works, with_session stops cleanly" {
+    provide {
+        std.sys.Host,
+        pty.PtySys,
+        std.os.Libc,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("drip-session-replay-")?
+        defer { let _ = try tmp.close() }
+        let dir = SessionDir.parse(std.path.join(tmp.path(), "sessions"))?
+        let node = drip.domain.NodeKey.parse("DRIP-96")?
+
+        let cfg = HostConfig {
+            node: node.clone(),
+            fence: 11u64,
+            command: ["/bin/sh", "-c", "printf 'before-attach-banner\\n'; sleep 30"],
+            cwd: .Some(tmp.path()),
+            env: .None,
+            rows: 24u16,
+            cols: 80u16,
+            session_dir: dir.clone(),
+            attach_local_stdio: false,
+        }
+
+        let (body_err, exit_st) = with_session<str>(cfg, |handle: HostHandle| -> str {
+            let rec = handle.record()
+            let tok = rec.token.clone()
+            let ws_cfg = http.WsDialConfig {
+                allow_insecure: true,
+                allow_private_ips: true,
+                connect_timeout_ms: 5_000u64,
+            }
+            try {
+                // 1. Unauthorized WebSocket upgrade MUST fail before opening.
+                let unauth_failed = match try http.WsConn.connect(rec.ws_url, [], .None, ws_cfg) {
+                    .Ok(c) => {
+                        c.abort()
+                        false
+                    },
+                    .Err(_) => true,
+                }
+                assert unauth_failed
+
+                // 2. Attach first client briefly to deterministically observe the banner,
+                //    then disconnect so the second client tests late-attach replay from ReplayRing.
+                let first_saw = {
+                    let first_conn = http.WsConn.connect(
+                        rec.ws_url,
+                        [("Authorization", "Bearer ${tok}")],
+                        .None,
+                        ws_cfg,
+                    )?
+                    defer first_conn.close(http.WsClose.normal(), 5_000u64)
+                    let dl0 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+                    let first_acc = std.bytes.Bytes.new()
+                    let saw = false
+                    for _ in 0u64..32u64 {
+                        match move (first_conn.next_event(dl0)?) {
+                            .Some(http.WsEvent.Message(http.WsMessage.Binary(chunk))) => {
+                                first_acc.push_bytes(chunk.view_of())
+                                if bytes_lossy(first_acc.view_of()).contains("before-attach-banner") {
+                                    saw = true
+                                    break
+                                }
+                            },
+                            .Some(http.WsEvent.Closed(_)) | .None => break,
+                            _ => (),
+                        }
+                    }
+                    saw
+                }
+                assert first_saw
+
+                let (st_buf, body_buf) = http_fetch_status(rec.status_url, .Some(tok.clone()))?
+                assert st_buf == 200u16
+                let doc_buf = std.json.decode<SessionStatusDoc>(body_buf)?
+                let buffered_offset = doc_buf.end_offset
+                assert buffered_offset >= 20u64
+
+                // 3. Connect late: first frame must be binary replay containing pre-attach banner,
+                //    followed immediately by text {"type":"replay_complete","endOffset":...}.
+                let conn = http.WsConn.connect(
+                    rec.ws_url,
+                    [("Authorization", "Bearer ${tok}")],
+                    .None,
+                    ws_cfg,
+                )?
+                defer conn.close(http.WsClose.normal(), 5_000u64)
+
+                let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+                let ev1 = conn.next_event(dl)?
+                let replay_text = match move ev1 {
+                    .Some(http.WsEvent.Message(http.WsMessage.Binary(chunk))) => bytes_lossy(chunk.view_of()),
+                    _ => "",
+                }
+                assert replay_text.contains("before-attach-banner")
+
+                let ev2 = conn.next_event(dl)?
+                let ctrl_text = match move ev2 {
+                    .Some(http.WsEvent.Message(http.WsMessage.Text(txt))) => txt,
+                    _ => "",
+                }
+                assert ctrl_text.contains("\"type\":\"replay_complete\"")
+                assert ctrl_text.contains("\"endOffset\":${buffered_offset}")
+
+                // 4. Verify Ping -> Pong heartbeat.
+                conn.send_ping(b"hb94", dl)?
+                let saw_pong = false
+                for _ in 0u64..8u64 {
+                    match move (conn.next_event(dl)?) {
+                        .Some(http.WsEvent.Pong(payload)) => {
+                            if std.bytes.eq(payload.view_of(), b"hb94") {
+                                saw_pong = true
+                                break
+                            }
+                        },
+                        .Some(http.WsEvent.Closed(_)) | .None => break,
+                        _ => (),
+                    }
+                }
+                assert saw_pong
+                ""
+            } catch {
+                http.ClientError.Request { .. } | http.ClientError.Response { .. } => "http client error",
+                http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "invalid header",
+                http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => "ws conn error",
+                std.json.Bad { .. } => "json decode error",
+            }
+        })?
+
+        assert body_err == ""
+        assert !exit_st.is_success()
+        assert (try read_record(dir, node)).is_err()
+    }
+}
