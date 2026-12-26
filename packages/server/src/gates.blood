@@ -1,28 +1,278 @@
 /// drip.server — Gates: decisions that a person has to make before work goes on.
+///
+/// Asking for one takes no request of its own: create a node labelled `kind=gate` below the work,
+/// or label one that is there. `drip.engine.gate_standing` says what the decision is worth, and the
+/// kernel alone decides who may make it; this file lists, checks and passes decisions on.
+///
+/// A decision names the version of the gate that was judged (`subject_seq`), which is never filled
+/// in here: whoever leaves it out has not said what they looked at.
 namespace drip.server
 
-/// `GET /api/v1/gates`.
-pub fn ServerState.gates(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
-    let _ = s.authenticate(req)?
-    fail ApiError.of(501, "not_implemented", "gates are not available yet")
+/// A gate as a list shows it.
+@derive(std.Json)
+pub struct GateDoc {
+    pub key: str
+    pub title: str
+    /// `drip.state.GateStanding.name`.
+    pub standing: str
+    /// Whether it can be decided now: it is open, and so is nothing it waits for.
+    pub awaiting: bool
+    /// The version to send back with a decision.
+    pub subject_seq: u64
+    pub blocks: Vec<str>
+    /// Who made the node a gate, and when.
+    pub asked_by: str
+    pub asked_at: u64
 }
 
-/// `GET /api/v1/gates/{key}/check`.
-pub fn ServerState.gate_check(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
-    let _ = s.authenticate(req)?
-    fail ApiError.of(501, "not_implemented", "gates are not available yet")
+/// The approval that stands.
+@derive(std.Json)
+pub struct GateCheckDoc {
+    pub ok: bool
+    pub by: str
+    /// The `seq` of the decision, and when it was made.
+    pub seq: u64
+    pub at: u64
 }
+
+/// A decision that was recorded. `seq` is its event, the original one when `replayed`.
+@derive(std.Json)
+pub struct GateDecidedDoc {
+    pub gate: str
+    pub approved: bool
+    pub subject_seq: u64
+    pub seq: u64
+    pub replayed: bool
+}
+
+/// `approve` and `subject_seq` are both required.
+@derive(std.Json)
+pub struct GateDecideBody {
+    pub approve: Option<bool> = .None
+    pub subject_seq: Option<u64> = .None
+    pub comment: str = ""
+}
+
+/// A person's answer to a gate, parsed.
+priv struct Verdict {
+    gate: drip.domain.NodeKey
+    approve: bool
+    subject_seq: u64
+    comment: str
+}
+
+/// Who asked for a decision, and when.
+priv struct Asked {
+    by: str
+    at: u64
+}
+
+priv const ASK_A_PERSON: str = "Ask a person to decide it, in the browser on the gate's page"
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /api/v1/gates`: the gates in reach, oldest first. `state=awaiting`, the default, leaves out
+/// those closed, still blocked, or rejected as they stand; `state=all` leaves out none.
+pub fn ServerState.gates(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    let Place { stream, under } = s.place(c, value_of(q, "stream"), value_of(q, "under"))?
+    let all = match value_of(q, "state") ?? "awaiting" {
+        "awaiting" => false,
+        "all" => true,
+        _ => fail ApiError.bad("state must be 'awaiting' or 'all'"),
+    }
+    s.sync_events()?
+    let asked = who_asked(s.event_log)
+    let now = drip.engine.Clock.now()
+    let st = s.engine.state()
+    let undecided = st.undecided_gates()
+    let out: Vec<GateDoc> = []
+    for n in st.nodes() {
+        let .Some(g) = st.gate(n.key) else { continue }
+        if !read_sees(st, c.eff.scope, n.key) || !drip.views.is_in_place(st, n.key, stream, under) { continue }
+        if !all && !undecided.contains(n.key) { continue }
+        let by = asked.get_cloned_str(n.key.as_str()) ?? Asked { by: n.created_by.as_str(), at: n.created_at }
+        out.push(GateDoc {
+            key: n.key.as_str(),
+            title: n.title.clone(),
+            standing: drip.engine.gate_standing(st, n.key, now).name(),
+            awaiting: st.is_awaiting(n.key),
+            subject_seq: g.subject_seq,
+            blocks: keys_of(st.dag().blocking(n.key)),
+            asked_by: by.by.clone(),
+            asked_at: by.at,
+        })
+    }
+    json<Vec<GateDoc>>(200, out)
+}
+
+/// For every node that is a gate at the end of `events`, by key, the event that made it one.
+priv fn who_asked(events: [drip.event.LogEvent]) -> Map<str, Asked> {
+    let out: Map<str, Asked> = Map.new()
+    for e in events {
+        let (k, kind) = match e.kind {
+            .NodeCreated { node, labels, .. } => (node.as_str(), kind_in(labels) ?? ""),
+            .NodeUpdated { node, set, clear, .. } => {
+                // What an update clears, it clears even if it also sets it.
+                let to: Option<str> = if clear.contains("kind") { .Some("") } else { kind_in(set) }
+                let .Some(v) = to else { continue }
+                (node.as_str(), v)
+            },
+            _ => continue,
+        }
+        if kind != drip.state.GATE_KIND {
+            let _ = out.remove(k)
+        } else if !out.contains(k) {
+            out.insert(k, Asked { by: e.actor.as_str(), at: e.at })
+        }
+    }
+    out
+}
+
+/// The `kind` that `labels` set. As in a merge, the last one counts.
+priv fn kind_in(labels: Vec<drip.event.Label>) -> Option<str> {
+    let out: Option<str> = .None
+    for l in labels { if l.key == "kind" { out = .Some(l.value.clone()) } }
+    out
+}
+
+/// `GET /api/v1/gates/{key}/check`: whether an approval of the gate stands at this moment. Ask right
+/// before acting; the answer is worth nothing later.
+pub fn ServerState.gate_check(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let st = s.engine.state()
+    // A scoped copy may lack the approver, whose approval would then seem revoked.
+    let k = read_node(st, c.eff.scope, node_key(segment(req, 0))?)?.key
+    let node = k.as_str()
+    if !st.is_gate(k) { fail ApiError.from_engine(.Gate(.NotAGate { node })) }
+    let (code, why) = match drip.engine.gate_standing(st, k, drip.engine.Clock.now()) {
+        .Approved { by, seq } => {
+            let found = s.engine.event_at(seq) catch { e => fail ApiError.from_engine(e) }
+            let .Some(e) = found else { fail ApiError.of(500, "storage_error", "the log does not hold the decision on ${node}") }
+            return json<GateCheckDoc>(200, GateCheckDoc { ok: true, by: by.as_str(), seq, at: e.at })
+        },
+        .Pending => ("gate_pending", "nobody has decided gate ${node}"),
+        .Rejected => ("gate_rejected", "gate ${node} was rejected"),
+        .Changed => ("gate_changed", "gate ${node} has changed since it was decided"),
+        .Used => ("gate_used", "the approval of gate ${node} was already used"),
+        .ApproverRevoked => ("approver_revoked", "whoever approved gate ${node} has been revoked since"),
+    }
+    fail ApiError.of(409, code, why)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deciding
+// ---------------------------------------------------------------------------------------------
 
 /// `POST /api/v1/gates/{key}/decide`.
-pub fn ServerState.gate_decide(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+pub fn ServerState.gate_decide(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let c = s.authenticate(req)?
     c.check_csrf(req.header(CSRF_HEADER))?
-    fail ApiError.of(501, "not_implemented", "gates are not available yet")
+    let b = body_of<GateDecideBody>(req)?
+    let v = verdict(s.gate_asked(c, req)?, b.approve, b.subject_seq, b.comment)?
+    json<GateDecidedDoc>(200, s.decide(c, retry_of(req)?, v)?)
 }
 
-/// `POST /n/{key}/gate`: the form on an issue's page.
-pub fn ServerState.gate_form(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+/// `POST /n/{key}/gate`: the form on an issue's page. Its fields are those of `GateDecideBody`, with
+/// `approve` either `true` or `false`, and the page's `_csrf`.
+pub fn ServerState.gate_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let c = s.authenticate(req)?
-    c.check_csrf(value_of(form_of(req)?, "_csrf"))?
-    fail ApiError.of(501, "not_implemented", "gates are not available yet")
+    same_origin(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    let approve: Option<bool> = match value_of(form, "approve") ?? "" {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+    let seen: Option<u64> = match value_of(form, "subject_seq") {
+        .Some(x) => .Some(number("subject_seq", x)?),
+        .None => .None,
+    }
+    let v = verdict(s.gate_asked(c, req)?, approve, seen, http.Form.get_cloned(form, "comment") ?? "")?
+    match move (try s.decide(c, retry_of(req)?, v)) {
+        .Ok(_) => redirect(drip.web.node_path(v.gate)),
+        .Err(e) => {
+            // What is new is for those who may read the gate; anyone may be told that it moved.
+            if e.code != "gate_changed" || !c.eff.rights.has(.Read) { fail e }
+            s.changed_page(e, v)?
+        },
+    }
+}
+
+/// The node in the path, once it is known to be in reach.
+priv fn ServerState.gate_asked(s: ServerState, c: Caller, req: http.Request) -> drip.domain.NodeKey fails { ApiError } {
+    let k = node_key(segment(req, 0))?
+    s.reach(c, k)?
+    k
+}
+
+priv fn verdict(gate: drip.domain.NodeKey, approve: Option<bool>, seen: Option<u64>, comment: str) -> Verdict fails { ApiError } {
+    let .Some(yes) = approve else { fail ApiError.bad("say 'approve': true or false") }
+    let .Some(subject_seq) = seen else { fail ApiError.bad("send the 'subject_seq' of the gate as you reviewed it") }
+    Verdict { gate: gate.clone(), approve: yes, subject_seq, comment: comment.clone() }
+}
+
+/// Records `v` for `c`, or says why the kernel refused it.
+priv fn ServerState.decide(mut s: ServerState, c: Caller, retry: Option<Retry>, v: Verdict) -> GateDecidedDoc
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let cmd: drip.engine.Command = .DecideGate { gate: v.gate.clone(), approved: v.approve, subject_seq: v.subject_seq, comment: v.comment.clone() }
+    let done = s.apply(c, retry, cmd) catch { e => fail s.undecided(c, v, e) }
+    GateDecidedDoc { gate: v.gate.as_str(), approved: v.approve, subject_seq: v.subject_seq, seq: done.seq, replayed: done.replayed }
+}
+
+/// Refusal `e` of `v`, as the caller should hear it. A refused command changed nothing, so the state
+/// is still the one that it was judged against.
+priv fn ServerState.undecided(s: ServerState, c: Caller, v: Verdict, e: ApiError) -> ApiError {
+    let st = s.engine.state()
+    if e.status == 403 && st.principal(c.eff.holder) is .Some(p) && p.is_bot() { return e.hinted(ASK_A_PERSON) }
+    // The kernel says first that a gate with a new, open blocker is not awaiting a decision. That it
+    // is not what the caller reviewed matters more.
+    if e.status == 409 && e.code == "gate" && st.gate(v.gate) is .Some(g) && g.subject_seq != v.subject_seq {
+        let node = v.gate.as_str()
+        return ApiError.of(409, "gate_changed", "gate ${node} has changed since you looked (subject ${v.subject_seq}, now ${g.subject_seq}); review it again")
+            .hinted("See what is new with: drip show ${node} --after ${v.subject_seq}")
+    }
+    e.clone()
+}
+
+/// The answer to a form drawn before the gate changed: what has changed, and the comment that was
+/// not saved. It offers no way to decide, since that takes a look at the whole gate.
+priv fn ServerState.changed_page(mut s: ServerState, e: ApiError, v: Verdict) -> http.Response needs { drip.engine.EventStore } fails { ApiError } {
+    s.sync_events()?
+    let b = drip.web.HtmlBuf.new()
+    b.elem("div", "callout callout--bad", "${v.gate.as_str()} changed while you were reading it. Nothing was decided.")
+    b.elem("h2", "", "What is new")
+    for x in s.event_log {
+        if x.seq <= v.subject_seq || x.kind.node() != .Some(v.gate.clone()) { continue }
+        let text = s.engine.payload_text(x.payload_hash) ?? ""
+        match x.kind {
+            .BlockAppended { schema, .. } => {
+                if schema.as_str() == drip.state.APPROVAL_SCHEMA { continue }
+                b.elem("p", "muted", "${schema.as_str()} by ${x.actor.as_str()}")
+                b.elem("pre", "callout mono", text)
+            },
+            .NodeUpdated { set, clear, retitled, .. } => {
+                if retitled { b.elem("p", "", "Title: ${text}") }
+                for l in set { b.elem("p", "", "Label ${l.key}=${l.value}") }
+                for k in clear { b.elem("p", "", "Label ${k} removed") }
+            },
+            .EdgeAdded { from, kind, .. } => b.elem("p", "", "Link added: ${from.as_str()} ${kind.name()} ${v.gate.as_str()}"),
+            .EdgeRemoved { from, kind, .. } => b.elem("p", "", "Link removed: ${from.as_str()} ${kind.name()} ${v.gate.as_str()}"),
+            _ => {},
+        }
+    }
+    if !v.comment.trim().is_empty() {
+        b.elem("h2", "", "Your comment, not saved")
+        b.elem("pre", "callout mono", v.comment)
+    }
+    link(mut b, drip.web.node_path(v.gate), "Review ${v.gate.as_str()} again")
+    html(e.status, card("The gate has changed", b.finish()))
 }
