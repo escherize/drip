@@ -541,6 +541,93 @@ test "revoking a person kills every bot they own" {
     }
 }
 
+test "revoking a bot kills every bot below it, even one holding a grant of its own" {
+    let scope = drip.ocap.CapScope.everywhere()
+    let rights = drip.ocap.CapRights { read: true, write: true, claim: true, spawn_bot: true }
+    // Whom to revoke: the bot three levels up from the last one, two up, its creator, itself.
+    for level in 0u64..4 {
+        provide { drip.engine.TestKernel } {
+            let fx = setup()?
+            let bots: Vec<drip.engine.Spawned> = []
+            let token = fx.root.clone()
+            for i in 0u8..4 {
+                let b = spawn(mut fx.eng, token, "Bot ${i}", scope, rights, 7 - i)?
+                token = b.token.clone()
+                bots.push(b)
+            }
+            assert fx.eng.state().principal(bots[2].bot) is .Some(p) && p.depth() == 3
+            // Straight from the founder: no capability of another bot is in the chain of these.
+            let direct: Vec<drip.engine.Minted> = []
+            for b in bots {
+                let .Minted(m) = fx.eng.run(fx.root, .MintCapability { holder: b.bot.clone(), request: request(scope, rights, 2, .Delegate) })? else { fail drip.engine.EngineError.Invalid { why: "expected a capability" } }
+                assert fx.eng.whoami(m.token)?.chain == [m.cap.clone(), fx.root_cap.clone()]
+                direct.push(m)
+            }
+            let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+            let _ = fx.eng.run(direct[3].token, .AcquireClaim { node: n.clone(), ttl: 3600 })?
+            assert !fx.eng.ready_frontier().contains(n)
+
+            let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: bots[level].bot.clone() })?
+            for i in 0..bots.len() {
+                let (own, granted) = (try fx.eng.whoami(bots[i].token), try fx.eng.whoami(direct[i].token))
+                let again = try fx.eng.run(fx.root, .MintCapability { holder: bots[i].bot.clone(), request: request(scope, rights, 2, .Delegate) })
+                if i < level {
+                    assert own.is_ok() && granted.is_ok() && again.is_ok()
+                } else {
+                    assert own is .Err(.Auth(.PrincipalRevoked { .. }))
+                    assert granted is .Err(.Auth(.PrincipalRevoked { principal })) && principal == bots[level].bot.as_str()
+                    assert again is .Err(.Forbidden { .. })
+                }
+            }
+            // Its lease ends with it.
+            assert fx.eng.state().live_claim(n, drip.engine.Clock.now()) is .None && fx.eng.ready_frontier().contains(n)
+            assert revocation_is_transitive(fx.eng.state(), drip.engine.Clock.now())
+            let _ = fx.eng.verify_log()?
+            let reopened = drip.engine.Engine.open()?
+            assert reopened.state() == fx.eng.state()
+        }
+    }
+}
+
+/// People and bots alone, to put creators in shapes no log can hold.
+priv struct Folk {
+    all: Vec<drip.ocap.Principal>
+}
+
+impl drip.ocap.Authority for Folk {
+    fn cap_of(_a: Self, _id: drip.domain.CapId) -> Option<drip.ocap.Capability> { .None }
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> {
+        for p in a.all {
+            if p.id == id { return .Some(p.clone()) }
+        }
+        .None
+    }
+    fn node_exists(_a: Self, _n: drip.domain.NodeKey) -> bool { false }
+    fn within(_a: Self, _node: drip.domain.NodeKey, _root: drip.domain.NodeKey) -> bool { false }
+}
+
+priv fn folk_id(i: u64) -> drip.domain.PrincipalId fails { drip.domain.DomainError } { drip.domain.PrincipalId.parse("p_folk${i}")? }
+
+/// A person, and `bots` bots each created by the one before.
+priv fn lineage(bots: u64) -> Folk fails { drip.domain.DomainError } {
+    let all: Vec<drip.ocap.Principal> = [drip.ocap.Principal { id: folk_id(0)?, kind: .Person, display: "", revoked: false }]
+    for i in 1..bots + 1 {
+        all.push(drip.ocap.Principal { id: folk_id(i)?, kind: .Bot { owner: folk_id(0)?, creator: folk_id(i - 1)?, depth: 1 }, display: "", revoked: false })
+    }
+    Folk { all }
+}
+
+test "creators that go in a circle, go back too far or are missing leave a bot dead" {
+    let longest = drip.ocap.MAX_CHAIN - 1
+    drip.ocap.principal_live(lineage(longest)?, folk_id(longest)?)?
+    assert (try drip.ocap.principal_live(lineage(longest + 1)?, folk_id(longest + 1)?)) is .Err(.BrokenChain { .. })
+    let f = lineage(3)?
+    f.all[1].kind = .Bot { owner: folk_id(0)?, creator: folk_id(3)?, depth: 1 }
+    assert (try drip.ocap.principal_live(f, folk_id(3)?)) is .Err(.BrokenChain { .. })
+    f.all[1].kind = .Bot { owner: folk_id(0)?, creator: folk_id(9)?, depth: 1 }
+    assert (try drip.ocap.principal_live(f, folk_id(3)?)) is .Err(.UnknownPrincipal { .. })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Proof discipline
 // ---------------------------------------------------------------------------------------------
@@ -856,19 +943,19 @@ priv fn no_escalation(st: drip.state.WorldState) -> bool {
     true
 }
 
+/// Whether `id` or anyone above it is revoked or missing. Collects everyone above first, each once,
+/// so unlike the kernel it needs no bound on how far up it goes.
 priv fn principal_dead(st: drip.state.WorldState, id: drip.domain.PrincipalId) -> bool {
-    let .Some(p) = st.principal(id) else { return true }
-    if p.revoked { return true }
-    if p.kind is .Bot { owner, creator, .. } {
-        let o_dead = match st.principal(owner) {
-            .Some(o) => o.revoked,
-            .None => true,
+    let above: Vec<drip.domain.PrincipalId> = [id.clone()]
+    let i: u64 = 0
+    while i < above.len() {
+        let .Some(p) = st.principal(above[i]) else { return true }
+        if p.revoked { return true }
+        if p.kind is .Bot { owner, creator, .. } {
+            if !above.contains(owner) { above.push(owner.clone()) }
+            if !above.contains(creator) { above.push(creator.clone()) }
         }
-        let c_dead = match st.principal(creator) {
-            .Some(c) => c.revoked,
-            .None => true,
-        }
-        return o_dead || c_dead
+        i += 1
     }
     false
 }
