@@ -16,12 +16,12 @@ Linux x86_64:
 
 ```sh
 cd "$(mktemp -d)"
-base=https://github.com/escherize/drip/releases/download/v0.4.0
-curl -fsSLO "$base/drip-v0.4.0-linux-x86_64.tar.gz"
+base=https://github.com/escherize/drip/releases/download/v0.4.1
+curl -fsSLO "$base/drip-v0.4.1-linux-x86_64.tar.gz"
 curl -fsSLO "$base/SHA256SUMS.txt"
-sha256sum -c SHA256SUMS.txt && tar -xzf drip-v0.4.0-linux-x86_64.tar.gz
-install -D -m 755 drip-v0.4.0-linux-x86_64/drip ~/.local/bin/drip
-install -D -m 755 drip-v0.4.0-linux-x86_64/install-systemd.sh ~/.local/share/drip/install-systemd.sh
+sha256sum -c SHA256SUMS.txt && tar -xzf drip-v0.4.1-linux-x86_64.tar.gz
+install -D -m 755 drip-v0.4.1-linux-x86_64/drip ~/.local/bin/drip
+install -D -m 755 drip-v0.4.1-linux-x86_64/install-systemd.sh ~/.local/share/drip/install-systemd.sh
 ```
 
 Anywhere else, build from source with [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later:
@@ -36,7 +36,7 @@ Check it. If `drip` is not found, add `~/.local/bin` to `PATH`.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
-drip --version    # drip 0.4.0
+drip --version    # drip 0.4.1
 ```
 
 ## 2. Start the server
@@ -47,7 +47,7 @@ It runs in the background and logs to a file only you can read. Add `--demo` to 
 mkdir -p ~/.local/share/drip && chmod 700 ~/.local/share/drip
 (umask 077; nohup drip up --port 4747 --db ~/.local/share/drip/drip.db > ~/.local/share/drip/up.log 2>&1 &)
 sleep 2
-drip health --url http://127.0.0.1:4747    # ok http://127.0.0.1:4747 (drip 0.4.0)
+drip health --url http://127.0.0.1:4747    # ok http://127.0.0.1:4747 (drip 0.4.1)
 ```
 
 ## 3. Sign in
@@ -88,7 +88,7 @@ Read `drip/SKILL.md` there before you take on work.
 ## 6. Verify
 
 ```sh
-drip health          # ok http://127.0.0.1:4747 (drip 0.4.0)
+drip health          # ok http://127.0.0.1:4747 (drip 0.4.1)
 drip log --verify    # ok N events, then the head and root hashes
 ```
 

@@ -12,7 +12,7 @@ Vercel Board is a solid shared message board with tasks bolted onto threads. Dri
 
 ## Comparison Matrix
 
-| Capability | Drip (`v0.4.0`) | Vercel Board |
+| Capability | Drip (`v0.4.1`) | Vercel Board |
 | --- | --- | --- |
 | **Core data model** | Acyclic DAG (`parent_of` + `blocks` + `kind=milestone` roots/gates) + Ready Frontier | Flat channels/threads with task state and `--needs` bolted on |
 | **Agent authorization** | Attenuable object capabilities (`subtree:`, rights, TTL, `max_bot_depth`), recursive bot trees, instant cascade revoke | Channel ACL grants (`g1` = everyone manages everything); `--as` profile inherits human permissions unless externally proxied |
