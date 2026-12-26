@@ -1,5 +1,767 @@
 namespace drip.web
 
-// The control page at `CONTROL_PATH`.
+// The control room at `CONTROL_PATH`: what waits for a person, most urgent first, who is working on
+// what, and what has just become ready.
+//
+// `control_of` decides all of it from the state, the events the reader may see and the time. The
+// page draws its answer, and the script asks for the page again when the pulse says that something
+// changed. So there is one set of rules, and a scoped reader sees what a fresh load would show.
 
-pub fn control_css() -> str { "" }
+/// How long before its end a lease counts as ending.
+pub const LEASE_ENDING: u64 = 300
+
+/// How long an unlocked issue stays on the page.
+pub const UNLOCKED_FOR: u64 = 3600
+
+/// How many pieces of evidence a decision names before it points at the gate.
+priv const CONTROL_EVIDENCE: u64 = 3
+
+// ---------------------------------------------------------------- what is so
+
+/// Why an issue needs a person, most urgent first.
+@derive(Copy, Eq, Show)
+pub enum NeedReason {
+    /// A gate that only a person's decision closes.
+    Decision
+    /// A lease about to run out, not renewed since half of its term was left.
+    LeaseEnding
+    /// In review with a `proof@1`, and nobody holds it.
+    Review
+}
+
+priv fn NeedReason.rank(r: NeedReason) -> u64 {
+    match r {
+        .Decision => 0,
+        .LeaseEnding => 1,
+        .Review => 2,
+    }
+}
+
+/// One issue that needs a person.
+pub struct Need {
+    pub key: drip.domain.NodeKey
+    pub reason: NeedReason
+    /// Since when: the gate could be decided, the lease was last granted, the proof was posted.
+    pub since: u64
+    /// Who asks: whoever made it a gate, holds the lease or wrote the proof.
+    pub who: drip.domain.PrincipalId
+    /// When the lease ends.
+    pub until: Option<u64> = .None
+    /// The `seq` of the proof.
+    pub proof: Option<u64> = .None
+    /// How many issues an approval makes free to go on, as far as the reader sees.
+    pub frees: u64 = 0
+}
+
+/// A live lease, and the last thing its holder did on the issue under it.
+pub struct Working {
+    pub claim: drip.state.Claim
+    pub did: str
+    pub did_at: u64
+}
+
+/// An open issue that waits for nothing any more.
+pub struct Unlocked {
+    pub key: drip.domain.NodeKey
+    pub at: u64
+    /// The issue whose closing did it; `.None` when a link was removed.
+    pub cause: Option<drip.domain.NodeKey>
+}
+
+/// What the control room shows.
+pub struct Control {
+    /// Most urgent first.
+    pub needs: Vec<Need>
+    /// Longest held first.
+    pub working: Vec<Working>
+    /// Newest first.
+    pub unlocked: Vec<Unlocked>
+    /// The next moment at which this changes although nothing happens.
+    pub next: Option<u64>
+}
+
+/// What the log says about issues that the state does not keep.
+priv struct Trail {
+    /// Since when each closed issue is closed.
+    closed: Map<drip.domain.NodeKey, u64>
+    /// Who made each gate one, and when.
+    asked: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)>
+    /// When the lease on each issue was last granted or renewed.
+    granted: Map<drip.domain.NodeKey, u64>
+    /// When an issue was last freed by removing a link.
+    unlinked: Map<drip.domain.NodeKey, u64>
+    /// The last thing each holder of a live lease did on that issue.
+    did: Map<drip.domain.NodeKey, (str, u64)>
+}
+
+/// What needs a person, who is working and what was unlocked, at `now`. Only issues that `scope`
+/// covers count: a scoped state also holds stubs of others. `events` are those the reader may see,
+/// oldest first.
+pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scope: drip.ocap.CapScope, now: u64) -> Control {
+    let leases: Map<drip.domain.NodeKey, drip.state.Claim> = Map.new()
+    for c in st.live_claims(now) {
+        if control_covers(st, scope, c.node) { leases.insert(c.node.clone(), c.clone()) }
+    }
+    let log = trail_of(events, leases)
+    let next: u64 = std.u64.MAX
+    let needs: Vec<Need> = []
+    let working: Vec<Working> = []
+    let unlocked: Vec<Unlocked> = []
+    for k in st.undecided_gates() {
+        if !control_covers(st, scope, k) { continue }
+        if st.node(k) is .Some(n) { needs.push(decision_need(st, events, scope, log, n)) }
+    }
+    for c in leases.values_view() {
+        let from: u64 = log.granted.get_cloned(c.node) ?? c.acquired_at
+        let (did, did_at) = log.did.get_cloned(c.node) ?? ("took the lease", c.acquired_at)
+        working.push(Working { claim: c.clone(), did, did_at })
+        next = std.num.min(next, c.expires_at)
+        let ending: u64 = ending_at(from, c.expires_at)
+        if now < ending {
+            next = std.num.min(next, ending)
+        } else {
+            needs.push(Need { key: c.node.clone(), reason: .LeaseEnding, since: from, who: c.holder.clone(), until: .Some(c.expires_at) })
+        }
+    }
+    for n in st.nodes() {
+        if n.is_closed() || n.is_gate() || !control_covers(st, scope, n.key) { continue }
+        if drip.state.is_review_status(n.status()) {
+            if !leases.contains(n.key) && newest_proof(st, n.key) is .Some(p) {
+                needs.push(Need { key: n.key.clone(), reason: .Review, since: p.at, who: p.author.clone(), proof: .Some(p.seq) })
+            }
+            continue
+        }
+        if unlock_of(st, log, n) is .Some(u) && now < u.at + UNLOCKED_FOR {
+            next = std.num.min(next, u.at + UNLOCKED_FOR)
+            unlocked.push(u.clone())
+        }
+    }
+    needs.sort_by { a, b =>
+        let by_rank = a.reason.rank().cmp(b.reason.rank())
+        if by_rank != Ordering.Equal { return by_rank }
+        let by_time = (a.until ?? a.since).cmp(b.until ?? b.since)
+        if by_time != Ordering.Equal { by_time } else { a.key.as_str().cmp(b.key.as_str()) }
+    }
+    working.sort_by { a, b => a.claim.fence.cmp(b.claim.fence) }
+    unlocked.sort_by { a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.key.as_str().cmp(b.key.as_str()) } }
+    Control { needs, working, unlocked, next: if next == std.u64.MAX { .None } else { .Some(next) } }
+}
+
+/// The part of `c` about one stream.
+pub fn Control.only(c: Control, stream: drip.domain.StreamKey) -> Control {
+    Control {
+        needs: [x.clone() for x in c.needs if x.key.stream() == stream],
+        working: [x.clone() for x in c.working if x.claim.node.stream() == stream],
+        unlocked: [x.clone() for x in c.unlocked if x.key.stream() == stream],
+        next: c.next,
+    }
+}
+
+priv fn control_covers(st: drip.state.WorldState, scope: drip.ocap.CapScope, k: drip.domain.NodeKey) -> bool { drip.ocap.covers(st, scope, .Node(k.clone())) }
+
+/// When a lease granted at `from` until `end` starts to count as ending: in its last five minutes,
+/// and not before half of its term has gone by, so that a short lease just renewed is left alone.
+priv fn ending_at(from: u64, end: u64) -> u64 {
+    let late: u64 = if end > LEASE_ENDING { end - LEASE_ENDING } else { 0 }
+    std.num.max(late, from + (std.num.max(end, from) - from) / 2)
+}
+
+priv fn trail_of(events: [drip.event.LogEvent], leases: Map<drip.domain.NodeKey, drip.state.Claim>) -> Trail {
+    let t = Trail { closed: Map.new(), asked: Map.new(), granted: Map.new(), unlinked: Map.new(), did: Map.new() }
+    for e in events {
+        match e.kind {
+            .NodeCreated { node, labels, .. } => note_labels(mut t, e, node, labels, []),
+            .NodeUpdated { node, set, clear, .. } => note_labels(mut t, e, node, set, clear),
+            .EdgeRemoved { from, to, kind } => {
+                let freed = if kind is .Blocks { to } else { from }
+                t.unlinked.insert(freed.clone(), e.at)
+            },
+            .ClaimAcquired { node, .. } | .ClaimRenewed { node, .. } => { t.granted.insert(node.clone(), e.at) },
+            _ => {},
+        }
+        let .Some(k) = e.kind.node() else { continue }
+        if leases.get_view(k) is .Some(c) && c.holder == e.actor && e.seq >= c.fence { t.did.insert(k, (deed(e.kind), e.at)) }
+    }
+    t
+}
+
+/// Follows the two labels that matter here. What an update clears, it clears even if it also sets it.
+priv fn note_labels(mut t: Trail, e: drip.event.LogEvent, k: drip.domain.NodeKey, set: Vec<drip.event.Label>, clear: Vec<str>) {
+    let status: Option<str> = if clear.contains("status") { .Some("") } else { .None }
+    let kind: Option<str> = if clear.contains("kind") { .Some("") } else { gate_kind_in(set) }
+    if status is .None {
+        for l in set { if l.key == "status" { status = .Some(l.value.clone()) } }
+    }
+    if status is .Some(s) {
+        if !drip.state.is_closed_status(s) { let _ = t.closed.remove(k) } else if !t.closed.contains(k) { t.closed.insert(k.clone(), e.at) }
+    }
+    if kind is .Some(x) {
+        if x != drip.state.GATE_KIND { let _ = t.asked.remove(k) } else if !t.asked.contains(k) { t.asked.insert(k.clone(), (e.actor.clone(), e.at)) }
+    }
+}
+
+/// What an event says its actor did, to follow their name.
+priv fn deed(k: drip.event.EventKind) -> str {
+    match k {
+        .ClaimAcquired { .. } => "took the lease",
+        .ClaimRenewed { .. } => "renewed the lease",
+        .BlockAppended { schema, .. } => "posted ${schema.as_str()}",
+        .NodeUpdated { set, retitled, .. } => {
+            for l in set { if l.key == "status" { return "set the status to ${l.value}" } }
+            if retitled { "changed the title" } else { "changed the labels" }
+        },
+        .EdgeAdded { .. } => "added a link",
+        .EdgeRemoved { .. } => "removed a link",
+        _ => k.name(),
+    }
+}
+
+/// Gate `n`, waiting since the last thing that made it ready to decide.
+priv fn decision_need(st: drip.state.WorldState, events: [drip.event.LogEvent], scope: drip.ocap.CapScope, log: Trail, n: drip.state.Node) -> Need {
+    let k = n.key
+    let (who, since) = log.asked.get_cloned(k) ?? (n.created_by.clone(), n.created_at)
+    if freed_at(st, log, k) is .Some((at, _)) { since = std.num.max(since, at) }
+    // Decided before, and changed since: it waits again from that change.
+    if st.gate(k) is .Some(g) && g.decision is .Some(_) {
+        for e in events { if e.seq == g.subject_seq { since = std.num.max(since, e.at) } }
+    }
+    let frees: u64 = 0
+    let after = st.dag().blocking(k)
+    if st.dag().parent_of(k) is .Some(p) && !after.contains(p) { after.push(p) }
+    for x in after {
+        let .Some(m) = st.node(x) else { continue }
+        if !m.is_closed() && control_covers(st, scope, x) && gate_waits(st, x).len() == 1 { frees += 1 }
+    }
+    Need { key: k.clone(), reason: .Decision, since, who, frees }
+}
+
+priv fn newest_proof(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Option<drip.state.Block> {
+    let out: Option<drip.state.Block> = .None
+    for bl in st.blocks_of(k) { if bl.schema.as_str() == "proof@1" { out = .Some(bl.clone()) } }
+    out
+}
+
+/// When the last of what `k` waited for went away, and which issue that was.
+priv fn freed_at(st: drip.state.WorldState, log: Trail, k: drip.domain.NodeKey) -> Option<(u64, Option<drip.domain.NodeKey>)> {
+    let out: Option<(u64, Option<drip.domain.NodeKey>)> = match log.unlinked.get_cloned(k) {
+        .Some(at) => .Some((at, .None)),
+        .None => .None,
+    }
+    for near in [st.dag().blockers(k), st.dag().children(k)] {
+        for x in near {
+            let .Some(at) = log.closed.get_cloned(x) else { continue }
+            if out is .Some((best, _)) && best > at { continue }
+            out = .Some((at, .Some(x.clone())))
+        }
+    }
+    out
+}
+
+/// How open issue `n` came to wait for nothing; `.None` if it still waits, or never did.
+priv fn unlock_of(st: drip.state.WorldState, log: Trail, n: drip.state.Node) -> Option<Unlocked> {
+    let .Some((at, cause)) = freed_at(st, log, n.key) else { return .None }
+    if at < n.created_at || !gate_waits(st, n.key).is_empty() { return .None }
+    .Some(Unlocked { key: n.key.clone(), at, cause: cause.clone() })
+}
+
+// ---------------------------------------------------------------- the page
+
+/// The control room, for the whole of what the viewer reaches or for one `stream` of it.
+pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], v: Viewer, stream: Option<drip.domain.StreamKey>, now: u64) -> SafeHtml {
+    // A replayed page has no grant, but its reader still has a scope.
+    let seen = (try drip.ocap.resolve(st, v.cap, 0)).ok()
+    let all: Control = match seen {
+        .Some(e) => control_of(st, events, e.scope, now),
+        .None => Control { needs: [], working: [], unlocked: [], next: .None },
+    }
+    let c: Control = match stream {
+        .Some(s) => all.only(s),
+        .None => all.clone(),
+    }
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head(mut b, "Workspace", "Control room", "")
+    control_streams(mut b, reachable_streams(st, seen), stream)
+    b.open("div")
+    b.attr("class", "ctl")
+    b.attr("data-control", "1")
+    b.attr("data-now", "${now}")
+    b.attr("data-needs-total", "${all.needs.len()}")
+    if c.next is .Some(t) { b.attr("data-next", "${t}") }
+    control_open(mut b, "needs", "Needs you", c.needs.len(), "Nothing needs you.")
+    for x in c.needs { need_item(mut b, st, blobs, v, x, now) }
+    control_close(mut b)
+    control_open(mut b, "working", "Happening now", c.working.len(), "Nobody is working right now.")
+    let notes = held_notes(st, blobs, now)
+    for x in c.working { working_item(mut b, st, notes, x, now) }
+    control_close(mut b)
+    control_open(mut b, "unlocked", "Unlocked just now", c.unlocked.len(), "Nothing was unlocked in the last hour.")
+    for x in c.unlocked { unlocked_item(mut b, st, x, now) }
+    control_close(mut b)
+    b.close("div")
+    if v.replay is .None {
+        b.open("p")
+        b.attr("class", "dag-voice")
+        b.attr("role", "status")
+        b.attr("data-ctl-say", "1")
+        b.close("p")
+        b.open("script")
+        b.raw_trusted(control_script())
+        b.close("script")
+    }
+    let crumbs: Vec<str> = match stream {
+        .Some(s) => ["Control room", s.as_str()],
+        .None => ["Control room"],
+    }
+    app_page(st, v, AppNav { stream: stream.clone(), active: "control", crumbs }, "Control room", b.finish())
+}
+
+/// The way from one stream to another, when there is more than one.
+priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, on: Option<drip.domain.StreamKey>) {
+    if streams.len() < 2 { return }
+    b.open("nav")
+    b.attr("class", "chips")
+    b.attr("aria-label", "Streams")
+    control_chip(mut b, CONTROL_PATH, "All streams", on is .None)
+    for s in streams { control_chip(mut b, "${CONTROL_PATH}?stream=${s.key.as_str()}", s.key.as_str(), on == .Some(s.key.clone())) }
+    b.close("nav")
+}
+
+priv fn control_chip(mut b: HtmlBuf, href: str, label: str, on: bool) {
+    b.open("a")
+    b.attr("class", if on { "chip is-on" } else { "chip" })
+    b.attr("href", href)
+    if on { b.attr("aria-current", "page") }
+    b.text(label)
+    b.close("a")
+}
+
+/// Opens one of the three lists. Its line for when it is empty is always there, for the script.
+priv fn control_open(mut b: HtmlBuf, id: str, title: str, n: u64, empty: str) {
+    b.open("section")
+    b.attr("class", "ctl-part ctl-part--${id}")
+    b.attr("data-ctl", id)
+    b.attr("aria-labelledby", "ctl-${id}")
+    b.open("h2")
+    b.attr("class", "ctl-head")
+    b.attr("id", "ctl-${id}")
+    b.attr("tabindex", "-1")
+    b.elem("span", "", title)
+    b.open("span")
+    b.attr("class", "badge")
+    b.attr("data-ctl-count", "1")
+    if n == 0 { b.flag("hidden") }
+    b.text("${n}")
+    b.close("span")
+    b.close("h2")
+    b.open("p")
+    b.attr("class", "ctl-empty")
+    b.attr("data-ctl-empty", "1")
+    if n > 0 { b.flag("hidden") }
+    b.text(empty)
+    b.close("p")
+    b.open("ul")
+    b.attr("class", "ctl-list")
+}
+
+priv fn control_close(mut b: HtmlBuf) {
+    b.close("ul")
+    b.close("section")
+}
+
+/// Opens a link with the key and title of issue `k`. The caller closes it.
+priv fn control_link_open(mut b: HtmlBuf, st: drip.state.WorldState, k: drip.domain.NodeKey, href: str) {
+    b.open("a")
+    b.attr("class", "ctl-link")
+    b.attr("href", href)
+    b.elem("span", "issue-key", k.as_str())
+    if st.node(k) is .Some(n) { b.elem("span", "issue-title", n.title) }
+}
+
+/// A span of time from or to moment `t`, which the script keeps current. `what` is `until`, `since`
+/// or `ago`.
+priv fn control_time(mut b: HtmlBuf, what: str, t: u64, now: u64) {
+    b.open("span")
+    if what == "until" { b.attr("class", if t < now + LEASE_ENDING { "ctl-left is-low" } else { "ctl-left" }) }
+    b.attr("data-${what}", "${t}")
+    b.text(match what {
+        "until" => left_text(std.num.max(t, now) - now),
+        "since" => span_text(std.num.max(t, now) - std.num.min(t, now)),
+        _ => fmt_rel(std.num.min(t, now), now),
+    })
+    b.close("span")
+}
+
+/// What issue `k` is about, in a line.
+priv fn control_note(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey) {
+    let .Some(bl) = current_body(st.blocks_of(k)) else { return }
+    if blobs.is_redacted(bl.payload) { return }
+    let line: str = first_prose(blobs.text(bl.payload) ?? "")
+    if !line.is_empty() { b.elem("p", "ctl-note", line) }
+}
+
+priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, x: Need, now: u64) {
+    let (id, tone, word, anchor): (str, str, str, str) = match x.reason {
+        .Decision => ("decide", "badge--amber", "Decision", "gate"),
+        .LeaseEnding => ("lease", "badge--red", "Lease ending", "claim"),
+        .Review => ("review", "badge--violet", "Review", "status"),
+    }
+    b.open("li")
+    b.attr("class", "ctl-item ctl-item--${id}")
+    b.attr("data-ctl-id", "${id}:${x.key.as_str()}")
+    control_link_open(mut b, st, x.key, "${node_path(x.key)}#${anchor}")
+    b.close("a")
+    b.open("p")
+    b.attr("class", "ctl-why")
+    b.elem("span", "badge ${tone}", word)
+    principal_pill(mut b, st, x.who)
+    b.open("span")
+    match x.reason {
+        .Decision => {
+            b.text("asks for a decision. Waiting for ")
+            control_time(mut b, "since", x.since, now)
+            b.text(if x.frees == 0 { "." } else { ". An approval unlocks ${counted(x.frees, "issue", "issues")}." })
+        },
+        .LeaseEnding => {
+            b.text("has not renewed for ")
+            control_time(mut b, "since", x.since, now)
+            b.text(". ")
+            control_time(mut b, "until", x.until ?? now, now)
+        },
+        .Review => {
+            b.text("posted a proof ")
+            control_time(mut b, "ago", x.since, now)
+            b.text(", and nobody is on it.")
+        },
+    }
+    b.close("span")
+    b.close("p")
+    control_note(mut b, st, blobs, x.key)
+    if x.reason is .Decision { decide_here(mut b, st, v, x.key) }
+    if x.proof is .Some(seq) {
+        b.open("a")
+        b.attr("class", "btn btn--sm")
+        b.attr("href", "${node_path(x.key)}#block-${seq}")
+        b.text("Read the proof")
+        b.close("a")
+    }
+    b.close("li")
+}
+
+/// The decision on gate `k`, folded: its evidence, and the same form as on its own page. Without the
+/// form for a viewer who cannot decide; the link to the gate says why.
+priv fn decide_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey) {
+    let .Some(n) = st.node(k) else { return }
+    let .Some(g) = st.gate(k) else { return }
+    if gate_refusal(st, v, n, 0) is .Some(_) { return }
+    b.open("details")
+    b.attr("class", "ctl-decide")
+    b.open("summary")
+    b.attr("class", "btn btn--sm")
+    b.attr("aria-label", "Decide ${k.as_str()}")
+    b.text("Decide")
+    b.close("summary")
+    let proofs = evidence_of(st, k)
+    b.open("p")
+    b.attr("class", "ctl-evidence")
+    if proofs.is_empty() { b.text("No proof, review or diff is attached.") } else { b.text("Evidence:") }
+    for i in 0..std.num.min(proofs.len(), CONTROL_EVIDENCE) {
+        b.open("a")
+        b.attr("href", "${node_path(proofs[i].node)}#block-${proofs[i].seq}")
+        b.text("${proofs[i].schema.as_str()} on ${proofs[i].node.as_str()}")
+        b.close("a")
+    }
+    b.open("a")
+    b.attr("href", "${node_path(k)}#gate")
+    b.text(if proofs.len() > CONTROL_EVIDENCE { "All ${proofs.len()} on the gate" } else { "Open the gate" })
+    b.close("a")
+    b.close("p")
+    form_open(mut b, gate_action(k), v, "form ctl-form")
+    hidden_field(mut b, "subject_seq", "${g.subject_seq}")
+    area_field(mut b, fld("ctl-comment-${k.as_str()}", "comment", "Comment (needed to reject)"), "", "", true)
+    b.open("div")
+    b.attr("class", "btn-row")
+    gate_button(mut b, "true", "Approve", "gate-yes", true)
+    gate_button(mut b, "false", "Reject", "gate-no", false)
+    b.close("div")
+    b.close("form")
+    b.close("details")
+    b.open("p")
+    b.attr("class", "ctl-said")
+    b.attr("role", "status")
+    b.close("p")
+}
+
+priv fn working_item(mut b: HtmlBuf, st: drip.state.WorldState, notes: Map<drip.domain.NodeKey, str>, x: Working, now: u64) {
+    let c = x.claim
+    b.open("li")
+    b.attr("class", "ctl-item")
+    b.attr("data-ctl-id", "work:${c.node.as_str()}:${c.fence}")
+    control_link_open(mut b, st, c.node, node_path(c.node))
+    control_time(mut b, "until", c.expires_at, now)
+    b.close("a")
+    if notes.get_view(c.node) is .Some(line) { b.elem("p", "ctl-note", line) }
+    b.open("p")
+    b.attr("class", "ctl-why")
+    principal_pill(mut b, st, c.holder)
+    b.open("span")
+    b.text("held for ")
+    control_time(mut b, "since", c.acquired_at, now)
+    b.text(", ${x.did} ")
+    control_time(mut b, "ago", x.did_at, now)
+    b.close("span")
+    b.close("p")
+    b.close("li")
+}
+
+priv fn unlocked_item(mut b: HtmlBuf, st: drip.state.WorldState, x: Unlocked, now: u64) {
+    b.open("li")
+    b.attr("class", "ctl-item")
+    b.attr("data-ctl-id", "free:${x.key.as_str()}:${x.at}")
+    control_link_open(mut b, st, x.key, node_path(x.key))
+    b.close("a")
+    b.open("p")
+    b.attr("class", "ctl-why")
+    match st.live_claim(x.key, now) {
+        .Some(c) => principal_pill(mut b, st, c.holder),
+        .None => ready_pill(mut b),
+    }
+    b.open("span")
+    b.text(match x.cause {
+        .Some(k) => "${k.as_str()} closed ",
+        .None => "a link was removed ",
+    })
+    control_time(mut b, "ago", x.at, now)
+    b.close("span")
+    b.close("p")
+    b.close("li")
+}
+
+// ---------------------------------------------------------------- the rail
+
+/// The way to the control room, first in the rail of every page, with how many issues need a person.
+/// `app_script` fills in the count and keeps it. A replayed page has none: it is about the present.
+priv fn control_rail_link(mut b: HtmlBuf, v: Viewer, active: bool) {
+    b.open("a")
+    b.attr("class", if active { "rail-item rail-control is-active" } else { "rail-item rail-control" })
+    b.attr("href", CONTROL_PATH)
+    b.attr("aria-label", "Control room")
+    b.attr("title", "Control room")
+    if active { b.attr("aria-current", "page") }
+    b.elem("span", "glyph", "◉")
+    b.elem("span", "label-text", "Control room")
+    if v.replay is .None {
+        b.open("b")
+        b.attr("class", "rail-count")
+        b.attr("data-needs", "${CONTROL_PATH}?count=1")
+        b.flag("hidden")
+        b.close("b")
+    }
+    b.close("a")
+}
+
+// ---------------------------------------------------------------- the script
+
+/// Keeps the open page current. Static, authored here; it writes only through `textContent`,
+/// `setAttribute` and new elements, so a title or a handle can never become markup.
+///
+/// Any `drip:pulse` makes it read this same page again and draw the difference; so does the moment
+/// in `data-next`, when a lease starts to end or runs out without an event. An entry that says the
+/// same as before is left as it is, with the reader's focus and unsent comment. One that changed
+/// keeps the comment, but a decision whose evidence changed folds up and says so: nobody approves
+/// what they have not seen.
+///
+/// The form of a gate is sent from here, so that a decision does not leave the page. Without a script
+/// it goes to the gate's own page.
+priv fn control_script() -> str {
+    r##"(function(){
+var root=document.querySelector('[data-control]'),app=document.querySelector('.app');
+if(!root||!app||!app.hasAttribute('data-live-seq')||!window.fetch||!window.DOMParser)return;
+app.setAttribute('data-live-patch','control');
+function all(sel,el){return Array.prototype.slice.call((el||root).querySelectorAll(sel));}
+
+// ---- time
+
+var skew=0,wake=0,timer=0;
+function now(){return Date.now()/1000+skew;}
+function span(s){
+  if(s<60)return s+'s';
+  if(s<3600)return Math.floor(s/60)+'m';
+  if(s<86400)return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';
+  return Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h';
+}
+function put(el,text){if(el.textContent!==text){el.textContent=text;}}
+function tick(){
+  var t=Math.floor(now());
+  all('[data-until]').forEach(function(el){
+    var s=Math.max(0,Number(el.getAttribute('data-until'))-t);
+    put(el,(s>=60&&s<3600?Math.floor(s/60)+'m '+s%60+'s':span(s))+' left');
+    el.classList.toggle('is-low',s<300);
+  });
+  all('[data-since]').forEach(function(el){put(el,span(Math.max(0,t-Number(el.getAttribute('data-since')))));});
+  all('[data-ago]').forEach(function(el){var s=Math.max(0,t-Number(el.getAttribute('data-ago')));put(el,s<=2?'just now':span(s)+' ago');});
+}
+function run(){clearInterval(timer);timer=0;if(!document.hidden){tick();timer=setInterval(tick,1000);}}
+function clock(){
+  skew=Number(root.getAttribute('data-now'))-Date.now()/1000;
+  clearTimeout(wake);wake=0;
+  var next=Number(root.getAttribute('data-next')||0);
+  if(next){wake=setTimeout(function(){due();},Math.min(Math.max(next-now(),1)*1000+300,86400000));}
+}
+
+// ---- drawing the difference
+
+function copy(n){
+  if(n.nodeType===3)return document.createTextNode(n.nodeValue);
+  if(n.nodeType!==1||n.localName==='script')return document.createTextNode('');
+  var el=document.createElementNS(n.namespaceURI,n.localName);
+  Array.prototype.forEach.call(n.attributes,function(a){if(!/^on/i.test(a.name)){el.setAttribute(a.name,a.value);}});
+  Array.prototype.forEach.call(n.childNodes,function(c){el.appendChild(copy(c));});
+  return el;
+}
+// An entry without what only the clock moves.
+function still(n){
+  var el=n.cloneNode(true);
+  all('[data-until],[data-since],[data-ago]',el).forEach(function(x){x.textContent='';x.removeAttribute('class');});
+  return el;
+}
+function idOf(el){return el.getAttribute('data-ctl-id');}
+function seen(el){var x=el.querySelector('[name="subject_seq"]');return x?x.value:'';}
+function carry(old,el){
+  var was=old.querySelector('details'),is=el.querySelector('details');if(!was||!is)return;
+  el.querySelector('textarea').value=old.querySelector('textarea').value;
+  if(!was.open)return;
+  if(seen(old)===seen(el)){is.open=true;}
+  else{el.querySelector('.ctl-said').textContent='This changed while you had it open. Look again before you decide.';}
+}
+function merge(part,fresh){
+  var list=part.querySelector('.ctl-list'),have=new Map(),on=document.activeElement,lost=false;
+  ['[data-ctl-count]','[data-ctl-empty]'].forEach(function(sel){
+    var a=part.querySelector(sel),b=fresh.querySelector(sel);put(a,b.textContent);a.hidden=b.hidden;
+  });
+  all('[data-ctl-id]',list).forEach(function(el){have.set(idOf(el),el);});
+  var want=all('[data-ctl-id]',fresh).map(function(n){
+    var old=have.get(idOf(n)),as=still(n);have.delete(idOf(n));
+    if(old&&old.dripFrom.isEqualNode(as))return old;
+    var el=copy(n);el.dripFrom=as;
+    if(!old){el.classList.add('is-new');return el;}
+    var held=old.contains(on)?all('a,button,summary,textarea',old).indexOf(on):-1;
+    carry(old,el);list.replaceChild(el,old);
+    if(held>=0){var x=all('a,button,summary,textarea',el)[held];if(x&&x.offsetParent){x.focus({preventScroll:true});}else{lost=true;}}
+    return el;
+  });
+  have.forEach(function(el){if(el.contains(on)){lost=true;}el.remove();});
+  want.forEach(function(el,i){if(list.children[i]!==el){list.insertBefore(el,list.children[i]||null);}});
+  if(lost){part.querySelector('.ctl-head').focus({preventScroll:true});}
+}
+function ids(){return all('[data-ctl="needs"] [data-ctl-id]').map(idOf);}
+function draw(doc){
+  var fresh=doc.querySelector('[data-control]');if(!fresh)throw new Error('no control room');
+  var was=ids();
+  ['data-now','data-next','data-needs-total'].forEach(function(a){if(fresh.hasAttribute(a)){root.setAttribute(a,fresh.getAttribute(a));}else{root.removeAttribute(a);}});
+  all('[data-ctl]').forEach(function(part){merge(part,fresh.querySelector('[data-ctl="'+part.getAttribute('data-ctl')+'"]'));});
+  var is=ids(),more=is.filter(function(x){return was.indexOf(x)<0;}).map(function(x){return x.split(':')[1];});
+  if(more.length){put(document.querySelector('[data-ctl-say]'),'Needs you: '+more.slice(0,6).join(', ')+(more.length>6?' and '+(more.length-6)+' more':'')+'.');}
+  else if(was.length&&!is.length){put(document.querySelector('[data-ctl-say]'),'Nothing needs you.');}
+  clock();run();
+  window.dispatchEvent(new CustomEvent('drip:needs',{detail:Number(root.getAttribute('data-needs-total'))}));
+}
+
+// ---- following the pulse
+
+var soon=0,asking=false,again=false,misses=0,stale=false;
+function due(wait){
+  if(document.hidden){stale=true;return;}
+  if(asking){again=true;return;}
+  if(!soon){soon=setTimeout(ask,wait||150);}
+}
+function ask(){
+  soon=0;asking=true;stale=false;
+  fetch(window.location.pathname+window.location.search,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+    // Signed out, or no longer allowed here: asking again would not help.
+    if(r.status>=400&&r.status<500){misses=9;}
+    if(!r.ok)throw new Error(String(r.status));
+    return r.text();
+  }).then(function(text){draw(new DOMParser().parseFromString(text,'text/html'));misses=0;}).catch(function(){misses++;}).then(function(){
+    asking=false;
+    if(again||(misses&&misses<6)){again=false;due(misses?misses*2000:0);}
+  });
+}
+window.addEventListener('drip:pulse',function(e){
+  var d=e.detail;
+  // What a snapshot says was missed is on the page asked for here.
+  if(d.type==='snapshot'){d.gap=false;misses=0;due();}
+  else if(d.type==='pulse'){d.handled=true;due();}
+});
+document.addEventListener('visibilitychange',function(){run();if(!document.hidden&&stale){due();}});
+window.addEventListener('pageshow',function(e){if(e.persisted){due();}});
+
+// ---- deciding
+
+root.addEventListener('submit',function(e){
+  var form=e.target,button=e.submitter;
+  if(!form.matches('.ctl-form')||!button)return;
+  e.preventDefault();
+  if(form.hasAttribute('aria-busy'))return;
+  var say=form.closest('[data-ctl-id]').querySelector('.ctl-said'),body=new URLSearchParams();
+  new FormData(form).forEach(function(value,name){if(name!=='approve'){body.append(name,value);}});
+  body.append('approve',button.value);
+  form.setAttribute('aria-busy','true');
+  say.textContent=button.value==='true'?'Approving...':'Rejecting...';
+  fetch(form.getAttribute('action'),{method:'POST',body:body,credentials:'same-origin',redirect:'manual'}).then(function(r){
+    // The answer to a decision that was made is a redirect to the gate.
+    say.textContent=r.type==='opaqueredirect'||r.ok?(button.value==='true'?'Approved.':'Rejected.'):
+      r.status===409?'Nothing was decided: the gate has changed. Open it to see what is new.':'Nothing was decided. Open the gate to see why.';
+  }).catch(function(){say.textContent='No answer from the server. Open the gate to see whether it was decided.';}).then(function(){
+    form.removeAttribute('aria-busy');due();
+  });
+});
+
+all('[data-ctl-id]').forEach(function(el){el.dripFrom=still(el);});
+clock();run();
+})();
+"##
+}
+
+pub fn control_css() -> str {
+    r##".rail-control{position:relative;height:34px;margin-bottom:var(--s-1);border-color:var(--line-2);background:var(--panel);color:var(--text);font-weight:600}
+.rail-control .glyph{color:var(--cyan)}
+.rail-count{flex:none;min-width:20px;margin-left:auto;padding:4px 6px;border-radius:999px;background:var(--amber);color:var(--amber-ink);text-align:center;font:700 var(--fs-0)/1 var(--mono)}
+.rail-count[hidden]{display:none}
+.ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto 1fr;gap:var(--s-5)}
+.ctl-part{min-width:0}
+.ctl-part--needs{grid-row:1/3}
+.ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--needs{grid-row:auto;grid-column:1/-1}
+.ctl-head{display:flex;align-items:center;gap:var(--s-2);min-height:20px;margin-bottom:var(--s-3);font:600 var(--fs-3)/1.2 var(--sans)}
+.ctl-head:focus{outline:0}
+.ctl-head .badge[hidden],.ctl-empty[hidden]{display:none}
+.ctl-part--needs .ctl-head .badge{border-color:rgba(255,178,36,.28);background:var(--amber-wash);color:var(--amber)}
+.ctl-empty{color:var(--muted)}
+.ctl-list{display:flex;flex-direction:column;gap:var(--s-2);margin:0;padding:0;list-style:none}
+.ctl-item{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-2);min-width:0;padding:var(--s-3) var(--s-4);border:var(--hair-2);border-radius:var(--r-2);background:var(--panel)}
+.ctl-item:hover{border-color:var(--line-3)}
+.ctl-link{display:flex;align-items:baseline;gap:var(--s-2);width:100%;min-width:0;border-radius:var(--r-1);color:var(--text);scroll-margin:64px 0 72px}
+.ctl-link .issue-key{flex:none;color:var(--cyan)}
+.ctl-link .issue-title{flex:1;min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere;font:500 var(--fs-3)/1.35 var(--sans)}
+.ctl-left{flex:none;font:600 var(--fs-1)/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--amber);white-space:nowrap}
+.ctl-left.is-low{color:var(--red)}
+.ctl-why{display:flex;flex-wrap:wrap;align-items:center;gap:6px var(--s-2);min-width:0;color:var(--text-2)}
+.ctl-why>span:last-child{flex:1 1 180px;min-width:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.ctl-note{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.ctl-decide{width:100%}
+.ctl-decide summary{width:fit-content;list-style:none}
+.ctl-decide summary::-webkit-details-marker{display:none}
+.ctl-evidence{display:flex;flex-wrap:wrap;gap:var(--s-1) var(--s-3);margin:var(--s-3) 0;color:var(--text-2)}
+.ctl-form .textarea{min-height:64px}
+.ctl-form[aria-busy] .btn{opacity:.75;cursor:progress}
+.ctl-said{color:var(--amber)}
+.ctl-said:empty{display:none}
+.ctl-item.is-new{animation:ctl-new 1.6s var(--ease)}
+@keyframes ctl-new{from{border-color:var(--cyan);background:var(--cyan-wash)}}
+@media (max-width:1080px){.ctl{grid-template-columns:minmax(0,1fr);grid-template-rows:none}.ctl-part--needs{grid-row:auto}
+  .rail-control .rail-count{position:absolute;top:-2px;right:0;min-width:16px;padding:3px 4px;font-size:9px}}
+@media (max-width:720px){.rail-control{height:36px;margin-bottom:0}
+  .ctl-item .btn{height:44px;padding:0 var(--s-4);font-size:var(--fs-2)}.ctl-form .btn-row .btn{flex:1;justify-content:center}
+  .ctl-form .textarea{font-size:16px}}
+@media (prefers-reduced-motion:reduce){.ctl-item.is-new{animation:none}}
+"##
+}

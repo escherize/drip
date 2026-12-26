@@ -1,0 +1,318 @@
+namespace drip.web
+
+// Tests for the control room: what counts as needing a person, in which order, and what the page
+// says of it, in the world of `gates_ui_tests.blood`. There DRIP-8 is a gate that a decision may
+// close, and a bot holds DRIP-5 for an hour. How the page follows the pulse is checked in a browser
+// against a running server.
+
+/// What `v` sees of `g` now.
+priv fn room(g: GateUi) -> Control needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    control_of(g.fx.eng.state(), g.fx.eng.events()?, drip.ocap.CapScope.everywhere(), drip.engine.Clock.now())
+}
+
+/// `Decision DRIP-8, Review DRIP-4`, in order.
+priv fn needs_in(c: Control) -> str { std.text.join(["${x.reason} ${x.key.as_str()}" for x in c.needs], ", ").replace("NeedReason.", "") }
+
+priv fn unlocked_in(c: Control) -> str {
+    let out: Vec<str> = []
+    for x in c.unlocked { out.push("${x.key.as_str()} by ${if x.cause is .Some(k) { k.as_str() } else { "a link" }}") }
+    std.text.join(out, ", ")
+}
+
+priv fn all_of(c: Control) -> str { "${needs_in(c)} | ${std.text.join([x.claim.node.as_str() for x in c.working], ", ")} | ${unlocked_in(c)}" }
+
+priv fn status_is(s: str) -> Vec<drip.event.Label> { [drip.event.Label.of("status", s)] }
+
+priv fn room_page(g: GateUi, v: Viewer) -> str needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    let html = render_control(g.fx.eng.state(), g.fx.eng.blobs(), g.fx.eng.events()?, v, .None, drip.engine.Clock.now()).as_str()
+    assert check_page(html)
+    html
+}
+
+/// The part of a page between the rail and the scripts: what this file draws.
+priv fn room_part(html: str) -> str {
+    let at: u64 = html.find("<div class=\"ctl\"") ?? return ""
+    html[at..html.find_from("<script>", at) ?? html.find_from("</main>", at) ?? html.len()].clone()
+}
+
+// ---------------------------------------------------------------- the reasons
+
+test "a gate needs a person once nothing holds it, until it is decided, and again when it changes" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let start = drip.engine.Clock.now()
+        let c = room(g)?
+        assert needs_in(c) == "Decision DRIP-8"
+        // DRIP-9 waits for nothing else; DRIP-6 and the parent do.
+        assert c.needs[0].since == start && c.needs[0].who == g.fx.founder && c.needs[0].frees == 1
+        drip.engine.ClockControl.advance(10)
+        wedge(mut g.fx.eng, g.fx.root, "DRIP-4", "DRIP-8")?
+        assert needs_in(room(g)?) == ""
+        drip.engine.ClockControl.advance(10)
+        mark(mut g, "DRIP-4", status_is("done"), [])?
+        let ripe = room(g)?
+        assert needs_in(ripe) == "Decision DRIP-8" && ripe.needs[0].since == start + 20
+        let _ = answer(mut g, false, "not yet")?
+        assert needs_in(room(g)?) == ""
+        drip.engine.ClockControl.advance(10)
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-8", "proof@1", "Now it works.")?
+        let again = room(g)?
+        assert needs_in(again) == "Decision DRIP-8" && again.needs[0].since == start + 30
+        let _ = answer(mut g, true, "")?
+        assert needs_in(room(g)?) == ""
+    }
+}
+
+test "a lease needs a person in its last five minutes, unless it was renewed lately" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let _ = answer(mut g, true, "")?
+        let start = drip.engine.Clock.now()
+        drip.engine.ClockControl.advance(3299)
+        assert needs_in(room(g)?) == ""
+        drip.engine.ClockControl.advance(1)
+        let c = room(g)?
+        assert needs_in(c) == "LeaseEnding DRIP-5"
+        assert c.needs[0].until == .Some(start + 3600) && c.needs[0].since == start && c.needs[0].who == g.fx.bot.bot
+        // A renewal for less than five minutes is recent for half of that time.
+        let _ = g.fx.eng.run(g.fx.bot.token, .RenewClaim { node: wnode("DRIP-5")?, ttl: 280, fence: .None })?
+        assert needs_in(room(g)?) == ""
+        drip.engine.ClockControl.advance(139)
+        assert needs_in(room(g)?) == ""
+        drip.engine.ClockControl.advance(1)
+        assert needs_in(room(g)?) == "LeaseEnding DRIP-5"
+        // Once it has run out, nobody holds it: that is for the Ready Frontier.
+        drip.engine.ClockControl.advance(140)
+        let over = room(g)?
+        assert needs_in(over) == "" && over.working.is_empty()
+    }
+}
+
+test "work in review needs a person when it has a proof and nobody holds it" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let _ = answer(mut g, true, "")?
+        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "comment@1", "Looks fine.")?
+        assert needs_in(room(g)?) == ""
+        drip.engine.ClockControl.advance(5)
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "It works.")?
+        let c = room(g)?
+        assert needs_in(c) == "Review DRIP-4" && c.needs[0].since == drip.engine.Clock.now() && c.needs[0].who == g.fx.founder
+        assert room_page(g, founder_viewer(g.fx))?.contains("href=\"/n/DRIP-4#block-${c.needs[0].proof ?? 0}\"")
+        let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-4")?, ttl: 3600 })?
+        assert needs_in(room(g)?) == ""
+        let _ = g.fx.eng.run(g.fx.root, .ReleaseClaim { node: wnode("DRIP-4")?, fence: .None })?
+        assert needs_in(room(g)?) == "Review DRIP-4"
+        mark(mut g, "DRIP-4", status_is("done"), [])?
+        assert needs_in(room(g)?) == ""
+    }
+}
+
+test "decisions come before ending leases, those before reviews, and each kind the most pressing first" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-6", "proof@1", "First.")?
+        mark(mut g, "DRIP-6", status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(1000)
+        // DRIP-10 is a younger gate than DRIP-8, and DRIP-4 has a younger proof than DRIP-6.
+        let _ = wmk(mut g.fx.eng, g.fx.root, .None, "Second gate", gate_label())?
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "Second.")?
+        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(2000)
+        // Ends in 200 seconds, before the bot's own lease does.
+        let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-9")?, ttl: 500 })?
+        drip.engine.ClockControl.advance(300)
+        assert needs_in(room(g)?) == "Decision DRIP-8, Decision DRIP-10, LeaseEnding DRIP-9, LeaseEnding DRIP-5, Review DRIP-6, Review DRIP-4"
+    }
+}
+
+// ---------------------------------------------------------------- happening now
+
+/// A block on DRIP-5 by the bot that holds it, who must say under which lease it writes.
+priv fn holder_posts(mut g: GateUi, tag: str, body: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let schema = drip.domain.SchemaTag.parse(tag) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let node = wnode("DRIP-5")?
+    let fence: Option<u64> = if g.fx.eng.state().claim(node) is .Some(c) { .Some(c.fence) } else { .None }
+    let _ = g.fx.eng.run(g.fx.bot.token, .AppendBlock { node, schema, body: body.clone(), expected_seq: .None, fence })?
+}
+
+test "a worker shows the last thing it did on the issue it holds" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let start = drip.engine.Clock.now()
+        assert room(g)?.working[0].did == "took the lease"
+        holder_posts(mut g, "body@1", "# Goal\n\nFind **cycles** before they land.\n\nMore.")?
+        drip.engine.ClockControl.advance(60)
+        holder_posts(mut g, "finding@1", "It leaks.")?
+        drip.engine.ClockControl.advance(60)
+        // Neither what others do there nor what it does elsewhere.
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-5", "comment@1", "Hurry.")?
+        wblock(mut g.fx.eng, g.fx.bot.token, "DRIP-4", "comment@1", "Later.")?
+        let c = room(g)?
+        assert c.working.len() == 1 && c.working[0].did == "posted finding@1" && c.working[0].did_at == start + 60
+        let html = room_part(room_page(g, founder_viewer(g.fx))?)
+        for want in [
+            "<a class=\"ctl-link\" href=\"/n/DRIP-5\"><span class=\"issue-key\">DRIP-5</span><span class=\"issue-title\">Cycle check</span>",
+            "data-until=\"${start + 3600}\">58m 0s left</span>", "<p class=\"ctl-note\">Find cycles before they land.</p>",
+            "held for <span data-since=\"${start}\">2m</span>, posted finding@1 <span data-ago=\"${start + 60}\">1m ago</span>",
+        ] { assert html.contains(want) }
+    }
+}
+
+test "what a closing or a removed link frees is unlocked for an hour" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        assert unlocked_in(room(g)?) == ""
+        let _ = answer(mut g, true, "")?
+        assert unlocked_in(room(g)?) == "DRIP-9 by DRIP-8"
+        drip.engine.ClockControl.advance(30)
+        // DRIP-6 still waits for DRIP-5, and then for nothing.
+        mark(mut g, "DRIP-4", status_is("done"), [])?
+        assert unlocked_in(room(g)?) == "DRIP-9 by DRIP-8"
+        drip.engine.ClockControl.advance(30)
+        let _ = g.fx.eng.run(g.fx.root, .RemoveEdge { from: wnode("DRIP-5")?, to: wnode("DRIP-6")?, kind: .Blocks })?
+        assert unlocked_in(room(g)?) == "DRIP-6 by a link, DRIP-9 by DRIP-8"
+        // Taken, it was still unlocked; the page says by whom.
+        let _ = g.fx.eng.run(g.ann.token, .AcquireClaim { node: wnode("DRIP-9")?, ttl: 3600 })?
+        assert unlocked_in(room(g)?) == "DRIP-6 by a link, DRIP-9 by DRIP-8"
+        mark(mut g, "DRIP-6", status_is("done"), [])?
+        // DRIP-7 waited for DRIP-2, closed long ago, and DRIP-6.
+        assert unlocked_in(room(g)?) == "DRIP-7 by DRIP-6, DRIP-9 by DRIP-8"
+        drip.engine.ClockControl.advance(UNLOCKED_FOR - 60)
+        assert unlocked_in(room(g)?) == "DRIP-7 by DRIP-6"
+    }
+}
+
+test "nothing changes by itself before the moment the control room names" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let _ = answer(mut g, true, "")?
+        let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-9")?, ttl: 90 })?
+        let events = g.fx.eng.events()?
+        let at = drip.engine.Clock.now()
+        let turns: u64 = 0
+        while control_of(g.fx.eng.state(), events, drip.ocap.CapScope.everywhere(), at).next is .Some(next) {
+            let was = all_of(control_of(g.fx.eng.state(), events, drip.ocap.CapScope.everywhere(), at))
+            assert next > at
+            assert all_of(control_of(g.fx.eng.state(), events, drip.ocap.CapScope.everywhere(), next - 1)) == was
+            assert all_of(control_of(g.fx.eng.state(), events, drip.ocap.CapScope.everywhere(), next)) != was
+            at = next
+            turns += 1
+        }
+        // DRIP-9 at half time and at its end, DRIP-5 five minutes before its end; the end of that
+        // lease and of the hour of DRIP-9 fall on one moment.
+        assert turns == 4
+    }
+}
+
+// ---------------------------------------------------------------- the page
+
+test "every entry leads to where it is settled, and only who may decide gets the form" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-8", "proof@1", "Tests <b>v1</b> pass.")?
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "It works.")?
+        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(3400)
+        assert needs_in(room(g)?) == "Decision DRIP-8, LeaseEnding DRIP-5, Review DRIP-4"
+        let html = room_part(room_page(g, ann_viewer(g))?)
+        for want in ["href=\"/n/DRIP-8#gate\"", "href=\"/n/DRIP-5#claim\"", "href=\"/n/DRIP-4#status\"", "An approval unlocks 1 issue.", "proof@1 on DRIP-8", "data-needs-total=\"3\""] {
+            assert html.contains(want)
+        }
+        assert count(html, "<form") == 1 && html.contains("action=\"/n/DRIP-8/gate\"") && html.contains("name=\"subject_seq\" value=\"${gate_subject(g)}\"")
+        assert html.contains("value=\"true\" formnovalidate") && html.contains("value=\"ann-csrf\"")
+        // The places those links name are there.
+        for want in [("DRIP-8", "id=\"gate\""), ("DRIP-5", "id=\"claim\""), ("DRIP-4", "id=\"status\"")] {
+            let (key, id) = want
+            assert render_node_detail(g.fx.eng.state(), g.fx.eng.blobs(), g.fx.eng.events()?, ann_viewer(g), wnode(key)?, drip.engine.Clock.now()).contains(id)
+        }
+        // The past cannot be decided, and does not follow the present.
+        let old = ann_viewer(g)
+        old.replay = .Some(ReplayStamp { seq: 1, last: 2, at: 0, root: "00", base: CONTROL_PATH })
+        let past = room_page(g, old)?
+        assert past.contains("href=\"/n/DRIP-8#gate\"") && !past.contains("<form") && !past.contains("data-live-seq=") && !past.contains("data-needs=\"")
+    }
+}
+
+test "a quiet control room says so and shows the running work" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let busy = room_part(room_page(g, ann_viewer(g))?)
+        assert busy.contains("data-ctl-empty=\"1\" hidden>Nothing needs you.</p>")
+        let _ = answer(mut g, true, "")?
+        let html = room_part(room_page(g, ann_viewer(g))?)
+        assert html.contains("data-ctl-empty=\"1\">Nothing needs you.</p>") && html.contains("data-needs-total=\"0\"")
+        assert count(html, "<li ") == 2 && html.contains("data-ctl-id=\"work:DRIP-5:") && html.contains("data-ctl-id=\"free:DRIP-9:")
+        assert html.contains("DRIP-8 closed")
+    }
+}
+
+test "a scoped reader's control room mentions nothing outside the scope" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        // Something of every kind inside DRIP-3, where the bot is, and outside.
+        let _ = wmk(mut g.fx.eng, g.fx.root, .Some("DRIP-3"), "Inner gate", gate_label())?
+        for k in ["DRIP-4", "DRIP-9"] {
+            wblock(mut g.fx.eng, g.fx.root, k, "proof@1", "Done.")?
+            mark(mut g, k, status_is("in-review"), [])?
+        }
+        let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-7")?, ttl: 3600 })?
+        wedge(mut g.fx.eng, g.fx.root, "DRIP-10", "DRIP-9")?
+        let st = g.fx.eng.state()
+        let now = drip.engine.Clock.now()
+        assert needs_in(room(g)?) == "Decision DRIP-10, Decision DRIP-8, Review DRIP-4, Review DRIP-9"
+        let eff = drip.ocap.resolve(st, g.fx.bot.cap, now) catch { e => fail drip.engine.EngineError.Auth(e.clone()) }
+        let reach = drip.state.Reach.of(st, eff)
+        let mine = st.project(g.fx.eng.blobs(), reach, eff.holder, "outside your scope")
+        let events: Vec<drip.event.LogEvent> = [e.clone() for e in g.fx.eng.events()? if reach.sees_event(st, g.fx.eng.blobs(), e)]
+        let c = control_of(mine, events, eff.scope, now)
+        assert all_of(c) == "Decision DRIP-10, Review DRIP-4 | DRIP-5 | " && c.needs[0].frees == 0
+        let html = render_control(mine, g.fx.eng.blobs(), events, bot_viewer(g.fx), .None, now).as_str()
+        assert check_page(html) && !html.contains("<form method=\"post\" action=\"/n/")
+        for other in ["DRIP-1<", "DRIP-1\"", "DRIP-1#", "DRIP-2", "DRIP-6", "DRIP-7", "DRIP-8", "DRIP-9", "Board view", "Announce it", "Release gate", "outside your scope"] {
+            assert !html.contains(other)
+        }
+        // Even over the whole state, the scope alone keeps the rest out.
+        assert all_of(control_of(st, g.fx.eng.events()?, eff.scope, now)) == all_of(c)
+    }
+}
+
+test "one stream's control room leaves out the others but counts them for the rail" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let ops = drip.domain.StreamKey.parse("OPS") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+        let _ = g.fx.eng.run(g.fx.root, .CreateStream { key: ops.clone(), title: wtitle("Operations")? })?
+        let _ = g.fx.eng.run(g.fx.root, .CreateNode { stream: ops.clone(), parent: .None, title: wtitle("Deploy?")?, labels: gate_label() })?
+        assert needs_in(room(g)?.only(ops)) == "Decision OPS-1"
+        let html = render_control(g.fx.eng.state(), g.fx.eng.blobs(), g.fx.eng.events()?, founder_viewer(g.fx), .Some(ops), drip.engine.Clock.now()).as_str()
+        assert check_page(html) && html.contains("aria-current=\"page\">OPS</a>") && html.contains("href=\"/control?stream=DRIP\"")
+        let part = room_part(html)
+        assert part.contains("OPS-1") && !part.contains("DRIP-") && part.contains("data-needs-total=\"2\"")
+    }
+}
+
+// ---------------------------------------------------------------- the way there
+
+test "the control room leads the rail of every page, with its count and its shortcut" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let now = drip.engine.Clock.now()
+        let v = founder_viewer(g.fx)
+        for html in [render_workspace_index(g.fx.eng.state(), v, now).as_str(), render_board_view(g.fx.eng.state(), v, g.fx.stream, now).as_str(), room_page(g, v)?] {
+            let rail = html[html.find("<nav class=\"rail\"")?..].clone()
+            let first = rail[rail.find("class=\"rail-item")?..].clone()
+            assert first.starts_with("class=\"rail-item rail-control") && first.contains("<b class=\"rail-count\" data-needs=\"/control?count=1\" hidden></b>")
+            assert (first.find("Control room")?) < (first.find("Streams")?)
+        }
+        assert shortcuts()[0].0 == "g c" && app_script().contains("places={c:'/control'")
+    }
+}
+
+test "the control room's scripts write text, never markup, and share the page's one stream" {
+    for script in [control_script(), app_script()] {
+        for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "new EventSource", "eval("] { assert !script.contains(bad) }
+    }
+    let css = control_css()
+    assert css.contains("prefers-reduced-motion:reduce") && css.contains("max-width:720px")
+}
