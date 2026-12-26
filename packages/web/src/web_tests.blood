@@ -240,8 +240,8 @@ test "routes are built from parsed keys" {
     assert dag_focus_path(k) == "/s/DRIP/dag/DRIP-42"
     assert node_path(k) == "/n/DRIP-42"
     assert node_action(k, "claim") == "/n/DRIP-42/claim"
-    assert list_href(s, ["status=todo", "a b"], true) == "/s/DRIP/list?f=status%3Dtodo&f=a%20b&ready=1"
-    assert list_href(s, [], false) == "/s/DRIP/list"
+    assert list_href(s, ["status=todo", "a b"], true, Lens {}) == "/s/DRIP/list?f=status%3Dtodo&f=a%20b&ready=1"
+    assert list_href(s, [], false, Lens {}) == "/s/DRIP/list"
 }
 
 // ------------------------------------------------------------ layout
@@ -745,7 +745,7 @@ test "a saved view redraws in another layout and keeps its filter and its defaul
         for (html, on) in [(own.clone(), "list"), (board.clone(), "board"), (dag.clone(), "dag")] {
             assert check_page(html)
             assert html.contains("class=\"chip is-on\" href=\"/v/ready-web?layout=${on}\" aria-current=\"true\"")
-            assert hits(html, "href=\"/v/ready-web?layout=") == 3
+            assert hits(cut_out(html, "aria-label=\"Layout\"", "</nav>"), "href=\"/v/ready-web?layout=") == 3
             assert html.contains("6 rows.") && html.contains("<span class=\"chip\">status!=done</span>")
             // The form still holds the saved layout, whichever is drawn.
             assert html.contains("<option value=\"list\" selected>") && html.contains("Edit this view")
@@ -1823,4 +1823,142 @@ test "a click in the small graph follows the link" {
     assert js.contains("mini=root.hasAttribute('data-dag-mini')") && js.contains("if(mini||e.metaKey")
     assert js.contains("if(!pane)return;") && js.contains("if(pane){pane.hidden=false;}")
     assert subtree_css().contains(".subtree:has([value=\"graph\"]:checked) .subtree-tree") && check_no_dashes(subtree_css())
+}
+
+// ------------------------------------------------------------ the reader's lens
+
+/// The fixture with DRIP-1 last touched ten hours ago, DRIP-4 half an hour ago, DRIP-6 five
+/// minutes ago, and the rest more than two days ago.
+priv fn aged_setup() -> WebFx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let fx = web_setup()?
+    for (wait, key) in [(200_000u64, "DRIP-1"), (34_200, "DRIP-4"), (1_500, "DRIP-6")] {
+        drip.engine.ClockControl.advance(wait)
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: wnode(key)?, title: .None, set: [drip.event.Label.of("touched", "1")], clear: [], expected_seq: .None, fence: .None })?
+    }
+    drip.engine.ClockControl.advance(300)
+    fx
+}
+
+priv fn lens(sort: str, updated: str) -> Lens { Lens.parse(.Some(sort.clone()), .Some(updated.clone())) }
+
+/// The issue numbers of a list, or of one column of a board, in the order they are drawn.
+priv fn drawn_order(html: str, mark: str) -> str {
+    let out: Vec<str> = []
+    let parts = html.split("${mark}DRIP-")
+    for i in 1..parts.len() { out.push(parts[i][0..1].clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn list_order(html: str) -> str { drawn_order(html, "<span class=\"issue-key\">") }
+
+priv fn column(html: str, status: str) -> str { cut_out(html, "<section class=\"col\" aria-label=\"${status}\"", "</section>") }
+
+/// The faces of the pressed pills of a lens toolbar.
+priv fn lens_pressed(html: str) -> Vec<str> {
+    let bar: str = cut_out(html, "<div class=\"dag-toolbar lens-bar\">", "</div></div>")
+    let on: Vec<str> = []
+    for part in bar.split("<a class=\"dag-level\"") {
+        if part.contains("aria-current=\"true\"") { on.push(part[(part.find(">") ?? 0) + 1..part.find("</a>") ?? 0].clone()) }
+    }
+    on
+}
+
+test "a lens reads its two parameters and leaves out what it does not know" {
+    for name in ["priority", "updated", "created", "key"] { assert lens(name, "").query() == ["sort=${name}"] }
+    for name in ["15m", "1h", "24h"] { assert lens("", name).query() == ["updated=${name}"] }
+    assert lens("key", "1h").query() == ["sort=key", "updated=1h"]
+    for bad in ["", "any", "Priority", "2h", "<script>"] { assert lens(bad, bad) == Lens {} }
+    assert Lens.parse(.None, .None).query().is_empty()
+}
+
+test "a list and every column of a board follow the chosen sort" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        for (sort, face, list, backlog, todo) in [
+            ("", "Default", "1 2 3 4 5 6 7", "3 7 6", "5 4"), ("priority", "Priority", "4 6 1 2 3 5 7", "6 3 7", "4 5"),
+            ("updated", "Recently updated", "6 4 1 2 3 5 7", "6 3 7", "4 5"), ("created", "Newest", "7 6 5 4 3 2 1", "7 6 3", "5 4"),
+            ("key", "Key", "1 2 3 4 5 6 7", "3 6 7", "4 5"),
+        ] {
+            let rows: str = render_list_view_with(st, v, fx.stream, [], false, lens(sort, ""), now).as_str()
+            assert check_page(rows) && lens_pressed(rows) == [face.clone(), "Any time"]
+            assert list_order(rows) == list
+            let board: str = render_board_view_with(st, v, fx.stream, lens(sort, ""), now).as_str()
+            assert check_page(board) && lens_pressed(board) == [face.clone(), "Any time"]
+            assert drawn_order(column(board, "backlog"), "data-key=\"") == backlog && drawn_order(column(board, "todo"), "data-key=\"") == todo
+        }
+    }
+}
+
+test "the recency pills filter a list and a board, and their counts" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        let spec = drip.views.find_view(st, fx.eng.blobs(), drip.domain.ViewSlug.parse("ready-web")?)?
+        for (window, face, list, backlog, todo, count) in [
+            ("", "Any time", "1 2 3 4 5 6 7", 3u64, 2u64, "6 rows."), ("15m", "15m", "6", 1, 0, "1 row."),
+            ("1h", "1h", "4 6", 1, 1, "2 rows."), ("24h", "24h", "1 4 6", 1, 1, "3 rows."),
+        ] {
+            let rows: str = render_list_view_with(st, v, fx.stream, [], false, lens("", window), now).as_str()
+            assert list_order(rows) == list && lens_pressed(rows) == ["Default", face.clone()]
+            let board: str = render_board_view_with(st, v, fx.stream, lens("", window), now).as_str()
+            assert column(board, "backlog").contains("<span class=\"count\">${backlog}</span>")
+            assert column(board, "todo").contains("<span class=\"count\">${todo}</span>")
+            // The saved view is a grouped list that leaves out DRIP-2.
+            let saved: str = render_saved_view_with(st, events, v, spec, .None, lens("", window), false, now).as_str()
+            assert check_page(saved) && saved.contains(count)
+            assert saved.contains("<div class=\"list-group\">backlog<span class=\"count\">${backlog}</span>")
+        }
+        let none: str = render_list_view_with(st, v, fx.stream, ["status=done"], false, lens("", "1h"), now).as_str()
+        assert none.contains("No issues match.")
+    }
+}
+
+test "every link of a lensed page keeps the rest of its address" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        let both = lens("updated", "1h")
+        let rows: str = render_list_view_with(st, v, fx.stream, ["status!=done"], true, both, now).as_str()
+        // A pill changes its own choice only, a filter chip neither, and the filter form sends both.
+        for href in [
+            "f=status%21%3Ddone&amp;ready=1&amp;updated=1h", "f=status%21%3Ddone&amp;ready=1&amp;sort=key&amp;updated=1h",
+            "f=status%21%3Ddone&amp;ready=1&amp;sort=updated", "f=status%21%3Ddone&amp;ready=1&amp;sort=updated&amp;updated=15m",
+            "f=status%21%3Ddone&amp;sort=updated&amp;updated=1h", "ready=1&amp;sort=updated&amp;updated=1h",
+        ] { assert rows.contains("href=\"/s/DRIP/list?${href}\"") }
+        assert rows.contains("name=\"sort\" value=\"updated\"") && rows.contains("name=\"updated\" value=\"1h\"")
+        // The rail carries the lens between the pages of the stream, and the graph opens on its window.
+        let dag: str = render_dag_view_with(st, v, fx.stream, .None, both, now).as_str()
+        for html in [rows, dag.clone(), render_board_view_with(st, v, fx.stream, both, now).as_str()] {
+            assert check_page(html)
+            for view in ["board", "list", "dag"] { assert cut_out(html, "<nav class=\"rail\"", "</nav>").contains("href=\"/s/DRIP/${view}?sort=updated&amp;updated=1h\"") }
+        }
+        assert pressed(dag, "data-dag-since") == ["3600"] && !dag.contains("lens-bar\"")
+        // So does the switcher of a saved view.
+        let spec = drip.views.find_view(st, fx.eng.blobs(), drip.domain.ViewSlug.parse("ready-web")?)?
+        for layout in ["list", "board", "dag"] {
+            let html: str = render_saved_view_with(st, events, v, spec, .Some(layout.clone()), both, false, now).as_str()
+            assert check_page(html)
+            for to in ["list", "board", "dag"] { assert cut_out(html, "aria-label=\"Layout\"", "</nav>").contains("href=\"/v/ready-web?layout=${to}&amp;sort=updated&amp;updated=1h\"") }
+            if layout == "dag" {
+                assert pressed(html, "data-dag-since") == ["3600"] && !html.contains("lens-bar\"") && html.contains("6 rows.")
+            } else {
+                assert lens_pressed(html) == ["Recently updated", "1h"]
+                assert html.contains("href=\"/v/ready-web?layout=${layout}&amp;updated=1h\"") && html.contains("href=\"/v/ready-web?layout=${layout}&amp;sort=updated\"")
+            }
+            // The view's own sort is not in force, but the form still holds it.
+            assert !html.contains("sort -number") && html.contains("name=\"sort\" value=\"-number\"")
+        }
+        // The graph rewrites those links when its own pills change the window.
+        assert dag_script().contains("u.searchParams.set('updated',SINCE[since])") && dag_script().contains("querySelectorAll('a[data-lens]')")
+        assert hits(dag, " data-lens=\"1\"") == 3
+    }
 }
