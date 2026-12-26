@@ -1,0 +1,273 @@
+/// drip.state — Replay: the exact world as it stood after any event of the log.
+///
+/// The state at `seq` is the fold of events `0..=seq`. A `Timeline` keeps a bounded number of
+/// evenly spaced keyframes, so that answering for one `seq` folds a short stretch of the log and
+/// not all of it. Every answer is checked against the Merkle root its event committed to.
+///
+/// History is read under today's rules. Text comes from the current blob store, so a redaction
+/// reaches every earlier moment, and a scoped reader sees through the `Reach` they have now.
+namespace drip.state
+
+/// The most keyframes a `Timeline` holds, however long the log. Each is a whole `WorldState`.
+pub const MAX_KEYFRAMES: u64 = 32
+
+/// The closest together keyframes are ever placed, in events.
+priv const MIN_SPACING: u64 = 64
+
+/// The world after its first `state.seq()` events, ready to be folded on from.
+priv struct Keyframe {
+    state: WorldState
+    hasher: merkle.RootHasher
+    last_at: u64
+}
+
+/// The world as it stood once event `seq` had happened.
+@derive(Eq, Show)
+pub struct Moment {
+    pub state: WorldState
+    pub seq: u64
+    /// The newest event time up to `seq`: the only `now` a view of this moment may use, so a lease
+    /// that was live then is drawn as live, with the time it had left then.
+    pub at: u64
+    /// The Merkle root the log committed to at `seq`.
+    pub root: merkle.Digest
+}
+
+/// One tick of a scrubber.
+@derive(Eq, Show)
+pub struct Mark {
+    pub seq: u64
+    pub at: u64
+    /// `EventKind.name()`.
+    pub kind: str
+    /// The node it is about. For an edge, the end the reader may see (the target, if both).
+    pub node: Option<drip.domain.NodeKey>
+}
+
+/// Keyframes over one log.
+///
+/// They stand at every multiple of `spacing`, from the start up to the furthest moment asked for.
+/// When a longer log would need more than `MAX_KEYFRAMES`, the spacing doubles and every other
+/// keyframe goes, so those left still cover the log evenly.
+pub struct Timeline {
+    priv frames: Vec<Keyframe>
+    priv least: u64
+    priv spacing: u64
+    /// How much of the log has been searched for redactions, and the hash it ended with.
+    priv seen: u64
+    priv seen_head: merkle.Digest
+}
+
+pub fn Timeline.new() -> Timeline { Timeline.spaced(MIN_SPACING) }
+
+/// A timeline whose keyframes start out `least` events apart (at least 1).
+pub fn Timeline.spaced(least: u64) -> Timeline {
+    let gap = std.num.max(least, 1)
+    Timeline { frames: [], least: gap, spacing: gap, seen: 0, seen_head: drip.event.genesis_prev() }
+}
+
+/// The `seq` of the last event in each keyframe held, oldest first.
+pub fn Timeline.keyframes(t: Timeline) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in t.frames { out.push(f.state.seq - 1) }
+    out
+}
+
+/// Drops the keyframes `events` has made wrong, and spaces the rest for its length.
+///
+/// All go when the log no longer runs through the last head seen, or when a payload was redacted
+/// since: a keyframe holds titles and names as they read when it was taken.
+priv fn follow(mut t: Timeline, events: [drip.event.LogEvent]) {
+    let same_log = t.seen == 0 || (t.seen <= events.len() && events[t.seen - 1].hash == t.seen_head)
+    if !same_log {
+        t.frames = []
+        t.spacing = t.least
+        t.seen = 0
+    }
+    for i in t.seen..events.len() {
+        if events[i].kind is .PayloadRedacted { .. } {
+            t.frames = []
+            break
+        }
+    }
+    t.seen = events.len()
+    t.seen_head = if events.is_empty() { drip.event.genesis_prev() } else { events[events.len() - 1].hash }
+    while events.len() / t.spacing > MAX_KEYFRAMES { t.spacing *= 2 }
+    let gap = t.spacing
+    t.frames.retain { f => f.state.seq % gap == 0 }
+}
+
+/// The world as of event `seq` of `events`, which must be the whole log, with its current `blobs`.
+///
+/// Equal to `replay_all(events[0..seq + 1], blobs)`. Every event folded on the way is verified as
+/// `apply_event` does, and the result must have the root event `seq` committed to.
+pub fn Timeline.at(mut t: Timeline, events: [drip.event.LogEvent], blobs: drip.event.BlobStore, seq: u64) -> Moment fails { ReplayError } {
+    if seq >= events.len() { fail ReplayError.Chain(.SeqGap { expected: seq, found: events.len() }) }
+    follow(mut t, events)
+    let state = WorldState.new()
+    let hasher = drip.event.new_hasher()
+    let last_at: u64 = 0
+    // Keyframe `i` holds `(i + 1) * spacing` events.
+    let nearest = std.num.min((seq + 1) / t.spacing, t.frames.len())
+    if nearest > 0 {
+        let f = t.frames[nearest - 1]
+        state = f.state.clone()
+        hasher = f.hasher.clone()
+        last_at = f.last_at
+    }
+    for i in state.seq..seq + 1 {
+        apply_event(mut state, mut hasher, events[i], blobs) catch { err => fail ReplayError.Apply(err) }
+        last_at = std.num.max(last_at, events[i].at)
+        if state.seq == (t.frames.len() + 1) * t.spacing {
+            t.frames.push(Keyframe { state: state.clone(), hasher: hasher.clone(), last_at })
+        }
+    }
+    let root = state.root
+    if root != events[seq].root { fail ReplayError.Chain(.RootMismatch { seq }) }
+    Moment { state, seq, at: last_at, root }
+}
+
+/// This moment as `me` may see it, through the `reach` they have now (`Reach.of` today's state).
+///
+/// Being allowed then counts for nothing: a node shows if the reader may see it today, whatever
+/// subtree it was in, and everything else is absent or a stub, as in `WorldState.project`. Someone
+/// revoked has no `Effective` grant today, so no reach to ask with. A dependency on a stream the
+/// reader no longer has any link to is left out, even if there was one then.
+pub fn Moment.for_reader(m: Moment, blobs: drip.event.BlobStore, reach: Reach, me: drip.domain.PrincipalId, stub_title: str) -> Moment {
+    if is_whole(reach) { return m.clone() }
+    let st = m.state
+    // Whether a stub blocks is a matter of history, not of authority.
+    let open: Set<drip.domain.NodeKey> = []
+    for k in reach.nodes.items_view() {
+        for far in st.dag.blockers(k) { note_open(mut open, st, reach, far) }
+        for far in st.dag.blocking(k) { note_open(mut open, st, reach, far) }
+    }
+    let r = Reach { open_stubs: open, ..reach.clone() }
+    let out = st.project(blobs, r, me, stub_title)
+    // `project` asks which nodes a saved view targets of the state it is given, which here would
+    // be the subtree as it was. Ask today's reach instead.
+    out.views = Map.new()
+    for v in st.views.values_view() {
+        if targets_reach(reach, blobs, v.spec_payload) { out.views.insert(v.slug.clone(), v.clone()) }
+    }
+    drop_dangling(mut out)
+    Moment { state: out, seq: m.seq, at: m.at, root: m.root }
+}
+
+priv fn is_whole(r: Reach) -> bool { r.scope.stream is .None && r.scope.subtree is .None }
+
+priv fn note_open(mut open: Set<drip.domain.NodeKey>, st: WorldState, r: Reach, far: drip.domain.NodeKey) {
+    if r.nodes.contains(far) || !r.streams.contains(far.stream()) { return }
+    if st.nodes.get_view(far) is .Some(n) && !n.is_closed() { let _ = open.insert(far.clone()) }
+}
+
+/// Whether the view spec at `payload` targets something in reach today.
+priv fn targets_reach(r: Reach, blobs: drip.event.BlobStore, payload: merkle.Digest) -> bool {
+    let .Some(text) = blobs.text(payload) else { return false }
+    let .Some(spec) = (try drip.views.ViewSpec.parse_json(text)).ok() else { return false }
+    match spec.target() {
+        .Workspace => false,
+        .Stream(k) => r.scope.subtree is .None && r.scope.stream is .Some(s) && s == k,
+        .Node(n) => r.nodes.contains(n),
+    }
+}
+
+/// Forgets parents and children that are not in the projection themselves. Today a visible node has
+/// only visible children, but it may once have had one that has since moved out of reach.
+priv fn drop_dangling(mut st: WorldState) {
+    for k in st.dag.nodes() {
+        if st.dag.parent.get_cloned(k) is .Some(p) && !st.nodes.contains(p) { let _ = st.dag.parent.shift_remove(k) }
+        let kids = st.dag.children(k)
+        let kept: Vec<drip.domain.NodeKey> = [c.clone() for c in kids if st.nodes.contains(c)]
+        if kept.len() < kids.len() { st.dag.children.insert(k.clone(), kept) }
+    }
+}
+
+/// The ticks of a scrubber over `events` (the whole log), oldest first and at most `limit`: those
+/// `reach` sees today. When there are too many, claims, closes, spawns and revocations are kept
+/// first, and either sort is thinned evenly.
+///
+/// Whether a scoped reader may see a saved view depends on its spec, which is not in the log, so
+/// only a reader of the whole workspace gets marks for views.
+pub fn Timeline.marks(_t: Timeline, events: [drip.event.LogEvent], reach: Reach, limit: u64) -> Vec<Mark> {
+    let whole = is_whole(reach)
+    let owners = if whole { Map.new() } else { redacted_owners(events) }
+    // Only redactions and views are judged by these two, and neither gets that far.
+    let (no_state, no_blobs) = (WorldState.new(), drip.event.BlobStore.new())
+    let major: Vec<u64> = []
+    let minor: Vec<u64> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        let visible = whole || match e.kind {
+            .PayloadRedacted { payload } => (owners.get_cloned(payload.to_hex()) ?? .None) is .Some(n) && reach.nodes.contains(n),
+            .ViewSaved { .. } => false,
+            .ViewDeleted { .. } => false,
+            _ => reach.sees_event(no_state, no_blobs, e),
+        }
+        if !visible { continue }
+        if is_major(e.kind) { major.push(i) } else { minor.push(i) }
+    }
+    let picked = thin(major, limit)
+    for i in thin(minor, limit - picked.len()) { picked.push(i) }
+    picked.sort()
+    let out: Vec<Mark> = []
+    for i in picked {
+        let e = events[i]
+        out.push(Mark { seq: e.seq, at: e.at, kind: e.kind.name(), node: mark_node(e.kind, reach, whole) })
+    }
+    out
+}
+
+/// Claims, closes, spawns and revocations.
+priv fn is_major(k: drip.event.EventKind) -> bool {
+    match k {
+        .ClaimAcquired { .. } => true,
+        .PrincipalCreated { kind, .. } => kind is .Bot { .. },
+        .PrincipalRevoked { .. } => true,
+        .CapabilityRevoked { .. } => true,
+        .NodeUpdated { set, .. } => {
+            for l in set {
+                if l.key == "status" && is_closed_status(l.value) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn mark_node(k: drip.event.EventKind, r: Reach, whole: bool) -> Option<drip.domain.NodeKey> {
+    let .Some(n) = k.node() else { return .None }
+    if whole || r.nodes.contains(n) { return .Some(n) }
+    match k {
+        .EdgeAdded { from, .. } => .Some(from.clone()),
+        .EdgeRemoved { from, .. } => .Some(from.clone()),
+        _ => .None,
+    }
+}
+
+/// The node each redacted payload was written to, as `WorldState.payload_node` would answer.
+priv fn redacted_owners(events: [drip.event.LogEvent]) -> Map<str, Option<drip.domain.NodeKey>> {
+    let gone: Set<str> = []
+    for e in events {
+        if e.kind is .PayloadRedacted { payload } { gone.insert(payload.to_hex()) }
+    }
+    let out: Map<str, Option<drip.domain.NodeKey>> = Map.new()
+    if gone.is_empty() { return out }
+    for e in events {
+        let key = e.payload_hash.to_hex()
+        if !gone.contains(key) { continue }
+        let owner = e.kind.node()
+        let shared = out.get_view(key) is .Some(prior) && prior != owner
+        out.insert(key, if shared { .None } else { owner })
+    }
+    out
+}
+
+/// At most `limit` of `xs`, evenly spread and with both ends (the last, if only one fits).
+priv fn thin(xs: Vec<u64>, limit: u64) -> Vec<u64> {
+    let n = xs.len()
+    if n <= limit { return xs.clone() }
+    if limit == 0 { return [] }
+    if limit == 1 { return [xs[n - 1]] }
+    [xs[i * (n - 1) / (limit - 1)] for i in 0..limit]
+}

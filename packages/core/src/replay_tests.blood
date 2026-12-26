@@ -1,0 +1,501 @@
+/// Tests for replay (`drip.state.Timeline`, `drip.state.Moment`), and its benchmarks.
+///
+/// The oracle is the plain linear fold from the first event, `drip.state.replay_all`.
+namespace drip.tests
+
+priv const HIDDEN: str = "(outside)"
+
+// ---------------------------------------------------------------------------------------------
+// Agreement with the linear fold
+// ---------------------------------------------------------------------------------------------
+
+/// Every seq below `n`, in an order drawn from `t`.
+priv fn shuffled(n: u64, mut t: std.Tape) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..n]
+    let i = n
+    while i > 1 {
+        i -= 1
+        let j = t.pick(i + 1)
+        let x = out[i]
+        out[i] = out[j]
+        out[j] = x
+    }
+    out
+}
+
+/// Where `m` parts from the fold `want` of its prefix, or "".
+priv fn parts_from(m: drip.state.Moment, want: drip.state.WorldState, events: [drip.event.LogEvent], seq: u64) -> str {
+    if m.state != want { return "state at ${seq}" }
+    // `Map` equality may overlook order, which views show.
+    if m.state.nodes() != want.nodes() || m.state.views() != want.views() || m.state.live_claims(0) != want.live_claims(0) { return "order at ${seq}" }
+    if m.seq != seq || m.root != events[seq].root || m.root != want.root() { return "root at ${seq}" }
+    let newest: u64 = 0
+    for e in events[0..seq + 1] { newest = std.num.max(newest, e.at) }
+    if m.at != newest { return "time at ${seq}" }
+    ""
+}
+
+/// What a reader with `reach` is wrongly shown in `m`, or "".
+priv fn overshown(m: drip.state.Moment, blobs: drip.event.BlobStore, r: drip.state.Reach) -> str {
+    for n in m.state.nodes() {
+        if !r.nodes.contains(n.key) && (n.title != HIDDEN || !r.streams.contains(n.key.stream())) { return "node ${n.key.as_str()} at ${m.seq}" }
+        for c in m.state.dag().children(n.key) {
+            if m.state.node(c) is .None { return "child ${c.as_str()} at ${m.seq}" }
+        }
+    }
+    for b in m.state.blocks() {
+        if !r.nodes.contains(b.node) { return "block of ${b.node.as_str()} at ${m.seq}" }
+    }
+    for v in m.state.views() {
+        let .Some(text) = blobs.text(v.spec_payload) else { return "view without a spec" }
+        let .Ok(spec) = try drip.views.ViewSpec.parse_json(text) else { return "view with a bad spec" }
+        if spec.under_node is .Some(n) && !r.nodes.contains(n) { return "view ${v.slug.as_str()} at ${m.seq}" }
+    }
+    for p in m.state.principals() {
+        if !r.people.contains(p.id) && p.display != HIDDEN { return "principal ${p.id.as_str()} at ${m.seq}" }
+    }
+    ""
+}
+
+/// Runs a random history, asking one timeline for random moments as the log grows and for every
+/// moment, in random order, at the end. Says what went wrong, or "".
+priv fn replayed_history(mut t: std.Tape) -> str
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError, drip.state.ReplayError, drip.state.ApplyError } {
+    let fx = setup()?
+    let tl = drip.state.Timeline.spaced(t.uint_span(1, 5))
+    let tokens: Vec<drip.domain.RawToken> = [fx.root.clone()]
+    for _ in 0..t.uint_span(8, 60) {
+        if t.pick(6) == 0 { drip.engine.ClockControl.advance(t.uint_span(1, 60)) }
+        let who = if t.bool() { fx.root.clone() } else { tokens[t.pick(tokens.len())].clone() }
+        let .Some(cmd) = wider_command(fx.eng, fx.stream, mut t) else { continue }
+        match try fx.eng.run(who, cmd) {
+            .Ok(.Minted(m)) => tokens.push(m.token),
+            .Ok(.Spawned(s)) => tokens.push(s.token),
+            .Ok(.Invited(i)) => tokens.push(i.token),
+            _ => {},
+        }
+        if t.pick(3) == 0 {
+            let events = fx.eng.events()?
+            let seq = t.pick(events.len())
+            let why = parts_from(tl.at(events, fx.eng.blobs(), seq)?, drip.state.replay_all(events[0..seq + 1], fx.eng.blobs())?, events, seq)
+            if why != "" { return "growing: ${why}" }
+        }
+    }
+    let events = fx.eng.events()?
+    let folds: Vec<drip.state.WorldState> = []
+    let st = drip.state.WorldState.new()
+    let hasher = drip.event.new_hasher()
+    for e in events {
+        drip.state.apply_event(mut st, mut hasher, e, fx.eng.blobs())?
+        folds.push(st.clone())
+    }
+    let reaches: Vec<(drip.state.Reach, drip.domain.PrincipalId)> = []
+    for who in tokens {
+        let .Ok(eff) = try fx.eng.whoami(who) else { continue }
+        if eff.scope != drip.ocap.CapScope.everywhere() { reaches.push((drip.state.Reach.of(fx.eng.state(), eff), eff.holder.clone())) }
+    }
+    for seq in shuffled(events.len(), mut t) {
+        let m = tl.at(events, fx.eng.blobs(), seq)?
+        let why = parts_from(m, folds[seq], events, seq)
+        if why != "" { return why }
+        if tl.keyframes().len() > drip.state.MAX_KEYFRAMES { return "too many keyframes" }
+        for x in reaches {
+            let (r, me) = x
+            let seen = overshown(m.for_reader(fx.eng.blobs(), r, me, HIDDEN), fx.eng.blobs(), r)
+            if seen != "" { return "scoped: ${seen}" }
+        }
+    }
+    let last = tl.at(events, fx.eng.blobs(), events.len() - 1)?
+    if last.state != fx.eng.state().to_owned() { return "the last moment is not the live state" }
+    for x in reaches {
+        let (r, me) = x
+        if last.for_reader(fx.eng.blobs(), r, me, HIDDEN).state != fx.eng.state().project(fx.eng.blobs(), r, me, HIDDEN) { return "the last scoped moment is not the live projection" }
+    }
+    ""
+}
+
+test "every moment equals the linear fold, whatever order they are asked in" {
+    verify.property(.{ name: "timeline_at", seed: 20261225, trials: 120 }) { mut t =>
+        provide { drip.engine.TestKernel } {
+            let parted: Option<str> = try replayed_history(mut t)
+            parted == .Some("")
+        }
+    }
+}
+
+test "the last moment is the live state, field by field" {
+    provide { drip.engine.TestKernel } {
+        let fx = busy(120)?
+        let events = fx.eng.events()?
+        let tl = drip.state.Timeline.spaced(8)
+        let m = tl.at(events, fx.eng.blobs(), events.len() - 1)?
+        assert "${m.state}" == "${fx.eng.state().to_owned()}"
+        assert m.root == fx.eng.root()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyframes
+// ---------------------------------------------------------------------------------------------
+
+/// A workspace whose log has at least `events` events: nodes, notes and status changes.
+priv fn busy(events: u64) -> Fx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    let i: u64 = 0
+    while fx.eng.seq() < events {
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Node ${i}")?
+        let _ = fx.eng.run(fx.root, .AppendBlock { node: n.clone(), schema: schema("comment@1")?, body: "note ${i}" })?
+        if i % 2 == 0 { set_status(mut fx.eng, fx.root, n, "done")? }
+        i += 1
+    }
+    fx
+}
+
+test "keyframes stay bounded and evenly spaced as the log grows" {
+    provide { drip.engine.TestKernel } {
+        let fx = busy(400)?
+        let events = fx.eng.events()?
+        let tl = drip.state.Timeline.spaced(1)
+        for len in [10u64, 33, 64, 200, events.len()] {
+            let m = tl.at(events[0..len], fx.eng.blobs(), len - 1)?
+            assert m.root == events[len - 1].root
+            let at = tl.keyframes()
+            assert at.len() <= drip.state.MAX_KEYFRAMES
+            assert at.len() >= std.num.min(len, drip.state.MAX_KEYFRAMES / 2)
+            let gap = at[0] + 1
+            for i in 0..at.len() { assert at[i] + 1 == (i + 1) * gap }
+            assert len - at[at.len() - 1] <= gap
+        }
+    }
+}
+
+test "a moment past the end, or in an empty log, is refused" {
+    provide { drip.engine.TestKernel } {
+        let fx = busy(10)?
+        let events = fx.eng.events()?
+        let tl = drip.state.Timeline.new()
+        assert (try tl.at(events, fx.eng.blobs(), events.len())).is_err()
+        assert (try tl.at([], fx.eng.blobs(), 0)).is_err()
+        assert (try tl.at(events, fx.eng.blobs(), events.len() - 1)).is_ok()
+    }
+}
+
+test "a root the fold does not reach is refused, on a keyframe and off it" {
+    provide { drip.engine.TestKernel } {
+        let fx = busy(20)?
+        let events = fx.eng.events()?
+        let tl = drip.state.Timeline.spaced(4)
+        let _ = tl.at(events, fx.eng.blobs(), 19)?
+        assert tl.keyframes().contains(7)
+        let forged = [e.clone() for e in events]
+        forged[7].root = events[6].root
+        forged[9].root = events[6].root
+        assert (try tl.at(forged, fx.eng.blobs(), 7)).err() == .Some(drip.state.ReplayError.Chain(.RootMismatch { seq: 7 }))
+        assert (try tl.at(forged, fx.eng.blobs(), 9)).is_err()
+        assert (try tl.at(forged, fx.eng.blobs(), 8)).is_ok()
+    }
+}
+
+test "keyframes go when the log they came from does" {
+    provide { drip.engine.TestKernel } {
+        let fx = busy(40)?
+        let events = fx.eng.events()?
+        let tl = drip.state.Timeline.spaced(4)
+        let old = tl.at(events, fx.eng.blobs(), 39)?
+        // Another history from event 20 on, as after restoring a backup.
+        let fork = [e.clone() for e in events[0..20]]
+        let blobs = fx.eng.blobs().to_owned()
+        let hasher = drip.event.new_hasher()
+        for e in fork { hasher.push_leaf(e.hash.bytes) }
+        for seq in 20..40 {
+            let payload_hash = blobs.put(seq, "Other ${seq}")
+            let kind = drip.event.EventKind.StreamCreated { stream: sk("S${seq}")? }
+            fork.push(drip.event.seal(seq, drip.event.Draft { at: events[19].at, actor: fx.founder.clone(), cap: .None, kind, payload_hash }, fork[seq - 1].hash, mut hasher))
+        }
+        for seq in [39u64, 23, 30, 5] {
+            let m = tl.at(fork, blobs, seq)?
+            assert m.state == drip.state.replay_all(fork[0..seq + 1], blobs)?
+        }
+        assert tl.at(events, fx.eng.blobs(), 39)? == old
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Time and redaction
+// ---------------------------------------------------------------------------------------------
+
+test "a lease that has since expired is live at its moment, with the time it had left" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Leased")?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: n.clone(), ttl: 300 })?
+        drip.engine.ClockControl.advance(60)
+        let other = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Later")?
+        let seq = fx.eng.seq() - 1
+        drip.engine.ClockControl.advance(10_000)
+        set_status(mut fx.eng, fx.root, other, "done")?
+        let now = drip.engine.Clock.now()
+        assert fx.eng.state().live_claim(n, now) is .None
+        let tl = drip.state.Timeline.new()
+        let m = tl.at(fx.eng.events()?, fx.eng.blobs(), seq)?
+        let .Some(c) = m.state.live_claim(n, m.at) else { fail NotFound {} }
+        assert c.expires_at - m.at == 240
+        assert !m.state.is_ready(n, m.at)
+    }
+}
+
+test "a redaction reaches back into moments a keyframe was taken for" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "hunter2")?
+        let _ = fx.eng.run(fx.root, .AppendBlock { node: n.clone(), schema: schema("comment@1")?, body: "swordfish" })?
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: n.clone(), title: .Some(title("Clean")?), set: [], clear: [] })?
+        let events = fx.eng.events()?
+        let seq = events.len() - 2
+        let tl = drip.state.Timeline.spaced(1)
+        let before = tl.at(events, fx.eng.blobs(), seq)?
+        assert "${before}".contains("hunter2")
+        assert tl.keyframes().contains(seq)
+        for e in events {
+            if fx.eng.payload_text(e.payload_hash) is .Some(x) && (x == "hunter2" || x == "swordfish") {
+                let _ = fx.eng.run(fx.root, .RedactPayload { payload: e.payload_hash, reason: "leaked" })?
+            }
+        }
+        // More than one event after the redaction, so that it is not the newest.
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .None, "After")?
+        let now = fx.eng.events()?
+        for i in 0..now.len() {
+            let m = tl.at(now, fx.eng.blobs(), i)?
+            assert !"${m}".contains("hunter2")
+            assert m.state == drip.state.replay_all(now[0..i + 1], fx.eng.blobs())?
+        }
+        let after = tl.at(now, fx.eng.blobs(), seq)?
+        let .Some(node) = after.state.node(n) else { fail NotFound {} }
+        assert node.title == drip.event.TOMBSTONE
+        for b in after.state.blocks_of(n) { assert fx.eng.payload_text(b.payload) == .Some(drip.event.TOMBSTONE) }
+        assert after.root == before.root
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scoped readers
+// ---------------------------------------------------------------------------------------------
+
+test "a scoped reader sees history through today's reach, not the reach of the time" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let mine = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Mine")?
+        let leaves = mk_node(mut fx.eng, fx.root, fx.stream, .Some(mine.clone()), "Leaves")?
+        let joins = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Joins")?
+        let viewer = spawn(mut fx.eng, fx.root, "viewer", drip.ocap.CapScope.subtree_of(mine), drip.ocap.CapRights { read: true }, 0)?
+        for x in [("left", leaves.clone()), ("joined", joins.clone())] {
+            let (slug, under) = x
+            let .Some(spec) = spec_for(slug, fx.stream, .Some(under.clone())) else { fail NotFound {} }
+            let _ = fx.eng.run(fx.root, .SaveView { spec })?
+        }
+        let then = fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.root, .RemoveEdge { from: mine.clone(), to: leaves.clone(), kind: .ParentOf })?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: mine.clone(), to: joins.clone(), kind: .ParentOf })?
+        let reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(viewer.token)?)
+        let tl = drip.state.Timeline.new()
+        let whole = tl.at(fx.eng.events()?, fx.eng.blobs(), then)?
+        assert whole.state.dag().parent_of(leaves) == .Some(mine.clone())
+        let m = whole.for_reader(fx.eng.blobs(), reach, viewer.bot, HIDDEN)
+        let titles = [n.title.clone() for n in m.state.nodes()]
+        assert titles == ["Mine", HIDDEN, "Joins"]
+        let slugs = [v.slug.as_str() for v in m.state.views()]
+        assert slugs == ["joined"]
+        assert (m.seq, m.at, m.root) == (whole.seq, whole.at, whole.root)
+        assert m.state.head() != whole.state.head()
+    }
+}
+
+test "a hidden blocker that was open then blocks then, though it is done today" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let mine = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Mine")?
+        let far = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Far")?
+        let viewer = spawn(mut fx.eng, fx.root, "viewer", drip.ocap.CapScope.subtree_of(mine), drip.ocap.CapRights { read: true }, 0)?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: far.clone(), to: mine.clone(), kind: .Blocks })?
+        let then = fx.eng.seq() - 1
+        set_status(mut fx.eng, fx.root, far, "done")?
+        let reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(viewer.token)?)
+        let tl = drip.state.Timeline.new()
+        let events = fx.eng.events()?
+        for x in [(then, false), (then + 1, true)] {
+            let (seq, ready) = x
+            let m = tl.at(events, fx.eng.blobs(), seq)?.for_reader(fx.eng.blobs(), reach, viewer.bot, HIDDEN)
+            assert m.state.is_ready(mine, m.at) == ready
+        }
+    }
+}
+
+test "a revoked reader has no reach to replay with" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let mine = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Mine")?
+        let viewer = spawn(mut fx.eng, fx.root, "viewer", drip.ocap.CapScope.subtree_of(mine), drip.ocap.CapRights { read: true }, 0)?
+        assert (try fx.eng.whoami(viewer.token)).is_ok()
+        let then = fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.root, .RevokePrincipal { principal: viewer.bot.clone() })?
+        // The moment still holds the grant, but it is not what the reader is judged by.
+        let tl = drip.state.Timeline.new()
+        let m = tl.at(fx.eng.events()?, fx.eng.blobs(), then)?
+        assert m.state.principal(viewer.bot) is .Some(p) && !p.revoked
+        assert (try fx.eng.whoami(viewer.token)).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Marks
+// ---------------------------------------------------------------------------------------------
+
+test "marks show what the reader may see today, and thin claims and closes last" {
+    provide { drip.engine.TestKernel } {
+        let fx = busy(100)?
+        let mine = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Mine")?
+        let far = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Far")?
+        let viewer = spawn(mut fx.eng, fx.root, "viewer", drip.ocap.CapScope.subtree_of(mine), drip.ocap.CapRights { read: true }, 0)?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: mine.clone(), to: far.clone(), kind: .Blocks })?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: mine.clone(), ttl: 60 })?
+        let .Some(created) = fx.eng.node(mine) else { fail NotFound {} }
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload: created.title_payload, reason: "why" })?
+        let events = fx.eng.events()?
+        let tl = drip.state.Timeline.new()
+
+        let all = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(fx.root)?)
+        let every = tl.marks(events, all, events.len())
+        assert [m.seq for m in every] == [e.seq for e in events]
+        assert [m.kind.clone() for m in every] == [e.kind.name() for e in events]
+        assert [m.at for m in every] == [e.at for e in events]
+
+        let reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(viewer.token)?)
+        let seen = tl.marks(events, reach, events.len())
+        assert [m.seq for m in seen] == [e.seq for e in events if reach.sees_event(fx.eng.state(), fx.eng.blobs(), e)]
+        assert [m.kind.clone() for m in seen if m.kind == "PayloadRedacted"].len() == 1
+        for m in seen {
+            if m.node is .Some(n) { assert n == mine }
+        }
+
+        let closes = [e.seq for e in events if e.kind is .NodeUpdated { .. }]
+        let few = tl.marks(events, all, closes.len() + 6)
+        assert few.len() == closes.len() + 6
+        for seq in closes { assert [m.seq for m in few].contains(seq) }
+        for i in 1..few.len() { assert few[i - 1].seq < few[i].seq }
+        for limit in [0u64, 1, 2, 7] { assert tl.marks(events, all, limit).len() == limit }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Benchmarks: `blood bench -k bench_replay`
+// ---------------------------------------------------------------------------------------------
+
+priv const BENCH_EVENTS: u64 = 10_000
+
+/// A log of `BENCH_EVENTS` events in the mix a working board has: per ten, two nodes, a dependency,
+/// a claim, three notes, a status change, a retitle and a release.
+priv fn bench_log() -> (Vec<drip.event.LogEvent>, drip.event.BlobStore) fails { drip.domain.DomainError } {
+    let blobs = drip.event.BlobStore.new()
+    let hasher = drip.event.new_hasher()
+    let who = drip.domain.PrincipalId.parse("p_bench")?
+    let cap = drip.domain.CapId.parse("cap_bench")?
+    let stream = sk("DRIP")?
+    let note = schema("comment@1")?
+    let out: Vec<drip.event.LogEvent> = []
+    let made: u64 = 0
+    while out.len() < BENCH_EVENTS {
+        let seq = out.len()
+        let kind: drip.event.EventKind = .StreamCreated { stream: stream.clone() }
+        let text = "Text of event ${seq}"
+        if seq == 0 {
+            kind = .PrincipalCreated { principal: who.clone(), kind: .Person }
+        } else if seq == 1 {
+            kind = .CapabilityMinted {
+                cap: cap.clone(), holder: who.clone(), parent: .None, scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights.all(),
+                max_bot_depth: 8, expires_at: .None, token_hash: drip.domain.RawToken.parse("drip_bench_token_0123456789abcdef")?.hash(),
+            }
+        } else if seq > 2 {
+            let step = (seq - 3) % 10
+            if step < 2 { made += 1 }
+            let new = nk("DRIP-${made}")?
+            let prev = nk("DRIP-${std.num.max(made, 2) - 1}")?
+            let parent: Option<drip.domain.NodeKey> = if made > 10 { .Some(nk("DRIP-${made / 10}")?) } else { .None }
+            kind = match step {
+                0 | 1 => .NodeCreated { node: new, parent, labels: [drip.event.Label.of("status", "todo"), drip.event.Label.of("area", "core")] },
+                2 => .EdgeAdded { from: prev, to: new, kind: .Blocks },
+                3 => .ClaimAcquired { node: new, holder: who.clone(), cap: cap.clone(), lease: seq, expires_at: seq + 1000 },
+                7 => .NodeUpdated { node: new, set: [drip.event.Label.of("status", "done")], clear: [], retitled: false },
+                8 => .NodeUpdated { node: new, set: [], clear: [], retitled: true },
+                9 => .ClaimReleased { node: new, holder: who.clone(), lease: seq - 6 },
+                _ => .BlockAppended { node: new, schema: note.clone() },
+            }
+        }
+        let payload_hash = blobs.put(seq, text)
+        let prev = if out.is_empty() { drip.event.genesis_prev() } else { out[seq - 1].hash }
+        out.push(drip.event.seal(seq, drip.event.Draft { at: seq + 1, actor: who.clone(), cap: .None, kind, payload_hash }, prev, mut hasher))
+    }
+    (out, blobs)
+}
+
+/// Asks `tl` for `seq` and answers something that depends on the result; 0 if it was refused.
+priv fn ask(mut tl: drip.state.Timeline, events: [drip.event.LogEvent], blobs: drip.event.BlobStore, seq: u64) -> u64 {
+    match try tl.at(events, blobs, seq) {
+        .Ok(m) => m.at,
+        .Err(_) => 0,
+    }
+}
+
+test "the benchmark log replays" {
+    let (events, blobs) = bench_log()?
+    let tl = drip.state.Timeline.new()
+    assert ask(mut tl, events, blobs, BENCH_EVENTS - 1) == BENCH_EVENTS
+    assert tl.keyframes().len() <= drip.state.MAX_KEYFRAMES
+}
+
+/// The last moment, from an empty timeline.
+pub fn bench_replay_cold(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((events, blobs)) = try bench_log() else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let tl = drip.state.Timeline.new()
+        acc = acc.wrapping_add(ask(mut tl, events, blobs, BENCH_EVENTS - 1))
+    }
+    acc
+}
+
+/// One event back at a time from the end, over several keyframes' worth of the log.
+pub fn bench_replay_warm_step(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((events, blobs)) = try bench_log() else { return 0 }
+    let tl = drip.state.Timeline.new()
+    let acc = ask(mut tl, events, blobs, BENCH_EVENTS - 1)
+    let back: u64 = 0
+    while b.step() {
+        back = (back + 1) % 2000
+        acc = acc.wrapping_add(ask(mut tl, events, blobs, BENCH_EVENTS - 1 - back))
+    }
+    acc
+}
+
+/// The most expensive step: to just before the last keyframe.
+pub fn bench_replay_warm_worst(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((events, blobs)) = try bench_log() else { return 0 }
+    let tl = drip.state.Timeline.new()
+    let acc = ask(mut tl, events, blobs, BENCH_EVENTS - 1)
+    let at = tl.keyframes()
+    let seq = at[at.len() - 1] - 1
+    while b.step() { acc = acc.wrapping_add(ask(mut tl, events, blobs, seq)) }
+    acc
+}
+
+/// Jumps all over the log.
+pub fn bench_replay_jump(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((events, blobs)) = try bench_log() else { return 0 }
+    let tl = drip.state.Timeline.new()
+    let acc = ask(mut tl, events, blobs, BENCH_EVENTS - 1)
+    let seq: u64 = 0
+    while b.step() {
+        seq = (seq + 6_151) % BENCH_EVENTS
+        acc = acc.wrapping_add(ask(mut tl, events, blobs, seq))
+    }
+    acc
+}
