@@ -44,6 +44,8 @@ pub enum EngineError {
     Auth(drip.ocap.AuthError)
     Dag(drip.proofs.DagError)
     Claim(drip.proofs.ClaimError)
+    /// A gate that is not decided this way, or an approval that does not stand.
+    Gate(drip.proofs.GateError)
     Domain(drip.domain.DomainError)
     Apply(drip.state.ApplyError)
     Chain(drip.event.ChainError)
@@ -65,6 +67,14 @@ priv fn auth_err(e: drip.ocap.AuthError) -> EngineError { EngineError.Auth(e.clo
 priv fn dag_err(e: drip.proofs.DagError) -> EngineError { EngineError.Dag(e.clone()) }
 
 priv fn claim_err(e: drip.proofs.ClaimError) -> EngineError { EngineError.Claim(e.clone()) }
+
+/// A decision refused for want of authority reads like any other such refusal.
+priv fn gate_err(e: drip.proofs.GateError) -> EngineError {
+    match e {
+        .Auth(why) => auth_err(why),
+        _ => EngineError.Gate(e.clone()),
+    }
+}
 
 priv fn domain_err(e: drip.domain.DomainError) -> EngineError { EngineError.Domain(e.clone()) }
 
@@ -426,6 +436,23 @@ priv fn Engine.commit(mut eng: Engine, g: drip.proofs.AuthGrant, move kind: drip
     eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [Step { kind, text: text.clone() }], .None)?
 }
 
+/// Appends `steps` as one batch by the holder of `g`, now. For the sibling files of this namespace,
+/// which cannot see the private methods of `Engine`.
+priv fn append_steps(mut eng: Engine, g: drip.proofs.AuthGrant, steps: Vec<Step>) needs { EventStore, Clock } fails { EngineError } {
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), steps, .None)?
+}
+
+/// `Engine.fresh`, for the same files.
+priv fn check_fresh(eng: Engine, seq: u64, head: merkle.Digest) fails { EngineError } { eng.fresh(seq, head)? }
+
+/// Consumes a proof for `right` on `node`, minted against the current state.
+priv fn grant_on(eng: Engine, move auth: drip.proofs.AuthProof, right: drip.ocap.Right, node: drip.domain.NodeKey) -> drip.proofs.AuthGrant fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    eng.fresh(g.seq, g.head)?
+    need(g, right, .Node(node.clone()))?
+    g
+}
+
 /// Seals `steps` at time `at` and folds them into the state (re-running every check in
 /// `apply_event`), persists them as one batch, and rolls back in O(steps) if any check or the
 /// store write fails — avoiding O(N) deep-clones of `WorldState` and `BlobStore` on every write.
@@ -639,6 +666,16 @@ pub fn Engine.prove_attenuation(
     request: drip.ocap.CapRequest,
 ) -> drip.proofs.AttenuationProof needs { Clock } fails { EngineError } {
     drip.proofs.prove_attenuation(eng.state, auth, request, eng.stamp()) catch { e => fail auth_err(e) }
+}
+
+/// `drip.proofs.prove_approval` against this engine's state at `Clock.now()`.
+pub fn Engine.prove_approval(
+    eng: Engine,
+    auth: drip.proofs.AuthProof,
+    gate: drip.domain.NodeKey,
+    subject_seq: u64,
+) -> drip.proofs.ApprovalProof needs { Clock } fails { EngineError } {
+    drip.proofs.prove_approval(eng.state, auth, gate, subject_seq, eng.stamp()) catch { e => fail gate_err(e) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -959,6 +996,7 @@ pub fn Engine.create_node(
     for l in labels {
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
+    guard_create(eng, g.actor, p.to, labels)?
     let steps: Vec<Step> = [Step { kind: .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, text: title.as_str() }]
     if body is .Some(text) {
         if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
@@ -1065,6 +1103,7 @@ priv fn Engine.write_node(
     for l in set {
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
+    guard_relabel(eng, g.actor, node, set, clear)?
     let text: str = match title {
         .Some(t) => t.as_str(),
         .None => "",
@@ -1109,6 +1148,7 @@ pub fn Engine.remove_edge(
         fail EngineError.Forbidden { why: drip.ocap.OUTSIDE_SCOPE }
     }
     if !eng.state.dag().has_edge(from, to, kind) { fail EngineError.NotFound { what: "edge" } }
+    guard_unlink(eng, g.actor, from, to, kind)?
     eng.commit(g, .EdgeRemoved { from: from.clone(), to: to.clone(), kind }, "")?
 }
 
@@ -1164,6 +1204,7 @@ priv fn Engine.write_block(
 ) needs { EventStore, Clock } fails { EngineError } {
     eng.check_version(node, expected_node_seq)?
     if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+    guard_block(eng, g.actor, node, schema)?
     eng.commit(g, .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
 }
 
@@ -1173,7 +1214,7 @@ priv fn Engine.write_block(
 
 /// Atomically takes the exclusive lease on an open node for `ttl` seconds (compare-and-set: it
 /// fails if anyone holds a live lease; one whose holder was revoked is dead). Needs `Claim` on
-/// the node.
+/// the node. A gate is refused: it takes a decision, not work.
 pub fn Engine.acquire_claim(
     mut eng: Engine,
     move auth: drip.proofs.AuthProof,
@@ -1185,6 +1226,7 @@ pub fn Engine.acquire_claim(
     need(g, .Claim, .Node(node.clone()))?
     if ttl == 0 || ttl > MAX_CLAIM_TTL { fail EngineError.Invalid { why: "ttl must be 1..=${MAX_CLAIM_TTL} seconds" } }
     let .Some(n) = eng.state.node(node) else { fail EngineError.NotFound { what: "node ${node.as_str()}" } }
+    if n.is_gate() { fail gate_err(.Guarded { node: node.as_str(), why: "a gate cannot be claimed; it waits for a person's decision" }) }
     if n.is_closed() { fail EngineError.Conflict { why: "${node.as_str()} is closed" } }
     let at = eng.stamp()
     if eng.state.live_claim(node, at) is .Some(c) {
@@ -1342,6 +1384,8 @@ pub fn Engine.complete_node(
 ) needs { EventStore, Clock } fails { EngineError } {
     let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
+    // Taken before the node became a gate, a lease is no way to close it either.
+    if eng.state.is_gate(h.node) { fail closing_err(eng, g.actor, h.node) }
     eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [
         Step { kind: .NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" },
         Step { kind: .ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }, text: "" },
@@ -1478,6 +1522,10 @@ pub enum Command {
     RedactPayload { payload: merkle.Digest, reason: str }
     SaveView { spec: drip.views.ViewSpec }
     DeleteView { slug: drip.domain.ViewSlug }
+    /// Approves or rejects an awaiting gate as it was at `subject_seq` (`Gate.subject_seq`).
+    DecideGate { gate: drip.domain.NodeKey, approved: bool, subject_seq: u64, comment: str = "" }
+    /// Spends the standing approval of `gate` on the act `digest` names.
+    UseGate { gate: drip.domain.NodeKey, digest: merkle.Digest }
 }
 
 /// Domain separator mixed into every command fingerprint.
@@ -1590,6 +1638,11 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
         .RedactPayload { payload, reason } => fields(mut b, "RedactPayload", [payload.to_hex(), reason.clone()]),
         .SaveView { spec } => fields(mut b, "SaveView", [spec.to_json()]),
         .DeleteView { slug } => fields(mut b, "DeleteView", [slug.as_str()]),
+        .DecideGate { gate, approved, subject_seq, comment } => {
+            fields(mut b, "DecideGate", [gate.as_str(), if approved { "approved" } else { "rejected" }, comment.clone()])
+            drip.event.field_u64(mut b, subject_seq)
+        },
+        .UseGate { gate, digest } => fields(mut b, "UseGate", [gate.as_str(), digest.to_hex()]),
     }
 }
 
@@ -1773,6 +1826,23 @@ pub fn Engine.run(
         .DeleteView { slug } => {
             let auth = eng.authorize(token, .ManageViews, eng.view_target(slug))?
             eng.delete_view(move auth, slug)?
+            .Done
+        },
+        .DecideGate { gate, approved, subject_seq, comment } => {
+            let auth = eng.authorize(token, .Write, .Node(gate.clone()))?
+            let approval = match move (try eng.prove_approval(auth, gate, subject_seq)) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail e
+                },
+            }
+            eng.decide_gate(move auth, move approval, approved, comment)?
+            .Done
+        },
+        .UseGate { gate, digest } => {
+            let auth = eng.authorize(token, .Write, .Node(gate.clone()))?
+            eng.use_gate(move auth, gate, digest)?
             .Done
         },
     }

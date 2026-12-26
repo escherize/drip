@@ -11,6 +11,9 @@ namespace drip.inbox
 /// Someone wrote the actor's `@handle` or principal id.
 pub const MENTION: str = "mention"
 
+/// A gate waits for a decision that the actor can make.
+pub const APPROVAL: str = "approval"
+
 /// Someone left a `comment@1` or `decision@1` on work the actor holds or created.
 pub const STEERING_NOTE: str = "steering_note"
 
@@ -28,7 +31,7 @@ pub const MAX_SNIPPET_BYTES: u64 = 160
 pub struct InboxItem {
     pub node: str
     pub title: str
-    /// `MENTION`, `STEERING_NOTE`, `REVIEW` and `READY`, most pressing first, each at most once.
+    /// `MENTION`, `APPROVAL`, `STEERING_NOTE`, `REVIEW` and `READY`, most pressing first, each at most once.
     pub reasons: Vec<str>
     /// The newest event behind `reasons` that the actor may see, and its time. It can precede the
     /// cursor, when what readied the node was a lease running out or something out of scope.
@@ -46,7 +49,7 @@ pub struct InboxItem {
 /// What `eval_inbox` found.
 @derive(Eq, Show, std.Json)
 pub struct InboxView {
-    /// Nodes with a mention, then with a steering note, then up for review, then those merely ready; within each, the
+    /// Nodes with a mention, then gates to decide, then nodes with a steering note, then up for review, then those merely ready; within each, the
     /// newest activity first.
     pub items: Vec<InboxItem>
     /// The `seq` of the newest event this answer covers: the next call's `after_seq`.
@@ -126,6 +129,7 @@ priv struct OldLease {
 priv struct Before {
     at: u64
     status: Map<drip.domain.NodeKey, str>
+    gates: Set<drip.domain.NodeKey>
     /// What each node waits for: its blockers and its children.
     waits: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
     leases: Map<drip.domain.NodeKey, OldLease>
@@ -142,7 +146,7 @@ impl drip.ocap.Authority for Before {
 }
 
 priv fn before(events: [drip.event.LogEvent], after_seq: u64) -> Before {
-    let b = Before { at: 0, status: Map.new(), waits: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
+    let b = Before { at: 0, status: Map.new(), gates: [], waits: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
     for e in events {
         if e.seq > after_seq { break }
         b.at = e.at
@@ -218,7 +222,11 @@ priv fn Before.relabel(mut b: Before, k: drip.domain.NodeKey, set: Vec<drip.even
     if !b.status.contains(k) { b.status.insert(k.clone(), drip.state.DEFAULT_STATUS.clone()) }
     for l in set {
         if l.key == "status" { b.status.insert(k.clone(), l.value.clone()) }
+        if l.key == "kind" {
+            let _ = if l.value == drip.state.GATE_KIND { b.gates.insert(k.clone()) } else { b.gates.remove(k) }
+        }
     }
+    if clear.contains("kind") { let _ = b.gates.remove(k) }
     if clear.contains("status") { b.status.insert(k.clone(), drip.state.DEFAULT_STATUS.clone()) }
 }
 
@@ -229,12 +237,21 @@ priv fn Before.is_open(b: Before, k: drip.domain.NodeKey) -> bool {
 /// `WorldState.is_ready`, at the cursor.
 priv fn Before.is_ready(b: Before, k: drip.domain.NodeKey) -> bool {
     let .Some(status) = b.status.get_view(k) else { return false }
-    if drip.state.is_closed_status(status) || drip.state.is_review_status(status) { return false }
+    if drip.state.is_closed_status(status) || drip.state.is_review_status(status) || b.gates.contains(k) { return false }
     if b.leases.get_view(k) is .Some(l) && b.at < l.expires_at && drip.ocap.chain_unrevoked(b, l.cap) { return false }
+    b.nothing_pending(k)
+}
+
+priv fn Before.nothing_pending(b: Before, k: drip.domain.NodeKey) -> bool {
     for w in b.waits.get_cloned(k) ?? [] {
         if b.is_open(w) { return false }
     }
     true
+}
+
+/// `WorldState.is_awaiting`, at the cursor.
+priv fn Before.is_awaiting(b: Before, k: drip.domain.NodeKey) -> bool {
+    b.gates.contains(k) && b.is_open(k) && b.nothing_pending(k)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -273,6 +290,7 @@ priv struct Found {
     steering: bool = false
     review: bool = false
     ready: bool = false
+    approval: bool = false
     latest: Moment = Moment { seq: 0, at: 0 }
     note: Option<merkle.Digest> = .None
 }
@@ -288,14 +306,18 @@ priv fn compare_items(a: InboxItem, b: InboxItem) -> Ordering {
 
 priv fn urgency(x: InboxItem) -> u64 {
     if x.reasons.contains(MENTION) { return 0 }
-    if x.reasons.contains(STEERING_NOTE) { return 1 }
-    if x.reasons.contains(REVIEW) { 2 } else { 3 }
+    if x.reasons.contains(APPROVAL) { return 1 }
+    if x.reasons.contains(STEERING_NOTE) { return 2 }
+    if x.reasons.contains(REVIEW) { 3 } else { 4 }
 }
 
 /// What concerns the holder of `eff` and happened after event `after_seq`, at `now`:
 ///
 /// - `MENTION`: somebody else appended a block of any schema that names the holder, by `@handle`
 ///   (`extract_handle` of their display name, in any case) or by principal id.
+/// - `APPROVAL`: a gate is awaiting a decision and was not at the cursor, or has changed since, and
+///   the holder can make it: they are a person with `Write` on it. Like a message, it is shown
+///   wherever it is.
 /// - `STEERING_NOTE`: somebody else appended a `comment@1` or `decision@1` to a node the holder has a
 ///   live claim on, or created and is still open.
 /// - `REVIEW`: somebody else set the status of a node the holder created to one of review, where it
@@ -372,6 +394,8 @@ pub fn eval_inbox(
     let last_at: u64 = if events.is_empty() { 0 } else { events[events.len() - 1].at }
     let at_tip = st.seq() == 0 || (after_seq > 0 && after_seq >= st.seq() - 1)
     let newly_ready: Vec<drip.domain.NodeKey> = []
+    // No gate starts waiting without an event, so there is none to find at the tip.
+    let to_decide: Vec<drip.domain.NodeKey> = []
     if at_tip {
         let old_at = match seen_at {
             .Some(t) => std.num.max(last_at, t),
@@ -391,12 +415,24 @@ pub fn eval_inbox(
             if !in_reach(reach, k) || !drip.views.is_in_place(st, k, stream, under) || old.is_ready(k) { continue }
             newly_ready.push(k.clone())
         }
+        if eff.rights.has(.Write) && st.principal(eff.holder) is .Some(p) && !p.is_bot() {
+            for k in st.undecided_gates() {
+                let changed = st.gate(k) is .Some(g) && g.subject_seq > after_seq
+                if in_reach(reach, k) && (changed || !old.is_awaiting(k)) { to_decide.push(k.clone()) }
+            }
+        }
     }
-    if !newly_ready.is_empty() {
+    if !newly_ready.is_empty() || !to_decide.is_empty() {
         let moments = stirred(st, reach, events)
         for k in newly_ready {
             let f = found.get_cloned(k) ?? Found {}
             f.ready = true
+            if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
+            found.insert(k.clone(), f)
+        }
+        for k in to_decide {
+            let f = found.get_cloned(k) ?? Found {}
+            f.approval = true
             if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
             found.insert(k.clone(), f)
         }
@@ -406,6 +442,7 @@ pub fn eval_inbox(
             let .Some(f) = found.get_view(n.key) else { continue }
             let reasons: Vec<str> = []
             if f.mention { reasons.push(MENTION.clone()) }
+            if f.approval { reasons.push(APPROVAL.clone()) }
             if f.steering { reasons.push(STEERING_NOTE.clone()) }
             if f.review { reasons.push(REVIEW.clone()) }
             if f.ready { reasons.push(READY.clone()) }

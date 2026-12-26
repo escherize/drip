@@ -1,0 +1,351 @@
+/// Exhaustive model check (`pkg/verify`) of gates through the real engine: one person, one bot, one
+/// gate and one dependent. Every step runs the production `Engine.run` on a workspace brought into
+/// the model's state, and is held against rules written down here without looking at the kernel's.
+/// Three planted flaws must each be caught, by name.
+namespace drip.verify_tests
+
+/// The gate, the edge to its dependent, and what became of its latest decision. `fresh`: the
+/// person has seen the gate as it is now. `moved`: it changed after the decision. `bad` is a
+/// `GATE_*` code: the rule a step broke.
+@derive(Copy, Eq, Hash)
+pub struct GateState {
+    pub gate: bool
+    pub linked: bool
+    pub closed: bool
+    pub verdict: Verdict
+    pub moved: bool
+    pub used: bool
+    pub fresh: bool
+    pub revoked: bool
+    pub bad: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Verdict {
+    Nothing
+    Yes
+    No
+}
+
+/// `bot`: the bot does it, else the person.
+@derive(Copy, Eq, Hash)
+pub enum GateAct {
+    /// The person reads the gate.
+    Look
+    Decide { bot: bool, approve: bool }
+    Use { bot: bool }
+    /// Edits the subject.
+    Edit { bot: bool }
+    /// Clears `kind`.
+    Relabel { bot: bool }
+    Unlink { bot: bool }
+    /// Sets `status=done` or, if `cancel`, `status=cancelled`.
+    Close { bot: bool, cancel: bool }
+    Reopen { bot: bool }
+    Claim { bot: bool }
+    /// Off-boards the person.
+    Revoke
+}
+
+/// What a planted mutant gets wrong.
+@derive(Copy, Eq)
+pub enum GateFlaw {
+    Sound
+    /// Takes a decision without asking what decides: the bot's counts as a person's.
+    BotDecides
+    /// Takes every decision for one about the gate as it is now.
+    SubjectIgnored
+    /// Asks what an approval is worth without looking whether the approver is still there.
+    RevocationIgnored
+}
+
+pub const GATE_BOT: u8 = 1
+
+pub const GATE_STALE: u8 = 2
+
+pub const GATE_ORPHANED: u8 = 3
+
+pub const GATE_TWICE: u8 = 4
+
+pub const GATE_UNDECIDED: u8 = 5
+
+pub const GATE_DIVERGED: u8 = 6
+
+priv fn gate_rule(bad: u8) -> str {
+    match bad {
+        GATE_BOT => "a-bot-got-past-the-gate",
+        GATE_STALE => "a-stale-approval-counted",
+        GATE_ORPHANED => "an-approval-outlived-its-approver",
+        GATE_TWICE => "an-approval-was-used-twice",
+        GATE_UNDECIDED => "a-gate-gave-way-undecided",
+        _ => "engine-diverged",
+    }
+}
+
+priv fn by_bot(a: GateAct) -> bool {
+    a is .Decide { bot: true, .. } | .Use { bot: true } | .Edit { bot: true } | .Relabel { bot: true } | .Unlink { bot: true } | .Close { bot: true, .. } | .Reopen { bot: true } | .Claim { bot: true }
+}
+
+/// What the rules say must happen: whether `a` is allowed, and the state after it.
+priv fn gate_expected(s: GateState, a: GateAct) -> (bool, GateState) {
+    let refused = (false, s)
+    if a is .Revoke { return (true, GateState { revoked: true, ..s }) }
+    if s.revoked && !by_bot(a) { return refused }
+    match a {
+        .Look => (true, GateState { fresh: true, ..s }),
+        .Decide { bot, approve } => {
+            if bot || s.closed || !s.fresh { return refused }
+            (true, GateState { verdict: if approve { .Yes } else { .No }, closed: approve, moved: false, used: false, ..s })
+        },
+        .Use { .. } => {
+            if s.verdict != Verdict.Yes || s.moved || s.used || s.revoked { return refused }
+            (true, GateState { used: true, ..s })
+        },
+        .Edit { .. } => (true, GateState { fresh: false, moved: s.verdict != Verdict.Nothing, ..s }),
+        .Relabel { bot } => if bot { refused } else { (true, GateState { gate: false, fresh: false, moved: s.verdict != Verdict.Nothing, ..s }) },
+        .Unlink { bot } => if bot || !s.linked { refused } else { (true, GateState { linked: false, ..s }) },
+        .Reopen { .. } => (true, GateState { closed: false, fresh: false, moved: s.verdict != Verdict.Nothing, ..s }),
+        .Close { .. } | .Claim { .. } | .Revoke => refused,
+    }
+}
+
+/// The rule that `a`, which should have been refused in `s`, broke by going through.
+priv fn gate_broken(s: GateState, a: GateAct) -> u8 {
+    match a {
+        .Use { .. } => if s.revoked { GATE_ORPHANED } else if s.used { GATE_TWICE } else if s.moved { GATE_STALE } else { GATE_UNDECIDED },
+        .Edit { .. } | .Reopen { .. } | .Look | .Revoke => GATE_DIVERGED,
+        _ if by_bot(a) => GATE_BOT,
+        .Decide { .. } => if s.fresh { GATE_DIVERGED } else { GATE_STALE },
+        _ => GATE_UNDECIDED,
+    }
+}
+
+/// What a decision must be worth in `s`.
+priv fn gate_worth(s: GateState) -> str {
+    if !s.gate || s.verdict == Verdict.Nothing { return "pending" }
+    if s.used { return "used" }
+    if s.moved { return "changed" }
+    if s.verdict == Verdict.No { return "rejected" }
+    if s.revoked { "approver_revoked" } else { "approved" }
+}
+
+priv fn gate_actions(s: GateState, mut out: Vec<GateAct>) {
+    // Once a person has made it an ordinary node, the rules for gates have nothing more to say.
+    if s.bad != 0 || !s.gate { return }
+    if !s.fresh && !s.revoked { out.push(.Look) }
+    for bot in [true, false] {
+        for flag in [true, false] {
+            out.push(.Decide { bot, approve: flag })
+            // Only what would change the status: `done` again changes nothing.
+            if !s.closed || flag { out.push(.Close { bot, cancel: flag }) }
+        }
+        for a in [GateAct.Use { bot }, GateAct.Edit { bot }, GateAct.Relabel { bot }, GateAct.Claim { bot }] { out.push(a) }
+        if s.linked { out.push(.Unlink { bot }) }
+        if s.closed { out.push(.Reopen { bot }) }
+    }
+    if !s.revoked { out.push(.Revoke) }
+}
+
+/// The workspace: a founder who only sets things up and revokes, the person, the bot, the gate and
+/// what waits for it. `seen` is the version of the gate the person last read.
+pub struct Lodge {
+    pub eng: drip.engine.Engine
+    pub root: drip.domain.RawToken
+    pub person: drip.engine.Invited
+    pub bot: drip.domain.RawToken
+    pub gate: drip.domain.NodeKey
+    pub task: drip.domain.NodeKey
+    pub seen: u64
+    pub flaw: GateFlaw
+}
+
+/// A fresh lodge and its log, cloned for every step instead of running genesis again.
+pub struct LodgeSeed {
+    pub log: drip.engine.MemLog
+    pub lodge: Lodge
+}
+
+priv fn lodge_open(flaw: GateFlaw) -> Lodge needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let root = eng.bootstrap_workspace(desk_text("Root")?)?.token
+    let stream = drip.domain.StreamKey.parse("GTE") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: desk_text("Gates")? })?
+    let ask = drip.ocap.CapRequest { scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights.all(), max_bot_depth: 1, expires_at: .None, kind: .Delegate }
+    let .Invited(person) = eng.run(root, .InvitePerson { display: desk_text("Ann")?, request: ask.clone() })? else { fail desk_fault("person") }
+    // Not the person's own bot, so that it outlives them; and as strong as a bot can be.
+    let .Spawned(bot) = eng.run(root, .SpawnBot { display: desk_text("Bot")?, request: drip.ocap.CapRequest { kind: .BotSpawn, ..ask } })? else { fail desk_fault("bot") }
+    let _ = eng.run(root, .CreateNode { stream: stream.clone(), parent: .None, title: desk_text("gate")?, labels: [drip.event.Label.of("kind", "gate")] })?
+    let _ = eng.run(root, .CreateNode { stream: stream.clone(), parent: .None, title: desk_text("task")?, labels: [] })?
+    let (gate, task) = (dag_key(stream, 0), dag_key(stream, 1))
+    let _ = eng.run(root, .AddEdge { from: gate.clone(), to: task.clone(), kind: .Blocks })?
+    let l = Lodge { eng, root, person, bot: bot.token, gate, task, seen: 0, flaw }
+    l.seen = lodge_subject(l)
+    // What was read is out of date from the start.
+    lodge_edit(mut l)?
+    l
+}
+
+priv fn lodge_seed(flaw: GateFlaw) -> LodgeSeed fails { drip.engine.EngineError } {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(empty_mem_log())
+    defer Shared.release_mutex(move buf)
+    let lodge = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { lodge_open(flaw)? }
+    let log = Shared.with_mutex<drip.engine.MemLog, drip.engine.MemLog>(buf, { mut m: drip.engine.MemLog => m.clone() })
+    LodgeSeed { log, lodge }
+}
+
+priv fn lodge_subject(l: Lodge) -> u64 { if l.eng.state().gate(l.gate) is .Some(g) { g.subject_seq } else { 0 } }
+
+priv fn lodge_label(l: Lodge, key: str, value: str) -> drip.engine.Command {
+    .UpdateNode { node: l.gate.clone(), title: .None, set: [drip.event.Label.of(key, value)], clear: [] }
+}
+
+priv fn lodge_edit(mut l: Lodge) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = l.eng.run(l.root, lodge_label(l, "plan", "new"))?
+}
+
+/// Brings a fresh lodge into state `s`, by what could have led there.
+priv fn lodge_arrange(mut l: Lodge, s: GateState, a: GateAct) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    if s.verdict != Verdict.Nothing {
+        let _ = l.eng.run(l.person.token, .DecideGate { gate: l.gate.clone(), approved: s.verdict == Verdict.Yes, subject_seq: lodge_subject(l) })?
+    }
+    if s.used { let _ = l.eng.run(l.bot, .UseGate { gate: l.gate.clone(), digest: drip.event.empty_payload() })? }
+    if !s.closed && s.verdict == Verdict.Yes {
+        let _ = l.eng.run(l.root, lodge_label(l, "status", "todo"))?
+    } else if s.moved { lodge_edit(mut l)? }
+    if !s.linked { let _ = l.eng.run(l.root, .RemoveEdge { from: l.gate.clone(), to: l.task.clone(), kind: .Blocks })? }
+    if s.fresh { l.seen = lodge_subject(l) }
+    let forgets = l.flaw == GateFlaw.RevocationIgnored && a is .Use { .. }
+    if s.revoked && !forgets { let _ = l.eng.run(l.root, .RevokePrincipal { principal: l.person.person.clone() })? }
+}
+
+/// Runs `a`, and answers whether the engine did it. A refusal must write nothing.
+priv fn lodge_run(mut l: Lodge, a: GateAct) -> bool needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let gate = l.gate.clone()
+    let cmd: drip.engine.Command = match a {
+        .Look => {
+            l.seen = lodge_subject(l)
+            return true
+        },
+        .Decide { approve, .. } => .DecideGate { gate, approved: approve, subject_seq: if l.flaw == GateFlaw.SubjectIgnored { lodge_subject(l) } else { l.seen } },
+        .Use { .. } => .UseGate { gate, digest: drip.event.empty_payload() },
+        .Edit { .. } => lodge_label(l, "plan", "newer"),
+        .Relabel { .. } => .UpdateNode { node: gate, title: .None, set: [], clear: ["kind"] },
+        .Unlink { .. } => .RemoveEdge { from: gate, to: l.task.clone(), kind: .Blocks },
+        .Close { cancel, .. } => lodge_label(l, "status", if cancel { "cancelled" } else { "done" }),
+        .Reopen { .. } => lodge_label(l, "status", "todo"),
+        .Claim { .. } => .AcquireClaim { node: gate, ttl: 60 },
+        .Revoke => .RevokePrincipal { principal: l.person.person.clone() },
+    }
+    let passes = l.flaw == GateFlaw.BotDecides && a is .Decide { .. }
+    let who = if a is .Revoke { l.root.clone() } else if by_bot(a) && !passes { l.bot.clone() } else { l.person.token.clone() }
+    // A bot that knows the current version is the strongest there is.
+    if a is .Decide { bot: true, approve } { cmd = .DecideGate { gate: l.gate.clone(), approved: approve, subject_seq: lodge_subject(l) } }
+    let before = l.eng.seq()
+    let done = (try l.eng.run(who, cmd)).is_ok()
+    if done != (l.eng.seq() > before) { fail desk_fault("a refusal wrote, or a success did not") }
+    done
+}
+
+/// Reads the state back off the engine, with what only the model knows taken from `s`.
+priv fn lodge_read(l: Lodge, revoked: bool) -> GateState fails { drip.engine.EngineError } {
+    let st = l.eng.state()
+    let .Some(n) = st.node(l.gate) else { fail desk_fault("gate") }
+    let out = GateState {
+        gate: n.is_gate(), linked: st.dag().has_edge(l.gate, l.task, .Blocks), closed: n.is_closed(), verdict: .Nothing,
+        moved: false, used: false, fresh: l.seen == lodge_subject(l), revoked, bad: 0,
+    }
+    if st.gate(l.gate) is .Some(g) && g.decision is .Some(d) {
+        out.verdict = if d.approved { .Yes } else { .No }
+        out.moved = d.subject_seq != g.subject_seq
+        out.used = g.used is .Some(_)
+    }
+    out
+}
+
+/// Whether a decision is worth what it should be, and the dependent is ready just when nothing
+/// holds it back.
+priv fn lodge_agrees(l: Lodge, s: GateState) -> bool needs { drip.engine.Clock } {
+    let now = drip.engine.Clock.now()
+    let ready = l.eng.state().is_ready(l.task, now) == (s.closed || !s.linked)
+    let worth = drip.engine.gate_standing(l.eng.state(), l.gate, now).name() == gate_worth(s)
+    ready && worth && (!s.gate || !l.eng.state().is_ready(l.gate, now))
+}
+
+/// Runs `a` from state `s` on the real engine: whether it went through, the state after it, and
+/// whether everything derived from that state agrees with it.
+priv fn run_gate(seed: LodgeSeed, s: GateState, a: GateAct) -> Option<(bool, GateState, bool)> {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(seed.log.clone())
+    defer Shared.release_mutex(move buf)
+    let r: Option<(bool, GateState, bool)> = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        try {
+            let l = Lodge { eng: seed.lodge.eng.clone(), root: seed.lodge.root.clone(), person: seed.lodge.person.clone(), ..seed.lodge.clone() }
+            lodge_arrange(mut l, s, a)?
+            let done = lodge_run(mut l, a)?
+            let table = lodge_read(l, s.revoked || a is .Revoke)?
+            (done, table, lodge_agrees(l, table))
+        }
+    }
+    r
+}
+
+priv fn gate_step(seed: LodgeSeed, s: GateState, a: GateAct) -> Option<GateState> {
+    let (want, next) = gate_expected(s, a)
+    let .Some(got) = run_gate(seed, s, a) else { return .Some(GateState { bad: GATE_DIVERGED, ..s }) }
+    let (done, table, agrees) = got
+    if done && !want { return .Some(GateState { bad: gate_broken(s, a), ..s }) }
+    // The memory of a person who made the gate an ordinary node is of no more use.
+    let after = if table.gate { table } else { GateState { fresh: next.fresh, verdict: next.verdict, moved: next.moved, used: next.used, ..table } }
+    if done != want || after != next || !agrees { return .Some(GateState { bad: GATE_DIVERGED, ..s }) }
+    if done { .Some(next) } else { .None }
+}
+
+pub struct GateModel {
+    pub seed: LodgeSeed
+}
+
+impl verify.Model<GateState, GateAct> for GateModel {
+    fn init(_m: Self, mut out: Vec<GateState>) {
+        out.push(GateState { gate: true, linked: true, closed: false, verdict: .Nothing, moved: false, used: false, fresh: false, revoked: false, bad: 0 })
+    }
+    fn actions(_m: Self, s: GateState, mut out: Vec<GateAct>) { gate_actions(s, mut out) }
+    fn step(m: Self, s: GateState, a: GateAct) -> Option<GateState> { gate_step(m.seed, s, a) }
+    fn check(_m: Self, s: GateState, mut broken: Vec<verify.FailureId>) {
+        if s.bad != 0 { broken.push(verify.FailureId.invariant(gate_rule(s.bad), verify.FailureKind.Custom("the-gate-did-not-hold"))) }
+        // Said once more of every state there is: a closed gate was approved.
+        if s.gate && s.closed && s.verdict != Verdict.Yes {
+            broken.push(verify.FailureId.invariant(gate_rule(GATE_UNDECIDED), verify.FailureKind.Custom("closed-without-approval")))
+        }
+    }
+}
+
+/// The first rule the explorer finds broken under `flaw`, or `""`.
+priv fn gate_verdict(flaw: GateFlaw) -> str {
+    let .Ok(seed) = try lodge_seed(flaw) else { return "" }
+    let sp = verify.spec<GateModel, GateState, GateAct>(GateModel { seed })
+    let found = sp.try_explore(.{ name: "gates", deadlock: false })
+    if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
+}
+
+test "model: only a live person's approval of the gate as it is opens it, and only for one act" {
+    let seed = lodge_seed(.Sound)?
+    let sp = verify.spec<GateModel, GateState, GateAct>(GateModel { seed })
+    let found = sp.try_explore(.{ name: "gates", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
+        assert states > 50
+        assert depth >= 6
+    } else {
+        assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "proved"
+    }
+}
+
+test "model: a kernel that lets a bot decide is caught" {
+    assert gate_verdict(.BotDecides) == gate_rule(GATE_BOT)
+}
+
+test "model: a kernel that ignores which subject was approved is caught" {
+    assert gate_verdict(.SubjectIgnored) == gate_rule(GATE_STALE)
+}
+
+test "model: a kernel that ignores that the approver was revoked is caught" {
+    assert gate_verdict(.RevocationIgnored) == gate_rule(GATE_ORPHANED)
+}
