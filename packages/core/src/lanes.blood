@@ -1,0 +1,209 @@
+/// drip.state — Lanes: which repository paths a worker may edit, and whether two lanes collide.
+///
+/// The `paths` label of a node holds a `LaneSet`. Two lanes overlap when one path could match both,
+/// and `LaneSet.overlap` decides that exactly, without looking at any real tree.
+namespace drip.state
+
+/// The longest `paths` label, which is the limit the server puts on any label value.
+priv const MAX_LANE_BYTES: u64 = 256
+
+/// The most patterns one lane may list.
+priv const MAX_LANE_PATTERNS: u64 = 32
+
+/// How much of a refused text an error repeats.
+priv const MAX_QUOTED_BYTES: u64 = 80
+
+/// One `/`-separated part of a pattern.
+@derive(Eq, Show)
+priv enum Segment {
+    /// `**`: any number of whole segments, or none.
+    Deep
+    /// Literal bytes, where each `*` stands for any run of bytes, or none.
+    Glob(str)
+}
+
+/// A pattern over repository-relative paths.
+///
+/// `*` matches within one segment and `**`, always a whole segment, matches across them. A pattern
+/// ending in `/` means everything below that directory. Every other character stands for itself,
+/// `?`, `[` and `{` included.
+@derive(Eq, Show)
+pub struct PathPattern {
+    priv raw: str
+    priv segments: Vec<Segment>
+}
+
+/// The path of one file, relative to the repository root: `packages/core/src/lanes.blood`.
+@derive(Eq, Show)
+pub struct RepoPath {
+    priv segments: Vec<str>
+}
+
+/// The patterns of one `paths` label, in the order written. Never empty.
+@derive(Eq, Show)
+pub struct LaneSet {
+    priv patterns: Vec<PathPattern>
+}
+
+/// The refusal of `text`, quoted so that it is safe to print: shortened, control bytes as `?`.
+priv fn lane_refusal(kind: str, text: str, why: str) -> drip.domain.DomainError {
+    let end = text.floor_char_boundary(std.num.min(text.len(), MAX_QUOTED_BYTES))
+    let shown = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let c = text.byte(i)
+        shown.push_byte(if is_control(c) { '?' } else { c })
+    }
+    if end < text.len() { shown.push_str("...") }
+    drip.domain.DomainError { what: "${kind} '${shown.to_str() ?? ""}'", why: why.clone() }
+}
+
+priv fn is_control(c: u8) -> bool { c < ' ' || c == 127 }
+
+/// Why `s` cannot be split into segments, if it cannot.
+priv fn path_fault(s: str) -> Option<str> {
+    if s.is_empty() { return .Some("must not be empty") }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_control(c) { return .Some("must not hold control bytes") }
+        if c == '\\' { return .Some("must separate segments with '/', not a backslash") }
+    }
+    if s.starts_with("/") { return .Some("must be relative to the repository root, not absolute") }
+    .None
+}
+
+/// Why `seg` cannot be one segment of a path, if it cannot.
+priv fn segment_fault(seg: str) -> Option<str> {
+    if seg.is_empty() { return .Some("must not have an empty segment") }
+    if seg == "." { return .Some("must not have a '.' segment") }
+    if seg == ".." { return .Some("must not have a '..' segment") }
+    .None
+}
+
+pub fn PathPattern.parse(s: str) -> PathPattern fails { drip.domain.DomainError } {
+    if s.len() > MAX_LANE_BYTES { fail lane_refusal("path pattern", s, "must be at most ${MAX_LANE_BYTES} bytes") }
+    if path_fault(s) is .Some(why) { fail lane_refusal("path pattern", s, why) }
+    if s.contains(",") { fail lane_refusal("path pattern", s, "must not hold a comma, which separates patterns") }
+    let below = s.ends_with("/")
+    let named: str = if below { s[0..s.len() - 1].clone() } else { s.clone() }
+    let segments: Vec<Segment> = []
+    for seg in named.split("/") {
+        if segment_fault(seg) is .Some(why) { fail lane_refusal("path pattern", s, why) }
+        if seg == "**" {
+            segments.push(.Deep)
+        } else if seg.contains("**") {
+            fail lane_refusal("path pattern", s, "must use '**' only as a whole segment")
+        } else {
+            segments.push(.Glob(seg.clone()))
+        }
+    }
+    if below {
+        // At least one segment: the directory itself is not below itself.
+        segments.push(.Deep)
+        segments.push(.Glob("*"))
+    }
+    PathPattern { raw: s.clone(), segments }
+}
+
+pub fn PathPattern.as_str(p: PathPattern) -> str { p.raw.clone() }
+
+pub fn RepoPath.parse(s: str) -> RepoPath fails { drip.domain.DomainError } {
+    if path_fault(s) is .Some(why) { fail lane_refusal("path", s, why) }
+    let segments = s.split("/")
+    for seg in segments {
+        if segment_fault(seg) is .Some(why) { fail lane_refusal("path", s, why) }
+    }
+    RepoPath { segments }
+}
+
+/// Whether two sequences, of `n` and `m` items, can stand for the same thing.
+///
+/// An item that is `wild` stands for any run of items, or none; any other stands for one item, and
+/// `same(i, j)` says whether item `i` of the first and `j` of the second can be that one. This is
+/// the recursion "can the rest from `i` meet the rest from `j`?", tabulated from the ends, so it
+/// asks each of its `(n + 1) * (m + 1)` questions once however many wildcards there are.
+priv fn can_meet(n: u64, m: u64, wild_a: u64 -> bool, wild_b: u64 -> bool, same: (u64, u64) -> bool) -> bool {
+    // The answers for `i + 1`, then those for `i`, by `j`.
+    let below: Vec<bool> = [false for _ in 0..m + 1]
+    let row: Vec<bool> = [false for _ in 0..m + 1]
+    for up in 0..n + 1 {
+        let i = n - up
+        for left in 0..m + 1 {
+            let j = m - left
+            row[j] = if i == n && j == m {
+                true
+            } else if i < n && wild_a(i) {
+                below[j] || (j < m && row[j + 1])
+            } else if j < m && wild_b(j) {
+                row[j + 1] || (i < n && below[j])
+            } else {
+                i < n && j < m && below[j + 1] && same(i, j)
+            }
+        }
+        std.mem.swap(mut below, mut row)
+    }
+    below[0]
+}
+
+/// Whether some segment matches both.
+priv fn segments_meet(a: Segment, b: Segment) -> bool {
+    let .Glob(x) = a else { return true }
+    let .Glob(y) = b else { return true }
+    can_meet(x.len(), y.len(), { i => x.byte(i) == '*' }, { j => y.byte(j) == '*' }, { i, j => x.byte(i) == y.byte(j) })
+}
+
+/// Whether the literal `name` matches `seg`. A `*` in `name` is only a character.
+priv fn segment_matches(seg: Segment, name: str) -> bool {
+    let .Glob(x) = seg else { return true }
+    can_meet(x.len(), name.len(), { i => x.byte(i) == '*' }, { _ => false }, { i, j => x.byte(i) == name.byte(j) })
+}
+
+/// Whether some path matches both patterns.
+pub fn PathPattern.overlaps(a: PathPattern, b: PathPattern) -> bool {
+    let (xs, ys) = (a.segments.view_of(), b.segments.view_of())
+    can_meet(xs.len(), ys.len(), { i => xs[i] is .Deep }, { j => ys[j] is .Deep }, { i, j => segments_meet(xs[i], ys[j]) })
+}
+
+pub fn PathPattern.matches(p: PathPattern, path: RepoPath) -> bool {
+    let (xs, names) = (p.segments.view_of(), path.segments.view_of())
+    can_meet(xs.len(), names.len(), { i => xs[i] is .Deep }, { _ => false }, { i, j => segment_matches(xs[i], names[j]) })
+}
+
+/// Reads the value of a `paths` label: patterns separated by commas, with any spaces around them.
+pub fn LaneSet.parse(s: str) -> LaneSet fails { drip.domain.DomainError } {
+    if s.len() > MAX_LANE_BYTES { fail lane_refusal("lane", s, "must be at most ${MAX_LANE_BYTES} bytes") }
+    let parts = s.split(",")
+    if parts.len() > MAX_LANE_PATTERNS { fail lane_refusal("lane", s, "must list at most ${MAX_LANE_PATTERNS} patterns") }
+    let patterns: Vec<PathPattern> = []
+    for part in parts { patterns.push(PathPattern.parse(strip_spaces(part))?) }
+    LaneSet { patterns }
+}
+
+/// `s` without the spaces at either end. `trim` would also drop control bytes, which are refused.
+priv fn strip_spaces(s: str) -> str {
+    let (from, to) = (0u64, s.len())
+    while from < to && s.byte(from) == ' ' { from += 1 }
+    while to > from && s.byte(to - 1) == ' ' { to -= 1 }
+    s[from..to].clone()
+}
+
+/// The first pattern of `a`, and the first of `b` it collides with, that can match a common path;
+/// `None` when the lanes are disjoint. Swapping `a` and `b` never changes whether there is a pair,
+/// but may change which of several comes first.
+///
+/// Labels are short, so all the pairs together cost at most about 256 * 256 byte comparisons.
+pub fn LaneSet.overlap(a: LaneSet, b: LaneSet) -> Option<(PathPattern, PathPattern)> {
+    for p in a.patterns {
+        for q in b.patterns {
+            if p.overlaps(q) { return .Some((p.clone(), q.clone())) }
+        }
+    }
+    .None
+}
+
+/// Whether `path` is inside the lane.
+pub fn LaneSet.contains(l: LaneSet, path: RepoPath) -> bool {
+    for p in l.patterns {
+        if p.matches(path) { return true }
+    }
+    false
+}
