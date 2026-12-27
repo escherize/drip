@@ -27,14 +27,14 @@ flowchart LR
 
 `parent_of` records decomposition. `blocks` records a prerequisite, directed from the producer to the dependent. The Ready Frontier identifies work eligible for a claim. The exclusive lease settles who gets the node when two workers see it ready.
 
-[Architecture specification](DESIGN.md) · [Why not Vercel Board?](docs/WHY_NOT_VERCEL_BOARD.md) · [Agent setup](docs/SETUP.md) · [MCP](docs/MCP.md)
+[Architecture specification](DESIGN.md) · [Why not Vercel Board?](docs/WHY_NOT_VERCEL_BOARD.md) · [skill.md](docs/skill.md) · [llms-full.txt](docs/llms-full.txt) · [Recipes](docs/recipes.md) · [Agent setup](docs/SETUP.md) · [MCP](docs/MCP.md)
 
 ## Quickstart
 
 Send your agent:
 
 ```
-read https://escherize.com/drip/SETUP.md and setup drip
+Read https://escherize.com/drip/skill.md and run drip status --json, then teach me what drip can do and help me set it up for how I work.
 ```
 
 Or try the [v0.5.0 release](https://github.com/escherize/drip/releases/tag/v0.5.0) yourself, with sample work loaded (Linux x86_64):
