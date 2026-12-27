@@ -19,6 +19,9 @@ pub fn ReplayState.new() -> ReplayState { ReplayState { timeline: drip.state.Tim
 /// What the two parameters answer, for whoever asks without either.
 priv const REPLAY_HINT: str = "?marks=N lists up to N events, each with its seq, and with &stream=KEY, &subtree=KEY or &node=KEY only those that change that page; ?at=SEQ&stream=KEY answers with dag, claims and agents as they were just after that event"
 
+/// Why an answer to `?at=` has no graph.
+priv const NO_DAG_HINT: str = "dag is null because no stream was named: add &stream=KEY"
+
 /// The most ticks one `?marks=` answer carries.
 pub const MAX_MARKS: u64 = 1000
 
@@ -39,6 +42,8 @@ pub struct ReplayDoc {
     /// Every claim that was live, in any stream.
     pub claims: Vec<ClaimDoc>
     pub agents: Vec<AgentDoc>
+    /// What to ask for if `dag` is missing.
+    pub hint: Option<str> = .None
 }
 
 /// One tick of a scrubber.
@@ -59,6 +64,12 @@ pub struct MarksDoc {
     /// Every seq that the page asked about can stop at, oldest first: one from before its subject
     /// existed, then each event that changes it. `null` when that is each event up to `last`.
     pub steps: Option<Vec<u64>>
+    /// The one of `steps` that is from before the subject existed, and so in neither `total` nor
+    /// `marks`.
+    pub before: Option<u64> = .None
+    /// How many events change what was asked about. With more of them than ticks, `marks` holds an
+    /// even sample.
+    pub total: u64 = 0
     pub marks: Vec<MarkDoc>
 }
 
@@ -82,6 +93,9 @@ pub fn ServerState.replay_doc(mut s: ServerState, req: http.Request) -> http.Res
     c.need(.Read)?
     let q = query_of(req)?
     let marks = http.Form.get_cloned(q, "marks")
+    let known: Vec<str> = ["at", "marks", "stream", "subtree", "node"]
+    if req.path().ends_with("/at") { known.push("seq") }
+    only_params(q, "a replay", known)?
     let when = http.Form.get_cloned(q, "at")
     if when is .None && req.path().ends_with("/at") { when = http.Form.get_cloned(q, "seq") }
     if when is .None { when = req.param(0) }
@@ -91,6 +105,7 @@ pub fn ServerState.replay_doc(mut s: ServerState, req: http.Request) -> http.Res
         return json<MarksDoc>(200, s.marks_doc(c, number("marks", n)?, s.page_asked(c, q)?)?)
     }
     if marks is .Some(_) { fail ApiError.bad("give 'at' or 'marks', not both") }
+    if value_of(q, "subtree") is .Some(_) || value_of(q, "node") is .Some(_) { fail ApiError.bad("with 'at', only 'stream' narrows the answer; 'subtree' and 'node' go with 'marks'") }
     // Streams are never deleted, so one that is unknown today never was.
     let stream = s.place(c, value_of(q, "stream"), .None)?.stream
     if stream is .None { stream = c.eff.scope.stream.clone() }
@@ -106,6 +121,7 @@ pub fn ServerState.replay_doc(mut s: ServerState, req: http.Request) -> http.Res
         at: m.at,
         root: m.root.to_hex(),
         root_ok: past.root_ok,
+        hint: if dag is .None { .Some(NO_DAG_HINT) } else { .None },
         dag,
         claims: [claim_doc(x) for x in m.state.live_claims(m.at)],
         agents: read_agent_docs(m.state, m.at, false),
@@ -281,15 +297,25 @@ priv fn past_dag(p: Past, k: drip.domain.StreamKey) -> DagDoc fails { ApiError }
     doc.part(mine).analyzed(m.state)
 }
 
+/// Whether `first`, the first step of `page`, is already about it.
+priv fn ServerState.begins(s: ServerState, page: drip.state.PageScope, first: drip.state.Step) -> bool {
+    !first.targets.is_empty() || (page is .Stream(k) && s.event_log[first.seq].kind is .StreamCreated { stream } && stream == k)
+}
+
 /// What a replay of `page` can stop at, with at most `limit` ticks (and never more than `MAX_MARKS`).
 priv fn ServerState.marks_doc(mut s: ServerState, c: Caller, limit: u64, page: drip.state.PageScope) -> MarksDoc needs { drip.engine.EventStore } fails { ApiError } {
     s.sync_events()?
     let reach = drip.state.Reach.of(s.engine.state(), c.eff)
     let steps = drip.state.page_steps(s.event_log, s.engine.state(), s.engine.blobs(), reach, page)
-    let marks = drip.state.marks(s.event_log, steps, std.num.min(limit, MAX_MARKS))
+    // The scrubber starts from the moment before the subject existed. That event is about something
+    // else, so it is a step, but no tick.
+    let changes = if page is .Everything || steps.is_empty() || s.begins(page, steps[0]) { steps.clone() } else { steps.slice(1, steps.len()) }
+    let marks = drip.state.marks(s.event_log, changes, std.num.min(limit, MAX_MARKS))
     MarksDoc {
         last: newest(s.seqs_seen(reach))?,
         steps: if is_every(reach, page) { .None } else { .Some([x.seq for x in steps]) },
+        before: if changes.len() < steps.len() { .Some(steps[0].seq) } else { .None },
+        total: changes.len(),
         marks: [MarkDoc { seq: m.seq, at: m.at, kind: m.kind.clone(), node: opt_node(m.node), targets: [n.as_str() for n in m.targets] } for m in marks],
     }
 }

@@ -18,13 +18,16 @@ test "attach-file uploads a file, and show, MCP and redact deal with it" {
                 assert r.status == 0
                 let doc = std.json.decode<drip.server.AttachedDoc>(r.out)?
                 assert doc.filename == "my shot&1.png" && doc.mime == "image/png" && doc.alt == "A & B" && doc.bytes == 12
-                let again = cli_as(root, ["attach-file", "ENG-1", shot, "--alt", "A & B", "--idem", "k"])?
-                assert again.out == "attached my shot&1.png to ENG-1 seq=${doc.seq}\nhttp://local/blobs/${doc.hash}\n"
+                let again = cli_as(root, ["attach-file", "ENG-1", shot.clone(), "--alt", "A & B", "--idem", "k"])?
+                assert again.out == "attached my shot&1.png to ENG-1 seq=${doc.seq}\nhttp://local/blobs/${doc.hash}\nto remove it for good, with the redact right: drip log --redact ${doc.payload}\n"
+                let page = cli_as(root, ["show", "ENG-1"])?.out
+                assert page.contains("\npayload ${doc.payload}\n    my shot&1.png  image/png  12 bytes\n    alt: A & B\n    http://local/blobs/${doc.hash}\n")
                 let served = http.Call.execute(http.ClientRequest.get("http://local${doc.url}").with_bearer(root)?)?
                 assert served.status == 200 && served.bytes() == png
 
                 let shown = tool(root, "drip_show", "{\"node\":\"ENG-1\",\"notes\":0}")?.get("attachments")?
-                assert shown.len() == 1 && text_in(shown.at(0)?, "url")? == doc.url && text_in(shown.at(0)?, "alt")? == "A & B" && number_in(shown.at(0)?, "seq")? == doc.seq
+                assert shown.len() == 1 && text_in(shown.at(0)?, "url")? == doc.url && text_in(shown.at(0)?, "alt")? == "A & B" && number_in(shown.at(0)?, "seq")? == doc.seq && text_in(shown.at(0)?, "payload")? == doc.payload
+                assert cli_as(root, ["attach-file", "ENG-1", shot.clone(), "--alt", "a".repeat(1001)])?.err.contains("at most 1000 bytes")
 
                 // While the issue is claimed, it takes the fence.
                 let claim = std.json.decode<drip.server.AppliedDoc>(cli_as(root, ["claim", "ENG-1", "--json"])?.out)?.claim ?? fail std.NotFound {}
@@ -42,6 +45,47 @@ test "attach-file uploads a file, and show, MCP and redact deal with it" {
                 // Its text cannot be written by hand.
                 let forged = refusal(cli_as(root, ["note", "ENG-1", "attachment@1", "{}", "--fence", "${claim.fence}", "--json-errors"])?)?
                 assert forged.exit == 2 && forged.message.contains("uploading")
+            }
+        }
+    }
+}
+
+test "a file is redacted by the hash in its address, and copies that are left are named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let note = std.path.join(std.r#test.TempDir.path(dir), "key.txt")
+        std.sys.write_text(note, "sk-1234")?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), drip.server.DripApp.Blobs(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let one = std.json.decode<drip.server.AttachedDoc>(cli_as(root, ["attach-file", "ENG-1", note.clone(), "--json"])?.out)?
+                let two = std.json.decode<drip.server.AttachedDoc>(cli_as(root, ["attach-file", "ENG-2", note, "--json"])?.out)?
+                assert one.hash == two.hash && one.payload != two.payload
+                // Two blocks attach it, so its own hash does not say which is meant.
+                let which = refusal(cli_as(root, ["redact", one.hash.clone(), "--json-errors"])?)?
+                assert which.exit == 4 && which.code == "ambiguous"
+                let first = cli_as(root, ["redact", one.payload.clone()])?
+                assert first.status == 0 && first.err.contains("still be read in 1 other block; redact each: drip log --redact ${two.payload} (ENG-2)")
+                let url = "http://local${one.url}"
+                assert http.Call.execute(http.ClientRequest.get(url).with_bearer(root)?)?.status == 200
+                let last = cli_as(root, ["redact", one.hash.clone(), "--idem", "k"])?
+                assert last.status == 0 && last.err == "" && last.out.starts_with("redacted ${two.payload} on ENG-2 seq=")
+                assert http.Call.execute(http.ClientRequest.get(url).with_bearer(root)?)?.status == 410
+                assert cli_as(root, ["redact", one.hash.clone(), "--idem", "k"])?.out.starts_with("already redacted") && cli_as(root, ["redact", one.hash.clone()])?.status == 3
+
+                // The same words in two notes are two payloads.
+                for n in ["ENG-1", "ENG-2"] { assert cli_as(root, ["note", n.clone(), "hunter2"])?.status == 0 }
+                let blocks = issue_doc(Server.at("http://local", .Some(root.clone()))?, "ENG-1")?.blocks
+                assert cli_as(root, ["redact", blocks[1].payload.clone(), "--idem", "n"])?.err.contains("1 other block")
+                // Once the text is gone, a retry cannot tell, and must not name other redacted blocks.
+                let again = cli_as(root, ["redact", blocks[1].payload.clone(), "--idem", "n"])?
+                assert again.out.starts_with("already redacted") && again.err.contains("not checked") && !again.err.contains("still be read")
+                let doc = std.json.decode<drip.server.RedactedDoc>(cli_as(root, ["redact", blocks[1].payload.clone(), "--idem", "n", "--json"])?.out)?
+                assert doc.replayed && doc.copies is .None
             }
         }
     }

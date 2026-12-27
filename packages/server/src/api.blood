@@ -323,15 +323,30 @@ pub struct RedactBody {
 priv fn body_of<T: std.Json>(req: http.Request) -> T fails { ApiError } {
     let raw = req.body_bytes()
     if raw.len() == 0 {
-        return std.json.decode<T>("{}") catch { e => fail ApiError.of(400, "invalid_json", "request body: ${e}") }
+        return std.json.decode<T>("{}") catch { e => fail bad_json(e) }
     }
-    std.json.decode_bytes<T>(raw) catch { e => fail ApiError.of(400, "invalid_json", "request body: ${e}") }
+    std.json.decode_bytes<T>(raw) catch { e => fail bad_json(e) }
+}
+
+/// Why a request body was not taken, naming the field if it got that far.
+priv fn bad_json(e: std.json.Bad) -> ApiError {
+    let where = if e.field is .Some(f) { "field '${f}'" } else { "byte ${e.at}" }
+    let why = if e.found is .Missing { "${where} is missing" } else { "${where}: expected ${e.expected}" }
+    ApiError.of(400, "invalid_json", "request body: ${why}")
 }
 
 /// Path parameter `i` (the route table guarantees it is there).
 pub fn segment(req: http.Request, i: u64) -> str { req.param(i) ?? "" }
 
-pub fn node_key(s: str) -> drip.domain.NodeKey fails { ApiError } { drip.domain.NodeKey.parse(s) catch { e => fail from_domain(e) } }
+/// An issue key, in either case.
+pub fn node_key(s: str) -> drip.domain.NodeKey fails { ApiError } {
+    drip.domain.NodeKey.parse(std.text.ascii_upper_str(s)) catch {
+        _ => {
+            let cut = s.floor_char_boundary(std.num.min(s.len(), 40))
+            fail ApiError.bad("'${printable(s[0..cut], " ")}${if cut < s.len() { "..." } else { "" }}' is not an issue key; one is STREAM-NUMBER, such as ENG-42")
+        },
+    }
+}
 
 pub fn stream_key(s: str) -> drip.domain.StreamKey fails { ApiError } { drip.domain.StreamKey.parse(s) catch { e => fail from_domain(e) } }
 
@@ -363,7 +378,7 @@ pub fn number(what: str, s: str) -> u64 fails { ApiError } {
 /// through a view filter), with a single-line value of at most 256 bytes.
 pub fn label(key: str, value: str) -> drip.event.Label fails { ApiError } {
     let (k, v) = (key.trim(), value.trim())
-    if k.is_empty() || k.len() > 64 { fail ApiError.bad("label key must be 1..=64 bytes") }
+    if k.is_empty() || k.len() > 64 { fail ApiError.bad("label key must be from 1 to 64 bytes") }
     for i in 0..k.len() {
         let c: u8 = k.byte(i)
         if c <= ' ' || c == '=' || c == '!' || c == '?' || c == ',' { fail ApiError.bad("label key '${k}' holds a reserved character") }
@@ -435,7 +450,7 @@ pub struct GrantAsk {
 pub fn GrantAsk.request(a: GrantAsk, eff: drip.ocap.Effective, kind: drip.ocap.MintKind, now: u64) -> drip.ocap.CapRequest fails { ApiError } {
     let expires_at: Option<u64> = match a.ttl {
         .Some(t) => {
-            if t == 0 || t > MAX_CAP_TTL { fail ApiError.bad("ttl must be 1..=${MAX_CAP_TTL} seconds") }
+            if t == 0 || t > MAX_CAP_TTL { fail ApiError.bad("ttl must be from 1 to ${MAX_CAP_TTL} seconds") }
             .Some(now + t)
         },
         .None => eff.expires_at,
@@ -478,6 +493,16 @@ pub fn value_of(pairs: [(str, str)], key: str) -> Option<str> {
     let .Some(v) = http.Form.get_cloned(pairs, key) else { return .None }
     let t = v.trim()
     if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Refuses a query parameter that `what` does not read, or that is empty, say from an unset variable.
+/// Ignoring one, such as a filter it does not have, would pass off a wider answer as the one asked for.
+pub fn only_params(pairs: [(str, str)], what: str, known: Vec<str>) fails { ApiError } {
+    for p in pairs {
+        if !known.contains(p.0) { fail ApiError.bad("${what} does not take '${printable(p.0, " ")}'; it takes ${std.text.join(known, ", ")}") }
+        // A search says itself what `q` must hold.
+        if p.0 != "q" && p.1.trim().is_empty() { fail ApiError.bad("'${p.0}' is empty; give it a value, or leave it out") }
+    }
 }
 
 /// The cursor of an event read: `Last-Event-ID` when the client is resuming, else `?after=`.
@@ -625,6 +650,18 @@ pub fn event_doc(e: drip.event.LogEvent) -> EventDoc {
     }
 }
 
+/// `event_doc` of an event the caller may see, naming the issue whose text a redaction took away. The
+/// event itself records only the hash.
+priv fn ServerState.event_seen(s: ServerState, e: drip.event.LogEvent) -> EventDoc {
+    let doc = event_doc(e)
+    if e.kind is .PayloadRedacted { payload } {
+        doc.node = opt_node(s.engine.state().payload_node(payload))
+        let why = s.engine.payload_text(e.payload_hash) ?? ""
+        doc.about = .Some("payload ${payload.to_hex()}${if why.is_empty() { "" } else { ": ${why}" }}")
+    }
+    doc
+}
+
 /// `r` as a document. Without `all`, capabilities that merely ran out are left out: every bot
 /// session leaves one behind. Revoked ones stay, since somebody decided that.
 priv fn agent_doc(r: drip.views.AgentRow, all: bool, now: u64) -> AgentDoc {
@@ -723,7 +760,7 @@ priv fn field_bytes(mut b: std.bytes.Bytes, raw: [u8]) {
 /// is of the request as sent, not of the parsed command, whose expiry times move with the clock.
 pub fn retry_of(req: http.Request) -> Option<Retry> fails { ApiError } {
     let .Some(key) = req.header("idempotency-key") else { return .None }
-    if key.is_empty() || key.len() > drip.engine.MAX_IDEM_KEY_BYTES { fail ApiError.bad("Idempotency-Key must be 1..=${drip.engine.MAX_IDEM_KEY_BYTES} bytes") }
+    if key.is_empty() || key.len() > drip.engine.MAX_IDEM_KEY_BYTES { fail ApiError.bad("Idempotency-Key must be from 1 to ${drip.engine.MAX_IDEM_KEY_BYTES} bytes") }
     let b = std.bytes.Bytes.with_capacity(req.body_bytes().len() + 128)
     drip.event.field(mut b, REQUEST_DOMAIN)
     drip.event.field(mut b, "${req.method()}")
@@ -769,6 +806,19 @@ priv fn ServerState.claim_in_way(s: ServerState, cmd: drip.engine.Command) -> Op
     if unfenced && s.engine.state().live_claim(k, drip.engine.Clock.now()) is .Some(_) { .Some(k) } else { .None }
 }
 
+/// What `c` can do about the live claim on `k` that stands in the way of `cmd`.
+priv fn ServerState.claim_advice(s: ServerState, c: Caller, cmd: drip.engine.Command, k: drip.domain.NodeKey) -> str needs { drip.engine.Clock } {
+    let node = k.as_str()
+    if s.engine.state().live_claim(k, drip.engine.Clock.now()) is .Some(mine) && mine.holder == c.eff.holder {
+        return if cmd is .AcquireClaim { .. } {
+            "The lease is yours, with fence ${mine.fence}. Work on, or renew it with: drip claim ${node} --fence ${mine.fence}"
+        } else {
+            "The lease is yours: send its fence too, with --fence ${mine.fence}"
+        }
+    }
+    claim_hint(node)
+}
+
 /// `apply`, filing the token of an invitation under `code` when there is one.
 priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>, cmd: drip.engine.Command, code: Option<str>) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
@@ -788,7 +838,10 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
             if e is .Auth(.OutOfScope { .. }) { fail ApiError.outside(c.eff.scope, named(cmd)) }
             let refusal = ApiError.from_engine(e)
             if cmd is .CreateNode { stream, .. } && refusal.status == 404 && s.engine.state().stream(stream) is .None { fail s.no_stream(c, stream) }
-            if e is .Conflict { .. } && s.claim_in_way(cmd) is .Some(k) { refusal = refusal.hinted(claim_hint(k.as_str())) }
+            if refusal.code == "not_claimed" && subject(cmd) is .Some(k) && s.engine.node(k) is .Some(n) && n.is_closed() {
+                refusal = ApiError.of(409, "not_claimed", "${k.as_str()} is closed already (${n.status()}), so nobody holds it").hinted("There is no lease to act on. To reopen it: drip edit ${k.as_str()} --status todo")
+            }
+            if e is .Conflict { .. } && s.claim_in_way(cmd) is .Some(k) { refusal = refusal.hinted(s.claim_advice(c, cmd, k)) }
             fail refusal
         },
     }
@@ -973,6 +1026,7 @@ priv fn ServerState.api_call(mut s: ServerState, op: ApiOp, req: http.Request) -
         if doc.invite is .Some(code) { doc.invite_url = .Some("${origin_of(req)}${invite_path(code)}") }
         return json<AppliedDoc>(if doc.replayed { 200 } else { 201 }, doc)
     }
+    if op == ApiOp.Redact { return s.redact(req, c)? }
     let cmd = s.command(op, req, c)?
     let doc = s.apply(c, retry_of(req)?, cmd)?
     json<AppliedDoc>(if doc.replayed { 200 } else { success_status(op) }, doc)
@@ -1023,6 +1077,7 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
         },
         .AppendBlock => {
             let b = body_of<BlockBody>(req)?
+            if b.body.trim().is_empty() { fail ApiError.bad("body must not be empty") }
             .AppendBlock { node: s.target(req, c)?, schema: written_schema(b.schema)?, body: b.body.clone(), expected_seq: b.expected_node_seq, fence: b.fence }
         },
         .Claim => .AcquireClaim { node: s.target(req, c)?, ttl: lease_ttl(req)? },
@@ -1043,10 +1098,6 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
         },
         .RevokeCap => .RevokeCapability { cap: cap_id(segment(req, 0))? },
         .RevokePrincipal => .RevokePrincipal { principal: principal_id(segment(req, 0))? },
-        .Redact => {
-            let payload = merkle.Digest.from_hex(segment(req, 0)) catch { _ => fail ApiError.bad("payload hash must be 64 hex characters") }
-            .RedactPayload { payload, reason: body_of<RedactBody>(req)?.reason.clone() }
-        },
         .SaveView => {
             let doc = body_of<drip.views.ViewDoc>(req)?
             let spec = drip.views.ViewSpec.from_doc(doc) catch { e => fail from_view(e) }
@@ -1087,7 +1138,7 @@ pub struct Place {
 pub fn ServerState.place(s: ServerState, c: Caller, stream: Option<str>, under: Option<str>) -> Place fails { ApiError } {
     let out = Place { stream: .None, under: .None }
     if stream is .Some(t) {
-        let k = stream_key(t)?
+        let k = stream_key(std.text.ascii_upper_str(t))?
         if c.eff.scope.stream is .Some(mine) && mine != k { fail ApiError.outside(c.eff.scope, k.as_str()) }
         if s.engine.state().stream(k) is .None { fail s.no_stream(c, k) }
         out.stream = .Some(k)
@@ -1172,7 +1223,7 @@ priv fn ServerState.api_read(mut s: ServerState, op: ApiOp, req: http.Request, c
         .Events => {
             let after = cursor_of(req)?
             let page = s.events_since(c, after, EVENT_PAGE)?
-            return json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in page.events], next_after: page.examined })
+            return json<EventsDoc>(200, EventsDoc { events: [s.event_seen(e) for e in page.events], next_after: page.examined })
         },
         .EventStream => return s.event_stream(req, c)?,
         .Search => return s.search(req, c)?,
@@ -1404,7 +1455,7 @@ pub fn ServerState.event_stream(s: ServerState, req: http.Request, c: Caller) ->
     out.push_str("retry: ${SSE_RETRY_MS}\n\n")
     let sent = after
     for e in page.events {
-        http.sse_event(mut out, "drip-event", "${e.seq}", std.json.encode<EventDoc>(event_doc(e)))
+        http.sse_event(mut out, "drip-event", "${e.seq}", std.json.encode<EventDoc>(s.event_seen(e)))
         sent = .Some(e.seq)
     }
     if page.examined != sent && page.examined is .Some(n) { out.push_str("id: ${n}\n\n") }

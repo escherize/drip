@@ -113,7 +113,7 @@ A file is stored once in the `media_blobs` table of the same database, under the
 
 - **Upload.** `drip attach-file`, `POST /api/v1/nodes/{key}/attachments` (the bytes with `?filename=`, or multipart), or the form on an issue's page. A file may hold 5 MiB and must be a png, jpg, webp, gif, txt, log, md or json whose content agrees with its type. HTML and SVG are refused, since both can hold scripts.
 - **The block is the grant.** `GET /blobs/{hash}` serves a file to whoever may read a block that refers to it. Knowing a hash gives nothing, so `attachment@1` can be written only by an upload: the other routes refuse it.
-- **Serving.** Same origin, `Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`, and `private` caching without a `max-age`. Only images open inline; the rest download.
+- **Serving.** Same origin, `Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`, and `Cache-Control: private, no-cache` with an `ETag`: a client may keep a copy, but has to ask again before each use, so a redaction ends that copy too. Only images open inline; the rest download.
 - **Redaction.** Redacting the last block that refers to a file deletes its bytes in the same transaction. The address then answers 410 to those who could read it, and 404 to everyone else.
 
 ---

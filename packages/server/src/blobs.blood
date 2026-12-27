@@ -12,12 +12,14 @@ namespace drip.server
 /// The largest file, in bytes.
 pub const MAX_ATTACHMENT: u64 = 5_242_880
 
-/// The largest upload: a file, and what a multipart form wraps around it.
-priv const MAX_UPLOAD: u64 = MAX_ATTACHMENT + 65_536
+/// The largest upload that is read: a file, and what a multipart form wraps around it. The rest is
+/// room for files that are too large, so that they are refused here, with the limit. What is larger
+/// still never gets this far: `http` answers a bare 413.
+priv const MAX_UPLOAD: u64 = 2 * MAX_ATTACHMENT
 
 /// The longest file name kept, and the longest `alt` taken, in bytes.
 priv const MAX_FILENAME: u64 = 200
-priv const MAX_ALT: u64 = 1000
+pub const MAX_ALT: u64 = 1000
 
 /// The most parts a multipart form may have, and the most bytes of headers in each.
 priv const MAX_PARTS: u64 = 16
@@ -40,17 +42,19 @@ pub struct AttachedDoc {
     pub bytes: u64
     pub alt: str
     pub seq: u64
+    /// The hash of the block, which `drip log --redact` takes. `hash` is that of the file.
+    pub payload: str = ""
 }
 
 /// An `attachment@1` block as a reader sees it, or `.None` if `b` is no such block or was redacted.
 pub fn BlockDoc.attachment(b: BlockDoc) -> Option<AttachedDoc> {
     if b.schema != drip.store.ATTACHMENT_SCHEMA || b.redacted { return .None }
     let .Some(a) = drip.store.attachment_in(b.body ?? "") else { return .None }
-    .Some(attached_doc(a, b.seq))
+    .Some(attached_doc(a, b.seq, b.payload))
 }
 
-priv fn attached_doc(a: drip.store.Attachment, seq: u64) -> AttachedDoc {
-    AttachedDoc { hash: a.hash.clone(), url: a.url.clone(), filename: a.filename.clone(), mime: a.mime.clone(), bytes: a.bytes, alt: a.alt.clone(), seq }
+priv fn attached_doc(a: drip.store.Attachment, seq: u64, payload: str) -> AttachedDoc {
+    AttachedDoc { hash: a.hash.clone(), url: a.url.clone(), filename: a.filename.clone(), mime: a.mime.clone(), bytes: a.bytes, alt: a.alt.clone(), seq, payload: payload.clone() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -299,9 +303,9 @@ priv fn allowed_types() -> str { std.text.join([t.mime() for t in MEDIA_TYPES], 
 /// The type of `bytes`, sent as `kind`, or why they are refused.
 priv fn checked_type(kind: str, bytes: [u8]) -> MediaType fails { ApiError } {
     if bytes.len() == 0 { fail ApiError.bad("the file is empty") }
-    if bytes.len() > MAX_ATTACHMENT { fail ApiError.of(413, "too_large", "a file may hold at most ${MAX_ATTACHMENT} bytes; this one has ${bytes.len()}") }
-    let .Some(t) = MediaType.parse(kind) else { fail ApiError.of(415, "unsupported_media_type", "this type of file cannot be attached; allowed are ${allowed_types()}") }
-    if !t.fits(bytes) { fail ApiError.of(415, "unsupported_media_type", "the content of the file is not ${t.mime()}") }
+    if bytes.len() > MAX_ATTACHMENT { fail ApiError.of(413, "too_large", "a file may hold at most ${MAX_ATTACHMENT} bytes; this one has ${bytes.len()}").hinted("Attach a smaller image, or only the part of a log that matters") }
+    let .Some(t) = MediaType.parse(kind) else { fail ApiError.of(415, "unsupported_media_type", "this type of file cannot be attached; allowed are ${allowed_types()}").hinted("Turn an SVG into a PNG, and save other text as .txt or .md") }
+    if !t.fits(bytes) { fail ApiError.of(415, "unsupported_media_type", "the content of the file is not ${t.mime()}").hinted("Send the Content-Type that the content has, one of ${allowed_types()}, or convert the file") }
     t
 }
 
@@ -336,7 +340,10 @@ priv fn ServerState.attach(mut s: ServerState, c: Caller, node: drip.domain.Node
     // start drops them.
     if !recorded && (try drip.store.Media.delete_media(digest)) is .Err(e) { std.sys.Stdio.eprintln("drip: deleting an unused file failed: ${e.why}") }
     match move ran {
-        .Ok(d) => (attached_doc(a, d.seq), d.replayed),
+        .Ok(d) => {
+            s.sync_events()?
+            (attached_doc(a, d.seq, s.event_log[d.seq].payload_hash.to_hex()), d.replayed)
+        },
         .Err(e) => fail e,
     }
 }
@@ -415,10 +422,14 @@ priv fn ServerState.fetch_blob(mut s: ServerState, req: http.Request) -> http.Re
         let .Some(t) = MediaType.parse(a.mime) else { continue }
         let found = drip.store.Media.get_media(digest) catch { x => fail ApiError.from_engine(.Store(x.clone())) }
         let .Some(m) = found else { break }
-        return blob_response(t, a.filename, m)
+        // Only what this reader may have right now is confirmed, so a redaction ends every copy that a
+        // client keeps.
+        let tag = "\"${hash}.${t.mime()}\""
+        if (req.header("if-none-match") ?? "") == tag { return http.Response.status(304).with_header("ETag", tag) }
+        return blob_response(t, a.filename, m).with_header("ETag", tag)
     }
-    if was_here { fail ApiError.of(410, "gone", "this file was redacted") }
-    fail ApiError.not_found("file ${hash}")
+    if was_here { fail ApiError.of(410, "gone", "this file was redacted").hinted("The server kept no copy. 'drip log --node KEY', with the issue it was on, says who redacted it and why") }
+    fail ApiError.not_found("file ${hash}").hinted("Or you may not read any issue that it is attached to: the answer is the same")
 }
 
 priv fn blob_response(t: MediaType, filename: str, m: drip.store.MediaBlob) -> http.Response {
@@ -448,7 +459,7 @@ priv fn ServerState.answer_blob(mut s: ServerState, op: BlobOp, req: http.Reques
         .Fetch => match move (try s.fetch_blob(req)) {
             // The content at an address never changes, but the right to read it can end. Without a
             // `max-age`, a browser may keep it but has to ask again before each use.
-            .Ok(r) => guarded(r).with_header("Cache-Control", "private, immutable"),
+            .Ok(r) => guarded(r).with_header("Cache-Control", "private, no-cache"),
             .Err(e) => guarded(error_json(e)),
         },
     }

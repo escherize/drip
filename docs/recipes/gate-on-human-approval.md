@@ -65,7 +65,7 @@ drip --profile deploy-bot claim OPS-3
 drip --profile deploy-bot gate OPS-3 --approve
 # exit 4:
 # drip: OPS-3 is a gate: only a person can decide it
-# hint: Ask a person to decide it, in the browser on the gate's page or with: drip gate KEY --approve
+# hint: No bot can decide it, whatever its rights. Ask a person to open the page /n/OPS-3 of this server, or to run 'drip gate OPS-3 --approve' with their own token; then wait with: drip wait OPS-3
 
 # Pre-execution check fails before approval
 drip --profile deploy-bot gate OPS-3 --check

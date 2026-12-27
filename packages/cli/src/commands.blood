@@ -97,6 +97,13 @@ priv fn node_key(raw: str) -> drip.domain.NodeKey fails { CliError } {
 
 priv fn stream_key(raw: str) -> drip.domain.StreamKey fails { CliError } { drip.domain.StreamKey.parse(raw) catch { e => fail bad_value(e) } }
 
+/// The key of a stream that exists already, in either case.
+priv fn stream_named(raw: str) -> drip.domain.StreamKey fails { CliError } {
+    drip.domain.StreamKey.parse(std.text.ascii_upper_str(raw)) catch {
+        _ => fail CliError.usage("${echoed(raw)} is not a stream key; one is 2 to 10 letters and digits, such as ENG; 'drip stream' lists them"),
+    }
+}
+
 priv fn title_of(raw: str) -> drip.domain.NonEmptyTitle fails { CliError } { drip.domain.NonEmptyTitle.parse(raw) catch { e => fail bad_value(e) } }
 
 priv fn view_slug(raw: str) -> drip.domain.ViewSlug fails { CliError } { drip.domain.ViewSlug.parse(raw) catch { e => fail bad_value(e) } }
@@ -118,7 +125,7 @@ priv fn named_stream(raw: Option<str>, flag: str, key: Option<drip.domain.NodeKe
             .None => .None,
         }
     }
-    let stream = stream_key(text)?
+    let stream = stream_named(text)?
     if key is .Some(k) && k.stream() != stream { fail CliError.usage("${flag} ${k.as_str()} is not in stream ${stream.as_str()}") }
     .Some(stream)
 }
@@ -459,21 +466,46 @@ priv fn hit_lines(h: drip.server.SearchHitDoc) -> str {
     out
 }
 
+/// Searches for `query`, which the caller gave as `what`. What the server would refuse is refused here,
+/// in the caller's terms and not in those of the address it is sent in.
+priv fn found_for(s: Server, what: str, query: str, stream: Option<drip.domain.StreamKey>, status: Option<str>, limit: u64) -> drip.server.SearchDoc needs { http.Call } fails { CliError } {
+    if query.len() > drip.server.MAX_QUERY_BYTES { fail CliError.usage("${what} may hold at most ${drip.server.MAX_QUERY_BYTES} bytes; this one has ${query.len()}") }
+    if drip.search.terms_of(query).is_empty() { fail CliError.usage("${what} must hold a letter or a digit") }
+    decoded<drip.server.SearchDoc>(s.get(search_path(query, stream, status, limit))?)?
+}
+
+/// Says that nothing matches, and whether a filter is why.
+priv fn why_nothing(s: Server, query: str, stream: Option<drip.domain.StreamKey>, status: Option<str>) -> str needs { http.Call } {
+    let given: Vec<str> = []
+    if stream is .Some(k) { given.push("in stream ${k.as_str()}") }
+    if status is .Some(t) { given.push("with status ${echoed(t)}") }
+    if given.is_empty() { return "nothing you may see matches ${echoed(query)}; text that is out of your scope or redacted is not counted" }
+    let text = "nothing ${std.text.join(given, " ")} matches ${echoed(query)}"
+    // Only an explanation, so failing to get it leaves it out.
+    if (try found_for(s, "QUERY", query, .None, .None, 1)) is .Ok(all) { text.push("; without ${if given.len() > 1 { "those filters" } else { "that filter" }}, ${if all.total == 0 { "nothing" } else { "${all.total}" }} would") }
+    text
+}
+
 priv fn search(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let query = inv.operands[0].clone()
     let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
-        .Some(raw) => .Some(stream_key(raw)?),
+        .Some(raw) => .Some(stream_named(raw)?),
         .None => .None,
     }
-    let limit = number_option(inv, "--limit")? ?? drip.search.DEFAULT_LIMIT
-    if limit == 0 || limit > drip.search.MAX_LIMIT { fail CliError.usage("--limit must be from 1 to ${drip.search.MAX_LIMIT}") }
-    let doc = decoded<drip.server.SearchDoc>(s.get(search_path(query, stream, inv.value("--status"), limit))?)?
+    let limit = match inv.value("--limit") {
+        .Some(raw) => drip.server.search_limit("--limit", raw) catch { e => fail bad_input(e) },
+        .None => drip.search.DEFAULT_LIMIT,
+    }
+    let status = inv.value("--status")
+    let doc = found_for(s, "QUERY", query, stream, status, limit)?
     let text = std.text.join([hit_lines(h) for h in doc.hits], "")
     if doc.total > doc.hits.len() {
-        text.push("${doc.hits.len()} of ${doc.total} shown${if limit < drip.search.MAX_LIMIT { "; for more, --limit N up to ${drip.search.MAX_LIMIT}" } else { "" }}\n")
+        text.push("${doc.total} found, ${doc.hits.len()} shown${if limit < drip.search.MAX_LIMIT { "; for more, --limit N up to ${drip.search.MAX_LIMIT}" } else { "" }}\n")
+    } else if doc.total > 0 {
+        text.push("${doc.total} found\n")
     }
     let r = either<drip.server.SearchDoc>(as_json, doc, text)
-    if doc.total == 0 { r.notes.push(Note.of("no_match", "nothing you may see matches ${echoed(query)}")) }
+    if doc.total == 0 { r.notes.push(Note.of("no_match", why_nothing(s, query, stream, status))) }
     r
 }
 
@@ -550,6 +582,8 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
 priv struct IssueDoc {
     node: drip.server.NodeDoc
     blocks: Vec<drip.server.BlockDoc>
+    /// The files attached by `blocks`.
+    attachments: Vec<drip.server.AttachedDoc> = []
 }
 
 priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
@@ -560,15 +594,22 @@ priv fn issue_view(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     if after is .Some(a) { path.push("?after=${a}") }
     // A server older than this option sends every block.
     let blocks = [b.clone() for b in decoded<Vec<drip.server.BlockDoc>>(s.get(path)?)? if !(after is .Some(a) && b.seq <= a)]
-    if as_json { return json_reply<IssueDoc>(IssueDoc { node: n, blocks }) }
+    if as_json { return json_reply<IssueDoc>(IssueDoc { node: n, attachments: attachments_in(blocks), blocks }) }
     let names = names_of(s)
     let text = node_facts(n, around(s, n), names)
     let newest = after
     for b in blocks { newest = .Some(std.num.max(newest ?? 0, b.seq)) }
-    text.push(blocks_text(blocks, names))
+    text.push(blocks_text(s, key, blocks, names))
     if blocks.is_empty() && after is .Some(a) { text.push("\n(no new blocks after seq=${a})\n") }
     if newest is .Some(seq) { text.push("\nnext: drip show ${key} --after ${seq}\n") }
     reply(text)
+}
+
+/// The files attached by `blocks`, oldest first.
+priv fn attachments_in(blocks: Vec<drip.server.BlockDoc>) -> Vec<drip.server.AttachedDoc> {
+    let out: Vec<drip.server.AttachedDoc> = []
+    for b in blocks { if b.attachment() is .Some(a) { out.push(a) } }
+    out
 }
 
 /// The name of every person and bot the caller may see, by ID. Names only help to read an answer, so
@@ -607,7 +648,7 @@ priv fn around(s: Server, n: drip.server.NodeDoc) -> Around needs { http.Call } 
 /// What `show` says about an issue before its blocks.
 priv fn node_facts(n: drip.server.NodeDoc, near: Around, names: Map<str, str>) -> str {
     let text = "${n.key}  ${terminal_text(n.title)}\n"
-    text.push("status      ${terminal_text(n.status)}${if n.ready { " [READY]" } else { "" }}\n")
+    text.push("status      ${terminal_text(n.status)}${if n.ready { " [READY]" } else if is_gate(n) { " [GATE]" } else { "" }}\n")
     for k in n.labels.keys() {
         if k != "status" { text.push("label       ${terminal_text(k)}=${terminal_text(n.labels.get_cloned(k) ?? "")}\n") }
     }
@@ -624,13 +665,17 @@ priv fn node_facts(n: drip.server.NodeDoc, near: Around, names: Map<str, str>) -
 }
 
 /// Each block in full, after an empty line.
-priv fn blocks_text(blocks: Vec<drip.server.BlockDoc>, names: Map<str, str>) -> str {
+priv fn blocks_text(s: Server, key: str, blocks: Vec<drip.server.BlockDoc>, names: Map<str, str>) -> str {
     let text = ""
     for b in blocks {
         text.push("\n${b.schema}  ${named(b.author, names)}  ${when(b.at)}  seq=${b.seq}\n")
         text.push("payload ${b.payload}\n")
         if b.redacted {
-            text.push("    (redacted)\n")
+            text.push("    (redacted)\n    for who did it, when and why: drip log --node ${key}\n")
+        } else if b.attachment() is .Some(a) {
+            text.push("    ${terminal_text(a.filename)}  ${terminal_text(a.mime)}  ${a.bytes} bytes\n")
+            if !a.alt.is_empty() { text.push("    alt: ${terminal_text(a.alt)}\n") }
+            text.push("    ${s.url}${terminal_text(a.url)}\n")
         } else {
             for line in std.text.split(b.body ?? "", "\n") { text.push("    ${terminal_text(line)}\n") }
         }
@@ -723,7 +768,7 @@ priv fn note(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Re
 // ---------------------------------------------------------------------------------------------
 
 priv fn fence_of(inv: Invocation) -> u64 fails { CliError } {
-    let .Some(f) = number_option(inv, "--fence")? else { fail CliError.usage("--fence is required: pass the fence that 'drip claim ${inv.operands[0]}' printed, or claim it first") }
+    let .Some(f) = number_option(inv, "--fence")? else { fail CliError.usage("--fence is required: pass the fence that 'drip claim ${inv.operands[0]}' printed, and that 'drip show ${inv.operands[0]}' shows while you hold the lease. If you do not hold it, claim it first") }
     f
 }
 
@@ -791,6 +836,7 @@ priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> R
     let doc = s.write(.Post, "/nodes/${key}/${verb}", lease_body(ttl, fence), idem)?
     still_leased(s, doc)?
     let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, done, leased(key, doc)))
+    if verb == "claim" && !as_json && doc.claim is .Some(c) { r.out = "${r.out}to finish: drip done ${key} --fence ${c.fence}; to give it back: drip release ${key} --fence ${c.fence}\n" }
     if before is .Some(n) && blocked_note(s, n) is .Some(why) { r.notes.push(why.clone()) }
     r
 }
@@ -980,7 +1026,7 @@ priv fn spawn_saved(inv: Invocation, raw: str, as_json: bool) -> Reply needs { h
     if inv.has("--env") { fail CliError.usage("--env prints the token and --save-profile keeps it from view; give one") }
     let body = grant_body(inv)?
     let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
-        .Some(k) => .Some(stream_key(k)?),
+        .Some(k) => .Some(stream_named(k)?),
         .None => .None,
     }
     // Whatever can fail locally fails before there is a bot.
@@ -1311,8 +1357,18 @@ priv fn log_print(s: Server, from: Option<u64>, about: Option<drip.domain.NodeKe
 
 priv fn redact(s: Server, hash: str, reason: str, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let body = drip.server.RedactBody { reason: reason.clone() }
-    let doc = s.write(.Post, "/blobs/${hash}/redact", std.json.encode<drip.server.RedactBody>(body), idem)?
-    either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "redacted", hash))
+    let doc = decoded<drip.server.RedactedDoc>(s.send(.Post, "/blobs/${hash}/redact", std.json.encode<drip.server.RedactBody>(body), idem)?)?
+    let on: str = if doc.node is .Some(k) { " on ${k}" } else { "" }
+    let r = either<drip.server.RedactedDoc>(as_json, doc, "${if doc.replayed { "already " } else { "" }}redacted ${if doc.payload.is_empty() { hash } else { doc.payload }}${on} seq=${doc.seq}${if doc.replayed { " (replayed)" } else { "" }}\n")
+    let .Some(copies) = doc.copies else {
+        r.notes.push(Note.of("copies_unknown", "whether other blocks hold the same content was not checked; 'drip search' finds text that is left"))
+        return r
+    }
+    if !copies.is_empty() {
+        let each = std.text.join(["drip log --redact ${c.payload} (${c.node})" for c in copies], "; ")
+        r.notes.push(Note.of("copies_left", "the same content can still be read in ${copies.len()} other block${if copies.len() == 1 { "" } else { "s" }}; redact each: ${each}"))
+    }
+    r
 }
 
 priv fn verified(d: drip.server.VerifyDoc, as_json: bool) -> Reply {
