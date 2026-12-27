@@ -17,7 +17,7 @@ pub struct ReplayState {
 pub fn ReplayState.new() -> ReplayState { ReplayState { timeline: drip.state.Timeline.new() } }
 
 /// What the two parameters answer, for whoever asks without either.
-priv const REPLAY_HINT: str = "?marks=N lists up to N events, each with its seq; ?at=SEQ&stream=KEY answers with dag, claims and agents as they were just after that event"
+priv const REPLAY_HINT: str = "?marks=N lists up to N events, each with its seq, and with &stream=KEY, &subtree=KEY or &node=KEY only those that change that page; ?at=SEQ&stream=KEY answers with dag, claims and agents as they were just after that event"
 
 /// The most ticks one `?marks=` answer carries.
 pub const MAX_MARKS: u64 = 1000
@@ -48,12 +48,17 @@ pub struct MarkDoc {
     pub at: u64
     pub kind: str
     pub node: Option<str>
+    /// Every node in sight that the event touched.
+    pub targets: Vec<str>
 }
 
 @derive(std.Json)
 pub struct MarksDoc {
     /// The newest event the caller may see.
     pub last: u64
+    /// Every seq that the page asked about can stop at, oldest first: one from before its subject
+    /// existed, then each event that changes it. `null` when that is each event up to `last`.
+    pub steps: Option<Vec<u64>>
     pub marks: Vec<MarkDoc>
 }
 
@@ -64,9 +69,14 @@ priv struct Past {
     root_ok: bool
     /// What the caller reaches today.
     reach: drip.state.Reach
+    /// Where the page can stop, as in `MarksDoc.steps`, but empty for every event.
+    steps: Vec<u64>
+    /// The nodes in sight that the event of the moment touched.
+    targets: Vec<drip.domain.NodeKey>
 }
 
-/// `GET /api/v1/replay`: `?at=` a moment (with `?stream=` for its graph), or `?marks=N` ticks.
+/// `GET /api/v1/replay`: `?at=` a moment (with `?stream=` for its graph), or `?marks=N` ticks (with
+/// `?stream=`, `?subtree=` or `?node=` for those of one page).
 pub fn ServerState.replay_doc(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
     let c = s.authenticate(req)?
     c.need(.Read)?
@@ -78,7 +88,7 @@ pub fn ServerState.replay_doc(mut s: ServerState, req: http.Request) -> http.Res
     let .Some(at) = when else {
         if marks is .None && req.path().ends_with("/marks") { marks = .Some("${MAX_MARKS}") }
         let .Some(n) = marks else { fail ApiError.of(400, "missing_param", "give ?at=SEQ or ?marks=N").hinted(REPLAY_HINT) }
-        return json<MarksDoc>(200, s.marks_doc(c, number("marks", n)?)?)
+        return json<MarksDoc>(200, s.marks_doc(c, number("marks", n)?, s.page_asked(c, q)?)?)
     }
     if marks is .Some(_) { fail ApiError.bad("give 'at' or 'marks', not both") }
     // Streams are never deleted, so one that is unknown today never was.
@@ -118,7 +128,7 @@ pub fn ServerState.show_at(mut s: ServerState, c: Caller, op: PageOp, req: http.
                 base = drip.web.dag_focus_path(n)
                 focus = .Some(n)
             }
-            let past = s.past(c, at)?
+            let past = s.past_on(c, at, graph_scope(k, focus))?
             let m = past.moment
             if m.state.stream(k) is .None { fail not_yet(k.as_str(), m.seq) }
             if focus is .Some(n) && m.state.node(n) is .None { fail not_yet(n.as_str(), m.seq) }
@@ -150,8 +160,36 @@ pub fn ServerState.show_at(mut s: ServerState, c: Caller, op: PageOp, req: http.
     }
 }
 
-/// The moment `asked` names, seen by `c`.
-fn ServerState.past(mut s: ServerState, c: Caller, asked: str) -> Past needs { drip.engine.EventStore } fails { ApiError } {
+/// The graph of stream `k`, or of the part of it under `focus`.
+priv fn graph_scope(k: drip.domain.StreamKey, focus: Option<drip.domain.NodeKey>) -> drip.state.PageScope {
+    match focus {
+        .Some(n) => .Subtree(n.clone()),
+        .None => .Stream(k.clone()),
+    }
+}
+
+/// The page that `?stream=`, `?subtree=` and `?node=` name, as `c` sees it: the pages of a stream show
+/// someone confined to a subtree only that. Without any of them it is the whole workspace.
+priv fn ServerState.page_asked(s: ServerState, c: Caller, q: [(str, str)]) -> drip.state.PageScope fails { ApiError } {
+    let node = value_of(q, "node")
+    let subtree = value_of(q, "subtree")
+    if node is .Some(_) && subtree is .Some(_) { fail ApiError.bad("give 'subtree' or 'node', not both") }
+    let place = s.place(c, value_of(q, "stream"), if node is .Some(_) { node.clone() } else { subtree })?
+    if place.under is .Some(n) {
+        if s.engine.node(n) is .None { fail ApiError.not_found("node ${n.as_str()}") }
+        if place.stream is .Some(k) && n.stream() != k { fail ApiError.not_found("${n.as_str()} in stream ${k.as_str()}") }
+        return if node is .Some(_) { .Node(n) } else { .Subtree(n) }
+    }
+    let .Some(k) = place.stream else { return .Everything }
+    graph_scope(k, c.eff.scope.subtree)
+}
+
+/// The moment `asked` names, seen by `c`, for a page of the whole workspace.
+fn ServerState.past(mut s: ServerState, c: Caller, asked: str) -> Past needs { drip.engine.EventStore } fails { ApiError } { s.past_on(c, asked, .Everything)? }
+
+/// The moment `asked` names, seen by `c` on the page of `page`. Any event in sight can be named, also
+/// one that is not a step of the page.
+priv fn ServerState.past_on(mut s: ServerState, c: Caller, asked: str, page: drip.state.PageScope) -> Past needs { drip.engine.EventStore } fails { ApiError } {
     s.sync_events()?
     let reach = drip.state.Reach.of(s.engine.state(), c.eff)
     let seen = s.seqs_seen(reach)
@@ -159,8 +197,18 @@ fn ServerState.past(mut s: ServerState, c: Caller, asked: str) -> Past needs { d
     let seq = find_seq(s.event_log, seen, last, asked)?
     let m = s.replay.timeline.at(s.event_log, s.engine.blobs(), seq) catch { e => fail ApiError.of(500, "log_corrupt", "replaying the log failed: ${e}") }
     let root_ok = m.root == s.event_log[seq].root
-    Past { moment: m.for_reader(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE), last, root_ok, reach }
+    let steps = drip.state.page_steps(s.event_log, s.engine.state(), s.engine.blobs(), reach, page)
+    // An event that is no step of the page touched nothing on it.
+    let targets: Vec<drip.domain.NodeKey> = []
+    for x in steps { if x.seq == seq { targets = x.targets.clone() } }
+    Past {
+        moment: m.for_reader(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE), last, root_ok,
+        steps: if is_every(reach, page) { [] } else { [x.seq for x in steps] }, targets, reach,
+    }
 }
+
+/// Whether the steps of `page` are simply all events.
+priv fn is_every(reach: drip.state.Reach, page: drip.state.PageScope) -> bool { page is .Everything && read_unscoped(reach.scope) }
 
 /// Every event a caller with `reach` may see, oldest first. `s.event_log` must be up to date.
 priv fn ServerState.seqs_seen(s: ServerState, reach: drip.state.Reach) -> Vec<u64> {
@@ -217,7 +265,7 @@ priv fn Past.viewer(p: Past, c: Caller, base: str) -> drip.web.Viewer {
         principal: c.eff.holder.clone(),
         cap: c.eff.cap.clone(),
         csrf: "",
-        replay: .Some(drip.web.ReplayStamp { seq: m.seq, last: p.last, at: m.at, root: m.root.to_hex(), base: base.clone() }),
+        replay: .Some(drip.web.ReplayStamp { seq: m.seq, last: p.last, at: m.at, root: m.root.to_hex(), base: base.clone(), steps: p.steps.clone(), targets: p.targets.clone() }),
     }
 }
 
@@ -233,13 +281,15 @@ priv fn past_dag(p: Past, k: drip.domain.StreamKey) -> DagDoc fails { ApiError }
     doc.part(mine).analyzed(m.state)
 }
 
-/// At most `limit` ticks (and never more than `MAX_MARKS`) over what `c` may see.
-priv fn ServerState.marks_doc(mut s: ServerState, c: Caller, limit: u64) -> MarksDoc needs { drip.engine.EventStore } fails { ApiError } {
+/// What a replay of `page` can stop at, with at most `limit` ticks (and never more than `MAX_MARKS`).
+priv fn ServerState.marks_doc(mut s: ServerState, c: Caller, limit: u64, page: drip.state.PageScope) -> MarksDoc needs { drip.engine.EventStore } fails { ApiError } {
     s.sync_events()?
     let reach = drip.state.Reach.of(s.engine.state(), c.eff)
-    let marks = s.replay.timeline.marks(s.event_log, reach, std.num.min(limit, MAX_MARKS))
+    let steps = drip.state.page_steps(s.event_log, s.engine.state(), s.engine.blobs(), reach, page)
+    let marks = drip.state.marks(s.event_log, steps, std.num.min(limit, MAX_MARKS))
     MarksDoc {
         last: newest(s.seqs_seen(reach))?,
-        marks: [MarkDoc { seq: m.seq, at: m.at, kind: m.kind.clone(), node: opt_node(m.node) } for m in marks],
+        steps: if is_every(reach, page) { .None } else { .Some([x.seq for x in steps]) },
+        marks: [MarkDoc { seq: m.seq, at: m.at, kind: m.kind.clone(), node: opt_node(m.node), targets: [n.as_str() for n in m.targets] } for m in marks],
     }
 }

@@ -361,28 +361,240 @@ test "marks show what the reader may see today, and thin claims and closes last"
         let .Some(created) = fx.eng.node(mine) else { fail NotFound {} }
         let _ = fx.eng.run(fx.root, .RedactPayload { payload: created.title_payload, reason: "why" })?
         let events = fx.eng.events()?
-        let tl = drip.state.Timeline.new()
 
         let all = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(fx.root)?)
-        let every = tl.marks(events, all, events.len())
+        let steps = drip.state.page_steps(events, fx.eng.state(), fx.eng.blobs(), all, .Everything)
+        let every = drip.state.marks(events, steps, events.len())
         assert [m.seq for m in every] == [e.seq for e in events]
         assert [m.kind.clone() for m in every] == [e.kind.name() for e in events]
         assert [m.at for m in every] == [e.at for e in events]
 
         let reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(viewer.token)?)
-        let seen = tl.marks(events, reach, events.len())
+        let seen = drip.state.marks(events, drip.state.page_steps(events, fx.eng.state(), fx.eng.blobs(), reach, .Everything), events.len())
         assert [m.seq for m in seen] == [e.seq for e in events if reach.sees_event(fx.eng.state(), fx.eng.blobs(), e)]
         assert [m.kind.clone() for m in seen if m.kind == "PayloadRedacted"].len() == 1
         for m in seen {
             if m.node is .Some(n) { assert n == mine }
+            for n in m.targets { assert n == mine }
         }
 
         let closes = [e.seq for e in events if e.kind is .NodeUpdated { .. }]
-        let few = tl.marks(events, all, closes.len() + 6)
+        let few = drip.state.marks(events, steps, closes.len() + 6)
         assert few.len() == closes.len() + 6
         for seq in closes { assert [m.seq for m in few].contains(seq) }
         for i in 1..few.len() { assert few[i - 1].seq < few[i].seq }
-        for limit in [0u64, 1, 2, 7] { assert tl.marks(events, all, limit).len() == limit }
+        for limit in [0u64, 1, 2, 7] { assert drip.state.marks(events, steps, limit).len() == limit }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a page can stop at
+// ---------------------------------------------------------------------------------------------
+
+/// The steps of `page` for the bearer of `who`.
+priv fn steps_of(fx: Fx, who: drip.domain.RawToken, page: drip.state.PageScope) -> Vec<drip.state.Step>
+    needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    let reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(who)?)
+    drip.state.page_steps(fx.eng.events()?, fx.eng.state(), fx.eng.blobs(), reach, page)
+}
+
+priv fn seqs_of(steps: Vec<drip.state.Step>) -> Vec<u64> { [s.seq for s in steps] }
+
+/// Runs `cmd` as `who`. Answers the seq of the last event it wrote.
+priv fn did(mut fx: Fx, who: drip.domain.RawToken, cmd: drip.engine.Command) -> u64
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = fx.eng.run(who, cmd)?
+    fx.eng.seq() - 1
+}
+
+/// A note on `node`, as an event to look for.
+priv fn noted(mut fx: Fx, node: drip.domain.NodeKey) -> u64
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    did(mut fx, fx.root.clone(), .AppendBlock { node: node.clone(), schema: schema("comment@1")?, body: "note" })?
+}
+
+/// `mk_node` under `parent`, with the seq it was created at.
+priv fn made(mut fx: Fx, parent: Option<drip.domain.NodeKey>, name: str) -> (drip.domain.NodeKey, u64)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let seq = fx.eng.seq()
+    (mk_node(mut fx.eng, fx.root, fx.stream, parent, name)?, seq)
+}
+
+test "a milestone steps from just before it was made over what touches its graph, and nothing else" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let (old, _) = made(mut fx, .None, "Old milestone")?
+        let (dep, _) = made(mut fx, .None, "Old blocker")?
+        let before = noted(mut fx, dep)?
+        let (mile, born) = made(mut fx, .None, "Milestone")?
+        assert before == born - 1
+        let _ = noted(mut fx, old)?
+        let (child, c1) = made(mut fx, .Some(mile.clone()), "Child")?
+        let (leaf, c2) = made(mut fx, .Some(child.clone()), "Leaf")?
+        let _ = made(mut fx, .Some(old.clone()), "Elsewhere")?
+        let e1 = noted(mut fx, leaf)?
+        let root = fx.root.clone()
+        let tied = did(mut fx, root, .AddEdge { from: dep.clone(), to: leaf.clone(), kind: .Blocks })?
+        let e2 = noted(mut fx, dep)?
+        let _ = noted(mut fx, old)?
+
+        let steps = steps_of(fx, root, .Subtree(mile.clone()))?
+        assert seqs_of(steps) == [before, born, c1, c2, e1, tied, e2]
+        assert [s.targets.clone() for s in steps] == [[], [mile.clone()], [child.clone()], [leaf.clone()], [leaf.clone()], [leaf.clone(), dep.clone()], [dep.clone()]]
+        // The page of one issue has its own events, its children and its edges.
+        assert seqs_of(steps_of(fx, root, .Node(child.clone()))?) == [born + 1, c1, c2]
+        assert seqs_of(steps_of(fx, root, .Node(leaf.clone()))?) == [c1, c2, e1, tied]
+    }
+}
+
+test "what was below a milestone only for a while stays among its steps" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let root = fx.root.clone()
+        let (mile, _) = made(mut fx, .None, "Milestone")?
+        let (away, _) = made(mut fx, .None, "Away")?
+        let (top, _) = made(mut fx, .None, "Top")?
+        let (kid, _) = made(mut fx, .Some(top.clone()), "Kid")?
+        let (stray, _) = made(mut fx, .Some(top.clone()), "Stray")?
+        let (far, _) = made(mut fx, .None, "Far")?
+        let (loose, _) = made(mut fx, .None, "Loose")?
+        let _ = did(mut fx, root, .AddEdge { from: far.clone(), to: kid.clone(), kind: .Blocks })?
+        let _ = did(mut fx, root, .AddEdge { from: loose.clone(), to: kid.clone(), kind: .Blocks })?
+        // Neither of these two is ever drawn: they had left before `top` moved in.
+        let _ = did(mut fx, root, .RemoveEdge { from: top.clone(), to: stray.clone(), kind: .ParentOf })?
+        let _ = did(mut fx, root, .RemoveEdge { from: loose.clone(), to: kid.clone(), kind: .Blocks })?
+        let moved_in = did(mut fx, root, .AddEdge { from: mile.clone(), to: top.clone(), kind: .ParentOf })?
+        let moved_out = did(mut fx, root, .RemoveEdge { from: mile.clone(), to: top.clone(), kind: .ParentOf })?
+        let (late, _) = made(mut fx, .Some(top.clone()), "Late")?
+        let after = [noted(mut fx, kid)?, noted(mut fx, far)?]
+        let not = [noted(mut fx, stray)?, noted(mut fx, loose)?, noted(mut fx, away)?, noted(mut fx, late)?]
+        let seqs = seqs_of(steps_of(fx, root, .Subtree(mile))?)
+        for x in [moved_in, moved_out, after[0], after[1]] { assert seqs.contains(x) }
+        for x in not { assert !seqs.contains(x) }
+    }
+}
+
+test "a stream steps over its own events from just before it was opened" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let root = fx.root.clone()
+        let (here, _) = made(mut fx, .None, "Here")?
+        let opened = did(mut fx, root, .CreateStream { key: sk("OPS")?, title: title("Operations")? })?
+        let _ = noted(mut fx, here)?
+        let made_at = fx.eng.seq()
+        let there = mk_node(mut fx.eng, fx.root, sk("OPS")?, .None, "There")?
+        let _ = noted(mut fx, here)?
+        let tied = did(mut fx, root, .AddEdge { from: here.clone(), to: there.clone(), kind: .Blocks })?
+        let .Some(ops) = fx.eng.state().stream(sk("OPS")?) else { fail NotFound {} }
+        let scrubbed = did(mut fx, root, .RedactPayload { payload: ops.title_payload, reason: "leaked" })?
+        assert seqs_of(steps_of(fx, root, .Stream(sk("OPS")?))?) == [opened - 1, opened, made_at, tied, scrubbed]
+        // Everything is every event, and a page of the first event has nothing before it.
+        assert seqs_of(steps_of(fx, root, .Everything)?) == [i for i in 0..fx.eng.seq()]
+    }
+}
+
+test "a revocation is a step where it ended a lease that was still running" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let root = fx.root.clone()
+        let (mile, _) = made(mut fx, .None, "Milestone")?
+        let (one, _) = made(mut fx, .Some(mile.clone()), "One")?
+        let (two, _) = made(mut fx, .Some(mile.clone()), "Two")?
+        let (out, _) = made(mut fx, .None, "Outside")?
+        let rights = drip.ocap.CapRights { read: true, claim: true, write: true, spawn_bot: true }
+        let lead = spawn(mut fx.eng, root, "lead", drip.ocap.CapScope.everywhere(), rights, 2)?
+        let hand = spawn(mut fx.eng, lead.token, "hand", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true, claim: true }, 0)?
+        let idle = spawn(mut fx.eng, root, "idle", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true, claim: true }, 0)?
+        let _ = did(mut fx, hand.token, .AcquireClaim { node: one.clone(), ttl: 600 })?
+        let _ = did(mut fx, lead.token, .AcquireClaim { node: out.clone(), ttl: 600 })?
+        let _ = did(mut fx, idle.token, .AcquireClaim { node: two.clone(), ttl: 60 })?
+        drip.engine.ClockControl.advance(120)
+        // Its lease ran out by itself, so revoking it changes nothing on the graph.
+        let late = did(mut fx, root, .RevokePrincipal { principal: idle.bot.clone() })?
+        // The one who made the holder goes, and both leases with them.
+        let cut = did(mut fx, root, .RevokePrincipal { principal: lead.bot.clone() })?
+        let again = did(mut fx, root, .RevokePrincipal { principal: hand.bot.clone() })?
+        let steps = steps_of(fx, root, .Subtree(mile))?
+        let seqs = seqs_of(steps)
+        assert seqs.contains(cut) && !seqs.contains(late) && !seqs.contains(again)
+        assert steps[steps.len() - 1].targets.contains(one)
+        assert seqs_of(steps_of(fx, root, .Node(out))?).contains(cut) && !seqs_of(steps_of(fx, root, .Node(two))?).contains(cut)
+    }
+}
+
+test "a scoped reader steps only over events in their sight" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let root = fx.root.clone()
+        let (mine, born) = made(mut fx, .None, "Mine")?
+        let (far, _) = made(mut fx, .None, "Far")?
+        let viewer = spawn(mut fx.eng, root, "viewer", drip.ocap.CapScope.subtree_of(mine), drip.ocap.CapRights { read: true }, 0)?
+        let tied = did(mut fx, root, .AddEdge { from: far.clone(), to: mine.clone(), kind: .Blocks })?
+        let hidden = noted(mut fx, far)?
+        let mine_too = noted(mut fx, mine)?
+        assert seqs_of(steps_of(fx, root, .Subtree(mine.clone()))?).contains(hidden)
+        let steps = steps_of(fx, viewer.token, .Subtree(mine.clone()))?
+        let seqs = seqs_of(steps)
+        assert seqs.contains(born) && seqs.contains(tied) && seqs.contains(mine_too) && !seqs.contains(hidden)
+        for s in steps { for n in s.targets { assert n == mine } }
+    }
+}
+
+/// What the graph of `root` draws at `m`: the nodes on it with their edges, blocks and leases.
+priv fn graph_text(m: drip.state.Moment, root: drip.domain.NodeKey) -> str {
+    let dag = m.state.dag()
+    if !dag.contains(root) { return "" }
+    let on = dag.subtree(root)
+    for k in dag.subtree(root) {
+        for far in dag.blockers(k) { if !on.contains(far) { on.push(far.clone()) } }
+        for far in dag.blocking(k) { if !on.contains(far) { on.push(far.clone()) } }
+    }
+    let out = ""
+    for k in on {
+        let .Some(n) = m.state.node(k) else { continue }
+        // `now` is the start of time, so that no lease runs out between two events.
+        out.push("${k.as_str()} ${n.title} ${n.labels} ${m.state.blocks_of(k).len()} ${m.state.live_claim(k, 0)};")
+    }
+    for x in dag.edges() { if on.contains(x.0) && on.contains(x.1) { out.push("${x.0.as_str()} ${x.1.as_str()} ${x.2.name()};") } }
+    out
+}
+
+/// Runs a random history. Says which event changed the graph of some node without being a step of
+/// it, or "".
+priv fn missed_step(mut t: std.Tape) -> str
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError, drip.state.ReplayError } {
+    let fx = setup()?
+    let tokens: Vec<drip.domain.RawToken> = [fx.root.clone()]
+    for _ in 0..t.uint_span(8, 60) {
+        let who = tokens[t.pick(tokens.len())].clone()
+        let .Some(cmd) = wider_command(fx.eng, fx.stream, mut t) else { continue }
+        match try fx.eng.run(who, cmd) {
+            .Ok(.Minted(m)) => tokens.push(m.token),
+            .Ok(.Spawned(s)) => tokens.push(s.token),
+            _ => {},
+        }
+    }
+    let events = fx.eng.events()?
+    let nodes = fx.eng.state().dag().nodes()
+    if nodes.is_empty() { return "" }
+    let root = nodes[t.pick(nodes.len())].clone()
+    let seqs = seqs_of(steps_of(fx, fx.root, .Subtree(root.clone()))?)
+    let tl = drip.state.Timeline.spaced(4)
+    let was = ""
+    for e in events {
+        let is = graph_text(tl.at(events, fx.eng.blobs(), e.seq)?, root)
+        if is != was && !seqs.contains(e.seq) { return "event ${e.seq} ${e.kind.name()} changed ${root.as_str()}" }
+        was = is
+    }
+    ""
+}
+
+test "no event changes the graph of a node without being one of its steps" {
+    verify.property(.{ name: "page_steps", seed: 20261226, trials: 120 }) { mut t =>
+        provide { drip.engine.TestKernel } {
+            let missed: Option<str> = try missed_step(mut t)
+            missed == .Some("")
+        }
     }
 }
 
@@ -497,5 +709,16 @@ pub fn bench_replay_jump(mut b: std.perf.Bencher) -> u64 {
         seq = (seq + 6_151) % BENCH_EVENTS
         acc = acc.wrapping_add(ask(mut tl, events, blobs, seq))
     }
+    acc
+}
+
+/// The steps of a milestone with a tenth of the log under it, of 2,000 events. Under 5 ms.
+pub fn bench_replay_steps_2000(mut b: std.perf.Bencher) -> u64 {
+    let .Ok((events, _)) = try bench_log() else { return 0 }
+    let .Ok(root) = try nk("DRIP-1") else { return 0 }
+    let reach = drip.state.Reach { scope: drip.ocap.CapScope.everywhere(), nodes: [], streams: [], open_stubs: [], caps: [], people: [], claim_caps: [], claim_people: [] }
+    let (st, blobs) = (drip.state.WorldState.new(), drip.event.BlobStore.new())
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(drip.state.page_steps(events[0..2000], st, blobs, reach, .Subtree(root.clone())).len()) }
     acc
 }

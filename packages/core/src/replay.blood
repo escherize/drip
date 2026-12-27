@@ -42,6 +42,29 @@ pub struct Mark {
     pub kind: str
     /// The node it is about. For an edge, the end the reader may see (the target, if both).
     pub node: Option<drip.domain.NodeKey>
+    /// `Step.targets`.
+    pub targets: Vec<drip.domain.NodeKey>
+}
+
+/// The part of the workspace a page draws, which decides what of the log it can show.
+@derive(Eq, Show)
+pub enum PageScope {
+    Everything
+    /// The graph, board or list of a stream.
+    Stream { key: drip.domain.StreamKey }
+    /// The graph of a node, all below it, and what blocks or waits for any of those.
+    Subtree { root: drip.domain.NodeKey }
+    /// The page of one node.
+    Node { key: drip.domain.NodeKey }
+}
+
+/// An event that a page can stop at.
+@derive(Eq, Show)
+pub struct Step {
+    pub seq: u64
+    /// The nodes it touched that the reader may see: both ends of an edge (the target first), the
+    /// node a redacted text was on, and every node whose lease a revocation ended.
+    pub targets: Vec<drip.domain.NodeKey>
 }
 
 /// Keyframes over one log.
@@ -183,37 +206,229 @@ priv fn drop_dangling(mut st: WorldState) {
     }
 }
 
-/// The ticks of a scrubber over `events` (the whole log), oldest first and at most `limit`: those
-/// `reach` sees today. When there are too many, claims, closes, spawns and revocations are kept
-/// first, and either sort is thinned evenly.
+// ---------------------------------------------------------------------------------------------
+// What a page can stop at
+// ---------------------------------------------------------------------------------------------
+
+/// The events of the log (all of it, in `events`) that change a `page`, oldest first, out of those
+/// `reach` sees today. `st` and `blobs` are the live ones.
 ///
-/// Whether a scoped reader may see a saved view depends on its spec, which is not in the log, so
-/// only a reader of the whole workspace gets marks for views.
-pub fn Timeline.marks(_t: Timeline, events: [drip.event.LogEvent], reach: Reach, limit: u64) -> Vec<Mark> {
+/// The first step is the last event the reader sees from before the page's subject was created, if
+/// there is one, so that a replay can start from its absence; it has no targets. After it comes
+/// every event that touches a node the page has ever drawn. Reads the log at most twice, and does
+/// further work only for the subtrees that moved and the leases that a revocation could end.
+pub fn page_steps(events: [drip.event.LogEvent], st: WorldState, blobs: drip.event.BlobStore, reach: Reach, page: PageScope) -> Vec<Step> {
     let whole = is_whole(reach)
-    let owners = if whole { Map.new() } else { redacted_owners(events) }
-    // Only redactions and views are judged by these two, and neither gets that far.
-    let (no_state, no_blobs) = (WorldState.new(), drip.event.BlobStore.new())
+    let drawn: Set<drip.domain.NodeKey> = match page {
+        .Subtree(root) => ever_under(events, root),
+        _ => [],
+    }
+    let leases = Leases { held: Map.new(), caps: Map.new(), people: Map.new() }
+    let born = page is .Everything
+    let before: Option<u64> = .None
+    let out: Vec<Step> = []
+    for e in events {
+        let ended = leases.follow(e)
+        if !whole && !reach.sees_event(st, blobs, e) { continue }
+        if !born {
+            if !page.begins_with(e.kind) {
+                before = .Some(e.seq)
+                continue
+            }
+            born = true
+            if before is .Some(seq) { out.push(Step { seq, targets: [] }) }
+        }
+        let touched = touched_by(e.kind, st, move ended)
+        if !page.shows(e, st, drawn, touched) { continue }
+        if !whole { touched.retain { k => reach.nodes.contains(k) } }
+        out.push(Step { seq: e.seq, targets: touched })
+    }
+    out
+}
+
+/// Whether `k` is the event that made what the page is about.
+priv fn PageScope.begins_with(p: PageScope, k: drip.event.EventKind) -> bool {
+    match p {
+        .Everything => true,
+        .Stream(key) => k is .StreamCreated { stream } && stream == key,
+        .Subtree(root) => k is .NodeCreated { node, .. } && node == root,
+        .Node(key) => k is .NodeCreated { node, .. } && node == key,
+    }
+}
+
+/// Whether the page changes with `e`, which touched `touched`. `drawn` is `ever_under` of a subtree.
+priv fn PageScope.shows(p: PageScope, e: drip.event.LogEvent, st: WorldState, drawn: Set<drip.domain.NodeKey>, touched: Vec<drip.domain.NodeKey>) -> bool {
+    match p {
+        .Everything => return true,
+        .Stream(key) => {
+            if e.kind is .StreamCreated { stream } { return stream == key }
+            // The title of the stream is on its pages too.
+            if e.kind is .PayloadRedacted { payload } && st.streams.get_view(key) is .Some(s) && s.title_payload == payload { return true }
+        },
+        .Node(key) => {
+            if e.kind is .NodeCreated { parent: .Some(up), .. } && up == key { return true }
+        },
+        .Subtree(_) => {},
+    }
+    for k in touched {
+        let on = match p {
+            .Everything => true,
+            .Stream(key) => k.stream() == key,
+            .Subtree(_) => drawn.contains(k),
+            .Node(key) => k == key,
+        }
+        if on { return true }
+    }
+    false
+}
+
+/// The nodes event `k` touched; `ended` are those whose lease it ended.
+priv fn touched_by(k: drip.event.EventKind, st: WorldState, move ended: Vec<drip.domain.NodeKey>) -> Vec<drip.domain.NodeKey> {
+    match k {
+        .EdgeAdded { from, to, .. } => [to.clone(), from.clone()],
+        .EdgeRemoved { from, to, .. } => [to.clone(), from.clone()],
+        .PayloadRedacted { payload } => match st.payload_node(payload) {
+            .Some(n) => [n],
+            .None => [],
+        },
+        _ => match k.node() {
+            .Some(n) => [n],
+            .None => ended,
+        },
+    }
+}
+
+/// `root`, every node that was below it at any time, and every node that a `blocks` edge joined to
+/// one of those while it was there: all that the graph of `root` has ever drawn.
+priv fn ever_under(events: [drip.event.LogEvent], root: drip.domain.NodeKey) -> Set<drip.domain.NodeKey> {
+    let dag = Dag.new()
+    let inside: Set<drip.domain.NodeKey> = []
+    let ever: Set<drip.domain.NodeKey> = []
+    for e in events {
+        match e.kind {
+            .NodeCreated { node, parent, .. } => {
+                dag.insert_node(node)
+                if parent is .Some(up) { join(mut dag, up, node, .ParentOf) }
+                if node == root || (parent is .Some(up) && inside.contains(up)) { move_in(dag, node, mut inside, mut ever) }
+            },
+            .EdgeAdded { from, to, kind } => {
+                join(mut dag, from, to, kind)
+                if kind is .ParentOf {
+                    if inside.contains(from) { move_in(dag, to, mut inside, mut ever) }
+                } else if inside.contains(from) {
+                    ever.insert(to.clone())
+                } else if inside.contains(to) {
+                    ever.insert(from.clone())
+                }
+            },
+            .EdgeRemoved { from, to, kind } => {
+                let _ = dag.try_unlink(from, to, kind)
+                if kind is .ParentOf && inside.contains(from) {
+                    for k in dag.subtree(to) { let _ = inside.remove(k) }
+                }
+            },
+            _ => {},
+        }
+    }
+    ever
+}
+
+/// Adds an edge of the log, which was checked when it was written: `Dag.try_link` would look for a
+/// cycle again, and that costs a walk of the graph.
+priv fn join(mut dag: Dag, from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind) {
+    if kind is .ParentOf {
+        dag.parent.insert(to.clone(), from.clone())
+        dag.children.push_entry(from.clone(), to.clone())
+    } else {
+        dag.blocks_out.push_entry(from.clone(), to.clone())
+        dag.blocks_in.push_entry(to.clone(), from.clone())
+    }
+}
+
+/// Notes that `top` and all below it are now inside, along with what they are tied to.
+priv fn move_in(dag: Dag, top: drip.domain.NodeKey, mut inside: Set<drip.domain.NodeKey>, mut ever: Set<drip.domain.NodeKey>) {
+    for k in dag.subtree(top) {
+        for far in dag.blockers(k) { ever.insert(far.clone()) }
+        for far in dag.blocking(k) { ever.insert(far.clone()) }
+        ever.insert(k.clone())
+        inside.insert(k.clone())
+    }
+}
+
+/// The leases in force at a point of the log, and the authority they hang from.
+priv struct Leases {
+    /// By node: the capability that took the lease, and when it runs out.
+    held: Map<drip.domain.NodeKey, (drip.domain.CapId, u64)>
+    caps: Map<drip.domain.CapId, drip.ocap.Capability>
+    people: Map<drip.domain.PrincipalId, drip.ocap.Principal>
+}
+
+impl drip.ocap.Authority for Leases {
+    fn cap_of(a: Self, id: drip.domain.CapId) -> Option<drip.ocap.Capability> { a.caps.get_cloned(id) }
+    fn principal_of(a: Self, id: drip.domain.PrincipalId) -> Option<drip.ocap.Principal> { a.people.get_cloned(id) }
+    fn node_exists(_a: Self, _n: drip.domain.NodeKey) -> bool { false }
+    fn within(_a: Self, _node: drip.domain.NodeKey, _root: drip.domain.NodeKey) -> bool { false }
+}
+
+/// Moves on past `e`. Answers the nodes whose lease it ended by revoking what the lease hung from.
+priv fn Leases.follow(mut l: Leases, e: drip.event.LogEvent) -> Vec<drip.domain.NodeKey> {
+    match e.kind {
+        .PrincipalCreated { principal, kind } => {
+            l.people.insert(principal.clone(), drip.ocap.Principal { id: principal.clone(), kind: kind.clone(), display: "", revoked: false })
+        },
+        .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash } => {
+            l.caps.insert(cap.clone(), drip.ocap.Capability {
+                id: cap.clone(), holder: holder.clone(), parent_cap: parent.clone(), scope: scope.clone(), rights, max_bot_depth,
+                expires_at, revoked: false, token_hash: token_hash.clone(), minted_at: e.at,
+            })
+        },
+        .ClaimAcquired { node, cap, expires_at, .. } => l.held.insert(node.clone(), (cap.clone(), expires_at)),
+        .ClaimRenewed { node, expires_at, .. } => { let _ = l.held.modify(node) { mut h => h.1 = expires_at } },
+        .ClaimReleased { node, .. } => { let _ = l.held.remove(node) },
+        .PrincipalRevoked { principal } => {
+            let _ = l.people.modify(principal) { mut p => p.revoked = true }
+            return l.drop_dead(e.at)
+        },
+        .CapabilityRevoked { cap } => {
+            let _ = l.caps.modify(cap) { mut c => c.revoked = true }
+            return l.drop_dead(e.at)
+        },
+        _ => {},
+    }
+    []
+}
+
+/// Forgets every lease that is over at `now`. Answers those that would still have had time left.
+priv fn Leases.drop_dead(mut l: Leases, now: u64) -> Vec<drip.domain.NodeKey> {
+    let ended: Vec<drip.domain.NodeKey> = []
+    let kept: Map<drip.domain.NodeKey, (drip.domain.CapId, u64)> = Map.new()
+    l.held.for_each { node, h =>
+        if now < h.1 {
+            if drip.ocap.chain_unrevoked(l, h.0) { kept.insert(node.clone(), h.clone()) } else { ended.push(node.clone()) }
+        }
+    }
+    l.held = kept
+    ended
+}
+
+/// The ticks of a scrubber over `steps`, oldest first and at most `limit`. When there are too many,
+/// claims, closes, spawns and revocations are kept first, and either sort is thinned evenly.
+pub fn marks(events: [drip.event.LogEvent], steps: [Step], limit: u64) -> Vec<Mark> {
     let major: Vec<u64> = []
     let minor: Vec<u64> = []
-    for i in 0..events.len() {
-        let e = events[i]
-        let visible = whole || match e.kind {
-            .PayloadRedacted { payload } => (owners.get_cloned(payload.to_hex()) ?? .None) is .Some(n) && reach.nodes.contains(n),
-            .ViewSaved { .. } => false,
-            .ViewDeleted { .. } => false,
-            _ => reach.sees_event(no_state, no_blobs, e),
-        }
-        if !visible { continue }
-        if is_major(e.kind) { major.push(i) } else { minor.push(i) }
+    for i in 0..steps.len() {
+        if is_major(events[steps[i].seq].kind) { major.push(i) } else { minor.push(i) }
     }
     let picked = thin(major, limit)
     for i in thin(minor, limit - picked.len()) { picked.push(i) }
     picked.sort()
     let out: Vec<Mark> = []
     for i in picked {
-        let e = events[i]
-        out.push(Mark { seq: e.seq, at: e.at, kind: e.kind.name(), node: mark_node(e.kind, reach, whole) })
+        let s = steps[i]
+        let e = events[s.seq]
+        // The first of the targets, which are only those in sight.
+        let node: Option<drip.domain.NodeKey> = if e.kind.node() is .Some(_) { s.targets.get_cloned(0) } else { .None }
+        out.push(Mark { seq: e.seq, at: e.at, kind: e.kind.name(), node, targets: s.targets.clone() })
     }
     out
 }
@@ -233,34 +448,6 @@ priv fn is_major(k: drip.event.EventKind) -> bool {
         },
         _ => false,
     }
-}
-
-priv fn mark_node(k: drip.event.EventKind, r: Reach, whole: bool) -> Option<drip.domain.NodeKey> {
-    let .Some(n) = k.node() else { return .None }
-    if whole || r.nodes.contains(n) { return .Some(n) }
-    match k {
-        .EdgeAdded { from, .. } => .Some(from.clone()),
-        .EdgeRemoved { from, .. } => .Some(from.clone()),
-        _ => .None,
-    }
-}
-
-/// The node each redacted payload was written to, as `WorldState.payload_node` would answer.
-priv fn redacted_owners(events: [drip.event.LogEvent]) -> Map<str, Option<drip.domain.NodeKey>> {
-    let gone: Set<str> = []
-    for e in events {
-        if e.kind is .PayloadRedacted { payload } { gone.insert(payload.to_hex()) }
-    }
-    let out: Map<str, Option<drip.domain.NodeKey>> = Map.new()
-    if gone.is_empty() { return out }
-    for e in events {
-        let key = e.payload_hash.to_hex()
-        if !gone.contains(key) { continue }
-        let owner = e.kind.node()
-        let shared = out.get_view(key) is .Some(prior) && prior != owner
-        out.insert(key, if shared { .None } else { owner })
-    }
-    out
 }
 
 /// At most `limit` of `xs`, evenly spread and with both ends (the last, if only one fits).
