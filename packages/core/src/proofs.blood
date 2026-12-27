@@ -56,6 +56,24 @@ pub enum GateError {
     Guarded { node: str, why: str }
 }
 
+/// Why a verdict could not be proven, or what was refused to protect verification.
+@derive(Eq, Show)
+pub enum VerdictError {
+    /// The `AuthProof` does not carry `Right.Verify` on this node, or is stale.
+    Auth(drip.ocap.AuthError)
+    /// The node does not exist, has no `verify=N` label, is already closed, or is a gate.
+    NotVerifiable { node: str }
+    /// The caller claimed or authored work on this node and cannot verify their own work.
+    SelfVerification { node: str, actor: str }
+    /// The caller is a bot spawned (at any depth) by a principal who claimed or authored work on
+    /// this node.
+    DescendantVerification { node: str, actor: str, ancestor: str }
+    /// The caller judged version `seen` of the node, which has moved on to `current`.
+    SubjectMoved { node: str, seen: u64, current: u64 }
+    /// A way around verification that is closed.
+    Guarded { node: str, why: str }
+}
+
 // ---------------------------------------------------------------------------------------------
 // AuthProof
 // ---------------------------------------------------------------------------------------------
@@ -350,3 +368,86 @@ pub fn consume_approval(move p: ApprovalProof) -> ApprovalGrant {
     let ApprovalProof { seq, head, gate, approver, subject_seq } = p
     ApprovalGrant { seq, head, gate, approver, subject_seq }
 }
+
+// ---------------------------------------------------------------------------------------------
+// VerdictProof
+// ---------------------------------------------------------------------------------------------
+
+/// Witness that, at state `(seq, head)`, `verifier` holds a live capability (`cap`) with
+/// `Right.Verify` covering `node`, `node` is an open non-gate `verify=N` node at `subject_seq`,
+/// and neither `verifier` nor any ancestor in its bot-creator chain claimed or authored work on
+/// `node`.
+pub linear struct VerdictProof {
+    priv seq: u64
+    priv head: merkle.Digest
+    priv node: drip.domain.NodeKey
+    priv verifier: drip.domain.PrincipalId
+    priv cap: drip.domain.CapId
+    priv subject_seq: u64
+    priv passed: bool
+}
+
+/// What a consumed `VerdictProof` established.
+@derive(Eq, Show)
+pub struct VerdictGrant {
+    pub seq: u64
+    pub head: merkle.Digest
+    pub node: drip.domain.NodeKey
+    pub verifier: drip.domain.PrincipalId
+    pub cap: drip.domain.CapId
+    pub subject_seq: u64
+    pub passed: bool
+}
+
+/// Proves that the holder of `auth` may record a verdict (`passed`) on `node` at `now`.
+/// `auth` must be a current proof for `Right.Verify` on `node`, whose capability is still live at
+/// `now`. Refuses self-verification, descendant-verification at any bot depth, gates, closed or
+/// non-`verify=N` nodes, and stale `expected_seq`.
+pub fn prove_verdict(
+    st: drip.state.WorldState,
+    auth: AuthProof,
+    node: drip.domain.NodeKey,
+    expected_seq: Option<u64>,
+    passed: bool,
+    now: u64,
+) -> VerdictProof fails { VerdictError } {
+    if auth.right != drip.ocap.Right.Verify || auth.target != drip.ocap.Target.Node(node.clone()) {
+        fail VerdictError.Auth(.Mismatch { why: "verifying ${node.as_str()} needs a proof for verify on it" })
+    }
+    if auth.seq != st.seq() || auth.head != st.head() {
+        fail VerdictError.Auth(.StaleProof { minted_at_seq: auth.seq, current_seq: st.seq() })
+    }
+    let live = drip.ocap.resolve(st, auth.effective.cap, now) catch { e => fail VerdictError.Auth(e.clone()) }
+    if !live.rights.has(.Verify) {
+        fail VerdictError.Auth(.MissingRight { right: drip.ocap.Right.Verify.name() })
+    }
+    if !drip.ocap.covers(st, live.scope, .Node(node.clone())) {
+        fail VerdictError.Auth(.OutOfScope { why: drip.ocap.OUTSIDE_SCOPE })
+    }
+    let key = node.as_str()
+    let .Some(n) = st.node(node) else { fail VerdictError.NotVerifiable { node: key } }
+    if n.is_closed() || n.is_gate() || n.verify_required() == 0 {
+        fail VerdictError.NotVerifiable { node: key }
+    }
+    if st.verify_conflict(node, live.holder) is .Some(who) {
+        if who == live.holder {
+            fail VerdictError.SelfVerification { node: key, actor: live.holder.as_str() }
+        }
+        fail VerdictError.DescendantVerification { node: key, actor: live.holder.as_str(), ancestor: who.as_str() }
+    }
+    let current = st.verify_subject_seq(node)
+    if expected_seq is .Some(seen) && seen != current {
+        fail VerdictError.SubjectMoved { node: key, seen, current }
+    }
+    VerdictProof { seq: st.seq(), head: st.head(), node: node.clone(), verifier: live.holder, cap: live.cap, subject_seq: current, passed }
+}
+
+/// Consumes the witness, yielding what it proved.
+pub fn consume_verdict(move p: VerdictProof) -> VerdictGrant {
+    let VerdictProof { seq, head, node, verifier, cap, subject_seq, passed } = p
+    VerdictGrant { seq, head, node, verifier, cap, subject_seq, passed }
+}
+
+pub fn VerdictProof.subject_seq(p: VerdictProof) -> u64 { p.subject_seq }
+
+pub fn VerdictProof.passed(p: VerdictProof) -> bool { p.passed }

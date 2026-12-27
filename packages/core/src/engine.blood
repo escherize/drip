@@ -46,6 +46,8 @@ pub enum EngineError {
     Claim(drip.proofs.ClaimError)
     /// A gate that is not decided this way, or an approval that does not stand.
     Gate(drip.proofs.GateError)
+    /// A verification verdict was refused, or an operation tried to bypass `verify=N`.
+    Verdict(drip.proofs.VerdictError)
     Domain(drip.domain.DomainError)
     Apply(drip.state.ApplyError)
     Chain(drip.event.ChainError)
@@ -73,6 +75,14 @@ priv fn gate_err(e: drip.proofs.GateError) -> EngineError {
     match e {
         .Auth(why) => auth_err(why),
         _ => EngineError.Gate(e.clone()),
+    }
+}
+
+/// A verdict refused for want of authority reads like any other such refusal.
+priv fn verdict_err(e: drip.proofs.VerdictError) -> EngineError {
+    match e {
+        .Auth(why) => auth_err(why),
+        _ => EngineError.Verdict(e.clone()),
     }
 }
 
@@ -442,8 +452,16 @@ priv fn append_steps(mut eng: Engine, g: drip.proofs.AuthGrant, steps: Vec<Step>
     eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), steps, .None)?
 }
 
+/// Like `append_steps`, committing at an already-stamped timestamp `at`.
+priv fn append_steps_at(mut eng: Engine, at: u64, g: drip.proofs.AuthGrant, steps: Vec<Step>) needs { EventStore } fails { EngineError } {
+    eng.commit_all(at, g.actor, .Some(g.cap.clone()), steps, .None)?
+}
+
 /// `Engine.fresh`, for the same files.
 priv fn check_fresh(eng: Engine, seq: u64, head: merkle.Digest) fails { EngineError } { eng.fresh(seq, head)? }
+
+/// `Engine.stamp`, for sibling files of this namespace.
+priv fn engine_stamp(eng: Engine) -> u64 needs { Clock } { eng.stamp() }
 
 /// Consumes a proof for `right` on `node`, minted against the current state.
 priv fn grant_on(eng: Engine, move auth: drip.proofs.AuthProof, right: drip.ocap.Right, node: drip.domain.NodeKey) -> drip.proofs.AuthGrant fails { EngineError } {
@@ -676,6 +694,17 @@ pub fn Engine.prove_approval(
     subject_seq: u64,
 ) -> drip.proofs.ApprovalProof needs { Clock } fails { EngineError } {
     drip.proofs.prove_approval(eng.state, auth, gate, subject_seq, eng.stamp()) catch { e => fail gate_err(e) }
+}
+
+/// `drip.proofs.prove_verdict` against this engine's state at `Clock.now()`.
+pub fn Engine.prove_verdict(
+    eng: Engine,
+    auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    expected_seq: Option<u64>,
+    passed: bool,
+) -> drip.proofs.VerdictProof needs { Clock } fails { EngineError } {
+    drip.proofs.prove_verdict(eng.state, auth, node, expected_seq, passed, eng.stamp()) catch { e => fail verdict_err(e) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -997,6 +1026,7 @@ pub fn Engine.create_node(
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
     guard_create(eng, g.actor, p.to, labels)?
+    guard_verify_create(p.to, labels)?
     let steps: Vec<Step> = [Step { kind: .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, text: title.as_str() }]
     if body is .Some(text) {
         if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
@@ -1124,6 +1154,7 @@ priv fn Engine.write_node(
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
     guard_relabel(eng, g, node, set, clear)?
+    guard_verify_relabel(eng, g, node, set, clear)?
     if eng.is_unchanged(node, title, set, clear) { return eng.check_current()? }
     let text: str = match title {
         .Some(t) => t.as_str(),
@@ -1226,6 +1257,7 @@ priv fn Engine.write_block(
     eng.check_version(node, expected_node_seq)?
     if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
     guard_block(eng, g.actor, node, schema)?
+    guard_verify_block(node, schema)?
     eng.commit(g, .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
 }
 
@@ -1410,6 +1442,7 @@ pub fn Engine.complete_node(
     // Taken before the node became a gate, a lease is no way to close it either.
     if eng.state.is_gate(h.node) { fail closing_err(eng, g.actor, h.node) }
     guard_held(eng, g, h.node, "close")?
+    guard_verify_complete(eng, h.node)?
     eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [
         Step { kind: .NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" },
         Step { kind: .ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }, text: "" },
@@ -1550,6 +1583,8 @@ pub enum Command {
     DecideGate { gate: drip.domain.NodeKey, approved: bool, subject_seq: u64, comment: str = "" }
     /// Spends the standing approval of `gate` on the act `digest` names.
     UseGate { gate: drip.domain.NodeKey, digest: merkle.Digest }
+    /// Records an independent verification verdict (`PASS` or `FAIL`) on a `verify=N` node.
+    RecordVerdict { node: drip.domain.NodeKey, passed: bool, expected_seq: Option<u64> = .None, comment: str = "" }
 }
 
 /// Domain separator mixed into every command fingerprint.
@@ -1667,6 +1702,10 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             drip.event.field_u64(mut b, subject_seq)
         },
         .UseGate { gate, digest } => fields(mut b, "UseGate", [gate.as_str(), digest.to_hex()]),
+        .RecordVerdict { node, passed, expected_seq, comment } => {
+            fields(mut b, "RecordVerdict", [node.as_str(), if passed { "pass" } else { "fail" }, comment.clone()])
+            drip.event.field_opt_u64(mut b, expected_seq)
+        },
     }
 }
 
@@ -1870,6 +1909,18 @@ pub fn Engine.run(
         .UseGate { gate, digest } => {
             let auth = eng.authorize(token, .Write, .Node(gate.clone()))?
             eng.use_gate(move auth, gate, digest)?
+            .Done
+        },
+        .RecordVerdict { node, passed, expected_seq, comment } => {
+            let auth = eng.authorize(token, .Verify, .Node(node.clone()))?
+            let verdict = match move (try eng.prove_verdict(auth, node, expected_seq, passed)) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail e
+                },
+            }
+            eng.record_verdict(move auth, move verdict, comment)?
             .Done
         },
     }

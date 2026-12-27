@@ -14,6 +14,12 @@ pub const MENTION: str = "mention"
 /// A gate waits for a decision that the actor can make.
 pub const APPROVAL: str = "approval"
 
+/// A verifier recorded `FAIL` on a node the actor worked on or created.
+pub const VERDICT_FAILED: str = "verdict_failed"
+
+/// An `in-review` `verify=N` node needs this actor's independent verdict.
+pub const VERIFY: str = "verify"
+
 /// Someone left a `comment@1` or `decision@1` on work the actor holds or created.
 pub const STEERING_NOTE: str = "steering_note"
 
@@ -130,6 +136,7 @@ priv struct Before {
     at: u64
     status: Map<drip.domain.NodeKey, str>
     gates: Set<drip.domain.NodeKey>
+    verify_req: Map<drip.domain.NodeKey, u64>
     /// What each node waits for: its blockers and its children.
     waits: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
     leases: Map<drip.domain.NodeKey, OldLease>
@@ -146,7 +153,7 @@ impl drip.ocap.Authority for Before {
 }
 
 priv fn before(events: [drip.event.LogEvent], after_seq: u64) -> Before {
-    let b = Before { at: 0, status: Map.new(), gates: [], waits: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
+    let b = Before { at: 0, status: Map.new(), gates: [], verify_req: Map.new(), waits: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
     for e in events {
         if e.seq > after_seq { break }
         b.at = e.at
@@ -225,9 +232,13 @@ priv fn Before.relabel(mut b: Before, k: drip.domain.NodeKey, set: Vec<drip.even
         if l.key == "kind" {
             let _ = if l.value == drip.state.GATE_KIND { b.gates.insert(k.clone()) } else { b.gates.remove(k) }
         }
+        if l.key == drip.state.VERIFY_LABEL {
+            if drip.state.parse_verify_quorum(l.value) is .Some(n) { b.verify_req.insert(k.clone(), n) } else { let _ = b.verify_req.remove(k) }
+        }
     }
     if clear.contains("kind") { let _ = b.gates.remove(k) }
     if clear.contains("status") { b.status.insert(k.clone(), drip.state.DEFAULT_STATUS.clone()) }
+    if clear.contains(drip.state.VERIFY_LABEL) { let _ = b.verify_req.remove(k) }
 }
 
 priv fn Before.is_open(b: Before, k: drip.domain.NodeKey) -> bool {
@@ -252,6 +263,12 @@ priv fn Before.nothing_pending(b: Before, k: drip.domain.NodeKey) -> bool {
 /// `WorldState.is_awaiting`, at the cursor.
 priv fn Before.is_awaiting(b: Before, k: drip.domain.NodeKey) -> bool {
     b.gates.contains(k) && b.is_open(k) && b.nothing_pending(k)
+}
+
+/// Whether `k` was already an open, non-gate `verify=N` node in review at the cursor.
+priv fn Before.is_verifiable_in_review(b: Before, k: drip.domain.NodeKey) -> bool {
+    let .Some(status) = b.status.get_view(k) else { return false }
+    !b.gates.contains(k) && drip.state.is_review_status(status) && (b.verify_req.get_cloned(k) ?? 0) >= 1
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -291,6 +308,8 @@ priv struct Found {
     review: bool = false
     ready: bool = false
     approval: bool = false
+    verify: bool = false
+    verdict_failed: bool = false
     latest: Moment = Moment { seq: 0, at: 0 }
     note: Option<merkle.Digest> = .None
 }
@@ -307,8 +326,35 @@ priv fn compare_items(a: InboxItem, b: InboxItem) -> Ordering {
 priv fn urgency(x: InboxItem) -> u64 {
     if x.reasons.contains(MENTION) { return 0 }
     if x.reasons.contains(APPROVAL) { return 1 }
-    if x.reasons.contains(STEERING_NOTE) { return 2 }
-    if x.reasons.contains(REVIEW) { 3 } else { 4 }
+    if x.reasons.contains(VERDICT_FAILED) { return 2 }
+    if x.reasons.contains(VERIFY) { return 3 }
+    if x.reasons.contains(STEERING_NOTE) { return 4 }
+    if x.reasons.contains(REVIEW) { 5 } else { 6 }
+}
+
+/// Whether a revocation after `after_seq` invalidated a standing PASS on `k`'s current subject.
+priv fn verifier_revoked_after(
+    st: drip.state.WorldState,
+    events: [drip.event.LogEvent],
+    start_ev: u64,
+    after_seq: u64,
+    k: drip.domain.NodeKey,
+) -> bool {
+    let had_rev = for i in start_ev..events.len() {
+        let e = events[i]
+        if e.seq <= after_seq { continue }
+        if e.kind is .CapabilityRevoked { .. } | .PrincipalRevoked { .. } { break true }
+    } else { false }
+    if !had_rev { return false }
+    let subject = st.verify_subject_seq(k)
+    for v in st.verdicts(k) {
+        if v.subject_seq == subject && v.passed {
+            if !drip.ocap.chain_unrevoked(st, v.cap) || (try drip.ocap.principal_live(st, v.verifier)).is_err() {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// What concerns the holder of `eff` and happened after event `after_seq`, at `now`:
@@ -383,19 +429,35 @@ pub fn eval_inbox(
     for i in start_ev..events.len() {
         let e = events[i]
         if e.seq <= after_seq || e.actor == eff.holder { continue }
-        let .NodeUpdated { node, set, .. } = e.kind else { continue }
-        if !in_reach(reach, node) || !set.any({ l => l.key == "status" && drip.state.is_review_status(l.value) }) { continue }
-        if !(st.node(node) is .Some(n) && n.created_by == eff.holder && drip.state.is_review_status(n.status())) { continue }
-        let f = found.get_cloned(node) ?? Found {}
-        f.review = true
-        if e.seq > f.latest.seq { f.latest = Moment { seq: e.seq, at: e.at } }
-        found.insert(node.clone(), f)
+        match e.kind {
+            .NodeUpdated { node, set, .. } => {
+                if !in_reach(reach, node) || !set.any({ l => l.key == "status" && drip.state.is_review_status(l.value) }) { continue }
+                if !(st.node(node) is .Some(n) && n.created_by == eff.holder && drip.state.is_review_status(n.status())) { continue }
+                let f = found.get_cloned(node) ?? Found {}
+                f.review = true
+                if e.seq > f.latest.seq { f.latest = Moment { seq: e.seq, at: e.at } }
+                found.insert(node.clone(), f)
+            },
+            .VerdictRecorded { node, passed: false, .. } => {
+                if !in_reach(reach, node) { continue }
+                let .Some(n) = st.node(node) else { continue }
+                if n.is_closed() { continue }
+                if n.created_by != eff.holder && !st.work_authors(node).contains(eff.holder) { continue }
+                let f = found.get_cloned(node) ?? Found {}
+                f.verdict_failed = true
+                if e.seq > f.latest.seq { f.latest = Moment { seq: e.seq, at: e.at } }
+                if !f.mention && e.payload_hash != drip.event.empty_payload() { f.note = .Some(e.payload_hash) }
+                found.insert(node.clone(), f)
+            },
+            _ => {},
+        }
     }
     let last_at: u64 = if events.is_empty() { 0 } else { events[events.len() - 1].at }
     let at_tip = st.seq() == 0 || (after_seq > 0 && after_seq >= st.seq() - 1)
     let newly_ready: Vec<drip.domain.NodeKey> = []
-    // No gate starts waiting without an event, so there is none to find at the tip.
+    // No gate or verification starts waiting without an event, so there is none to find at the tip.
     let to_decide: Vec<drip.domain.NodeKey> = []
+    let to_verify: Vec<drip.domain.NodeKey> = []
     if at_tip {
         let old_at = match seen_at {
             .Some(t) => std.num.max(last_at, t),
@@ -421,8 +483,21 @@ pub fn eval_inbox(
                 if in_reach(reach, k) && (changed || !old.is_awaiting(k)) { to_decide.push(k.clone()) }
             }
         }
+        if eff.rights.has(.Verify) {
+            for n in st.nodes() {
+                if n.is_closed() || n.is_gate() || n.verify_required() == 0 || !drip.state.is_review_status(n.status()) { continue }
+                if !in_reach(reach, n.key) || st.verify_conflict(n.key, eff.holder) is .Some(_) { continue }
+                let standing = st.verdict_standing(n.key, now)
+                if standing.satisfied || standing.passed.any({ r => r.verifier == eff.holder }) { continue }
+                let fresh_need = after_seq == 0
+                    || st.verify_subject_seq(n.key) > after_seq
+                    || !old.is_verifiable_in_review(n.key)
+                    || verifier_revoked_after(st, events, start_ev, after_seq, n.key)
+                if fresh_need { to_verify.push(n.key.clone()) }
+            }
+        }
     }
-    if !newly_ready.is_empty() || !to_decide.is_empty() {
+    if !newly_ready.is_empty() || !to_decide.is_empty() || !to_verify.is_empty() {
         let moments = stirred(st, reach, events)
         for k in newly_ready {
             let f = found.get_cloned(k) ?? Found {}
@@ -436,6 +511,12 @@ pub fn eval_inbox(
             if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
             found.insert(k.clone(), f)
         }
+        for k in to_verify {
+            let f = found.get_cloned(k) ?? Found {}
+            f.verify = true
+            if moments.get_cloned(k) is .Some(m) && m.seq > f.latest.seq { f.latest = m }
+            found.insert(k.clone(), f)
+        }
     }
     if found.len() > 0 {
         for n in st.nodes() {
@@ -443,6 +524,8 @@ pub fn eval_inbox(
             let reasons: Vec<str> = []
             if f.mention { reasons.push(MENTION.clone()) }
             if f.approval { reasons.push(APPROVAL.clone()) }
+            if f.verdict_failed { reasons.push(VERDICT_FAILED.clone()) }
+            if f.verify { reasons.push(VERIFY.clone()) }
             if f.steering { reasons.push(STEERING_NOTE.clone()) }
             if f.review { reasons.push(REVIEW.clone()) }
             if f.ready { reasons.push(READY.clone()) }

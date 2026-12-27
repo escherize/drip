@@ -1,0 +1,560 @@
+/// Tests for independent verification (`Right.Verify`, `VerdictProof`, `Engine.record_verdict`,
+/// self/descendant ban, `FAIL` veto, quorum auto-close, guards, legacy 255 root compatibility,
+/// scoped projection, and inbox wakeups).
+namespace drip.tests
+
+priv fn verify_rights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, verify: true }
+}
+
+priv fn mk_verified(
+    mut eng: drip.engine.Engine,
+    token: drip.domain.RawToken,
+    stream: drip.domain.StreamKey,
+    parent: Option<drip.domain.NodeKey>,
+    t: str,
+    quorum: str,
+) -> drip.domain.NodeKey needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    match eng.run(token, .CreateNode {
+        stream: stream.clone(),
+        parent: parent.clone(),
+        title: etitle(t)?,
+        labels: [drip.event.Label.of("verify", quorum)],
+    })? {
+        .Node(k) => k,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected a node" },
+    }
+}
+
+priv fn verdict_refusal(r: Result<drip.engine.Outcome, drip.engine.EngineError>) -> str {
+    match r {
+        .Ok(_) => "not refused",
+        .Err(.Verdict(v)) => match v {
+            .Auth(_) => "auth",
+            .NotVerifiable { .. } => "not-verifiable",
+            .SelfVerification { .. } => "self-verification",
+            .DescendantVerification { ancestor, .. } => "descendant:${ancestor}",
+            .SubjectMoved { seen, current, .. } => "subject-moved:${seen}->${current}",
+            .Guarded { .. } => "guarded",
+        },
+        .Err(.Auth(a)) => match a {
+            .MissingRight { right } => "missing-right:${right}",
+            .OutOfScope { .. } => "out-of-scope",
+            .Escalation { .. } => "escalation",
+            _ => "auth:${a}",
+        },
+        .Err(.Invalid { .. }) => "invalid",
+        .Err(e) => "${e}",
+    }
+}
+
+priv struct VerifyFx {
+    eng: drip.engine.Engine
+    root: drip.domain.RawToken
+    stream: drip.domain.StreamKey
+    coord: drip.engine.Spawned
+    builder: drip.engine.Spawned
+    v1: drip.engine.Spawned
+    v2: drip.engine.Spawned
+    v3: drip.engine.Spawned
+    task: drip.domain.NodeKey
+}
+
+priv fn verify_setup(quorum: str) -> VerifyFx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    let scope = drip.ocap.CapScope.stream_only(fx.stream)
+    let coord = spawn(mut fx.eng, fx.root, "coord", scope, drip.ocap.CapRights.all(), 4)?
+    let builder = spawn(mut fx.eng, coord.token, "builder", scope, drip.ocap.CapRights.all(), 3)?
+    let v1 = spawn(mut fx.eng, coord.token, "codex-rev", scope, verify_rights(), 0)?
+    let v2 = spawn(mut fx.eng, coord.token, "agy-rev", scope, verify_rights(), 0)?
+    let v3 = spawn(mut fx.eng, coord.token, "claude-rev", scope, verify_rights(), 0)?
+    let task = mk_verified(mut fx.eng, coord.token, fx.stream, .None, "Ship feature", quorum)?
+    VerifyFx { eng: fx.eng, root: fx.root, stream: fx.stream, coord, builder, v1, v2, v3, task }
+}
+
+test "Right.Verify occupies bit 8 (256), CapRights.all is 511, and 0..=511 round-trips" {
+    assert drip.ocap.Right.Verify.name() == "verify"
+    assert drip.ocap.CapRights.none().with(.Verify).bits() == 256
+    assert drip.ocap.CapRights.all().bits() == 511
+    assert drip.ocap.CapRights.all().has(.Verify)
+    for b in 0u16..512 {
+        let r = drip.ocap.CapRights.from_bits(b)
+        assert r.bits() == b
+        assert r.has(.Verify) == ((b & 256) != 0)
+    }
+    let only_v = drip.ocap.CapRights { read: true, verify: true }
+    assert only_v.names() == "read,verify"
+    assert only_v.is_subset_of(drip.ocap.CapRights.all())
+    assert !only_v.is_subset_of(drip.ocap.CapRights.from_bits(255))
+}
+
+priv fn push_legacy_event(
+    mut st: drip.state.WorldState,
+    mut hasher: merkle.RootHasher,
+    mut blobs: drip.event.BlobStore,
+    mut events: Vec<drip.event.LogEvent>,
+    kind: drip.event.EventKind,
+    actor: drip.domain.PrincipalId,
+    cap: Option<drip.domain.CapId>,
+    text: str,
+) needs { drip.engine.EventStore } fails { drip.state.ApplyError, drip.engine.StoreError } {
+    let seq = st.seq()
+    let digest = blobs.put(seq, text)
+    let draft = drip.event.Draft { at: drip.engine.MANUAL_EPOCH + seq, actor: actor.clone(), cap: cap.clone(), kind: kind.clone(), payload_hash: digest }
+    let sealer = hasher.clone()
+    let e = drip.event.seal(seq, move draft, st.head(), mut sealer)
+    drip.state.apply_event(mut st, mut hasher, e, blobs)?
+    let _ = drip.engine.EventStore.put_blob(seq, text)?
+    drip.engine.EventStore.append(e)?
+    events.push(e)
+}
+
+test "legacy root capability with bits=255 verifies and spawns read,verify, while delegated child with bits=255 never gains verify" {
+    provide { drip.engine.TestKernel } {
+        let blobs = drip.event.BlobStore.new()
+        let hasher = drip.event.new_hasher()
+        let st = drip.state.WorldState.new()
+        let ada = drip.domain.PrincipalId.parse("p_legacy_ada")?
+        let bob = drip.domain.PrincipalId.parse("p_legacy_bob")?
+        let root_cap = drip.domain.CapId.parse("cap_legacy_root")?
+        let child_cap = drip.domain.CapId.parse("cap_legacy_child")?
+        let partial_root = drip.domain.CapId.parse("cap_legacy_part")?
+        let root_tok = drip.domain.RawToken.parse("drip_legacyroottokenlegacyroottoken1")?
+        let child_tok = drip.domain.RawToken.parse("drip_legacychildtokenlegacychildtok1")?
+        let partial_tok = drip.domain.RawToken.parse("drip_partialroottokenpartialroottok1")?
+        let stream = sk("DRIP")?
+        let task = drip.domain.NodeKey.of(stream, 1)
+
+        // Hand-craft a legacy pre-v0.6.2 log where both root and a delegated child were stored with bits=255.
+        let events: Vec<drip.event.LogEvent> = []
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .PrincipalCreated { principal: ada.clone(), kind: .Person }, ada, .None, "Ada")?
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .CapabilityMinted {
+            cap: root_cap.clone(), holder: ada.clone(), parent: .None,
+            scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights.from_bits(255),
+            max_bot_depth: 8, expires_at: .None, token_hash: root_tok.hash(),
+        }, ada, .None, "")?
+        // Exact header encoding still emits `3:255;` so existing Merkle hashes never change.
+        assert drip.event.header_bytes(events[1].seq, events[1].draft(), events[1].prev_hash).to_str()?.contains(";3:255;")
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .PrincipalCreated { principal: bob.clone(), kind: .Person }, ada, .Some(root_cap.clone()), "Bob")?
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .CapabilityMinted {
+            cap: child_cap.clone(), holder: bob.clone(), parent: .Some(root_cap.clone()),
+            scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights.from_bits(255),
+            max_bot_depth: 4, expires_at: .None, token_hash: child_tok.hash(),
+        }, ada, .Some(root_cap.clone()), "")?
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .CapabilityMinted {
+            cap: partial_root.clone(), holder: bob.clone(), parent: .None,
+            scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights { read: true, write: true },
+            max_bot_depth: 0, expires_at: .None, token_hash: partial_tok.hash(),
+        }, ada, .None, "")?
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .StreamCreated { stream: stream.clone() }, ada, .Some(root_cap.clone()), "Drip")?
+        push_legacy_event(mut st, mut hasher, mut blobs, mut events, .NodeCreated { node: task.clone(), parent: .None, labels: [drip.event.Label.of("verify", "2")] }, ada, .Some(root_cap.clone()), "Legacy task")?
+
+        let eng = drip.engine.Engine.open()?
+        // Legacy root (parent: None, bits: 255) gains effective `verify`.
+        let root_eff = eng.whoami(root_tok)?
+        assert root_eff.rights.has(.Verify) && root_eff.rights == drip.ocap.CapRights.all()
+        // Delegated child with bits=255 NEVER gains `verify`.
+        let child_eff = eng.whoami(child_tok)?
+        assert !child_eff.rights.has(.Verify) && child_eff.rights.bits() == 255
+        // Partial root (< 255) NEVER gains `verify`.
+        assert !eng.whoami(partial_tok)?.rights.has(.Verify)
+
+        // Delegated child with legacy 255 cannot verify or spawn a `verify` bot.
+        assert verdict_refusal(try eng.run(child_tok, .RecordVerdict { node: task.clone(), passed: true })) == "missing-right:verify"
+        assert verdict_refusal(try eng.run(child_tok, .SpawnBot {
+            display: etitle("bad-rev")?,
+            request: request(drip.ocap.CapScope.everywhere(), verify_rights(), 0, .BotSpawn),
+        })) == "escalation"
+
+        // Legacy root CAN spawn a `read,verify` bot and BOTH can record verdicts cleanly!
+        let rev = spawn(mut eng, root_tok, "rev", drip.ocap.CapScope.everywhere(), verify_rights(), 0)?
+        assert eng.whoami(rev.token)?.rights == verify_rights()
+        let _ = eng.run(rev.token, .RecordVerdict { node: task.clone(), passed: true, comment: "rev ok" })?
+        let _ = eng.run(root_tok, .RecordVerdict { node: task.clone(), passed: true, comment: "root ok" })?
+        assert node_of(eng, task)?.status() == "done"
+        let _ = eng.verify_log()?
+    }
+}
+
+test "self-verification and descendant-verification at any depth are banned; siblings, coordinator and owner succeed" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        // Builder claims, appends proof@1, submits in-review, releases.
+        let _ = fx.eng.run(fx.builder.token, .AcquireClaim { node: fx.task.clone(), ttl: 600 })?
+        let fence = fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.builder.token, .AppendBlock { node: fx.task.clone(), schema: schema("proof@1")?, body: "tests green", fence: .Some(fence) })?
+        let _ = fx.eng.run(fx.builder.token, .UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [], fence: .Some(fence) })?
+        let _ = fx.eng.run(fx.builder.token, .ReleaseClaim { node: fx.task.clone() })?
+
+        // Builder spawns child (depth+1), grandchild (depth+2), great-grandchild (depth+3).
+        let scope = drip.ocap.CapScope.stream_only(fx.stream)
+        let child = spawn(mut fx.eng, fx.builder.token, "child", scope, drip.ocap.CapRights.all(), 2)?
+        let grand = spawn(mut fx.eng, child.token, "grand", scope, drip.ocap.CapRights.all(), 1)?
+        let great = spawn(mut fx.eng, grand.token, "great", scope, verify_rights(), 0)?
+
+        // Builder itself fails SelfVerification.
+        assert verdict_refusal(try fx.eng.run(fx.builder.token, .RecordVerdict { node: fx.task.clone(), passed: true })) == "self-verification"
+        // Every descendant at every depth fails DescendantVerification naming builder!
+        let want = "descendant:${fx.builder.bot.as_str()}"
+        for tok in [child.token, grand.token, great.token] {
+            assert verdict_refusal(try fx.eng.run(tok, .RecordVerdict { node: fx.task.clone(), passed: true })) == want
+            assert verdict_refusal(try fx.eng.run(tok, .RecordVerdict { node: fx.task.clone(), passed: false })) == want
+        }
+
+        // Another bot that never claimed but authored finding@1 / handoff@1 / attachment@1 is also banned!
+        let task2 = mk_verified(mut fx.eng, fx.coord.token, fx.stream, .None, "Work blocks", "2")?
+        for tag in ["finding@1", "handoff@1", "attachment@1"] {
+            let helper = spawn(mut fx.eng, fx.coord.token, "w-${tag}", scope, drip.ocap.CapRights.all(), 1)?
+            let sub = spawn(mut fx.eng, helper.token, "s-${tag}", scope, verify_rights(), 0)?
+            let _ = fx.eng.run(helper.token, .AppendBlock { node: task2.clone(), schema: schema(tag)?, body: "artifact" })?
+            assert verdict_refusal(try fx.eng.run(helper.token, .RecordVerdict { node: task2.clone(), passed: true })) == "self-verification"
+            assert verdict_refusal(try fx.eng.run(sub.token, .RecordVerdict { node: task2.clone(), passed: true })) == "descendant:${helper.bot.as_str()}"
+        }
+
+        // Coordinator who created task and left a comment@1 (not a work block) CAN verify, and sibling verifier bots CAN verify!
+        let _ = fx.eng.run(fx.coord.token, .AppendBlock { node: fx.task.clone(), schema: schema("comment@1")?, body: "please check" })?
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, comment: "v1 ok" })?
+        assert !node_of(fx.eng, fx.task)?.is_closed()
+        let _ = fx.eng.run(fx.coord.token, .RecordVerdict { node: fx.task.clone(), passed: true, comment: "coord ok" })?
+        assert node_of(fx.eng, fx.task)?.status() == "done"
+
+        // A human owner who DID work on a node is also banned from prove_verdict (and their bots are descendants),
+        // while they can still explicitly clear `verify` as a Person with Write.
+        let task3 = mk_verified(mut fx.eng, fx.root, fx.stream, .None, "Human authored", "1")?
+        let _ = fx.eng.run(fx.root, .AppendBlock { node: task3.clone(), schema: schema("proof@1")?, body: "human proof" })?
+        assert verdict_refusal(try fx.eng.run(fx.root, .RecordVerdict { node: task3.clone(), passed: true })) == "self-verification"
+        let root_bot = spawn(mut fx.eng, fx.root, "root-child", scope, verify_rights(), 0)?
+        assert verdict_refusal(try fx.eng.run(root_bot.token, .RecordVerdict { node: task3.clone(), passed: true })) == "descendant:${fx.eng.whoami(fx.root)?.holder.as_str()}"
+        // Another person (not a bot, not an author) succeeds.
+        let ann = invite(mut fx.eng, fx.root, "Ann", scope, drip.ocap.CapRights.all(), 1)?
+        let _ = fx.eng.run(ann.token, .RecordVerdict { node: task3.clone(), passed: true, comment: "independent human ok" })?
+        assert node_of(fx.eng, task3)?.status() == "done"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "quorum counts distinct live verifiers, FAIL vetoes and bounces in-review to todo, and re-verifying PASS auto-closes and releases active lease" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let _ = fx.eng.run(fx.builder.token, .AcquireClaim { node: fx.task.clone(), ttl: 600 })?
+        let fence = fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.builder.token, .UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [], fence: .Some(fence) })?
+        let subject = fx.eng.state().verify_subject_seq(fx.task)
+
+        // Same verifier passing twice still counts as 1/2.
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(subject), comment: "first pass" })?
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(subject), comment: "duplicate pass" })?
+        let st1 = fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now())
+        assert st1.passed.len() == 1 && st1.failed.is_empty() && !st1.satisfied
+        assert node_of(fx.eng, fx.task)?.status() == "in-review"
+
+        // v2 records FAIL: bounces status in-review -> todo without advancing subject_seq!
+        let before_fail = fx.eng.seq()
+        let _ = fx.eng.run(fx.v2.token, .RecordVerdict { node: fx.task.clone(), passed: false, expected_seq: .Some(subject), comment: "edge case missing" })?
+        let fail_events = fx.eng.events_after(before_fail - 1)?
+        assert [e.kind.name() for e in fail_events] == ["VerdictRecorded", "BlockAppended", "NodeUpdated"]
+        assert node_of(fx.eng, fx.task)?.status() == "todo"
+        assert fx.eng.state().verify_subject_seq(fx.task) == subject
+
+        // Even when v3 ALSO passes (now 2 passes: v1 and v3), v2's FAIL vetoes auto-close!
+        let _ = fx.eng.run(fx.v3.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(subject), comment: "v3 ok" })?
+        let st2 = fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now())
+        assert st2.passed.len() == 2 && st2.failed.len() == 1 && !st2.satisfied
+        assert !node_of(fx.eng, fx.task)?.is_closed()
+
+        // v2 re-verifies PASS on the same subject: FAIL clears, quorum (3/2, 0 fail) auto-closes AND releases builder's live lease!
+        let before_close = fx.eng.seq()
+        let _ = fx.eng.run(fx.v2.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(subject), comment: "re-checked ok" })?
+        let close_events = fx.eng.events_after(before_close - 1)?
+        assert [e.kind.name() for e in close_events] == ["VerdictRecorded", "BlockAppended", "NodeUpdated", "ClaimReleased"]
+        assert node_of(fx.eng, fx.task)?.status() == "done"
+        assert fx.eng.state().live_claim(fx.task, drip.engine.Clock.now()) is .None
+        // Standing after auto-close STILL reflects all 3 passing verifiers on `subject`!
+        let st3 = fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now())
+        assert st3.satisfied && st3.passed.len() == 3 && st3.failed.is_empty() && st3.subject_seq == subject
+
+        // Redacting a verdict comment preserves the verdict header & standing.
+        let payload = close_events[0].payload_hash
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload, reason: "pii" })?
+        assert fx.eng.payload_text(payload) == .Some(drip.event.TOMBSTONE)
+        assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).satisfied
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "comment@1 and verdict@1 preserve subject_seq; work blocks and NodeUpdated invalidate prior passes and trigger SubjectMoved" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let s0 = fx.eng.state().verify_subject_seq(fx.task)
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(s0) })?
+        // comment@1 does NOT advance subject_seq.
+        let _ = fx.eng.run(fx.coord.token, .AppendBlock { node: fx.task.clone(), schema: schema("comment@1")?, body: "nice" })?
+        assert fx.eng.state().verify_subject_seq(fx.task) == s0
+        assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).passed.len() == 1
+
+        // Work/content blocks DO advance subject_seq and invalidate v1's pass.
+        for tag in ["proof@1", "finding@1", "handoff@1", "attachment@1", "body@1", "decision@1"] {
+            let prev = fx.eng.state().verify_subject_seq(fx.task)
+            let _ = fx.eng.run(fx.builder.token, .AppendBlock { node: fx.task.clone(), schema: schema(tag)?, body: "update ${tag}" })?
+            let cur = fx.eng.state().verify_subject_seq(fx.task)
+            assert cur > prev
+            assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).passed.is_empty()
+            assert verdict_refusal(try fx.eng.run(fx.v2.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(prev) })) == "subject-moved:${prev}->${cur}"
+        }
+
+        // NodeUpdated (label or title change) also advances subject_seq.
+        let before_upd = fx.eng.state().verify_subject_seq(fx.task)
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, expected_seq: .Some(before_upd) })?
+        assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).passed.len() == 1
+        let _ = fx.eng.run(fx.coord.token, .UpdateNode { node: fx.task.clone(), title: .Some(etitle("Retitled")?), set: [], clear: [] })?
+        let after_upd = fx.eng.state().verify_subject_seq(fx.task)
+        assert after_upd > before_upd
+        assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).passed.is_empty()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "revoking a verifier cap or principal drops its standing pass immediately; expiry does not" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let scope = drip.ocap.CapScope.stream_only(fx.stream)
+        let exp_req = drip.ocap.CapRequest {
+            scope: scope.clone(),
+            rights: verify_rights(),
+            max_bot_depth: 0,
+            expires_at: .Some(drip.engine.Clock.now() + 60),
+            kind: .BotSpawn,
+        }
+        let .Spawned(short_v) = fx.eng.run(fx.coord.token, .SpawnBot { display: etitle("short-rev")?, request: exp_req })? else {
+            fail drip.engine.EngineError.Invalid { why: "expected bot" }
+        }
+        let _ = fx.eng.run(short_v.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+        assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).passed.len() == 1
+
+        // Letting short_v's session TTL expire does NOT erase its already-recorded verdict.
+        drip.engine.ClockControl.advance(120)
+        assert fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now()).passed.len() == 1
+
+        // Revoking v1's cap drops v1's pass immediately.
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+        // short_v + v1 already auto-closed! Test revocation on a fresh verify=3 task.
+        let task2 = mk_verified(mut fx.eng, fx.coord.token, fx.stream, .None, "Revoke check", "3")?
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: task2.clone(), passed: true })?
+        let _ = fx.eng.run(fx.v2.token, .RecordVerdict { node: task2.clone(), passed: true })?
+        assert fx.eng.state().verdict_standing(task2, drip.engine.Clock.now()).passed.len() == 2
+
+        let _ = fx.eng.run(fx.coord.token, .RevokeCapability { cap: fx.v1.cap.clone() })?
+        assert fx.eng.state().verdict_standing(task2, drip.engine.Clock.now()).passed.len() == 1
+
+        let _ = fx.eng.run(fx.coord.token, .RevokePrincipal { principal: fx.v2.bot.clone() })?
+        assert fx.eng.state().verdict_standing(task2, drip.engine.Clock.now()).passed.is_empty()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "an open holding kind=gate prevents quorum auto-close until the gate is approved" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let gate = mk_gate(mut fx.eng, fx.root, fx.stream, .None)?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: gate.clone(), to: fx.task.clone(), kind: .Blocks })?
+
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+        let _ = fx.eng.run(fx.v2.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+        let standing = fx.eng.state().verdict_standing(fx.task, drip.engine.Clock.now())
+        assert standing.satisfied && standing.passed.len() == 2
+        // Still open because gate holds it back!
+        assert !node_of(fx.eng, fx.task)?.is_closed()
+
+        // Approve the gate, then v3 recording PASS triggers auto-close (or direct close works).
+        let gseq = subject_of(fx.eng, gate)
+        let _ = fx.eng.run(fx.root, .DecideGate { gate, approved: true, subject_seq: gseq })?
+        let _ = fx.eng.run(fx.v3.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+        assert node_of(fx.eng, fx.task)?.status() == "done"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "guards refuse invalid verify labels, closed creation, bot stripping/lowering/closing, complete_node before quorum, and forging verdict@1" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("3")?
+        // Invalid verify values rejected on create and update.
+        for bad in ["", "0", "65", "abc", "-1", "01", "2 "] {
+            assert verdict_refusal(try fx.eng.run(fx.root, .CreateNode {
+                stream: fx.stream.clone(), parent: .None, title: etitle("Bad")?, labels: [drip.event.Label.of("verify", bad)],
+            })) == "invalid"
+            assert verdict_refusal(try fx.eng.run(fx.root, .UpdateNode {
+                node: fx.task.clone(), title: .None, set: [drip.event.Label.of("verify", bad)], clear: [],
+            })) == "invalid"
+        }
+
+        // Creating an already-closed verify=N node is refused (even for a Person).
+        for st in ["done", "cancelled"] {
+            assert verdict_refusal(try fx.eng.run(fx.root, .CreateNode {
+                stream: fx.stream.clone(), parent: .None, title: etitle("Already done")?,
+                labels: [drip.event.Label.of("verify", "1"), drip.event.Label.of("status", st)],
+            })) == "guarded"
+        }
+
+        // Bot cannot strip verify, lower verify=3 -> verify=2, or close directly (done or cancelled).
+        let before = fx.eng.seq()
+        for cmd in [
+            drip.engine.Command.UpdateNode { node: fx.task.clone(), title: .None, set: [], clear: ["verify"] },
+            drip.engine.Command.UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("verify", "2")], clear: [] },
+            drip.engine.Command.UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [] },
+            drip.engine.Command.UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("status", "cancelled")], clear: [] },
+            drip.engine.Command.AppendBlock { node: fx.task.clone(), schema: schema("verdict@1")?, body: "PASS (subject 1)" },
+        ] {
+            assert verdict_refusal(try fx.eng.run(fx.builder.token, cmd)) == "guarded"
+        }
+        // Person ALSO cannot forge verdict@1 (even on a plain node without verify=N).
+        let plain = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Plain")?
+        assert verdict_refusal(try fx.eng.run(fx.root, .AppendBlock { node: fx.task.clone(), schema: schema("verdict@1")?, body: "forged" })) == "guarded"
+        assert verdict_refusal(try fx.eng.run(fx.root, .AppendBlock { node: plain.clone(), schema: schema("verdict@1")?, body: "forged" })) == "guarded"
+
+        // NotVerifiable on plain node, gate node, and closed node.
+        assert verdict_refusal(try fx.eng.run(fx.v1.token, .RecordVerdict { node: plain, passed: true })) == "not-verifiable"
+        let gate = mk_gate(mut fx.eng, fx.root, fx.stream, .None)?
+        assert verdict_refusal(try fx.eng.run(fx.v1.token, .RecordVerdict { node: gate, passed: true })) == "not-verifiable"
+
+        // Engine.complete_node refuses unmet verify=3 (for both bot and person!) naming 0/3.
+        let _ = fx.eng.run(fx.builder.token, .AcquireClaim { node: fx.task.clone(), ttl: 60 })?
+        match try fx.eng.run(fx.builder.token, .CompleteNode { node: fx.task.clone() }) {
+            .Err(.Verdict(.Guarded { why, .. })) => assert why.contains("0/3"),
+            _ => fail drip.engine.EngineError.Invalid { why: "expected 0/3 guarded" },
+        }
+        let _ = fx.eng.run(fx.builder.token, .ReleaseClaim { node: fx.task.clone() })?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: fx.task.clone(), ttl: 60 })?
+        match try fx.eng.run(fx.root, .CompleteNode { node: fx.task.clone() }) {
+            .Err(.Verdict(.Guarded { why, .. })) => assert why.contains("0/3"),
+            _ => fail drip.engine.EngineError.Invalid { why: "expected 0/3 guarded" },
+        }
+        let _ = fx.eng.run(fx.root, .ReleaseClaim { node: fx.task.clone() })?
+
+        // Bot CAN raise verify=3 -> verify=4 (strictly stricter).
+        let _ = fx.eng.run(fx.builder.token, .UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("verify", "4")], clear: [] })?
+        assert node_of(fx.eng, fx.task)?.verify_required() == 4
+
+        // Person CAN lower/clear verify to override policy.
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: fx.task.clone(), title: .None, set: [], clear: ["verify"] })?
+        assert node_of(fx.eng, fx.task)?.verify_required() == 0
+        assert before < fx.eng.seq()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "inbox wakes eligible verifiers on in-review verify=N and wakes work authors on FAIL verdict" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let scope = drip.ocap.CapScope.stream_only(fx.stream)
+        let child = spawn(mut fx.eng, fx.builder.token, "child-rev", scope, verify_rights(), 0)?
+        let reader = spawn(mut fx.eng, fx.coord.token, "plain-reader", scope, drip.ocap.CapRights { read: true }, 0)?
+
+        // Before in-review, verifiers do NOT get a verify wakeup.
+        assert inbox_line(fx.eng, fx.v1.token, 0)? == "DRIP-1:ready"
+
+        // Builder claims, proves, submits in-review, releases.
+        let _ = fx.eng.run(fx.builder.token, .AcquireClaim { node: fx.task.clone(), ttl: 600 })?
+        let fence = fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.builder.token, .AppendBlock { node: fx.task.clone(), schema: schema("proof@1")?, body: "done", fence: .Some(fence) })?
+        let before_review = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.builder.token, .UpdateNode { node: fx.task.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [], fence: .Some(fence) })?
+        let _ = fx.eng.run(fx.builder.token, .ReleaseClaim { node: fx.task.clone() })?
+        let after_review = seen_all(fx.eng)
+
+        // Independent verifier bots wake up with `verify` (both from before_review and from 0).
+        assert inbox_line(fx.eng, fx.v1.token, before_review)? == "DRIP-1:verify"
+        assert inbox_line(fx.eng, fx.v1.token, 0)? == "DRIP-1:verify"
+        assert inbox_line(fx.eng, fx.v2.token, before_review)? == "DRIP-1:verify"
+        // Passing cursor back repeats nothing.
+        assert inbox_line(fx.eng, fx.v1.token, after_review)? == ""
+        // Builder, builder's descendant, and non-verifier reader NEVER get a `verify` wakeup.
+        assert !inbox_line(fx.eng, fx.builder.token, before_review)?.contains("verify")
+        assert !inbox_line(fx.eng, child.token, 0)?.contains("verify")
+        assert !inbox_line(fx.eng, reader.token, before_review)?.contains("verify")
+
+        // v1 records PASS: v1 no longer sees `verify` even from cursor 0.
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+        assert inbox_line(fx.eng, fx.v1.token, 0)? == ""
+
+        // v2 records FAIL with a reason: builder AND creator (coord) immediately wake up with `verdict_failed` + snippet!
+        let before_fail = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.v2.token, .RecordVerdict { node: fx.task.clone(), passed: false, comment: "missing nil check" })?
+        let bv = inbox_of(fx.eng, fx.builder.token, before_fail, .None, .None)?
+        assert line_of(bv) == "DRIP-1:verdict_failed+ready"
+        assert bv.items[0].snippet == "missing nil check"
+        let cv = inbox_of(fx.eng, fx.coord.token, before_fail, .None, .None)?
+        assert line_of(cv) == "DRIP-1:verdict_failed+ready"
+        assert cv.items[0].snippet == "missing nil check"
+
+        // Builder fixes and resubmits in-review: BOTH v1 and v2 wake up again because subject_seq moved!
+        let before_resubmit = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.builder.token, .AppendBlock { node: fx.task.clone(), schema: schema("proof@1")?, body: "fixed nil check" })?
+        set_status(mut fx.eng, fx.builder.token, fx.task, "in-review")?
+        assert inbox_line(fx.eng, fx.v1.token, before_resubmit)? == "DRIP-1:verify"
+        assert inbox_line(fx.eng, fx.v2.token, before_resubmit)? == "DRIP-1:verify"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "scoped projection preserves verdict_standing and hides out-of-scope nodes" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let other_stream = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: other_stream.clone(), title: title("Ops")? })?
+        let hidden = mk_verified(mut fx.eng, fx.root, other_stream, .None, "Secret", "2")?
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true })?
+
+        let eff = fx.eng.whoami(fx.v2.token)?
+        let reach = drip.state.Reach.of(fx.eng.state(), eff)
+        let proj = fx.eng.state().project(fx.eng.blobs(), reach, eff.holder, "(hidden)")
+        assert proj.verdict_standing(fx.task, drip.engine.Clock.now()).passed.len() == 1
+        assert proj.verdict_standing(hidden, drip.engine.Clock.now()).required == 0
+        // Scoped verifier cannot verify node outside its scope.
+        assert verdict_refusal(try fx.eng.run(fx.v2.token, .RecordVerdict { node: hidden, passed: true })) == "out-of-scope"
+    }
+}
+
+priv fn forged_verdict_refused(
+    base_st: drip.state.WorldState,
+    hasher: merkle.RootHasher,
+    blobs: drip.event.BlobStore,
+    node: drip.domain.NodeKey,
+    at: u64,
+    actor: drip.domain.PrincipalId,
+    cap: Option<drip.domain.CapId>,
+    sseq: u64,
+) -> bool {
+    let st = base_st.clone()
+    let h = hasher.clone()
+    let sealer = h.clone()
+    let draft = drip.event.Draft {
+        at,
+        actor: actor.clone(),
+        cap: cap.clone(),
+        kind: .VerdictRecorded { node: node.clone(), passed: true, subject_seq: sseq },
+        payload_hash: drip.event.empty_payload(),
+    }
+    let ev = drip.event.seal(st.seq(), move draft, st.head(), mut sealer)
+    (try drip.state.apply_event(mut st, mut h, ev, blobs)).is_err()
+}
+
+test "forged VerdictRecorded events are refused by state.apply_event" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("2")?
+        let _ = fx.eng.run(fx.builder.token, .AppendBlock { node: fx.task.clone(), schema: schema("proof@1")?, body: "work" })?
+        let child = spawn(mut fx.eng, fx.builder.token, "child", drip.ocap.CapScope.stream_only(fx.stream), verify_rights(), 0)?
+        let subject = fx.eng.state().verify_subject_seq(fx.task)
+        let events = fx.eng.events()?
+        let blobs = fx.eng.blobs().clone()
+        let base_st = fx.eng.state().clone()
+        let hasher = drip.event.new_hasher()
+        for e in events { hasher.push_leaf(e.hash.bytes) }
+        let at = drip.engine.Clock.now()
+
+        // Builder, descendant, missing cap, and stale subject_seq are all refused at fold level.
+        assert forged_verdict_refused(base_st, hasher, blobs, fx.task, at, fx.builder.bot, .Some(fx.builder.cap), subject)
+        assert forged_verdict_refused(base_st, hasher, blobs, fx.task, at, child.bot, .Some(child.cap), subject)
+        assert forged_verdict_refused(base_st, hasher, blobs, fx.task, at, fx.v1.bot, .None, subject)
+        assert forged_verdict_refused(base_st, hasher, blobs, fx.task, at, fx.v1.bot, .Some(fx.v1.cap), subject - 1)
+    }
+}

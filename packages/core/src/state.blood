@@ -21,6 +21,33 @@ pub const GATE_KIND: str = "gate"
 /// The schema of the block a decision leaves on its gate.
 pub const APPROVAL_SCHEMA: str = "approval@1"
 
+/// The label key requiring independent verification passes (`verify=N`, `N` in `1..=64`).
+pub const VERIFY_LABEL: str = "verify"
+
+/// The schema of the block recorded alongside each `VerdictRecorded` event.
+pub const VERDICT_SCHEMA: str = "verdict@1"
+
+/// Maximum verification quorum allowed by a `verify=N` label.
+pub const MAX_VERIFY_QUORUM: u64 = 64
+
+/// Parses a `verify` label value: a canonical decimal integer in `1..=64` (no leading zeroes).
+pub fn parse_verify_quorum(value: str) -> Option<u64> {
+    if value.is_empty() || (value.len() > 1 && value.byte(0) == '0') { return .None }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    let .Some(n) = parsed else { return .None }
+    if n >= 1 && n <= MAX_VERIFY_QUORUM { .Some(n) } else { .None }
+}
+
+/// Whether `schema` is a work-artifact block (`proof@1`, `finding@1`, `handoff@1`,
+/// `attachment@1`) whose author counts as a builder/author on the node for separation of duty.
+pub fn is_work_block_schema(schema: str) -> bool {
+    schema == "proof@1" || schema == "finding@1" || schema == "handoff@1" || schema == "attachment@1"
+}
+
 /// The default status of a node with no `status` label.
 pub const DEFAULT_STATUS: str = "backlog"
 
@@ -77,6 +104,14 @@ pub fn Node.is_gate(n: Node) -> bool {
         if l.key == "kind" { return l.value == GATE_KIND }
     }
     false
+}
+
+/// Required independent verifier passes (`verify=N`), or `0` when the node has no `verify` label.
+pub fn Node.verify_required(n: Node) -> u64 {
+    match n.label(VERIFY_LABEL) {
+        .Some(v) => parse_verify_quorum(v) ?? 0,
+        .None => 0,
+    }
 }
 
 priv fn Node.is_closed_or_review(n: Node) -> bool {
@@ -171,6 +206,45 @@ pub fn GateStanding.name(g: GateStanding) -> str {
         .Used => "used",
         .ApproverRevoked => "approver_revoked",
     }
+}
+
+/// One recorded verification verdict on a node.
+@derive(Eq, Show)
+pub struct VerdictRecord {
+    /// The `seq` of the `VerdictRecorded` event.
+    pub seq: u64
+    pub verifier: drip.domain.PrincipalId
+    pub cap: drip.domain.CapId
+    pub passed: bool
+    /// The `verify_subject_seq` of the node when this verdict was recorded.
+    pub subject_seq: u64
+}
+
+/// Per-node verification tracking state, folded from the event log.
+@derive(Eq, Show)
+pub struct VerifyState {
+    /// Causal version of the node's verifiable subject.
+    pub subject_seq: u64
+    /// Principals who ever acquired a claim on this node or authored a work block
+    /// (`proof@1`, `finding@1`, `handoff@1`, `attachment@1`) on it.
+    pub work_authors: Vec<drip.domain.PrincipalId>
+    /// Every verdict recorded on this node, oldest first.
+    pub verdicts: Vec<VerdictRecord>
+}
+
+/// Live verification standing of a node.
+@derive(Eq, Show)
+pub struct VerdictStanding {
+    /// Required independent passes (`verify=N`), or `0` if not verifiable.
+    pub required: u64
+    /// Current `verify_subject_seq` of the node.
+    pub subject_seq: u64
+    /// Distinct live verifiers whose latest verdict on `subject_seq` is PASS.
+    pub passed: Vec<VerdictRecord>
+    /// Distinct live verifiers whose latest verdict on `subject_seq` is FAIL.
+    pub failed: Vec<VerdictRecord>
+    /// `true` iff `required >= 1 && passed.len() >= required && failed.is_empty()`.
+    pub satisfied: bool
 }
 
 /// A user-written view, saved by `ViewSaved`.
@@ -526,6 +600,8 @@ pub struct WorldState {
     priv deleted_views: Map<u64, merkle.Digest>
     /// Every node that is, or once was, a gate.
     priv gates: Map<drip.domain.NodeKey, Gate>
+    /// Per-node verification subject version, work authors, and recorded verdicts.
+    priv verifies: Map<drip.domain.NodeKey, VerifyState>
 }
 
 pub fn WorldState.new() -> WorldState {
@@ -550,6 +626,7 @@ pub fn WorldState.new() -> WorldState {
         trails: Map.new(),
         deleted_views: Map.new(),
         gates: Map.new(),
+        verifies: Map.new(),
     }
 }
 
@@ -731,6 +808,94 @@ pub fn WorldState.gate_standing(s: WorldState, k: drip.domain.NodeKey) -> GateSt
     .Approved { by: d.by.clone(), seq: d.seq }
 }
 
+/// The verification tracking record of node `k`, if it exists.
+pub fn WorldState.verify_state(s: WorldState, k: drip.domain.NodeKey) -> Option<VerifyState> {
+    s.verifies.get_cloned(k)
+}
+
+/// The current verifiable subject version of node `k` (`0` if `k` does not exist).
+pub fn WorldState.verify_subject_seq(s: WorldState, k: drip.domain.NodeKey) -> u64 {
+    match s.verifies.get_view(k) {
+        .Some(v) => v.subject_seq,
+        .None => 0,
+    }
+}
+
+/// Principals who ever claimed `k` or authored a work block on it.
+pub fn WorldState.work_authors(s: WorldState, k: drip.domain.NodeKey) -> Vec<drip.domain.PrincipalId> {
+    match s.verifies.get_view(k) {
+        .Some(v) => v.work_authors.clone(),
+        .None => [],
+    }
+}
+
+/// Every recorded verdict on `k`, oldest first.
+pub fn WorldState.verdicts(s: WorldState, k: drip.domain.NodeKey) -> Vec<VerdictRecord> {
+    match s.verifies.get_view(k) {
+        .Some(v) => v.verdicts.clone(),
+        .None => [],
+    }
+}
+
+/// Whether `actor` is barred from verifying `node` by separation of duty.
+/// Returns `.Some(actor)` if `actor` claimed or authored work on `node`, `.Some(ancestor)` if
+/// `actor` is a bot spawned at any depth by a work author on `node`, or `.None` if independent.
+pub fn WorldState.verify_conflict(s: WorldState, node: drip.domain.NodeKey, actor: drip.domain.PrincipalId) -> Option<drip.domain.PrincipalId> {
+    let .Some(v) = s.verifies.get_view(node) else { return .None }
+    if v.work_authors.is_empty() { return .None }
+    if v.work_authors.contains(actor) { return .Some(actor.clone()) }
+    let cur: drip.domain.PrincipalId = actor.clone()
+    for _ in 0..drip.ocap.MAX_CHAIN {
+        let .Some(p) = s.principals.get_view(cur) else { break }
+        let .Bot { creator, .. } = p.kind else { break }
+        if v.work_authors.contains(creator) { return .Some(creator.clone()) }
+        cur = creator.clone()
+    }
+    .None
+}
+
+/// Live verification standing of `node` at `now`. Verdicts are filtered to the current
+/// `verify_subject_seq` and to verifiers whose principal and capability chains remain unrevoked;
+/// each distinct verifier's latest verdict on that `subject_seq` stands.
+pub fn WorldState.verdict_standing(s: WorldState, node: drip.domain.NodeKey, now: u64) -> VerdictStanding {
+    s.compute_verdict_standing(node, now, .None)
+}
+
+/// Like `verdict_standing`, including one additional pending `VerdictRecord` (used to test
+/// post-verdict quorum atomically before committing).
+pub fn WorldState.verdict_standing_with(s: WorldState, node: drip.domain.NodeKey, now: u64, extra: VerdictRecord) -> VerdictStanding {
+    s.compute_verdict_standing(node, now, .Some(extra.clone()))
+}
+
+priv fn WorldState.compute_verdict_standing(s: WorldState, node: drip.domain.NodeKey, _now: u64, extra: Option<VerdictRecord>) -> VerdictStanding {
+    let .Some(n) = s.nodes.get_view(node) else {
+        return VerdictStanding { required: 0, subject_seq: 0, passed: [], failed: [], satisfied: false }
+    }
+    let required = if n.is_gate() { 0 } else { n.verify_required() }
+    let .Some(vs) = s.verifies.get_view(node) else {
+        return VerdictStanding { required, subject_seq: 0, passed: [], failed: [], satisfied: false }
+    }
+    let subject_seq = vs.subject_seq
+    let latest: Map<drip.domain.PrincipalId, VerdictRecord> = Map.new()
+    for v in vs.verdicts {
+        if v.subject_seq != subject_seq { continue }
+        if !drip.ocap.chain_unrevoked(s, v.cap) || (try drip.ocap.principal_live(s, v.verifier)).is_err() { continue }
+        latest.insert(v.verifier.clone(), v.clone())
+    }
+    if extra is .Some(v) && v.subject_seq == subject_seq {
+        if drip.ocap.chain_unrevoked(s, v.cap) && (try drip.ocap.principal_live(s, v.verifier)).is_ok() {
+            latest.insert(v.verifier.clone(), v.clone())
+        }
+    }
+    let passed: Vec<VerdictRecord> = []
+    let failed: Vec<VerdictRecord> = []
+    latest.for_each { _who, rec =>
+        if rec.passed { passed.push(rec.clone()) } else { failed.push(rec.clone()) }
+    }
+    let satisfied = required >= 1 && passed.len() >= required && failed.is_empty()
+    VerdictStanding { required, subject_seq, passed, failed, satisfied }
+}
+
 /// The Ready Frontier at `now`: open nodes, not in review, whose blockers and children are all
 /// closed and that nobody holds a live claim on. These are the nodes a worker can pick up next, so
 /// gates are not among them: they wait for a person's decision, not for work.
@@ -815,6 +980,7 @@ pub fn apply_event(mut s: WorldState, mut hasher: merkle.RootHasher, e: drip.eve
     leave_trail(mut s, e)
     own_payload(mut s, e.payload_hash, e.kind.node())
     track_gate(mut s, e)
+    track_verify(mut s, e)
     hasher.push_leaf(h.bytes)
     s.seq = e.seq + 1
     s.head = h
@@ -852,6 +1018,7 @@ priv enum UndoStep {
     TruncateTrailCaps { node: drip.domain.NodeKey, len: u64 }
     RestorePayloadNode { key: str, prev: Option<Option<drip.domain.NodeKey>> }
     RestoreGate { node: drip.domain.NodeKey, prev: Option<Gate> }
+    RestoreVerify { node: drip.domain.NodeKey, prev: Option<VerifyState> }
 }
 
 /// Like `apply_event`, recording O(1) undo steps into `undo` so a failed batch can be rolled back
@@ -883,6 +1050,7 @@ pub fn apply_event_recorded(
     leave_trail_recorded(mut s, e, mut undo)
     own_payload_recorded(mut s, e.payload_hash, e.kind.node(), mut undo)
     track_gate_recorded(mut s, e, mut undo)
+    track_verify_recorded(mut s, e, mut undo)
     hasher.push_leaf(h.bytes)
     s.seq = e.seq + 1
     s.head = h
@@ -991,6 +1159,12 @@ priv fn UndoLog.rollback_to(mut undo: UndoLog, mut s: WorldState, target: u64) {
                     .None => { let _ = s.gates.shift_remove(node) },
                 }
             },
+            .RestoreVerify { node, prev } => {
+                match move prev {
+                    .Some(v) => { s.verifies.insert(node, v) },
+                    .None => { let _ = s.verifies.shift_remove(node) },
+                }
+            },
         }
     }
 }
@@ -1049,6 +1223,20 @@ priv fn leave_trail_recorded(mut s: WorldState, e: drip.event.LogEvent, mut undo
                 }
             }
             if added { undo.steps.push(.TruncateTrailCaps { node: node.clone(), len: prev_len }) }
+        },
+        .VerdictRecorded { node, .. } => {
+            if e.cap is .Some(cap) {
+                let added = false
+                let prev_len: u64 = 0
+                let _ = s.trails.modify(node) { mut t =>
+                    if !t.claim_caps.contains(cap) {
+                        prev_len = t.claim_caps.len()
+                        t.claim_caps.push(cap.clone())
+                        added = true
+                    }
+                }
+                if added { undo.steps.push(.TruncateTrailCaps { node: node.clone(), len: prev_len }) }
+            }
         },
         _ => {},
     }
@@ -1247,6 +1435,7 @@ priv fn record_fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.
         },
         .GateDecided { gate, subject_seq, .. } => check_decision(s, e, gate, subject_seq)?,
         .GateUsed { gate, .. } => check_use(s, seq, gate)?,
+        .VerdictRecorded { node, subject_seq, .. } => check_verdict(s, e, node, subject_seq)?,
     }
 }
 
@@ -1266,6 +1455,13 @@ priv fn leave_trail(mut s: WorldState, e: drip.event.LogEvent) {
         .ClaimAcquired { node, cap, .. } => {
             let _ = s.trails.modify(node) { mut t =>
                 if !t.claim_caps.contains(cap) { t.claim_caps.push(cap.clone()) }
+            }
+        },
+        .VerdictRecorded { node, .. } => {
+            if e.cap is .Some(cap) {
+                let _ = s.trails.modify(node) { mut t =>
+                    if !t.claim_caps.contains(cap) { t.claim_caps.push(cap.clone()) }
+                }
             }
         },
         _ => {},
@@ -1430,6 +1626,7 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
         },
         .GateDecided { gate, subject_seq, .. } => check_decision(s, e, gate, subject_seq)?,
         .GateUsed { gate, .. } => check_use(s, seq, gate)?,
+        .VerdictRecorded { node, subject_seq, .. } => check_verdict(s, e, node, subject_seq)?,
     }
 }
 
@@ -1493,6 +1690,85 @@ priv fn track_gate_recorded(mut s: WorldState, e: drip.event.LogEvent, mut undo:
     s.gates.insert(k, g)
 }
 
+/// A verdict only folds when recorded via a capability on an open, non-gate `verify=N` node at
+/// its current `verify_subject_seq`, by a principal who neither claimed/authored work on it nor
+/// descends from one who did.
+priv fn check_verdict(s: WorldState, e: drip.event.LogEvent, node: drip.domain.NodeKey, subject_seq: u64) fails { ApplyError } {
+    let .Some(n) = s.nodes.get_view(node) else { fail invalid(e.seq, "unknown node ${node.as_str()}") }
+    if n.is_closed() || n.is_gate() || n.verify_required() == 0 {
+        fail invalid(e.seq, "${node.as_str()} is not verifiable")
+    }
+    if e.cap is .None { fail invalid(e.seq, "verdict requires a capability") }
+    if s.verify_subject_seq(node) != subject_seq {
+        fail invalid(e.seq, "a verdict about another version of ${node.as_str()}")
+    }
+    if s.verify_conflict(node, e.actor) is .Some(_) {
+        fail invalid(e.seq, "${e.actor.as_str()} cannot verify ${node.as_str()}")
+    }
+}
+
+/// Whether `set` is `Engine.record_verdict` bouncing an `in-review` node back to `todo` right
+/// after a `FAIL` verdict on the current subject (two events earlier: `VerdictRecorded`, then
+/// `BlockAppended(verdict@1)`, then this `NodeUpdated`).
+priv fn VerifyState.is_fail_bounce(v: VerifyState, seq: u64, set: Vec<drip.event.Label>) -> bool {
+    if set != [drip.event.Label.of("status", "todo")] || v.verdicts.is_empty() { return false }
+    let last = v.verdicts[v.verdicts.len() - 1]
+    !last.passed && last.subject_seq == v.subject_seq && last.seq + 2 == seq
+}
+
+/// The node whose verification state `e`, already folded into `s`, updates, and the new record.
+priv fn verify_after(s: WorldState, e: drip.event.LogEvent) -> Option<(drip.domain.NodeKey, VerifyState)> {
+    let k: drip.domain.NodeKey = e.kind.node() ?? return .None
+    if e.kind is .NodeCreated { .. } {
+        return .Some((k, VerifyState { subject_seq: e.seq, work_authors: [], verdicts: [] }))
+    }
+    let .Some(v) = s.verifies.get_cloned(k) else { return .None }
+    match e.kind {
+        .ClaimAcquired { holder, .. } => {
+            if v.work_authors.contains(holder) { return .None }
+            v.work_authors.push(holder.clone())
+        },
+        .BlockAppended { schema, .. } => {
+            let changed = false
+            if is_work_block_schema(schema.as_str()) && !v.work_authors.contains(e.actor) {
+                v.work_authors.push(e.actor.clone())
+                changed = true
+            }
+            if schema.as_str() != "comment@1" && schema.as_str() != VERDICT_SCHEMA {
+                v.subject_seq = e.seq
+                changed = true
+            }
+            if !changed { return .None }
+        },
+        .NodeUpdated { set, clear, retitled, .. } => {
+            if !retitled && clear.is_empty() {
+                if set == [drip.event.Label.of("status", "done")] && s.verdict_standing(k, e.at).satisfied { return .None }
+                if v.is_fail_bounce(e.seq, set) { return .None }
+            }
+            v.subject_seq = e.seq
+        },
+        .VerdictRecorded { passed, subject_seq, .. } => {
+            let .Some(cap) = e.cap.clone() else { return .None }
+            v.verdicts.push(VerdictRecord { seq: e.seq, verifier: e.actor.clone(), cap, passed, subject_seq })
+        },
+        _ => return .None,
+    }
+    .Some((k, v))
+}
+
+priv fn track_verify(mut s: WorldState, e: drip.event.LogEvent) {
+    let .Some(x) = verify_after(s, e) else { return }
+    let (k, v) = x
+    s.verifies.insert(k, v)
+}
+
+priv fn track_verify_recorded(mut s: WorldState, e: drip.event.LogEvent, mut undo: UndoLog) {
+    let .Some(x) = verify_after(s, e) else { return }
+    let (k, v) = x
+    undo.steps.push(.RestoreVerify { node: k.clone(), prev: s.verifies.get_cloned(k) })
+    s.verifies.insert(k, v)
+}
+
 /// Replaces every current title or display name stored at `d` with the tombstone, so the live
 /// state matches what a replay over the scrubbed blob store produces. Every node that `d` was
 /// written to has changed with it, at `seq`.
@@ -1548,6 +1824,7 @@ pub fn replay_checked(
         leave_trail(mut s, e)
         own_payload(mut s, e.payload_hash, e.kind.node())
         track_gate(mut s, e)
+        track_verify(mut s, e)
         s.seq = i + 1
         s.head = h
         s.root = e.root

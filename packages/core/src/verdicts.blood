@@ -1,0 +1,146 @@
+/// drip.engine — Independent verification verdicts (`verify=N`).
+///
+/// A node labelled `verify=N` (`N` in `1..=64`) requires `N` distinct independent verifiers holding
+/// `Right.Verify` to record `PASS` on its current `verify_subject_seq`, with zero standing `FAIL`
+/// verdicts, before it auto-closes. `Engine.record_verdict` consumes a compiler-sealed linear
+/// `VerdictProof`, which proves non-author and non-descendant separation of duty. The `guard_verify_*`
+/// functions close every bypass path (forging `verdict@1`, stripping or lowering `verify=N`,
+/// creating already-closed `verify=N` nodes, or closing before quorum).
+namespace drip.engine
+
+/// Live verification standing of `node` at `now`.
+pub fn verdict_standing(st: drip.state.WorldState, node: drip.domain.NodeKey, now: u64) -> drip.state.VerdictStanding {
+    st.verdict_standing(node, now)
+}
+
+/// Records an independent verification verdict (`PASS` or `FAIL`) as one atomic batch:
+/// 1. `VerdictRecorded { node, passed, subject_seq }` (payload: `comment`)
+/// 2. `BlockAppended { node, schema: "verdict@1" }` (payload: `"PASS|FAIL (subject N)..."`)
+/// 3. If `passed` and post-verdict quorum is satisfied with no open holding gate:
+///    `NodeUpdated { status=done }` (plus `ClaimReleased` if an unexpired lease is held).
+/// 4. If `!passed` and current status is a review status (`in-review` / `in_review`):
+///    `NodeUpdated { status=todo }` so the builder sees it back on the Ready Frontier.
+pub fn Engine.record_verdict(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move verdict: drip.proofs.VerdictProof,
+    comment: str,
+) needs { EventStore, Clock } fails { EngineError } {
+    let v = drip.proofs.consume_verdict(move verdict)
+    let g = grant_on(eng, move auth, .Verify, v.node)?
+    check_fresh(eng, v.seq, v.head)?
+    if v.verifier != g.actor || v.cap != g.cap {
+        fail EngineError.Forbidden { why: "verdict proof belongs to another principal or capability" }
+    }
+    let tag = if v.passed { "PASS" } else { "FAIL" }
+    let header = "${tag} (subject ${v.subject_seq})"
+    let body = if comment.trim().is_empty() { header } else { "${header}\n\n${comment}" }
+    if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+    let schema = drip.domain.SchemaTag.parse(drip.state.VERDICT_SCHEMA) catch { e => fail domain_err(e) }
+    let at = engine_stamp(eng)
+    let steps: Vec<Step> = [
+        Step { kind: .VerdictRecorded { node: v.node.clone(), passed: v.passed, subject_seq: v.subject_seq }, text: comment.clone() },
+        Step { kind: .BlockAppended { node: v.node.clone(), schema }, text: body },
+    ]
+    if v.passed {
+        let next_standing = eng.state.verdict_standing_with(v.node, at, drip.state.VerdictRecord {
+            seq: eng.seq(),
+            verifier: v.verifier.clone(),
+            cap: v.cap.clone(),
+            passed: true,
+            subject_seq: v.subject_seq,
+        })
+        if next_standing.satisfied && holding_gate(eng.state, v.node) is .None {
+            steps.push(Step { kind: .NodeUpdated { node: v.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" })
+            if eng.state.claim(v.node) is .Some(c) && c.unexpired(at) {
+                steps.push(Step { kind: .ClaimReleased { node: v.node.clone(), holder: c.holder.clone(), lease: c.lease }, text: "" })
+            }
+        }
+    } else if eng.state.node(v.node) is .Some(n) && drip.state.is_review_status(n.status()) {
+        steps.push(Step { kind: .NodeUpdated { node: v.node.clone(), set: [drip.event.Label.of("status", "todo")], clear: [], retitled: false }, text: "" })
+    }
+    append_steps_at(mut eng, at, g, steps)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// No way around
+// ---------------------------------------------------------------------------------------------
+
+priv fn verify_in(labels: Vec<drip.event.Label>) -> u64 {
+    for l in labels {
+        if l.key == drip.state.VERIFY_LABEL {
+            return drip.state.parse_verify_quorum(l.value) ?? 0
+        }
+    }
+    0
+}
+
+priv fn validate_verify_labels(labels: Vec<drip.event.Label>) fails { EngineError } {
+    for l in labels {
+        if l.key == drip.state.VERIFY_LABEL && drip.state.parse_verify_quorum(l.value) is .None {
+            fail EngineError.Invalid { why: "verify label must be an integer 1..=${drip.state.MAX_VERIFY_QUORUM} (got '${l.value}')" }
+        }
+    }
+}
+
+priv fn unmet_why(standing: drip.state.VerdictStanding, required: u64) -> str {
+    let fail_note = if standing.failed.is_empty() { "" } else { ", ${standing.failed.len()} failing" }
+    "verdict quorum not satisfied (${standing.passed.len()}/${required} passed${fail_note})"
+}
+
+/// Refuses invalid `verify` label values and creating an already-closed `verify=N` node.
+priv fn guard_verify_create(node: drip.domain.NodeKey, labels: Vec<drip.event.Label>) fails { EngineError } {
+    validate_verify_labels(labels)?
+    let after = drip.state.merge_labels([], labels, [])
+    let req = verify_in(after)
+    if req >= 1 && drip.state.is_closed_status(status_in(after)) {
+        fail verdict_err(.Guarded { node: node.as_str(), why: "cannot create a verify=${req} node already closed" })
+    }
+}
+
+/// Refuses invalid `verify` label values, any bot stripping or lowering `verify=N`, and any bot
+/// directly closing a `verify=N` node whose verdict quorum is not satisfied.
+priv fn guard_verify_relabel(
+    eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+) needs { Clock } fails { EngineError } {
+    validate_verify_labels(set)?
+    let .Some(n) = eng.state.node(node) else { return }
+    let after = drip.state.merge_labels(n.labels, set, clear)
+    let before_n = n.verify_required()
+    let after_n = verify_in(after)
+    if before_n >= 1 && after_n < before_n && !is_person(eng, g.actor) {
+        fail verdict_err(.Guarded { node: node.as_str(), why: "only a person can remove or lower verify=${before_n}" })
+    }
+    let after_status = status_in(after)
+    if after_n >= 1 && drip.state.is_closed_status(after_status) {
+        let settled = before_n >= 1 && after_n == before_n && n.status() == after_status
+        if !settled && !is_person(eng, g.actor) {
+            let standing = eng.state.verdict_standing(node, engine_stamp(eng))
+            if standing.passed.len() < after_n || !standing.failed.is_empty() {
+                fail verdict_err(.Guarded { node: node.as_str(), why: unmet_why(standing, after_n) })
+            }
+        }
+    }
+}
+
+/// Refuses `Engine.complete_node` on a `verify=N` node while its verdict quorum is not satisfied.
+priv fn guard_verify_complete(eng: Engine, node: drip.domain.NodeKey) needs { Clock } fails { EngineError } {
+    let .Some(n) = eng.state.node(node) else { return }
+    let req = n.verify_required()
+    if req == 0 { return }
+    let standing = eng.state.verdict_standing(node, engine_stamp(eng))
+    if !standing.satisfied {
+        fail verdict_err(.Guarded { node: node.as_str(), why: unmet_why(standing, req) })
+    }
+}
+
+/// Refuses direct `AppendBlock` with schema `verdict@1` by anyone.
+priv fn guard_verify_block(node: drip.domain.NodeKey, schema: drip.domain.SchemaTag) fails { EngineError } {
+    if schema.as_str() == drip.state.VERDICT_SCHEMA {
+        fail verdict_err(.Guarded { node: node.as_str(), why: "a verdict@1 block is written only by recording a verdict" })
+    }
+}
