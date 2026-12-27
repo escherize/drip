@@ -1,0 +1,201 @@
+/// Loopback HTTP tests for independent verification verdicts (`verify=N`):
+/// GET /api/v1/verdicts, GET /api/v1/nodes/{key}/verdicts, POST /api/v1/nodes/{key}/verdicts,
+/// POST /n/{key}/verdict, NodeDoc/DagDoc/PulseDoc enrichment, 3-verifier panels, separation of
+/// duty, revocation drop, FAIL veto, idempotency, and OCap scoping.
+namespace drip.server
+
+/// Creates stream `ENG` with a `verify=N` node (optionally under a parent) and returns its key.
+priv fn mk_verified(root: str, title: str, verify_n: u64, parent: Option<str>) -> str
+    needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let p: str = match parent {
+        .Some(k) => ",\"parent\":\"${k}\"",
+        .None => "",
+    }
+    let body = "{\"title\":\"${title}\"${p},\"labels\":{\"verify\":\"${verify_n}\"}}"
+    let r = api(.Post, "/streams/ENG/nodes", root, body)?
+    assert r.status == 201
+    r.applied()?.node ?? ""
+}
+
+test "single-verifier and 3-verifier panels: standing, quorum auto-close, NodeDoc, DagDoc, and PulseDoc" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"ENG\",\"title\":\"Engineering\"}")?.status == 201
+            let builder = bot(root, "builder", "stream:ENG", "\"read\",\"write\",\"claim\",\"spawn_bot\"", 2)?.token ?? ""
+            let codex = bot(root, "codex", "stream:ENG", "\"read\",\"verify\"", 0)?
+            let agy = bot(root, "agy", "stream:ENG", "\"read\",\"verify\"", 0)?
+            let claude = bot(root, "claude", "stream:ENG", "\"read\",\"verify\"", 0)?
+            let (t_codex, t_agy, t_claude) = (codex.token ?? "", agy.token ?? "", claude.token ?? "")
+
+            // Single-verifier issue.
+            let k1 = mk_verified(root, "Single check", 1, .None)?
+            let f1 = api(.Post, "/nodes/${k1}/claim", builder, "{\"ttl\":600}")?.applied()?.claim
+            let .Some(c1) = f1 else { fail ApiError.not_found("claim") }
+            assert api(.Post, "/nodes/${k1}/blocks", builder, "{\"schema\":\"proof@1\",\"body\":\"tests pass\",\"fence\":${c1.fence}}")?.status == 201
+            assert api(.Patch, "/nodes/${k1}", builder, "{\"labels\":{\"status\":\"in-review\"},\"fence\":${c1.fence}}")?.status == 200
+
+            // Pulse surfaces unverified in-review node.
+            let p_before = std.json.decode<PulseDoc>(api(.Get, "/pulse", root, "")?.text)?
+            assert p_before.verifying == [k1.clone()] && p_before.verdict_failed.is_empty()
+
+            // Standing check & idempotent PASS auto-closes k1.
+            let d1 = std.json.decode<NodeVerdictsDoc>(api(.Get, "/nodes/${k1}/verdicts", t_codex, "")?.text)?
+            assert d1.required == 1 && d1.passed.is_empty() && d1.can_verify && d1.conflict_reason is .None && d1.work_authors.len() == 1
+            let v1_body = "{\"pass\":true,\"expected_seq\":${d1.subject_seq},\"comment\":\"Looks solid\"}"
+            let rec1 = std.json.decode<VerdictRecordedDoc>(api_with(.Post, "/nodes/${k1}/verdicts", t_codex, v1_body, "Idempotency-Key", "v1")?.text)?
+            assert rec1.node == k1 && rec1.passed && rec1.closed && !rec1.replayed && rec1.standing.satisfied
+            let rec1_retry = std.json.decode<VerdictRecordedDoc>(api_with(.Post, "/nodes/${k1}/verdicts", t_codex, v1_body, "Idempotency-Key", "v1")?.text)?
+            assert rec1_retry.replayed && rec1_retry.seq == rec1.seq && rec1_retry.subject_seq == rec1.subject_seq
+
+            let n1_after = std.json.decode<NodeDoc>(api(.Get, "/nodes/${k1}", root, "")?.text)?
+            assert n1_after.status == "done" && n1_after.verify_required == 1 && n1_after.verify_passed == 1 && n1_after.verify_satisfied && n1_after.claim is .None
+
+            // 3-verifier panel (codex / agy / claude).
+            let k3 = mk_verified(root, "Protocol change", 3, .None)?
+            let .Some(c3) = api(.Post, "/nodes/${k3}/claim", builder, "{\"ttl\":600}")?.applied()?.claim else { fail ApiError.not_found("claim") }
+            assert api(.Post, "/nodes/${k3}/blocks", builder, "{\"schema\":\"proof@1\",\"body\":\"benchmark green\",\"fence\":${c3.fence}}")?.status == 201
+            assert api(.Patch, "/nodes/${k3}", builder, "{\"labels\":{\"status\":\"in-review\"},\"fence\":${c3.fence}}")?.status == 200
+            assert api(.Post, "/nodes/${k3}/release", builder, "{\"fence\":${c3.fence}}")?.status == 200
+
+            let list = std.json.decode<Vec<VerdictItemDoc>>(api(.Get, "/verdicts?stream=ENG", t_codex, "")?.text)?
+            assert list.len() == 1 && list[0].key == k3 && list[0].required == 3 && list[0].can_verify
+
+            let sub = list[0].subject_seq
+            let r1 = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${k3}/verdicts", t_codex, "{\"pass\":true,\"expected_seq\":${sub},\"comment\":\"codex ok\"}")?.text)?
+            assert !r1.closed && r1.standing.passed.len() == 1 && !r1.standing.satisfied
+
+            // NodeDoc and DagDoc both carry verify counts.
+            let n3 = std.json.decode<NodeDoc>(api(.Get, "/nodes/${k3}", t_agy, "")?.text)?
+            assert n3.verify_required == 3 && n3.verify_passed == 1 && n3.verify_failed == 0 && !n3.verify_satisfied && n3.verify_subject_seq == sub
+            let dag = std.json.decode<DagDoc>(api(.Get, "/streams/ENG/dag", t_agy, "")?.text)?
+            assert dag.nodes.any({ n => n.key == k3 && n.verify_required == 3 && n.verify_passed == 1 && n.verify_failed == 0 })
+
+            let r2 = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${k3}/verdicts", t_agy, "{\"pass\":true,\"expected_seq\":${sub},\"comment\":\"agy ok\"}")?.text)?
+            assert !r2.closed && r2.standing.passed.len() == 2
+
+            let r3 = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${k3}/verdicts", t_claude, "{\"pass\":true,\"expected_seq\":${sub},\"comment\":\"claude ok\"}")?.text)?
+            assert r3.closed && r3.standing.passed.len() == 3 && r3.standing.satisfied
+            assert std.json.decode<NodeDoc>(api(.Get, "/nodes/${k3}", root, "")?.text)?.status == "done"
+            assert std.json.decode<Vec<VerdictItemDoc>>(api(.Get, "/verdicts", t_codex, "")?.text)?.is_empty()
+        }
+    }
+}
+
+test "separation of duty (403), subject_moved/not_verifiable/guarded (409), and unknown JSON field (400)" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"ENG\",\"title\":\"Engineering\"}")?.status == 201
+            let builder = bot(root, "builder", "stream:ENG", "\"read\",\"write\",\"claim\",\"verify\",\"spawn_bot\"", 2)?.token ?? ""
+            let child_of_builder = bot(builder, "builder-helper", "stream:ENG", "\"read\",\"verify\"", 0)?.token ?? ""
+            let no_verify = bot(root, "reader", "stream:ENG", "\"read\",\"write\"", 0)?.token ?? ""
+            let indie = bot(root, "indie", "stream:ENG", "\"read\",\"verify\"", 0)?.token ?? ""
+
+            let k = mk_verified(root, "Hardened", 1, .None)?
+            let plain = api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Plain\"}")?.applied()?.node ?? ""
+            let .Some(c) = api(.Post, "/nodes/${k}/claim", builder, "{\"ttl\":600}")?.applied()?.claim else { fail ApiError.not_found("claim") }
+            assert api(.Post, "/nodes/${k}/blocks", builder, "{\"schema\":\"proof@1\",\"body\":\"v1\",\"fence\":${c.fence}}")?.status == 201
+            assert api(.Post, "/nodes/${k}/release", builder, "{\"fence\":${c.fence}}")?.status == 200
+
+            // 403 self_verification.
+            let self_v = api(.Post, "/nodes/${k}/verdicts", builder, "{\"pass\":true}")?
+            assert self_v.status == 403 && self_v.code() == "self_verification"
+            let self_d = std.json.decode<NodeVerdictsDoc>(api(.Get, "/nodes/${k}/verdicts", builder, "")?.text)?
+            assert !self_d.can_verify && self_d.conflict_reason == .Some("self_verification")
+
+            // 403 descendant_verification.
+            let desc_v = api(.Post, "/nodes/${k}/verdicts", child_of_builder, "{\"pass\":true}")?
+            assert desc_v.status == 403 && desc_v.code() == "descendant_verification"
+            let desc_d = std.json.decode<NodeVerdictsDoc>(api(.Get, "/nodes/${k}/verdicts", child_of_builder, "")?.text)?
+            assert !desc_d.can_verify && desc_d.conflict_reason == .Some("descendant_verification")
+
+            // 403 missing_right (no verify right).
+            let no_r = api(.Post, "/nodes/${k}/verdicts", no_verify, "{\"pass\":true}")?
+            assert no_r.status == 403 && no_r.code() == "missing_right"
+
+            // 409 subject_moved.
+            let stale = api(.Post, "/nodes/${k}/verdicts", indie, "{\"pass\":true,\"expected_seq\":1}")?
+            assert stale.status == 409 && stale.code() == "subject_moved"
+
+            // 409 not_verifiable (plain node without verify=N).
+            let not_v = api(.Post, "/nodes/${plain}/verdicts", indie, "{\"pass\":true}")?
+            assert not_v.status == 409 && not_v.code() == "not_verifiable"
+
+            // 409 guarded (bot cannot close verify=N directly or forge verdict@1).
+            let bypass = api(.Patch, "/nodes/${k}", builder, "{\"labels\":{\"status\":\"done\"}}")?
+            assert bypass.status == 409 && bypass.code() == "guarded"
+            let forge = api(.Post, "/nodes/${k}/blocks", builder, "{\"schema\":\"verdict@1\",\"body\":\"PASS (subject 1)\"}")?
+            assert forge.status == 409 && forge.code() == "guarded"
+
+            // 400 unknown JSON field.
+            let bad = api(.Post, "/nodes/${k}/verdicts", indie, "{\"pass\":true,\"extra\":1}")?
+            assert bad.status == 400 && bad.code() == "unknown_field"
+        }
+    }
+}
+
+test "FAIL veto, revocation drop, OCap scoping, and browser form POST /n/{key}/verdict" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let builder = bot(root, "fixer", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let v1 = bot(root, "v1", "stream:ENG", "\"read\",\"verify\"", 0)?
+            let v2 = bot(root, "v2", "stream:ENG", "\"read\",\"verify\"", 0)?
+            let v3 = bot(root, "v3", "stream:ENG", "\"read\",\"verify\"", 0)?
+            let (t1, t2, t3) = (v1.token ?? "", v2.token ?? "", v3.token ?? "")
+
+            // Visible inside ENG-2 subtree, and a secret one outside under ENG-3.
+            let inside = mk_verified(root, "Inside verified", 2, .Some("ENG-2"))?
+            let secret = mk_verified(root, "Secret verified", 1, .Some("ENG-3"))?
+            assert api(.Patch, "/nodes/${inside}", builder, "{\"labels\":{\"status\":\"in-review\"}}")?.status == 200
+            assert api(.Patch, "/nodes/${secret}", builder, "{\"labels\":{\"status\":\"in-review\"}}")?.status == 200
+
+            // FAIL veto bounces in-review -> todo and shows in pulse.verdict_failed.
+            let fail_r = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${inside}/verdicts", t1, "{\"pass\":false,\"comment\":\"race condition\"}")?.text)?
+            assert !fail_r.passed && !fail_r.closed && fail_r.standing.failed.len() == 1
+            assert std.json.decode<NodeDoc>(api(.Get, "/nodes/${inside}", root, "")?.text)?.status == "todo"
+            let p_fail = std.json.decode<PulseDoc>(api(.Get, "/pulse", root, "")?.text)?
+            assert p_fail.verdict_failed == [inside.clone()] && p_fail.verifying == [secret.clone()]
+
+            // Even if v2 and v3 PASS on the same subject, v1's FAIL veto blocks quorum!
+            assert !std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${inside}/verdicts", t2, "{\"pass\":true}")?.text)?.closed
+            let blocked = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${inside}/verdicts", t3, "{\"pass\":true}")?.text)?
+            assert !blocked.closed && blocked.standing.passed.len() == 2 && blocked.standing.failed.len() == 1 && !blocked.standing.satisfied
+
+            // New evidence from sibling builder moves subject_seq, clearing stale FAIL/PASS; v2 passes, then v2 is revoked -> passed drops to 0.
+            assert api(.Post, "/nodes/${inside}/blocks", builder, "{\"schema\":\"proof@1\",\"body\":\"fixed race\"}")?.status == 201
+            assert api(.Patch, "/nodes/${inside}", builder, "{\"labels\":{\"status\":\"in-review\"}}")?.status == 200
+            let after_fix = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${inside}/verdicts", t2, "{\"pass\":true}")?.text)?
+            assert after_fix.standing.passed.len() == 1 && after_fix.standing.failed.is_empty()
+
+            // Revoking v2 drops its PASS immediately!
+            assert api(.Post, "/caps/${v2.cap ?? ""}/revoke", root, "")?.status == 200
+            let dropped = std.json.decode<NodeVerdictsDoc>(api(.Get, "/nodes/${inside}/verdicts", t3, "")?.text)?
+            assert dropped.passed.is_empty() && !dropped.satisfied
+
+            // Subtree-scoped caller only sees `inside`, never `secret` (403 out_of_scope).
+            let scoped = bot(root, "scoped-v", "subtree:ENG-2", "\"read\",\"verify\"", 0)?.token ?? ""
+            let scoped_list = std.json.decode<Vec<VerdictItemDoc>>(api(.Get, "/verdicts", scoped, "")?.text)?
+            assert scoped_list.len() == 1 && scoped_list[0].key == inside
+            let scoped_pulse = std.json.decode<PulseDoc>(api(.Get, "/pulse", scoped, "")?.text)?
+            assert scoped_pulse.verifying == [inside.clone()] && !scoped_pulse.verifying.contains(secret)
+            assert api(.Get, "/nodes/${secret}/verdicts", scoped, "")?.status == 403
+            assert api(.Post, "/nodes/${secret}/verdicts", scoped, "{\"pass\":true}")?.status == 403
+
+            // Browser form POST /n/{key}/verdict (with CSRF) works and closes on 2nd PASS.
+            let cookie1 = signed_in(t1)?
+            let p1 = page("/n/${inside}", cookie1)?
+            assert p1.status == 200 && p1.text.contains("action=\"/n/${inside}/verdict\"")
+            assert form("/n/${inside}/verdict", cookie1, "pass=true")?.status == 403
+            let f_pass1 = form("/n/${inside}/verdict", cookie1, "_csrf=${csrf_in(p1)}&pass=true&expected_seq=${dropped.subject_seq}&comment=browser+ok")?
+            assert f_pass1.status == 303 && f_pass1.location == "/n/${inside}"
+            let f_pass2 = std.json.decode<VerdictRecordedDoc>(api(.Post, "/nodes/${inside}/verdicts", t3, "{\"pass\":true,\"expected_seq\":${dropped.subject_seq}}")?.text)?
+            assert f_pass2.closed && f_pass2.standing.satisfied
+        }
+    }
+}

@@ -1,0 +1,117 @@
+/// CLI tests for `drip verify`, `--verify` / `--verifiers`, `plan.json` `"verify": N`,
+/// `drip spawn --rights read,verify`, `drip dag`/`drip show` verify tags, `drip inbox` wakeups,
+/// and the 40-line `drip --help` budget.
+namespace drip.cli
+
+test "drip --help stays within 40 lines and 88 columns, and verify/backup help work" {
+    let overview = help_text("")
+    let lines = std.text.lines(overview)
+    assert lines.len() <= 40
+    for l in lines { assert l.len() <= 88 }
+    assert overview.contains("verify [KEY|STREAM]") && overview.contains("'drip backup'")
+    assert help_text("verify").contains("--pass") && help_text("verify").contains("--fail") && help_text("verify").contains("--expected-seq")
+    assert help_text("backup").contains("drip backup DEST")
+    assert help_text("new").contains("--verify") && help_text("new").contains("--verifiers N")
+}
+
+test "drip new --verify / --verifiers, plan.json verify, spawn verify right, and verify workflow" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+
+                // --verify and --verifiers validation.
+                assert cli_as(root, ["new", "Bad zero", "--verifiers", "0"])?.status == 2
+                assert cli_as(root, ["new", "Bad big", "--verifiers", "65"])?.status == 2
+                assert cli_as(root, ["new", "Bad str", "--verifiers", "abc"])?.status == 2
+                assert cli_as(root, ["new", "Both", "--verify", "--verifiers", "2"])?.status == 2
+
+                let n1 = applied(cli_as(root, ["new", "One verifier", "--verify", "--json"])?)?.node ?? ""
+                let n2 = applied(cli_as(root, ["new", "Three panel", "--verifiers", "3", "--json"])?)?.node ?? ""
+                assert n1 == "ENG-1" && n2 == "ENG-2"
+
+                // plan.json with "verify": 3 (both preview and create).
+                let dir = std.r#test.TempDir.with_prefix("drip-verify-plan")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let plan_path = std.path.join(std.r#test.TempDir.path(dir), "plan.json")
+                let plan_json = "{\"stream\":\"ENG\",\"nodes\":[{\"id\":\"p1\",\"title\":\"Planned verified\",\"verify\":3}]}"
+                std.sys.write_text(plan_path, plan_json)?
+                let prev = cli(["plan", "preview", "--file", plan_path.clone()])?
+                assert prev.status == 0 && prev.out.contains("verify=3") && prev.out.contains("[VERIFY 0/3]")
+                let created = cli_as(root, ["new", "--file", plan_path.clone()])?
+                assert created.status == 0 && created.out.contains("ENG-3")
+
+                // Invalid plan verify is refused with exit 2.
+                let bad_plan = std.path.join(std.r#test.TempDir.path(dir), "bad.json")
+                std.sys.write_text(bad_plan, "{\"stream\":\"ENG\",\"nodes\":[{\"id\":\"p1\",\"title\":\"Bad\",\"verify\":0}]}")?
+                assert cli(["plan", "preview", "--file", bad_plan])?.status == 2
+
+                // Spawn builder and 3 verifiers with `verify` right, check whoami --check.
+                let builder = applied(cli_as(root, ["spawn", "builder", "--stream", "ENG", "--rights", "read,write,claim", "--json"])?)?.token ?? ""
+                let v1 = applied(cli_as(root, ["spawn", "codex", "--stream", "ENG", "--rights", "read,verify", "--json"])?)?.token ?? ""
+                let v2 = applied(cli_as(root, ["spawn", "agy", "--stream", "ENG", "--rights", "read,verify", "--json"])?)?.token ?? ""
+                let v3 = applied(cli_as(root, ["spawn", "claude", "--stream", "ENG", "--rights", "read,verify", "--json"])?)?.token ?? ""
+                let who = cli_as(v1, ["whoami", "--check", "ENG-2"])?
+                assert who.status == 0 && who.out.contains("read,verify") && who.out.contains("allowed        read,verify")
+
+                // Invite with verify right works too.
+                let inv = cli_as(root, ["invite", "reviewer", "--stream", "ENG", "--rights", "read,verify"])?
+                assert inv.status == 0 && inv.out.contains("invited")
+
+                // Builder claims ENG-2, posts proof, sets in-review, releases.
+                let c = applied(cli_as(builder, ["claim", "ENG-2", "--json"])?)?.claim
+                let .Some(lease) = c else { fail std.NotFound {} }
+                assert cli_as(builder, ["note", "ENG-2", "proof@1", "tests green", "--fence", "${lease.fence}"])?.status == 0
+                assert cli_as(builder, ["edit", "ENG-2", "--status", "in-review", "--fence", "${lease.fence}"])?.status == 0
+                assert cli_as(builder, ["release", "ENG-2", "--fence", "${lease.fence}"])?.status == 0
+
+                // drip inbox wakes verifiers with (verify).
+                let v_in = cli_as(v1, ["inbox"])?
+                assert v_in.status == 0 && v_in.out.contains("ENG-2") && v_in.out.contains("(verify)")
+
+                // drip dag, drip ls, drip show display [VERIFY 0/3].
+                assert cli_as(v1, ["dag", "ENG"])?.out.contains("[VERIFY 0/3]")
+                assert cli_as(v1, ["ls", "ENG"])?.out.contains("[VERIFY 0/3]")
+                assert cli_as(v1, ["show", "ENG-2"])?.out.contains("[VERIFY 0/3]")
+
+                // drip verify list & inspect.
+                let list = cli_as(v1, ["verify", "ENG"])?
+                assert list.status == 0 && list.out.contains("ENG-2") && list.out.contains("[VERIFY 0/3]") && list.out.contains("next: drip verify ")
+                let inspect = cli_as(v1, ["verify", "ENG-2"])?
+                assert inspect.status == 0 && inspect.out.contains("passed      0/3") && inspect.out.contains("next: drip verify ENG-2 --pass --expected-seq ")
+                assert inspect.out.contains("to fail it: drip verify ENG-2 --fail --expected-seq ")
+
+                let review_doc = std.json.decode<VerifyReview>(cli_as(v1, ["verify", "ENG-2", "--json"])?.out)?
+                let seq = review_doc.standing.subject_seq
+
+                // v1 records FAIL -> bounces to todo, [VERIFY FAIL] in dag/show, wakes builder with verdict_failed!
+                let failed = cli_as(v1, ["verify", "ENG-2", "--fail", "--expected-seq", "${seq}", "--comment", "missing edge test"])?
+                assert failed.status == 0 && failed.out.contains("failed ENG-2")
+                assert cli_as(v1, ["dag", "ENG"])?.out.contains("[VERIFY FAIL]")
+                assert cli_as(v1, ["show", "ENG-2"])?.out.contains("[VERIFY FAIL]")
+                let b_in = cli_as(builder, ["inbox"])?
+                assert b_in.status == 0 && b_in.out.contains("ENG-2") && b_in.out.contains("verdict_failed")
+
+                // Builder fixes and resubmits -> new subject_seq.
+                assert cli_as(builder, ["note", "ENG-2", "proof@1", "added edge test"])?.status == 0
+                assert cli_as(builder, ["edit", "ENG-2", "--status", "in-review"])?.status == 0
+                let seq2 = std.json.decode<VerifyReview>(cli_as(v1, ["verify", "ENG-2", "--json"])?.out)?.standing.subject_seq
+                assert seq2 > seq
+
+                // Stale seq fails with exit 4.
+                assert cli_as(v1, ["verify", "ENG-2", "--pass", "--expected-seq", "${seq}"])?.status == 4
+
+                // 3 verifiers pass -> quorum closes ENG-2 to done!
+                let p1 = cli_as(v1, ["verify", "ENG-2", "--pass", "--expected-seq", "${seq2}", "--comment", "codex pass", "--idem", "p1"])?
+                assert p1.status == 0 && p1.out.contains("passed ENG-2 (1/3 passed")
+                assert cli_as(v2, ["dag", "ENG"])?.out.contains("[VERIFY 1/3]")
+                let p2 = cli_as(v2, ["verify", "ENG-2", "--pass", "--expected-seq", "${seq2}", "--comment", "agy pass"])?
+                assert p2.status == 0 && p2.out.contains("passed ENG-2 (2/3 passed")
+                let p3 = cli_as(v3, ["verify", "ENG-2", "--pass", "--expected-seq", "${seq2}", "--comment", "claude pass"])?
+                assert p3.status == 0 && p3.out.contains("passed ENG-2 (3/3 passed") && p3.out.contains("quorum reached, closed to done")
+            }
+        }
+    }
+}

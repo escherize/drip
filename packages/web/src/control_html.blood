@@ -72,8 +72,12 @@ priv fn control_path(stream: Option<drip.domain.StreamKey>, away: Option<Away>) 
 pub enum NeedReason {
     /// A gate that only a person's decision closes.
     Decision
+    /// An open `verify=N` node with a standing `FAIL` verdict.
+    VerdictFailed
     /// A lease about to run out, not renewed since half of its term was left.
     LeaseEnding
+    /// An open `in-review` `verify=N` node awaiting independent verdicts.
+    Verify
     /// In review with a `proof@1`, and nobody holds it.
     Review
 }
@@ -81,8 +85,10 @@ pub enum NeedReason {
 priv fn NeedReason.rank(r: NeedReason) -> u64 {
     match r {
         .Decision => 0,
-        .LeaseEnding => 1,
-        .Review => 2,
+        .VerdictFailed => 1,
+        .LeaseEnding => 2,
+        .Verify => 3,
+        .Review => 4,
     }
 }
 
@@ -100,6 +106,10 @@ pub struct Need {
     pub proof: Option<u64> = .None
     /// How many issues an approval makes free to go on, as far as the reader sees.
     pub frees: u64 = 0
+    /// Verification counts for `.Verify` / `.VerdictFailed`.
+    pub verify_passed: u64 = 0
+    pub verify_required: u64 = 0
+    pub verify_failed: u64 = 0
 }
 
 /// A live lease, and the last thing its holder did on the issue under it.
@@ -203,6 +213,30 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
             continue
         }
         if n.is_gate() { continue }
+        if n.verify_required() >= 1 {
+            let vs = st.verdict_standing(n.key, now)
+            if !vs.failed.is_empty() {
+                let last_fail = vs.failed[vs.failed.len() - 1]
+                let since = event_at_seq(events, last_fail.seq) ?? n.updated_at
+                needs.push(Need {
+                    key: n.key.clone(), reason: .VerdictFailed, since, who: last_fail.verifier.clone(),
+                    verify_passed: vs.passed.len(), verify_required: vs.required, verify_failed: vs.failed.len(),
+                })
+                continue
+            }
+            if drip.state.is_review_status(n.status()) && !vs.satisfied {
+                let proof = newest_proof(st, n.key)
+                let (since, who, proof_seq) = match proof {
+                    .Some(p) => (p.at, p.author.clone(), Option<u64>.Some(p.seq)),
+                    .None => (n.updated_at, n.created_by.clone(), Option<u64>.None),
+                }
+                needs.push(Need {
+                    key: n.key.clone(), reason: .Verify, since, who, proof: proof_seq,
+                    verify_passed: vs.passed.len(), verify_required: vs.required,
+                })
+                continue
+            }
+        }
         if drip.state.is_review_status(n.status()) {
             if !leases.contains(n.key) && newest_proof(st, n.key) is .Some(p) {
                 needs.push(Need { key: n.key.clone(), reason: .Review, since: p.at, who: p.author.clone(), proof: .Some(p.seq) })
@@ -325,6 +359,11 @@ priv fn newest_proof(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Optio
     let out: Option<drip.state.Block> = .None
     for bl in st.blocks_of(k) { if bl.schema.as_str() == "proof@1" { out = .Some(bl.clone()) } }
     out
+}
+
+priv fn event_at_seq(events: [drip.event.LogEvent], seq: u64) -> Option<u64> {
+    for e in events { if e.seq == seq { return .Some(e.at) } }
+    .None
 }
 
 /// When the last of what `k` waited for went away, and which issue that was.
@@ -585,7 +624,9 @@ priv fn control_note(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
 priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, x: Need, here: str, now: u64) {
     let (id, tone, word, anchor): (str, str, str, str) = match x.reason {
         .Decision => ("decide", "badge--amber", "Decision", "gate"),
+        .VerdictFailed => ("verdict-fail", "badge--red", "VERIFY FAIL", "verify"),
         .LeaseEnding => ("lease", "badge--red", "Lease ending", "claim"),
+        .Verify => ("verify", "badge--amber", "VERIFY ${x.verify_passed}/${x.verify_required}", "verify"),
         .Review => ("review", "badge--violet", "Review", "status"),
     }
     b.open("li")
@@ -604,11 +645,21 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
             control_time(mut b, "since", x.since, now)
             b.text(if x.frees == 0 { "." } else { ". An approval unlocks ${counted(x.frees, "issue", "issues")}." })
         },
+        .VerdictFailed => {
+            b.text("recorded FAIL ")
+            control_time(mut b, "ago", x.since, now)
+            b.text(" (${x.verify_passed}/${x.verify_required} passed, ${x.verify_failed} failed).")
+        },
         .LeaseEnding => {
             b.text("has not renewed for ")
             control_time(mut b, "since", x.since, now)
             b.text(". ")
             control_time(mut b, "until", x.until ?? now, now)
+        },
+        .Verify => {
+            b.text("awaits independent verification (${x.verify_passed}/${x.verify_required} passed). Updated ")
+            control_time(mut b, "ago", x.since, now)
+            b.text(".")
         },
         .Review => {
             b.text("posted a proof ")
@@ -622,6 +673,8 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
         // What is being decided: the newest finding or description.
         if latest_note(st, blobs, x.key, ["finding@1", "body@1"]) is .Some((bl, line)) { noted(mut b, st, bl, line, now) }
         decide_here(mut b, st, v, x.key, here)
+    } else if x.reason is .VerdictFailed {
+        if latest_note(st, blobs, x.key, [drip.state.VERDICT_SCHEMA]) is .Some((bl, line)) { noted(mut b, st, bl, line, now) }
     } else {
         control_note(mut b, st, blobs, x.key)
     }
@@ -690,7 +743,14 @@ priv fn latest_note(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: d
     let out: Option<(drip.state.Block, str)> = .None
     for bl in st.blocks_of(k) {
         if !tags.contains(bl.schema.as_str()) || blobs.is_redacted(bl.payload) { continue }
-        let line: str = note_line(blobs.text(bl.payload) ?? "")
+        let raw: str = blobs.text(bl.payload) ?? ""
+        let body: str = if bl.schema.as_str() == drip.state.VERDICT_SCHEMA {
+            match parse_verdict_text(raw) {
+                .Some(pv) => if pv.comment.is_empty() { raw } else { pv.comment },
+                .None => raw,
+            }
+        } else { raw }
+        let line: str = note_line(body)
         if !line.is_empty() { out = .Some((bl.clone(), line)) }
     }
     out

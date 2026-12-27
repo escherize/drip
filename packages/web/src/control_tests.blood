@@ -588,3 +588,82 @@ test "the control room's scripts write text, never markup, and share the page's 
     let css = control_css()
     assert css.contains("prefers-reduced-motion:reduce") && css.contains("max-width:720px")
 }
+
+// ---------------------------------------------------------------- verification UI & control room
+
+test "verdict@1 card, VERIFY pills on board/list/DAG/detail, replay hides form, and /control surfacing" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let now = drip.engine.Clock.now()
+        // Spawn two independent verifiers and one builder.
+        let v1_res = g.fx.eng.run(g.fx.root, .SpawnBot {
+            display: wtitle("Codex (@codex)")?,
+            request: drip.ocap.CapRequest { scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights { read: true, verify: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn },
+        })?
+        let .Spawned(v1) = v1_res else { fail drip.engine.EngineError.Invalid { why: "expected bot" } }
+        let v2_res = g.fx.eng.run(g.fx.root, .SpawnBot {
+            display: wtitle("Agy (@agy)")?,
+            request: drip.ocap.CapRequest { scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights { read: true, verify: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn },
+        })?
+        let .Spawned(v2) = v2_res else { fail drip.engine.EngineError.Invalid { why: "expected bot" } }
+        let v1_viewer = Viewer { principal: v1.bot.clone(), cap: v1.cap.clone(), csrf: "v1-csrf" }
+        let v2_viewer = Viewer { principal: v2.bot.clone(), cap: v2.cap.clone(), csrf: "v2-csrf" }
+
+        // Create a verify=3 issue, let builder (bot) claim/prove/set in-review/release.
+        let vk = wmk(mut g.fx.eng, g.fx.root, .Some("DRIP-3"), "Verify panel task", [drip.event.Label.of("verify", "3")])?
+        let vk_str = vk.as_str()
+        let _ = g.fx.eng.run(g.fx.bot.token, .AcquireClaim { node: vk.clone(), ttl: 3600 })?
+        let fence: Option<u64> = if g.fx.eng.state().claim(vk) is .Some(c) { .Some(c.fence) } else { .None }
+        let _ = g.fx.eng.run(g.fx.bot.token, .AppendBlock { node: vk.clone(), schema: drip.domain.SchemaTag.parse("proof@1") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }, body: "All tests pass", expected_seq: .None, fence })?
+        let _ = g.fx.eng.run(g.fx.bot.token, .UpdateNode { node: vk.clone(), title: .None, set: status_is("in-review"), clear: [], expected_seq: .None, fence })?
+        let _ = g.fx.eng.run(g.fx.bot.token, .ReleaseClaim { node: vk.clone(), fence })?
+
+        // /control surfaces unverified in-review verify=3 node as Verify.
+        let c0 = room(g)?
+        assert needs_in(c0).contains("Verify ${vk_str}")
+        let ctl0 = room_part(room_page(g, v1_viewer)?)
+        assert ctl0.contains("VERIFY 0/3") && ctl0.contains("href=\"/n/${vk_str}#verify\"")
+
+        // v1 records PASS -> VERIFY 1/3 pill on board, list, DAG, detail, and rich verdict@1 card!
+        let _ = g.fx.eng.run(v1.token, .RecordVerdict { node: vk.clone(), passed: true, expected_seq: .None, comment: "Checked **every** invariant." })?
+        let st = g.fx.eng.state()
+        let blobs = g.fx.eng.blobs()
+        let evs = g.fx.eng.events()?
+
+        let board = render_board_view(st, v2_viewer, g.fx.stream, now).as_str()
+        let list = render_list_view(st, v2_viewer, g.fx.stream, [], false, now).as_str()
+        let dag = render_dag_view(st, v2_viewer, g.fx.stream, .None, now).as_str()
+        let detail = render_node_detail(st, blobs, evs, v2_viewer, vk, now).as_str()
+        assert check_page(board) && board.contains("VERIFY 1/3")
+        assert check_page(list) && list.contains("VERIFY 1/3")
+        assert check_page(dag) && dag.contains("VERIFY 1/3")
+        assert check_page(detail) && detail.contains("VERIFY 1/3")
+        assert detail.contains("block--verdict") && detail.contains("fact--good\">PASS</span>") && detail.contains("Codex (@codex)")
+        assert detail.contains("<strong>every</strong>")
+        assert detail.contains("action=\"/n/${vk_str}/verdict\"") && detail.contains("name=\"pass\" value=\"true\"")
+
+        // Builder (conflicted) sees refusal instead of form.
+        let builder_detail = render_node_detail(st, blobs, evs, bot_viewer(g.fx), vk, now).as_str()
+        assert !builder_detail.contains("action=\"/n/${vk_str}/verdict\"")
+
+        // Replay strictly hides verdict form!
+        let replay_v = Viewer { replay: .Some(ReplayStamp { seq: 1, last: 2, at: now, root: "00", base: node_path(vk) }), ..v2_viewer.clone() }
+        let replay_detail = render_node_detail(st, blobs, evs, replay_v, vk, now).as_str()
+        assert check_page(replay_detail) && !replay_detail.contains("action=\"/n/${vk_str}/verdict\"") && !replay_detail.contains("<form")
+
+        // v2 records FAIL -> VERIFY FAIL pill + VerdictFailed in /control.
+        let _ = g.fx.eng.run(v2.token, .RecordVerdict { node: vk.clone(), passed: false, expected_seq: .None, comment: "Found regression" })?
+        let c_fail = room(g)?
+        assert needs_in(c_fail).contains("VerdictFailed ${vk_str}")
+        let ctl_fail = room_part(room_page(g, v1_viewer)?)
+        assert ctl_fail.contains("VERIFY FAIL") && ctl_fail.contains("Found regression")
+        let fail_detail = render_node_detail(g.fx.eng.state(), g.fx.eng.blobs(), g.fx.eng.events()?, v1_viewer, vk, now).as_str()
+        assert fail_detail.contains("fact--bad\">FAIL</span>") && fail_detail.contains("VERIFY FAIL")
+
+        // Moving subject marks prior verdict@1 cards as stale, and revoking v1 marks its card revoked.
+        wblock(mut g.fx.eng, g.fx.root, vk_str, "proof@1", "Fixed regression")?
+        let _ = g.fx.eng.run(g.fx.root, .RevokeCapability { cap: v1.cap.clone() })?
+        let stale_detail = render_node_detail(g.fx.eng.state(), g.fx.eng.blobs(), g.fx.eng.events()?, v2_viewer, vk, now).as_str()
+        assert stale_detail.contains("stale (subject moved to seq ") && stale_detail.contains("revoked (does not count)")
+    }
+}

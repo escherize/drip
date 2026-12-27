@@ -91,7 +91,7 @@ priv fn assert_judged(t: Tool, args: str, ok: bool) fails { std.json.Bad } {
 }
 
 test "every example fits its schema, and nothing takes an unknown argument" {
-    assert mcp_tools().len() == 18
+    assert mcp_tools().len() == 19
     for t in mcp_tools() {
         assert_judged(t, t.example, true)?
         assert_judged(t, with_member(t.example, "\"cmd\":\"ls\""), false)?
@@ -107,7 +107,12 @@ test "every example fits its schema, and nothing takes an unknown argument" {
             }
             let without = "{${std.text.join(rest, ",")}}"
             assert_judged(t, without, !a.required)?
-            for bad in ["null", "true", "{}", "-1", "1.5", "\"\"", "[\"\"]", "[{}]"] { assert_judged(t, with_member(without, "\"${a.name}\":${bad}"), false)? }
+            let bads: Vec<str> = if a.kind is .Bool {
+                ["null", "1", "{}", "-1", "1.5", "\"\"", "\"true\"", "[\"\"]", "[{}]"]
+            } else {
+                ["null", "true", "{}", "-1", "1.5", "\"\"", "[\"\"]", "[{}]"]
+            }
+            for bad in bads { assert_judged(t, with_member(without, "\"${a.name}\":${bad}"), false)? }
         }
         // Each tool that writes takes idem and says when to; no other does.
         let writes = !t.annotations.read_only
@@ -475,6 +480,55 @@ test "an issue may be called key, id or issue, and a malformed call is shown a g
                     let no = try check_arguments(t, .Some(std.json.Value.parse(args)?))
                     assert no is .Err(e) && e.message.starts_with(why) && e.message.ends_with(". A call takes, for example: ${t.example}") && t.example.contains("evidence")
                 }
+            }
+        }
+    }
+}
+
+test "drip_verify is gated on Right.Verify, records verdicts, and drip_create_issue supports verify" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let w = applied(cli_as(root, ["spawn", "builder", "--stream", "ENG", "--rights", "read,write,claim,spawn_issue", "--json"])?)?.token ?? ""
+                let v1 = applied(cli_as(root, ["spawn", "v1", "--stream", "ENG", "--rights", "read,verify", "--json"])?)?.token ?? ""
+                let v2 = applied(cli_as(root, ["spawn", "v2", "--stream", "ENG", "--rights", "read,verify", "--json"])?)?.token ?? ""
+
+                // Visibility gated on Right.Verify.
+                let w_tools = at(mcp(w, [modern(1, "tools/list", "")])?[0], ["result", "tools"])?
+                let v_tools = at(mcp(v1, [modern(1, "tools/list", "")])?[0], ["result", "tools"])?
+                assert !w_tools.encode().contains("\"drip_verify\"")
+                assert v_tools.encode().contains("\"drip_verify\"")
+
+                // drip_create_issue with verify: 2.
+                let made = tool(w, "drip_create_issue", "{\"title\":\"Verified via MCP\",\"verify\":2,\"idem\":\"mc1\"}")?
+                assert text_in(made, "node")? == "ENG-1"
+                let shown = tool(v1, "drip_show", "{\"node\":\"ENG-1\"}")?
+                assert number_in(shown.get("node")?, "verify_required")? == 2
+                let seq = number_in(shown.get("node")?, "verify_subject_seq")?
+
+                // Builder claims and proves, cannot verify (missing right -> 403).
+                let claimed = tool(w, "drip_claim", "{\"node\":\"ENG-1\"}")?
+                let fence = number_in(claimed, "fence")?
+                let _ = tool(w, "drip_submit_proof", "{\"node\":\"ENG-1\",\"fence\":${fence},\"summary\":\"ok\",\"checks\":[{\"command\":\"test\",\"result\":\"exit 0\",\"evidence\":\"ok\"}]}")?
+                let _ = tool(w, "drip_release", "{\"node\":\"ENG-1\",\"fence\":${fence}}")?
+                assert refused_tool(w, "drip_verify", "{\"node\":\"ENG-1\",\"pass\":true}")?.code == "missing_right"
+
+                // Stale expected_seq refused with subject_moved.
+                assert refused_tool(v1, "drip_verify", "{\"node\":\"ENG-1\",\"pass\":true,\"expected_seq\":${seq}}")?.code == "subject_moved"
+
+                let seq2 = number_in(tool(v1, "drip_show", "{\"node\":\"ENG-1\"}")?.get("node")?, "verify_subject_seq")?
+                let r1 = tool(v1, "drip_verify", "{\"node\":\"ENG-1\",\"pass\":true,\"expected_seq\":${seq2},\"comment\":\"v1 ok\",\"idem\":\"mv1\"}")?
+                assert r1.get("passed")?.as_bool() == .Some(true) && r1.get("closed")?.as_bool() == .Some(false) && r1.get("replayed")?.as_bool() == .Some(false)
+                let r1_again = tool(v1, "drip_verify", "{\"node\":\"ENG-1\",\"pass\":true,\"expected_seq\":${seq2},\"comment\":\"v1 ok\",\"idem\":\"mv1\"}")?
+                assert r1_again.get("replayed")?.as_bool() == .Some(true)
+
+                // Second verifier reaches quorum and closes.
+                let r2 = tool(v2, "drip_verify", "{\"node\":\"ENG-1\",\"pass\":true,\"expected_seq\":${seq2},\"comment\":\"v2 ok\"}")?
+                assert r2.get("closed")?.as_bool() == .Some(true)
+                assert r2.get("standing")?.get("satisfied")?.as_bool() == .Some(true)
             }
         }
     }
