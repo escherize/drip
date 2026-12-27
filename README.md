@@ -1,177 +1,171 @@
 # drip
 
-drip is a causal work tracker for people and coding agents. Model a goal as a graph of verifiable work, claim a node before editing, and give each worker a credential bounded to its assignment. Keep the evidence with the issue so the next person or agent can pick up where you left off.
+**Manual task tracking is dead.** Dragging Kanban cards and writing status updates made sense when humans coded at 1×. When you run 5–20 coding agents (Claude Code, Codex, Antigravity, OpenCode) in parallel around the clock, nobody is short on tickets.
 
-## Thesis
+Four much harder problems blow up instead:
 
-The Bitter Lesson favors coordination primitives that stay useful as agents improve. In drip, the kernel owns causal edges, exclusive leases, typed evidence, and delegated authority. Teams put their review queues, workflow labels, and playbooks in views and skills.
+1. **Authority boundaries** — stopping a single worker from wrecking an unrelated subtree or spawning a runaway bot loop.
+2. **Independent verification** — stopping agents from self-grading broken diffs and closing their own issues.
+3. **Irreversible approvals** — halting deploys, migrations, and deletions until a human signs off on the exact evidence.
+4. **Flight-recorder visibility** — knowing what actually happened while you were away, across every harness.
 
-- **Blood v0.0.22** provides typed boundaries and effect interfaces. Core and web hold zero ambient I/O capabilities.
-- **Object capabilities** bind authority to a principal, scope, rights, lifetime, and delegation depth. A worker can receive access to one issue subtree. Every authorization checks the live grant chain, so revoking an ancestor disables its descendants.
-- **Linear Ghosts of Departed Proofs** make kernel mutations consume sealed witnesses for authorization, acyclicity, lease ownership, attenuation, or a person's approval as required by the operation.
-- **A semi-immutable Merkle event log** preserves causal history. The log commits to payload hashes, with bytes stored in a content-addressed blob store. Redaction replaces the bytes with a tombstone and records a new event. Replay verifies the chain and reconstructs the projection.
+**drip** is a single-binary, SQLite-backed causal DAG, event log, and object-capability kernel built for those four problems. Every capability on this page compiles, passes tests, and is state-space model-checked in `pkg/verify` today.
 
-## Architecture
+[skill.md](docs/skill.md) · [Recipes](docs/recipes.md) · [llms-full.txt](docs/llms-full.txt) · [MCP](docs/MCP.md) · [Setup](docs/SETUP.md) · [DESIGN.md](DESIGN.md) · [Why not Vercel Board?](docs/WHY_NOT_VERCEL_BOARD.md)
 
-```mermaid
-flowchart LR
-    CLI[drip CLI] --> Server[HTTP API and SSE]
-    Web[Web UI] --> Server
-    Server --> Core[Blood kernel]
-    Core -->|proof-gated events| Log[(SQLite WAL event log)]
-    Log -->|payload hashes| Blobs[(Redactable blobs)]
-    Log -->|deterministic fold| State[Work DAG, claims, grants, and evidence]
-    State --> Views[Board, list, DAG, and custom views]
-    Views --> Server
+## Start here: let your agent study how you work
+
+Paste this into Claude Code, Codex, Antigravity, or OpenCode:
+
+```text
+Read https://escherize.com/drip/skill.md and run drip status --json. Study how I work in this repo, show me where drip fits, and help me set it up.
 ```
 
-`parent_of` records decomposition. `blocks` records a prerequisite, directed from the producer to the dependent. The Ready Frontier identifies work eligible for a claim. The exclusive lease settles who gets the node when two workers see it ready.
+drip gives you hard primitives without forcing a rigid process. Your agent inspects your repo, harnesses, and habits read-only first, then proposes a minimal setup tailored to how you already work — changing nothing until you confirm.
 
-[Architecture specification](DESIGN.md) · [Why not Vercel Board?](docs/WHY_NOT_VERCEL_BOARD.md) · [skill.md](docs/skill.md) · [llms-full.txt](docs/llms-full.txt) · [Recipes](docs/recipes.md) · [Agent setup](docs/SETUP.md) · [MCP](docs/MCP.md)
+### Or try the demo yourself
 
-## Quickstart
-
-Send your agent:
-
-```
-Read https://escherize.com/drip/skill.md and run drip status --json, then teach me what drip can do and help me set it up for how I work.
-```
-
-Or try the [v0.6.1 release](https://github.com/escherize/drip/releases/tag/v0.6.1) yourself, with sample work loaded (Linux x86_64, glibc 2.38 or later):
+Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.0 release](https://github.com/escherize/drip/releases/tag/v0.7.0) with sample work preloaded:
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.6.1/drip-v0.6.1-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.6.1-linux-x86_64 && ./drip up --demo
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.0/drip-v0.7.0-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.7.0-linux-x86_64 && ./drip up --demo
 ```
 
-The first start prints a root token once, along with the address to sign in at. On older distributions, such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), and on other platforms, [build from source](#build-from-source).
-
-### First commands
-
-The agent setup installs `drip` on your `PATH` and signs you in. If you ran the release by hand, use `./drip` from a second terminal in the same directory, with `DRIP_TOKEN` set to the root token.
-
-Create a stream (a project), add an issue, and inspect the graph:
-
-```sh
-drip stream DRIP "Core"
-drip new "Verify the importer against a representative fixture" --stream DRIP
-drip dag DRIP
-```
-
-`ls`, `new`, and `dag` need no stream when the workspace has only one, or when your profile has a default: `drip login --stream DRIP` saves one at sign-in, and `drip stream --default DRIP` changes it. Run `drip -h` for every command on one screen.
-
-Use the issue ID returned by `drip new` in the delegation command. This example assumes DRIP-1:
-
-```sh
-drip spawn worker-1 --under DRIP-1 --rights read,write,claim --depth 0 --ttl 2h --env
-```
-
-Deliver the emitted credential privately to the worker process. `DRIP_TOKEN` wins over `DRIP_PROFILE` and any saved profile, so the worker acts as itself. It checks `drip whoami`, claims the ready node, runs the acceptance checks, and attaches findings and proof. The reviewer checks the evidence and closes the node. The coordinator retires the capability.
+The first start prints a root token once and the local URL to open. On macOS or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
 
 ### Build from source
 
-With [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later:
+Requires [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16+:
 
 ```sh
 git clone https://github.com/escherize/drip && cd drip
 blood build drip.cli.main -o drip
 ```
 
-## How to organize work
+## Five failures at 5–20 parallel agents — and the shipped physics that kills them
 
-Four levels, from the widest to the narrowest. Each has a matching capability scope, so the way you divide the work is also the way you hand it out.
+### 1. Runaway blast radius & sub-agent loops → Attenuable subtree capabilities + instant cascading revoke
 
-| Level | Use one per | Make it | Matching scope |
-| --- | --- | --- | --- |
-| Workspace | team: one server, one database, one event log | `drip up` | `*` |
-| Stream | repository, product or domain | `drip stream CORE "Core"` | `stream:CORE` |
-| Milestone | release or initiative: a root issue labelled `kind=milestone` | `drip new "Ship v1.0" --milestone` | `subtree:CORE-1` |
-| Issue | unit that one worker can claim, finish and prove | `drip new "Write the importer" --parent CORE-1` | `subtree:CORE-2` |
-
-**Milestone or new stream?** Add a milestone when the work ends and belongs to a stream you already have: a release, a migration, a launch. Add a stream when the work has no end date and its own repository, product or audience. Do not make a stream per release, per sprint or per agent. Progress adds up below a milestone, and a parent and its children always share a stream. A `blocks` link may cross streams, so a website launch can wait for an API release.
+drip has zero ambient authority and no global "admin" bit. Every bot credential chains back to a root grant and strictly attenuates (`scope`, `rights`, `max_bot_depth`, `ttl`). Scope a worker to one issue subtree with `--depth 0`, watch the live delegation tree at `/agents`, and revoke an ancestor capability to kill every descendant bot, active lease, and live SSE stream instantaneously:
 
 ```sh
-drip spawn planner --stream CORE --rights read,write,claim,spawn_issue,spawn_bot --depth 1 --ttl 8h --env
-drip spawn worker-1 --under CORE-2 --ttl 2h --env
+drip spawn worker-1 --under PAY-12 --rights read,write,claim --depth 0 --ttl 2h --save-profile worker-1
+drip agents                  # inspect live principal + capability chains (or open /agents)
+drip revoke cap_...          # immediately invalidates this cap, every descendant, their leases, and SSE streams
 ```
 
-The planner runs one stream. The worker reaches one issue and whatever is below it. Without `--stream` or `--under` a bot gets your own scope, which for the root token is `*`, so always name one.
+### 2. Agents self-grading broken work → Independent `verify` right + sealed `VerdictProof`
 
-## Watch and steer
-
-All of it needs only the server and a browser, and each reader sees only what their scope allows.
-
-- **Control room** (`/control`, or press `g` then `c`). What needs a person, most urgent first: gates to decide, leases about to end without a recent renewal, and proven work in review that nobody holds. Each gate shows its evidence with **Approve** and **Reject** beside it. Then come the active workers, plus Ready next and Recently finished.
-- **Away digest**, at the top of the control room. It counts what was finished in the last 1h, 6h, 24h or 7d. Press **Mark caught up** when you leave, and **Since last visit** shows what was finished after that. The browser remembers the moment, not the server.
-- **Live graph** (`/s/CORE/dag`). Claimed cards pulse and count down to the end of their lease. When an issue closes, a ripple runs along its edges to the work it unlocked. The page follows the server without reloading.
-- **Critical path**. The button on the graph lights the longest chain of open issues that wait for each other, and the inspector says how many open issues each one holds up. It counts issues, not hours: drip has no estimates.
-- **Plan on the graph**. With the right to write, select an issue and use **Plan** in the inspector to add a child, a blocker or a blocked issue, or to remove a link, with Undo. An issue's own page adds links in either direction: `From` or `To`.
-- **Live delegation tree** (`/agents`). New bots appear under whoever spawned them, with the issues they hold. Point at a revoke button to see everything that would end with it. "Working now" keeps only the branches that hold a lease.
-- **Replay**. Press **Replay** on the graph, an issue's page, the agents page or a saved view, then drag, step, or play it at 1, 4 or 16 events a second. On a graph or an issue the bar steps only over the events that touched it, and cards glide from one moment to the next. Nothing moves if your system asks for reduced motion. The bar shows the Merkle root of each moment and whether the log reaches it. `?at=` takes an event number or an RFC 3339 time, so a moment is a link: `/s/CORE/dag?at=120`.
-
-## Plan, search and show your work
+Mark work with `--verify` (`verify=1`) or `--verifiers 3` (`verify=3`) for a multi-model review panel (e.g., Codex + Antigravity + Claude) minted with only `--rights read,verify`. The kernel mathematically blocks any builder **and any bot it spawns at any depth** from verifying (`self_verification` / `descendant_verification`), and refuses early closes, stripping/lowering `verify=N`, or forging `verdict@1`. A `FAIL` vetoes auto-close and bounces `in-review` → `todo`; editing work advances `subject_seq` so prior passes go stale; reaching quorum auto-closes to `done` without ever granting verifiers `write` or `claim`; revoking a verifier drops its standing pass live:
 
 ```sh
-drip plan preview --file plan.json            # draw a JSON plan and its critical path; needs no server
-drip dag CORE --critical                      # mark the critical path, and what each issue unblocks
-drip search "importer last line"              # titles, labels and notes, best match first
-drip attach-file CORE-2 shot.png --alt "The import screen" --fence 118
+drip new "Ship constant-time HMAC verifier" --parent SEC-1 --verifiers 3
+drip spawn codex-rev --under SEC-3 --rights read,verify --depth 0 --ttl 4h --save-profile codex-rev
+drip --profile codex-rev verify SEC-3 --pass --expected-seq 37 --comment "Branchless XOR loop verified."
+drip --profile claude-rev verify SEC-3 --fail --expected-seq 37 --comment "Early return leaks MAC length."
 ```
 
-**Search** ranks with BM25F, written in Blood inside the binary, so there is no index to run. It sees only issues the caller may read, and an issue key finds that issue first. In the browser, press Cmd+K or Ctrl+K: results appear as you type, and the last word may be unfinished. Agents have the `drip_search` tool, and HTTP clients `GET /api/v1/search?q=WORDS`.
+### 3. Irreversible actions while you're away → Human-only cryptographic gates
 
-**Attachments** are png, jpg, webp, gif, txt, log, md or json files of up to 5 MiB. Attach one with `drip attach-file`, the form on an issue's page, or `POST /api/v1/nodes/{key}/attachments`. The file is stored once under its BLAKE3 hash and served from the same origin at `/blobs/{hash}`, only to those who may read an issue that has it. `drip show KEY` prints the payload hash of the `attachment@1` block. Redact that with `drip log --redact HASH`, and once no other block refers to the file, its bytes are deleted.
-
-**Cards.** The web UI reads four kinds of note and puts the verdict first. The text is plain Markdown and stays below in full. The server checks none of it, so a card shows what its author claims.
-
-| Block | Start it with | The card opens on |
-| --- | --- | --- |
-| `proof@1` | The commit, then each check with its result: `` `make test`: 212 passed, 0 failed `` | Commit, test count, and a verdict for each `blood`, `cargo`, `go`, `npm test` or `verify-*` check |
-| `finding@1` | The severity: `P1: the importer drops the last line`. Say "Decision needed" if it is | Severity, and whether it needs a decision |
-| `decision@1` | The call in one sentence, then a line that starts with `Why:` | The call, above the reasons |
-| `handoff@1` | `Done:`, `Next:` and `Watch out:`, each on a line of its own | Those three parts |
-
-## Ask a person first
-
-A gate is an issue that only a person's decision closes. Bots can ask, look and check, but the kernel refuses a bot's decision however it is sent. Whatever the gate blocks waits: until a person approves, no bot can claim or close it, or anything further down the line. A person still can.
+Put a `kind=gate` issue in front of any deploy, migration, or destructive action. Bots can attach evidence and poll status, but the kernel refuses every bot attempt to decide, unlink, or claim/close past a gate. People approve or reject from the CLI, the gate's page (`/n/KEY`), or inline in `/control`. Approvals pin to `--expected-seq`: if evidence changes afterwards, `--check` exits `4`:
 
 ```sh
-drip new "Deploy to production" --parent CORE-1                                                  # CORE-3
-drip new "Deploy to production?" --parent CORE-1 --label kind=gate --body "Staging is green."   # CORE-4
-drip link CORE-4 CORE-3               # the deploy waits for the gate
-drip gate                             # what awaits a decision
-drip gate CORE-4                      # the evidence
-drip gate CORE-4 --approve --comment "Tested on staging"
-drip gate CORE-4 --check && ./deploy.sh
+drip new "Deploy billing migration?" --parent REL-1 --label kind=gate --body "Staging green; dry-run clean."
+drip link REL-4 REL-3                                          # REL-3 waits on gate REL-4
+drip gate REL-4 --approve --expected-seq 18 --comment "Checked staging diff."
+drip gate REL-4 --check && ./deploy.sh                         # exits 0 only while approval still stands
 ```
 
-People can also decide on the gate's page, from a phone if they like, or in the control room. A decision counts for the version that was read: if the evidence changed meanwhile, nothing is decided. `--check` exits 0 only while an approval stands, so run it right before acting.
+### 4. 20-pane tmux fatigue ("what happened while I was away?") → Control Room, critical-path DAG & `?at=SEQ` replay
 
-## Connect an agent over MCP
+Stop tailing twenty terminals. Open `/control` for one prioritized queue — gates waiting on you, expiring leases, proven `in-review` work, active workers, and a **Since last visit** away digest (1h / 6h / 24h / 7d). Open `/s/PAY/dag` for the live layered graph with lease countdowns and critical-path highlighting, or append `?at=SEQ` (or an RFC 3339 timestamp) to any graph, agents tree, issue page, or saved view to scrub the workspace back to that exact event with Merkle root verification:
 
-`drip mcp` serves drip to any MCP client over stdin and stdout, with the credential of a saved profile:
+```sh
+drip plan preview --file plan.json      # validate a JSON work plan + draw its critical path offline
+drip dag PAY --critical                 # mark the longest open blocking chain and what each issue holds up
+drip log --verify                       # verify hash chain, payload hashes, and Merkle root
+```
+
+### 5. Cross-harness amnesia across Claude Code, Codex, Antigravity & OpenCode → Shared DAG, BM25F search, verdict-first cards & redactable blobs
+
+Every harness shares one SQLite WAL log and settles races with exclusive fenced leases (`drip claim --ready`). Built-in BM25F search (`drip search` / Cmd+K) ranks titles, labels, and notes inside the caller's scope with zero external index. The web UI renders verdict-first cards for `proof@1`, `finding@1`, `decision@1`, `verdict@1`, and `handoff@1`. Attach screenshots, traces, or logs (up to 5 MiB) as content-addressed BLAKE3 blobs served same-origin at `/blobs/{hash}` only to authorized readers; `drip log --redact` deletes unreferenced bytes and logs a tombstone:
+
+```sh
+drip search "constant-time HMAC"
+drip note PAY-12 proof@1 "Commit 9f39ff2; blood test: 412 passed, 0 failed" --fence 15
+drip attach-file PAY-12 trace.log --fence 15
+drip log --redact <PAYLOAD_HASH>        # scrubs bytes once unreferenced and records a redaction event
+```
+
+## Tradeoffs (and when NOT to use drip)
+
+No hidden limitations, no vapourware — here is what drip deliberately does not do:
+
+- **No sprints, story points, velocity charts, or time estimates.** Critical path counts open dependency hops, not fake hours. If you want Jira or Linear sprint rituals, use Jira or Linear.
+- **No hosted SaaS or cloud accounts.** One native binary (~14 MB) and one SQLite file you own (`drip backup`, `systemd`, Tailscale Serve, optional GitHub OAuth). You run it.
+- **Linux x86_64 release binary requires glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch). On macOS or older Linux (Ubuntu 22.04 / Debian 12), build from source in two commands with Blood `v0.0.22` + Clang 16+.
+- **Built in pre-alpha Blood (`v0.0.22`).** Only required if you build from source — chosen deliberately so `packages/core` and `packages/web` declare `caps: []` (zero ambient I/O) and all six linear proofs are enforced by the compiler, not runtime discipline.
+- **Zero workflow state machines in the kernel.** drip enforces authority, leases, separation of duty, and human gates, and leaves queues, labels, and playbooks to declarative `ViewSpec` views (`drip view`) and skills.
+
+## Recipes (all 7 live-verified)
+
+Every recipe in [docs/recipes.md](docs/recipes.md) was executed end-to-end against a real `drip` server:
+
+| Recipe | What it proves end-to-end |
+| --- | --- |
+| [Independent verification & multi-model review panels](docs/recipes/independent-verification.md) | `--verify` / `--verifiers 3` quorum, `self_verification` & `descendant_verification` refusals, `FAIL` veto + bounce to `todo`, `subject_seq` invalidation, auto-close, and live pass drop on `drip revoke`. |
+| [Gate irreversible actions on human approval](docs/recipes/gate-on-human-approval.md) | `kind=gate` blocking bots from claiming or deciding, human `--approve --expected-seq`, `--check && CMD`, and post-approval evidence invalidation. |
+| [Scoped, revocable access to one subtree](docs/recipes/scoped-contractor-access.md) | Read-only leaf bot, `--depth 1` delegating bot attenuating a child, and one ancestor `drip revoke` cutting off both and dropping leases. |
+| [Multiple coding harnesses on one shared DAG](docs/recipes/multi-harness-dag.md) | Claude, Codex, and Antigravity profiles sharing one milestone, race-free leases, `finding@1` handoffs, `drip log --verify`, and `/api/v1/replay?at=SEQ`. |
+| [Wake a coordinator & resume after a crash](docs/recipes/wake-a-coordinator.md) | Sleeping on `drip inbox --after SEQ --wait` and `drip wait --ready`, persisting cursors across restarts, and surviving lease expiry. |
+| [Hand an issue back instead of guessing](docs/recipes/hand-back-an-issue.md) | Recording fenced `finding@1` + `handoff@1`, parking out of the Ready Frontier before `drip release`, and returning to `[READY]` once unblocked. |
+| [pstack & skill-driven workflows](docs/recipes/pstack-and-skill-workflows.md) | Offline `drip plan preview`, idempotent `drip new --file plan.json --idem`, `drip dag --critical`, `attach-file`, `search`, and `proof@1`. |
+
+## Architecture & 6 compiler-sealed linear proofs
+
+```mermaid
+flowchart LR
+    CLI["drip CLI & MCP"] --> Server["HTTP API & SSE"]
+    Web["Web UI (caps: [])"] --> Server
+    Server --> Core["Blood Kernel (caps: [])"]
+    Core -->|6 linear proofs| Log[("SQLite WAL Merkle Log")]
+    Log -->|BLAKE3 hashes| Blobs[("Redactable Blobs")]
+    Log -->|deterministic fold| State["DAG, Leases, Grants, Gates & Verdicts"]
+    State --> Views["Control Room, DAG, Replay & Views"]
+    Views --> Server
+```
+
+Every mutating kernel command takes compiler-sealed `linear struct` witnesses from `namespace drip.proofs` by `move`, each pinned to `(seq, head)` so proofs cannot be forged, duplicated, dropped, or reused after state advances — and all invariants are state-space model-checked in `pkg/verify`:
+
+- **`AuthProof`** — Bearer token resolves to a live, unrevoked, unexpired capability chain holding the required right over the target in the current DAG.
+- **`AcyclicEdgeProof`** — Adding a `parent_of` or `blocks` edge preserves single-parent, same-stream parenting, and strict acyclicity.
+- **`HeldClaimProof`** — Caller holds the live exclusive lease and presents the current fencing token (blocking stale zombies).
+- **`AttenuationProof`** — Every delegated or spawned child capability strictly narrows (`C' <= C`) scope, rights, `max_bot_depth`, and TTL.
+- **`ApprovalProof`** — Gate decision comes from a live human principal (`Person`, never a bot) pinned to the gate's current `subject_seq`.
+- **`VerdictProof`** — Independent `Right.Verify` decision pinned to `subject_seq`, barring self-verification and descendant-verification at any bot depth.
+
+## Connect agents over MCP (19 tools) or CLI
+
+**If your agent has a shell, prefer `drip ... --json --json-errors`** — the CLI covers the entire surface (including status edits, `attach-file`, `plan preview`, `view`, `log`, and `backup`). Use `drip mcp --profile NAME` for shell-less clients or clean per-worker isolation without injecting env vars:
 
 ```sh
 claude mcp add drip -- drip mcp --profile worker-1
 ```
 
-A client sees at most 18 tools, and only those its rights allow: search, claiming, notes and proof, spawning and revoking bots, creating issues, and asking for approval. [docs/MCP.md](docs/MCP.md) covers Claude Code, Codex, Antigravity and Cursor, and how a planner hands a profile to a worker.
+`drip mcp` exposes up to **19 tools** filtered to the profile's rights (including `drip_verify`, `drip_request_approval`, `drip_check_gate`, `drip_spawn_worker`, `drip_revoke_worker`, and `drip_search`) and is compiler-restricted from running commands or reading local files. See [docs/MCP.md](docs/MCP.md) for Claude Code, Antigravity, Codex, and Cursor setups.
 
-## Views
+## Hosting & bundled skills
 
-Use the built-in board or list for triage, the DAG to trace blocked work (with `kind=milestone` release roots/gates, collapsible subtrees, `drip dag --depth N`, and `drip dag --milestones`), the agents view to inspect delegation, and the log to follow events. A saved ViewSpec can show one subtree, group by your status labels, or filter by a schema such as `proof@1`. Run it with `drip view <slug>` or open it in the web UI.
+Run `scripts/install-systemd.sh --dry-run` to inspect a persistent Linux user `systemd` unit, and `drip backup drip-backup.db` for verified live SQLite copies. Human web sign-in uses capability tokens by default, with optional GitHub OAuth (`DRIP_GITHUB_CLIENT_ID`, `DRIP_GITHUB_CLIENT_SECRET`, explicit `DRIP_GITHUB_MAP`, and a dedicated revocable `DRIP_AUTH_ROOT_TOKEN`) and Tailscale Serve (`DRIP_TRUST_TAILSCALE=1` on isolated loopback hosts that do not run untrusted local bots).
 
-## Hosting and Sign-In
-
-For a persistent user service on Linux, run `scripts/install-systemd.sh --dry-run` to inspect the generated `systemd` unit. Human web sign-in supports capability tokens by default, plus optional GitHub OAuth (`DRIP_GITHUB_CLIENT_ID`, `DRIP_GITHUB_CLIENT_SECRET`, explicit `DRIP_GITHUB_MAP`, and a dedicated revocable `DRIP_AUTH_ROOT_TOKEN`) and Tailscale Serve (`DRIP_TRUST_TAILSCALE=1` on isolated loopback hosts that do not run untrusted local bots).
-
-## Skills
+Install all 6 bundled skills into `.agents/skills`, `.claude/skills`, or `.cursor/skills` with `drip skill --install`:
 
 | Skill | Use it to |
 | --- | --- |
-| [drip](skills/drip/SKILL.md) | Navigate, claim, record evidence, and handle credentials. |
+| [drip](skills/drip/SKILL.md) | Navigate, claim, record evidence, and handle scoped credentials. |
 | [drip-coordinator](skills/drip-coordinator/SKILL.md) | Decompose goals, delegate ready units, and review submissions. |
-| [drip-worker](skills/drip-worker/SKILL.md) | Execute a bounded assignment and hand it off. |
+| [drip-worker](skills/drip-worker/SKILL.md) | Execute a bounded assignment and hand it off cleanly. |
 | [drip-pstack](skills/drip-pstack/SKILL.md) | Run pstack playbooks and preserve their verification verdicts. |
-| [drip-views](skills/drip-views/SKILL.md) | Write declarative views and workflow conventions. |
-| [drip-verify](skills/drip-verify/SKILL.md) | Check models, replay the log, and exercise live multi-actor behavior. |
+| [drip-views](skills/drip-views/SKILL.md) | Write declarative `ViewSpec` views and workflow conventions. |
+| [drip-verify](skills/drip-verify/SKILL.md) | Run `pkg/verify` model checks, replay logs, and verify multi-actor flows. |
