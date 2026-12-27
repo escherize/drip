@@ -1,15 +1,15 @@
 # drip
 
-**Manual task tracking is dead.** Dragging Kanban cards and writing status updates made sense when humans coded at 1×. When you run 5–20 coding agents (Claude Code, Codex, Antigravity, OpenCode) in parallel around the clock, nobody is short on tickets.
+drip is a single-binary work graph, event log, and capability layer for people running parallel coding agents (Claude Code, Codex, Antigravity, OpenCode).
 
-Four much harder problems blow up instead:
+When several agents work on a repo at once, listing tasks is the easy part. Four harder problems show up quickly:
 
-1. **Authority boundaries** — stopping a single worker from wrecking an unrelated subtree or spawning a runaway bot loop.
-2. **Independent verification** — stopping agents from self-grading broken diffs and closing their own issues.
-3. **Irreversible approvals** — halting deploys, migrations, and deletions until a human signs off on the exact evidence.
-4. **Flight-recorder visibility** — knowing what actually happened while you were away, across every harness.
+1. **Authority boundaries** — keeping a worker inside its subtree and stopping runaway sub-agent loops.
+2. **Independent verification** — stopping a builder (or any bot it spawns) from marking its own work done.
+3. **Human-only approvals** — holding deploys, migrations, and deletions until a person signs off on the exact evidence.
+4. **Catching up after stepping away** — seeing what finished, what is waiting on you (and why), and rewinding any run across harnesses.
 
-**drip** is a single-binary, SQLite-backed causal DAG, event log, and object-capability kernel built for those four problems. Every capability on this page compiles, passes tests, and is state-space model-checked in `pkg/verify` today.
+Everything on this page compiles, passes tests, and is model-checked in `pkg/verify` today.
 
 [skill.md](docs/skill.md) · [Recipes](docs/recipes.md) · [llms-full.txt](docs/llms-full.txt) · [MCP](docs/MCP.md) · [Setup](docs/SETUP.md) · [DESIGN.md](DESIGN.md) · [Why not Vercel Board?](docs/WHY_NOT_VERCEL_BOARD.md)
 
@@ -25,11 +25,11 @@ drip gives you hard primitives without forcing a rigid process. Your agent inspe
 
 ### Or try the demo yourself
 
-Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.0 release](https://github.com/escherize/drip/releases/tag/v0.7.0) with sample work preloaded:
+Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.1 release](https://github.com/escherize/drip/releases/tag/v0.7.1) with sample work preloaded:
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.0/drip-v0.7.0-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.7.0-linux-x86_64 && ./drip up --demo
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.1/drip-v0.7.1-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.7.1-linux-x86_64 && ./drip up --demo
 ```
 
 The first start prints a root token once and the local URL to open. On macOS or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
@@ -43,7 +43,7 @@ git clone https://github.com/escherize/drip && cd drip
 blood build drip.cli.main -o drip
 ```
 
-## Five failures at 5–20 parallel agents — and the shipped physics that kills them
+## Five problems when agents work in parallel
 
 ### 1. Runaway blast radius & sub-agent loops → Attenuable subtree capabilities + instant cascading revoke
 
@@ -57,7 +57,7 @@ drip revoke cap_...          # immediately invalidates this cap, every descendan
 
 ### 2. Agents self-grading broken work → Independent `verify` right + sealed `VerdictProof`
 
-Mark work with `--verify` (`verify=1`) or `--verifiers 3` (`verify=3`) for a multi-model review panel (e.g., Codex + Antigravity + Claude) minted with only `--rights read,verify`. The kernel mathematically blocks any builder **and any bot it spawns at any depth** from verifying (`self_verification` / `descendant_verification`), and refuses early closes, stripping/lowering `verify=N`, or forging `verdict@1`. A `FAIL` vetoes auto-close and bounces `in-review` → `todo`; editing work advances `subject_seq` so prior passes go stale; reaching quorum auto-closes to `done` without ever granting verifiers `write` or `claim`; revoking a verifier drops its standing pass live:
+Mark work with `--verify` (`verify=1`) or `--verifiers 3` (`verify=3`) for a multi-model review panel (e.g., Codex + Antigravity + Claude) minted with only `--rights read,verify`. The kernel refuses any builder **and any bot it spawns at any depth** from verifying (`self_verification` / `descendant_verification`), and refuses early closes, stripping/lowering `verify=N`, or forging `verdict@1`. A `FAIL` vetoes auto-close and bounces `in-review` → `todo`; editing work advances `subject_seq` so prior passes go stale; reaching quorum auto-closes to `done` without ever granting verifiers `write` or `claim`; revoking a verifier drops its standing pass live:
 
 ```sh
 drip new "Ship constant-time HMAC verifier" --parent SEC-1 --verifiers 3
@@ -77,9 +77,9 @@ drip gate REL-4 --approve --expected-seq 18 --comment "Checked staging diff."
 drip gate REL-4 --check && ./deploy.sh                         # exits 0 only while approval still stands
 ```
 
-### 4. 20-pane tmux fatigue ("what happened while I was away?") → Control Room, critical-path DAG & `?at=SEQ` replay
+### 4. Catching up across terminals → Control Room, critical-path DAG & `?at=SEQ` replay
 
-Stop tailing twenty terminals. Open `/control` for one prioritized queue — gates waiting on you, expiring leases, proven `in-review` work, active workers, and a **Since last visit** away digest (1h / 6h / 24h / 7d). Open `/s/PAY/dag` for the live layered graph with lease countdowns and critical-path highlighting, or append `?at=SEQ` (or an RFC 3339 timestamp) to any graph, agents tree, issue page, or saved view to scrub the workspace back to that exact event with Merkle root verification:
+Open `/control` for one prioritized queue: what finished while you were away, what is waiting on you with an explicit breakdown (approvals, verify fails, expiring leases, reviews), active workers, and a **Since last visit** digest (1h / 6h / 24h / 7d). Open `/s/PAY/dag` for the live layered graph with lease countdowns and critical-path highlighting, or append `?at=SEQ` (or an RFC 3339 timestamp) to any graph, agents tree, issue page, or saved view to scrub the workspace back to that exact event with Merkle root verification:
 
 ```sh
 drip plan preview --file plan.json      # validate a JSON work plan + draw its critical path offline
