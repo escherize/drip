@@ -73,23 +73,62 @@ priv fn replay_door(mut b: HtmlBuf) {
     b.close("button")
 }
 
-/// The band, the slider over the event ticks, the steps and the event at the moment. What only
-/// works with a script stays hidden until it runs.
+/// How many of the page's steps there are.
+priv fn ReplayStamp.count(r: ReplayStamp) -> u64 { if r.steps.is_empty() { r.last + 1 } else { r.steps.len() } }
+
+/// The seq of step `i`, from 0.
+priv fn ReplayStamp.step(r: ReplayStamp, i: u64) -> u64 { if r.steps.is_empty() { i } else { r.steps[i] } }
+
+/// How many steps are at or before the moment shown.
+priv fn ReplayStamp.passed(r: ReplayStamp) -> u64 {
+    if r.steps.is_empty() { return std.num.min(r.seq, r.last) + 1 }
+    let n: u64 = 0
+    for x in r.steps { if x <= r.seq { n += 1 } }
+    n
+}
+
+/// Whether the moment shown is itself a step. A link may name any event of the log.
+priv fn ReplayStamp.is_step(r: ReplayStamp) -> bool { r.steps.is_empty() || r.steps.contains(r.seq) }
+
+/// Where the moment lies among the steps: `Step 14 of 62`.
+priv fn ReplayStamp.place(r: ReplayStamp) -> str {
+    let n = r.passed()
+    if n == 0 { return "Before step 1 of ${r.count()}" }
+    "${if r.is_step() { "Step" } else { "After step" }} ${n} of ${r.count()}"
+}
+
+/// The seq `n` steps back or forward from the moment, held inside the steps. The moment itself when
+/// there is nothing on that side.
+priv fn ReplayStamp.away(r: ReplayStamp, back: bool, n: u64) -> u64 {
+    let passed = r.passed()
+    if back {
+        // From between two steps, the one before is a step back.
+        let from = if r.is_step() { passed - 1 } else { passed }
+        return std.num.min(r.seq, r.step(from - std.num.min(n, from)))
+    }
+    std.num.max(r.seq, r.step(std.num.min(passed + n, r.count()) - 1))
+}
+
+/// The band, the slider over the steps of the page, the buttons and the event at the moment. What
+/// only works with a script stays hidden until it runs. `data-replay-targets` holds the keys of the
+/// issues the event touched, with a space between them.
 priv fn replay_bar(mut b: HtmlBuf, r: ReplayStamp) {
     b.attr("data-seq", "${r.seq}")
     b.attr("data-last", "${r.last}")
     b.attr("data-at", "${r.at}")
     b.attr("data-root", r.root)
+    b.attr("data-replay-targets", std.text.join([k.as_str() for k in r.targets], " "))
     b.open("div")
     b.attr("class", "scrub-band")
+    b.elem("span", "scrub-word", "Replay")
     b.open("strong")
     b.attr("data-scrub-say", "1")
-    b.text("Replay, seq ${r.seq} of ${r.last}, ${clock_text(r.at)}")
+    b.text("${r.place()} · seq ${r.seq}")
     b.close("strong")
     b.open("span")
     b.attr("class", "scrub-day")
     b.attr("data-scrub-day", "1")
-    b.text("${day_text(r.at)} UTC")
+    b.text("${day_text(r.at)} ${clock_text(r.at)} UTC")
     b.close("span")
     b.open("a")
     b.attr("class", "scrub-live")
@@ -112,11 +151,11 @@ priv fn replay_bar(mut b: HtmlBuf, r: ReplayStamp) {
     b.attr("class", "scrub-range")
     b.attr("type", "range")
     b.attr("min", "0")
-    b.attr("max", "${r.last}")
+    b.attr("max", "${r.count() - 1}")
     b.attr("step", "1")
-    b.attr("value", "${r.seq}")
+    b.attr("value", "${std.num.max(r.passed(), 1) - 1}")
     b.attr("aria-label", "Moment in the event log")
-    b.attr("aria-valuetext", "Event ${r.seq} of ${r.last}, ${day_text(r.at)} ${clock_text(r.at)} UTC")
+    b.attr("aria-valuetext", "${r.place()}, event ${r.seq}, ${day_text(r.at)} ${clock_text(r.at)} UTC")
     b.attr("autocomplete", "off")
     b.attr("data-scrub-range", "1")
     b.close("div")
@@ -175,9 +214,9 @@ priv fn replay_bar(mut b: HtmlBuf, r: ReplayStamp) {
     b.close("div")
 }
 
-/// A link `n` events back or forward, held inside the log; without a target at its end.
+/// A link `n` steps back or forward; without a target where there are none.
 priv fn step_link(mut b: HtmlBuf, r: ReplayStamp, back: bool, n: u64) {
-    let to: u64 = if back { r.seq - std.num.min(n, r.seq) } else { std.num.min(r.seq + n, r.last) }
+    let to: u64 = r.away(back, n)
     let sign: str = if back { "-" } else { "+" }
     b.open("a")
     b.attr("class", "btn btn--sm")
@@ -202,22 +241,29 @@ priv fn scrubber_shortcuts() -> Vec<(str, str)> {
 ///
 /// Replay and Back to live are ordinary navigations: the server decides that a replay has no forms
 /// and does not follow the log. The ticks and the reader's view of the page travel with them in
-/// `sessionStorage`. Within a replay the handle swaps what is below the bar, one request at a time;
-/// each answer is drawn, then the last position asked for is fetched. The bar itself is never
-/// replaced, so a drag goes on across a swap.
+/// `sessionStorage`. Within a replay the handle swaps what is below the bar, one request at a time.
+/// When the handle moves on, the request under way is given up, unless nothing was drawn for `STALE`
+/// ms: a drag, or a fast playback, keeps drawing. The bar itself is never replaced, so a drag goes
+/// on across a swap. When a moment cannot be fetched, the browser goes there by itself.
+///
+/// The handle, the buttons and the playback move over the steps of the page (`MarksDoc.steps`), and
+/// the ticks stand at those steps. The address always holds the seq of the log.
+///
+/// A graph swapped in moves from the old drawing to the new one (`survey`, `glide`): cards and
+/// the camera from where they were on the screen, also in the middle of an earlier move. New cards
+/// ease in. A card that is gone or filtered out fades where it was, as a ghost: a copy without a
+/// key or a link. What the event touched is ringed, on its card and in the list of who works on
+/// what. Ghosts and rings that are not done move on to the next graph, and all go when done. Only
+/// `transform` and `opacity` change, and nothing moves for a reader who asked for less motion.
 ///
 /// `dag_script` keeps its state to itself and runs again on every graph swapped in. `read` takes
 /// that state off its controls, and `restore` works the same controls: buttons are clicked, and the
 /// camera is moved with the wheel events of a pinch. Only what the reader changed is kept, so an
 /// untouched graph still opens fitted.
-///
-/// A reader of part of the workspace may not see every seq. Up to `MARKS` events the ticks list
-/// every one they may see, and steps follow that list; beyond it a refused seq falls back to the
-/// tick before it.
 priv fn scrubber_script() -> str {
     r##"(function(){
 var bar=document.querySelector('[data-scrub]');if(!bar||!window.fetch||!window.DOMParser)return;
-var KEY='drip.replay',MARKS=1000,CLAIM=/^Claim(Acquired|Released)$/,PEOPLE=/^(Principal|Capability)/;
+var KEY='drip.replay',MARKS=1000,STALE=150,CLAIM=/^Claim(Acquired|Released)$/,PEOPLE=/^(Principal|Capability)/;
 function part(name){return bar.querySelector('[data-scrub-'+name+']');}
 function show(name,on){var el=part(name);if(el){el.hidden=!on;}}
 function tell(text){part('note').textContent=text;}
@@ -305,6 +351,13 @@ function arrive(){
   kept=got.kept;restore();window.scrollTo(0,got.y);
   return got;
 }
+// The ticks and steps of this page. The server's names for the pages that have steps of their own.
+function ticksUrl(){
+  var at=window.location.pathname.split('/'),q='marks='+MARKS;
+  if(at[1]==='n'&&at[2]){q+='&node='+at[2];}
+  else if(at[1]==='s'&&at[2]){q+='&stream='+at[2]+(at[3]==='dag'&&at[4]?'&subtree='+at[4]:'');}
+  return '/api/v1/replay/marks?'+q;
+}
 function ready(f){if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',f);}else{f();}}
 
 // ---- a live page
@@ -314,7 +367,7 @@ if(door){
   show('form',false);show('open',true);bar.classList.add('is-door');
   door.addEventListener('click',function(){
     door.disabled=true;tell('');
-    json('/api/v1/replay?marks='+MARKS).then(function(d){leave(d.last,d);}).catch(function(){door.disabled=false;tell('The event log could not be read. Try again.');});
+    json(ticksUrl()).then(function(d){leave(d.steps&&d.steps.length?d.steps[d.steps.length-1]:d.last,d);}).catch(function(){door.disabled=false;tell('The event log could not be read. Try again.');});
   });
   window.addEventListener('pageshow',function(){door.disabled=false;});
   ready(arrive);
@@ -325,18 +378,34 @@ if(door){
 
 var range=part('range'),play=part('play'),ticks=part('ticks'),player=part('player');
 var shown=Number(bar.getAttribute('data-seq')),end=Number(bar.getAttribute('data-last')),want=shown,root=bar.getAttribute('data-root');
-var marks=null,list=null,times=new Map(),events=new Map(),names=new Map(),verdicts=new Map(),loading=false;
+// `list` holds the seq of every step, or null when that is every event. `known` says whether it is settled.
+var marks=null,list=null,known=false,asof=-1,waiting=[],times=new Map(),events=new Map(),names=new Map(),verdicts=new Map(),loading=false;
 times.set(shown,Number(bar.getAttribute('data-at')));
 
 function iso(seq){return times.has(seq)?new Date(times.get(seq)*1000).toISOString():'';}
-// The place in `list` of the last seq at or before `seq`.
-function place(seq){var lo=0,hi=list.length-1;while(lo<hi){var mid=(lo+hi+1)>>1;if(list[mid]<=seq){lo=mid;}else{hi=mid-1;}}return lo;}
-function snap(seq){seq=Math.max(0,Math.min(end,seq));return list?list[place(seq)]:seq;}
-function shift(seq,n){return list?list[Math.max(0,Math.min(list.length-1,place(seq)+n))]:snap(seq+n);}
+function count(){return list?list.length:end+1;}
+function nth(i){i=Math.max(0,Math.min(count()-1,i));return list?list[i]:i;}
+// How many steps are at or before `seq`.
+function passed(seq){
+  if(!list)return Math.min(seq,end)+1;
+  var lo=0,hi=list.length;while(lo<hi){var mid=(lo+hi)>>1;if(list[mid]<=seq){lo=mid+1;}else{hi=mid;}}
+  return lo;
+}
+function isStep(seq){return !list||list[passed(seq)-1]===seq;}
+// The step `n` away from `seq`, which may itself lie between two steps, or `seq` when none is there.
+function shift(seq,n){
+  var to=nth(passed(seq)-1+n+(n<0&&!isStep(seq)?1:0));
+  return n<0?Math.min(seq,to):Math.max(seq,to);
+}
+function spot(seq){var n=passed(seq);return n?(isStep(seq)?'Step ':'After step ')+n+' of '+count():'Before step 1 of '+count();}
+// Runs `f` once the steps are here, so that no click walks over events that the page does not show.
+function stepped(f){if(known){f();}else{waiting.push(f);}}
+function settled(){known=true;waiting.splice(0).forEach(function(f){f();});}
 function aimed(){
+  if(!known)return;
   var t=iso(want);
-  range.value=want;
-  range.setAttribute('aria-valuetext','Event '+want+' of '+end+(t?', '+t.slice(0,10)+' '+t.slice(11,19)+' UTC':''));
+  range.value=Math.max(0,passed(want)-1);
+  range.setAttribute('aria-valuetext',spot(want)+', event '+want+(t?', '+t.slice(0,10)+' '+t.slice(11,19)+' UTC':''));
 }
 function link(text,href){var a=document.createElement('a');a.textContent=text;a.setAttribute('href',href);return a;}
 function card(){
@@ -352,20 +421,22 @@ function card(){
 function paint(){
   var t=iso(shown),ok=part('ok'),code=part('root');
   bar.setAttribute('data-seq',shown);bar.setAttribute('data-last',end);bar.setAttribute('data-at',times.has(shown)?times.get(shown):'');bar.setAttribute('data-root',root);
-  part('say').textContent='Replay, seq '+shown+' of '+end+(t?', '+t.slice(11,19):'');
-  part('day').textContent=t?t.slice(0,10)+' UTC':'';
+  bar.setAttribute('data-replay-targets',targets.join(' '));
+  part('day').textContent=t?t.slice(0,10)+' '+t.slice(11,19)+' UTC':'';
   code.textContent=root.slice(0,12);code.title=root;
   ok.className='scrub-ok'+(verdicts.has(shown)?verdicts.get(shown)===root?' is-good':' is-bad':'');
   ok.textContent=verdicts.has(shown)?verdicts.get(shown)===root?'\u2713 verified':'does not match the log':'';
+  card();if(!known)return;
+  part('say').textContent=spot(shown)+' \u00b7 seq '+shown;
   bar.querySelectorAll('[data-scrub-step]').forEach(function(a){
     var to=shift(shown,Number(a.getAttribute('data-scrub-step')));
     if(to===shown){a.removeAttribute('href');a.setAttribute('aria-disabled','true');}else{a.setAttribute('href',address(to));a.removeAttribute('aria-disabled');}
   });
-  range.max=end;aimed();card();
+  range.max=count()-1;aimed();
 }
 function draw(){
-  var sorts=[['',''],['scrub-tick--people',''],['scrub-tick--claim','']],top=Math.max(1,end);
-  marks.forEach(function(m){var sort=CLAIM.test(m.kind)?2:PEOPLE.test(m.kind)?1:0;sorts[sort][1]+='M'+m.seq+(sort?' 0V1':' .6V1');});
+  var sorts=[['',''],['scrub-tick--people',''],['scrub-tick--claim','']],top=Math.max(1,count()-1);
+  marks.forEach(function(m){var sort=CLAIM.test(m.kind)?2:PEOPLE.test(m.kind)?1:0;sorts[sort][1]+='M'+(passed(m.seq)-1)+(sort?' 0V1':' .6V1');});
   ticks.setAttribute('viewBox','0 0 '+top+' 1');ticks.textContent='';
   sorts.forEach(function(s){
     var p=document.createElementNS('http://www.w3.org/2000/svg','path');
@@ -373,11 +444,13 @@ function draw(){
   });
 }
 function take(d){
-  marks=d.marks;list=marks.length&&marks.length<MARKS?marks.map(function(m){return m.seq;}):null;
+  marks=d.marks;list=d.steps&&d.steps.length?d.steps:null;asof=d.last;
   marks.forEach(function(m){if(!times.has(m.seq)){times.set(m.seq,m.at);}});
-  end=Math.max(end,d.last);draw();paint();
+  end=Math.max(end,d.last);known=true;draw();paint();settled();
 }
-function fetchMarks(){json('/api/v1/replay?marks='+MARKS).then(take).catch(function(){tell('The ticks could not be loaded.');});}
+function fetchMarks(){
+  json(ticksUrl()).then(take).catch(function(){tell('The steps could not be loaded.');if(!known){settled();paint();}});
+}
 
 // ---- swapping the page
 
@@ -412,10 +485,12 @@ function fill(nodes){
   holding(function(){Array.prototype.forEach.call(home.children,function(el){if(el!==bar){run(el);}});});
   each('.ms-row,.table-wrap,.board',function(el,i){el.scrollLeft=slides[i]||0;});
   var again=focus&&home.querySelector(focus);if(again){again.focus({preventScroll:true});}
-  restore();window.scrollTo(0,y);
+  restore();window.scrollTo(0,y);if(!rolling){uncut(false);}
 }
 function swap(doc,fresh,stamp){
+  var was=still()?null:survey();
   stamp.remove();fill(Array.prototype.slice.call(fresh.childNodes));
+  if(was){glide(was);}
   var rail=document.querySelector('.rail'),next=doc.querySelector('.rail');
   if(rail&&next&&!rail.isEqualNode(next)){var at=[rail.scrollLeft,rail.scrollTop];next=document.adoptNode(next);rail.parentNode.replaceChild(next,rail);next.scrollLeft=at[0];next.scrollTop=at[1];}
 }
@@ -425,33 +500,150 @@ function blank(doc,seq){
   box.className='empty panel';box.textContent=said?said.textContent:'Nothing to show at event '+seq+'.';
   fill([box]);
 }
-function go(seq){want=snap(seq);tell('');aimed();pump();}
+
+// ---- moving from one graph to the next
+
+var MOVE=220,LEAVE=320,FLASH=450,EASE='cubic-bezier(.16,1,.3,1)',targets=words(bar.getAttribute('data-replay-targets'));
+function words(x){return (x||'').split(' ').filter(Boolean);}
+function still(){return document.hidden||!bar.animate||window.matchMedia('(prefers-reduced-motion: reduce)').matches;}
+function tween(el,name,frames,ms,ease){return el.animate(frames,{id:'replay-'+name,duration:ms,easing:ease||EASE});}
+// Plays the end of `el`, which goes with it.
+function fade(el,name,frames,ms){
+  var a=el.animate(frames,{id:'replay-'+name,duration:ms,easing:'ease-out',fill:'forwards'});
+  a.onfinish=a.oncancel=function(){el.remove();};
+}
+function find(root,sel){return Array.prototype.slice.call(root.querySelectorAll(sel));}
+function keyOf(cell){return cell.querySelector('.dag-link').getAttribute('data-key');}
+function cells(root){return find(root,'.dag-cell:not(.is-hidden,.is-ghost)');}
+function rows(root){return find(root,'.dag-roster li');}
+function rowKey(row){return row.querySelector('[data-roster]').getAttribute('data-roster');}
+function wires(root,f){find(root,'.dag-edge:not(.is-hidden)').forEach(function(e){f(e,['data-edge-kind','data-from','data-to'].map(function(x){return e.getAttribute(x);}).join(' '));});}
+// Where `el` is drawn, given where it is laid out: an earlier move may not be over.
+function drawn(el,x,y,busy){
+  if(!busy.has(el))return {x:x,y:y,k:1,o:1,el:el};
+  var css=getComputedStyle(el),m=new DOMMatrix(css.transform);
+  return {x:x+m.e,y:y+m.f,k:m.a,o:Number(css.opacity),el:el};
+}
+// What the graph looks like now. All empty when there is none.
+function survey(){
+  var root=graph(),was={cam:null,cells:new Map(),wires:new Map(),rows:new Map(),ghosts:[],rings:[]};if(!root)return was;
+  var busy=new Set();
+  document.getAnimations().forEach(function(a){if(/^replay-(move|enter)$/.test(a.id)&&a.effect){busy.add(a.effect.target);}});
+  var m=new DOMMatrix(getComputedStyle(root.querySelector('.dag-stage')).transform);was.cam={x:m.e,y:m.f,k:m.a};
+  cells(root).forEach(function(c){was.cells.set(keyOf(c),drawn(c,parseFloat(c.style.left),parseFloat(c.style.top),busy));});
+  rows(root).forEach(function(r){was.rows.set(rowKey(r),drawn(r,0,r.offsetTop-r.parentNode.scrollTop,busy));});
+  wires(root,function(e,id){was.wires.set(id,e.getAttribute('d'));});
+  was.ghosts=find(root,'.is-ghost');was.rings=find(root,'.scrub-ring');
+  return was;
+}
+function from(was,x,y){return {transform:'translate('+(was.x-x)+'px,'+(was.y-y)+'px) scale('+was.k+')'};}
+function move(el,was,x,y){
+  if(Math.abs(was.x-x)+Math.abs(was.y-y)<0.5&&was.k===1&&was.o===1)return false;
+  var first=from(was,x,y);if(was.o<1){first.opacity=was.o;}
+  tween(el,'move',[first,{transform:'none'}],MOVE);
+  return true;
+}
+function enter(el){tween(el,'enter',[{opacity:0,transform:'scale(.94)'},{transform:'none'}],MOVE);}
+// A copy of `el` to fade out: nothing finds it, points at it or reads it.
+function ghostOf(el,key){
+  var g=el.cloneNode(true);
+  g.classList.remove('is-hidden','is-chosen','is-self','is-up','is-down','is-kin','is-context');g.classList.add('is-ghost');
+  g.setAttribute('aria-hidden','true');g.setAttribute('data-ghost',key);g.inert=true;
+  find(g,'.dag-toggle,.scrub-ring,.dag-ring').forEach(function(x){x.remove();});
+  find(g,'[data-key],[data-roster],[href]').forEach(function(x){['data-key','data-roster','href'].forEach(function(name){x.removeAttribute(name);});});
+  return g;
+}
+function ring(el,key){
+  var i=document.createElement('i');
+  i.className='scrub-ring'+(el.querySelector('.dag-node--active,[data-roster]')?' is-held':'');i.setAttribute('data-ring',key);i.setAttribute('aria-hidden','true');
+  el.appendChild(i);
+  fade(i,'flash',[{opacity:0},{opacity:1,offset:0.12},{opacity:1,offset:0.45},{opacity:0}],FLASH);
+}
+// Moves the graph on the page on from what `was` there, and rings what the event touched.
+function glide(was){
+  var root=graph();if(!root)return;
+  var stage=root.querySelector('.dag-stage'),cam=camera(root),here=new Map(),line=new Map(),fading=new Map();
+  if(was.cam&&cam&&Math.abs(was.cam.x-cam.x)+Math.abs(was.cam.y-cam.y)+Math.abs(was.cam.k-cam.k)*100>0.5){
+    tween(stage,'camera',[{transform:'translate('+was.cam.x+'px,'+was.cam.y+'px) scale('+was.cam.k+')'},{transform:stage.style.transform}],MOVE);
+  }
+  cells(root).forEach(function(c){
+    var key=keyOf(c),old=was.cells.get(key);here.set(key,c);
+    if(old){move(c,old,parseFloat(c.style.left),parseFloat(c.style.top));}else{enter(c);}
+  });
+  // The lines cannot follow their cards, so those that change fade in once the cards are on their way.
+  wires(root,function(e,id){if(was.wires.get(id)!==e.getAttribute('d')){tween(e,'wire',[{opacity:0},{}],MOVE,'ease-in');}});
+  var under=stage.querySelector('.dag-cell'),all=new Map();
+  function haunt(g){if(under){stage.insertBefore(g,under);}else{stage.appendChild(g);}}
+  find(root,'.dag-cell').forEach(function(c){all.set(keyOf(c),c);});
+  was.ghosts.forEach(function(g){
+    var key=g.getAttribute('data-ghost');if(!g.classList.contains('dag-cell')||here.has(key))return;
+    fading.set(key,g);haunt(g);
+  });
+  was.cells.forEach(function(old,key){
+    if(here.has(key))return;
+    // Filtered out, it is still in the drawing, as what it has become.
+    var g=ghostOf(all.get(key)||old.el,key);
+    g.style.left=old.x+'px';g.style.top=old.y+'px';fading.set(key,g);haunt(g);
+    fade(g,'ghost',[{opacity:old.o,transform:'scale('+old.k+')'},{opacity:0,transform:'scale(.94)'}],LEAVE);
+  });
+  var roster=root.querySelector('.dag-roster');
+  rows(root).forEach(function(r){
+    var key=rowKey(r),old=was.rows.get(key);line.set(key,r);
+    if(old){move(r,old,0,r.offsetTop-r.parentNode.scrollTop);}else{enter(r);}
+  });
+  was.rows.forEach(function(old,key){
+    if(!roster||line.has(key))return;
+    var g=document.createElement('div');g.className='scrub-row';
+    find(old.el,'a').forEach(function(a){g.appendChild(a.cloneNode(true));});
+    g=ghostOf(g,key);g.style.top=old.y+'px';roster.appendChild(g);
+    fade(g,'ghost',[{opacity:old.o},{opacity:0}],MOVE);
+  });
+  // The nearest card on show stands in for one that is folded away or filtered out.
+  function cardOf(key){
+    if(here.has(key)||fading.has(key))return here.get(key)||fading.get(key);
+    for(var c=all.get(key);c;c=all.get(key)){key=c.querySelector('.dag-link').getAttribute('data-parent');if(here.has(key))return here.get(key);}
+    return null;
+  }
+  was.rings.forEach(function(i){
+    var key=i.getAttribute('data-ring'),to=i.closest('.dag-roster')?line.get(key):here.get(key)||fading.get(key);
+    if(to&&targets.indexOf(key)<0){to.appendChild(i);}
+  });
+  new Set(targets.map(cardOf)).forEach(function(c){if(c){ring(c,c.getAttribute('data-ghost')||keyOf(c));}});
+  targets.forEach(function(key){if(line.has(key)){ring(line.get(key),key);}});
+}
+
+// ---- fetching a moment
+
+// `keep` lets the request under way finish. `drew` is when something was last drawn, or asked for at rest.
+var loader=null,drew=0;
+function go(seq,keep){
+  want=seq;tell('');aimed();
+  if(!loader){drew=Date.now();}else if(!keep&&Date.now()-drew<STALE){loader.abort();}
+  pump();
+}
 function pump(){
   if(loading)return;
   if(want===shown){settle();return;}
   loading=true;clearTimeout(resting);if(asking){asking.abort();asking=null;}
   bar.setAttribute('aria-busy','true');
-  var seq=want,fine=false;
-  fetch(address(seq)).then(function(r){return r.text().then(function(text){
+  var seq=want,fine=false;loader=new AbortController();
+  fetch(address(seq),{signal:loader.signal}).then(function(r){return r.text().then(function(text){
     var doc=new DOMParser().parseFromString(text,'text/html'),fresh=doc.getElementById('content'),stamp=fresh&&fresh.querySelector('[data-scrub]');
     if(r.ok&&stamp&&stamp.hasAttribute('data-seq')){
       times.set(seq,Number(stamp.getAttribute('data-at')));root=stamp.getAttribute('data-root');end=Math.max(end,Number(stamp.getAttribute('data-last')));
+      targets=words(stamp.getAttribute('data-replay-targets'));
       swap(doc,fresh,stamp);
     }else if(r.status===404){
-      var hole=marks&&!marks.some(function(m){return m.seq===seq;})&&/^event \d+ not found/.test((doc.querySelector('.callout')||{}).textContent||'');
-      if(hole){
-        var before=marks.filter(function(m){return m.seq<seq;}).pop()||marks[0];
-        fine=true;if(want===seq){want=before.seq;aimed();}
-        return;
-      }
-      root='';blank(doc,seq);
+      root='';targets=[];blank(doc,seq);
     }else if(r.ok||r.status===401){window.location.assign(address(seq));return;}
     else{throw new Error(String(r.status));}
-    shown=seq;fine=true;paint();remember();
-  });}).catch(function(){
-    pause();tell('Event '+seq+' could not be loaded. Move the handle to try again.');
+    shown=seq;fine=true;drew=Date.now();paint();remember();
+  });}).catch(function(x){
+    if(x.name==='AbortError'){fine=true;return;}
+    // The browser can say what is wrong, or get there after all.
+    pause();window.location.assign(address(seq));
   }).then(function(){
-    loading=false;bar.removeAttribute('aria-busy');
+    loading=false;loader=null;bar.removeAttribute('aria-busy');
     if(fine){pump();}
   });
 }
@@ -471,7 +663,7 @@ var resting=0,asking=null;
 function settle(){clearTimeout(resting);resting=setTimeout(look,150);}
 function look(){
   var seq=shown,from=Math.max(0,seq-50),opts;
-  if(marks&&marks.length&&marks[marks.length-1].seq<end){fetchMarks();}
+  if(known&&asof<end){asof=end;fetchMarks();}
   if(verdicts.has(seq)&&events.has(seq))return;
   asking=new AbortController();opts={signal:asking.signal};
   Promise.all([json('/api/v1/replay?at='+seq,opts),events.has(seq)?null:json('/api/v1/events'+(from?'?after='+(from-1):''),opts)]).then(function(got){
@@ -484,28 +676,56 @@ function look(){
   }).catch(function(x){if(x.name!=='AbortError'){tell('The Merkle root could not be checked.');}});
 }
 
+// ---- the edge of the bar
+
+// The page scrolls under the bar. When it comes to rest with the title or the milestones half under
+// it, it goes on the way it was going, until that is out of sight or all in view.
+var GAP=12,rolling=false,downward=true,lastY=window.scrollY;
+function uncut(smooth){
+  if(document.documentElement.classList.contains('has-full-dag'))return;
+  var line=bar.getBoundingClientRect().bottom,el=bar.nextElementSibling;
+  function box(x){return x.getBoundingClientRect();}
+  function half(x){return x.matches('.page-head,.ms-strip')&&box(x).top<line-1&&box(x).bottom>line+1;}
+  while(el&&!half(el)){el=el.nextElementSibling;}
+  if(!el)return;
+  var next=el.nextElementSibling,y=window.scrollY-line-GAP;
+  while(next&&!box(next).height){next=next.nextElementSibling;}
+  var up=el===bar.nextElementSibling?0:y+box(el).top,down=next?y+box(next).top:Infinity;
+  if(down>document.documentElement.scrollHeight-window.innerHeight||!downward){down=up;}
+  window.scrollTo({top:down,behavior:smooth&&!still()?'smooth':'auto'});
+}
+var idle=0;
+function rested(){rolling=false;uncut(true);}
+window.addEventListener('scroll',function(){
+  if(window.scrollY!==lastY){downward=window.scrollY>lastY;lastY=window.scrollY;}
+  rolling=true;
+  if(!('onscrollend' in window)){clearTimeout(idle);idle=setTimeout(rested,150);}
+},{passive:true});
+window.addEventListener('scrollend',rested);
+
 // ---- playing
 
 var clock=0,speed=1;
 function pause(){clearInterval(clock);clock=0;play.textContent='Play';}
 function start(){
-  pause();if(want>=end){go(0);}
+  pause();
+  var top=nth(count()-1);if(want>=top){go(nth(0));}
   var from=want,began=Date.now();
   play.textContent='Pause';
   clock=setInterval(function(){
     var to=shift(from,Math.floor((Date.now()-began)*speed/1000));
-    if(to!==want){go(to);}
-    if(to>=end){pause();}
+    if(to!==want){go(to,true);}
+    if(to>=top){pause();}
   },1000/speed);
 }
-function toggle(){if(clock){pause();}else{start();}}
-function step(n){pause();go(shift(want,n));}
+function toggle(){if(clock){pause();}else{stepped(start);}}
+function step(n){pause();stepped(function(){go(shift(want,n));});}
 
-range.addEventListener('input',function(){pause();go(Number(range.value));});
+range.addEventListener('input',function(){pause();var i=Number(range.value);stepped(function(){go(nth(i));});});
 ticks.addEventListener('click',function(e){
   if(!marks||!marks.length)return;
-  var r=ticks.getBoundingClientRect(),at=(e.clientX-r.left)/r.width*end;
-  pause();go(marks.reduce(function(a,b){return Math.abs(b.seq-at)<Math.abs(a.seq-at)?b:a;}).seq);
+  var r=ticks.getBoundingClientRect(),at=(e.clientX-r.left)/r.width*(count()-1);
+  pause();go(marks.reduce(function(a,b){return Math.abs(passed(b.seq)-1-at)<Math.abs(passed(a.seq)-1-at)?b:a;}).seq);
 });
 play.addEventListener('click',toggle);
 bar.querySelectorAll('[data-scrub-speed]').forEach(function(btn){btn.addEventListener('click',function(){
@@ -532,7 +752,7 @@ function tall(){document.documentElement.style.setProperty('--scrub-h',bar.offse
 if(window.ResizeObserver){new ResizeObserver(tall).observe(bar);}
 show('track',true);show('player',true);tall();
 ready(function(){
-  var got=arrive();
+  var got=arrive();uncut(false);
   if(got&&got.marks&&got.marks.last>=end){take(got.marks);range.focus({preventScroll:true});}else{fetchMarks();}
   settle();
 });
@@ -545,10 +765,12 @@ pub fn scrubber_css() -> str {
 .scrub .form-inline{margin-bottom:var(--s-4)}
 .scrub.is-door{float:right;margin-left:var(--s-3)}
 .scrub-note{color:var(--amber);font-size:var(--fs-1)}
-.scrub-note:empty,.scrub-event:empty{display:none}
+.scrub-note:empty{display:none}
 .scrub.is-replay{position:sticky;top:var(--topbar-h);z-index:4;margin:calc(-1*var(--s-5)) calc(-1*var(--s-5)) var(--s-5);border-bottom:var(--hair-2);background:var(--bg-1)}
 .scrub-band{display:flex;align-items:center;gap:var(--s-3);min-height:32px;padding:0 var(--s-5);background:var(--amber);color:var(--amber-ink);font:500 var(--fs-2)/1.3 var(--sans);font-variant-numeric:tabular-nums}
+.scrub-band>:not(.scrub-day){flex:none}
 .scrub-band strong{font-weight:700}
+.scrub-day{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .scrub-live{margin-left:auto;padding:5px var(--s-3);border-radius:var(--r-2);background:var(--amber-ink);color:var(--amber);font:600 var(--fs-1)/1.2 var(--sans);white-space:nowrap}
 .scrub-live:focus-visible{outline-color:var(--amber-ink)}
 .scrub-track{position:relative;height:38px;margin:var(--s-2) var(--s-5) 0}
@@ -571,18 +793,25 @@ pub fn scrubber_css() -> str {
 .scrub-group .btn[aria-pressed="true"]{border-color:var(--amber-2);background:var(--amber-wash);color:var(--amber)}
 .scrub-play{min-width:56px;justify-content:center}
 .scrub-root code{color:var(--text)}
-.scrub-ok{margin-left:var(--s-2)}
+.scrub-ok{display:inline-block;min-width:9ch;margin-left:var(--s-2)}
 .scrub-ok.is-good{color:var(--green)}
 .scrub-ok.is-bad{color:var(--red)}
-.scrub-event{margin-left:auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.scrub-event{flex:1 1 16rem;min-width:0;min-height:1.5em;text-align:right;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .scrub-event b{color:var(--text);font-weight:600}
 .scrub-event a+a{margin-left:var(--s-2)}
 .is-replay .scrub-note:not(:empty){padding:0 var(--s-5) var(--s-2)}
 .is-replay~.dag-frame .dag-inspect{top:calc(60px + var(--scrub-h,0px))}
+:root:has(.scrub.is-replay){scroll-padding-top:calc(var(--topbar-h) + var(--scrub-h,150px) + var(--s-3))}
+.is-replay~.dag-frame .is-ghost{pointer-events:none}
+.is-replay~.dag-frame :is(.dag-roster,.dag-roster li){position:relative}
+.scrub-row{position:absolute;left:8px;right:8px}
+.scrub-ring{position:absolute;inset:-3px;border:2px solid var(--cyan);border-radius:var(--r-4);background:var(--cyan-wash);box-shadow:0 0 18px var(--cyan-glow);opacity:0;pointer-events:none}
+.scrub-ring.is-held{border-color:var(--amber);background:var(--amber-wash);box-shadow:0 0 18px var(--amber-glow)}
+li>.scrub-ring{inset:0;border-width:1px;border-radius:var(--r-2);box-shadow:none}
 .has-full-dag .scrub.is-replay{position:fixed;inset:auto 0 0;z-index:61;margin:0;border-top:var(--hair-2)}
 .is-replay~.dag-frame.is-full{bottom:var(--scrub-h,0px)}
 @media (max-width:720px){.scrub.is-replay{margin:calc(-1*var(--s-4)) calc(-1*var(--s-3)) var(--s-4)}.scrub-band,.scrub-tools{padding-left:var(--s-3);padding-right:var(--s-3)}.scrub-track{margin-left:var(--s-3);margin-right:var(--s-3)}
-  .scrub-band{gap:var(--s-2)}.scrub-day{display:none}.scrub-tools{gap:var(--s-2) var(--s-3)}.scrub-event{flex-basis:100%;margin-left:0}}
+  .scrub-band{gap:var(--s-2)}.scrub-word{display:none}.scrub-tools{gap:var(--s-2) var(--s-3)}.scrub-event{flex-basis:100%;text-align:left}}
 @media (prefers-reduced-motion:reduce){.scrub-range::-webkit-slider-thumb{transition:none}.scrub-range::-moz-range-thumb{transition:none}}
 "##
 }
