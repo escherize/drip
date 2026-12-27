@@ -1,0 +1,108 @@
+/// Public agent documentation endpoints over HTTP: allowlist serving, headers, 404 traversal
+/// rejection, relative-link resolution, and zero workspace data leakage.
+namespace drip.server
+
+priv fn raw_get(path: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError } {
+    http.Call.execute(http.ClientRequest.get("http://local${path}"))?
+}
+
+test "public agent docs serve exact content types, bodies, and security headers without auth" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let docs = drip.web.all_agent_docs()
+            assert docs.len() == 11
+            for doc in docs {
+                let res = raw_get("/${doc.rel_path}")?
+                assert res.status == 200
+                assert res.header("content-type") == .Some(doc.content_type.clone())
+                assert res.header("x-content-type-options") == .Some("nosniff")
+                assert res.header("x-frame-options") == .Some("DENY")
+                assert res.header("cache-control") == .Some("no-store")
+                assert res.header("content-security-policy") == .Some("default-src 'none'; frame-ancestors 'none'")
+                assert res.text()? == doc.content
+            }
+        }
+    }
+}
+
+test "unknown and traversal recipe paths are rejected" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert raw_get("/recipes/nonexistent.md")?.status == 404
+            assert raw_get("/recipes/wake-a-coordinator.md.bak")?.status == 404
+            assert raw_get("/recipes/extra/wake-a-coordinator.md")?.status == 404
+            assert raw_get("/recipes/..")?.status == 404
+            assert raw_get("/recipes/../secret")?.status == 404
+            assert raw_get("/recipes/..%5Cskill.md")?.status == 404
+            assert raw_get("/WHY_NOT_VERCEL_BOARD.md")?.status == 404
+            // Encoded slashes (`%2F` / `%2f`) are rejected at the HTTP layer with 400 before routing,
+            // and even if passed directly to `recipe_doc` they return `.None` (404).
+            let enc_upper = raw_get("/recipes/..%2Fskill.md")?.status
+            let enc_lower = raw_get("/recipes/%2e%2e%2fskill.md")?.status
+            assert (enc_upper == 400 || enc_upper == 404) && (enc_lower == 400 || enc_lower == 404)
+            assert drip.web.recipe_doc("../skill.md") is .None
+            assert drip.web.recipe_doc("..%2Fskill.md") is .None
+            // Public agent doc routes are strictly read-only.
+            assert http.Call.execute(http.ClientRequest.post("http://local/skill.md"))?.status == 405
+            assert http.Call.execute(http.ClientRequest.post("http://local/recipes/wake-a-coordinator.md"))?.status == 405
+        }
+    }
+}
+
+test "every relative link in skill.md resolves to 200 on the live server" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let skill = raw_get("/skill.md")?.text()?
+            let expected_links = [
+                "llms-full.txt",
+                "SETUP.md",
+                "MCP.md",
+                "recipes.md",
+                "recipes/gate-on-human-approval.md",
+                "recipes/hand-back-an-issue.md",
+                "recipes/wake-a-coordinator.md",
+                "recipes/scoped-contractor-access.md",
+                "recipes/pstack-and-skill-workflows.md",
+                "recipes/multi-harness-dag.md",
+            ]
+            for rel in expected_links {
+                assert skill.contains("](${rel})")
+                let res = raw_get("/${rel}")?
+                assert res.status == 200
+            }
+        }
+    }
+}
+
+test "public agent docs leak zero workspace streams, issues, notes, or tokens" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let secret_stream = "PRVT"
+            let secret_title = "Project Cobalt Launch Secret 98421"
+            let secret_note = "top-secret-evidence-token-77419"
+            assert api(.Post, "/streams", root, "{\"key\":\"${secret_stream}\",\"title\":\"Private Operations\"}")?.status == 201
+            assert api(.Post, "/streams/${secret_stream}/nodes", root, "{\"title\":\"${secret_title}\"}")?.status == 201
+            assert api(.Post, "/nodes/${secret_stream}-1/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"${secret_note}\"}")?.status == 201
+            let bot_tok = bot(root, "secret-worker-99", "stream:${secret_stream}", "\"read\"", 0)?.token ?? ""
+            assert !bot_tok.is_empty()
+
+            for path in ["/skill.md", "/llms-full.txt", "/SETUP.md", "/MCP.md", "/recipes.md", "/recipes/wake-a-coordinator.md"] {
+                let body = raw_get(path)?.text()?
+                assert !body.contains(secret_stream)
+                assert !body.contains(secret_title)
+                assert !body.contains(secret_note)
+                assert !body.contains(root)
+                assert !body.contains(bot_tok)
+                assert !body.contains("secret-worker-99")
+            }
+        }
+    }
+}
