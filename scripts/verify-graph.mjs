@@ -301,7 +301,11 @@ try {
   await p.goto(`${base}/s/REL/dag/${k.top}?at=${last}`);
   await p.locator('.dag-frame.is-live').waitFor();
   await p.locator('[data-dag-critical]').click();
+  // The filter applies a moment after the last key and fits the graph again, which would undo a zoom
+  // made before it. The button that clears it comes up in the same turn.
+  assert(await p.locator('[data-dag-clear]').isHidden());
   await p.fill('[data-dag-filter]', 'Step');
+  await p.locator('[data-dag-clear]').waitFor();
   await p.locator('[data-dag-zoom="in"]').click();
   const looks = () => p.evaluate(() => {
     const bar = document.querySelector('.scrub.is-replay').getBoundingClientRect(), strip = document.querySelector('.ms-strip').getBoundingClientRect();
