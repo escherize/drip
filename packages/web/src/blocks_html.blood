@@ -74,6 +74,741 @@ pub fn block_text_html(mut b: HtmlBuf, text: str, streams: Vec<str>) {
     b.close("div")
 }
 
+// ---------------------------------------------------------------- typed cards
+
+// A proof, finding, decision or handoff opens with what a reader looks for first. All of it is read
+// out of the block's own text and all of the text stays below it, except the word "Decision" where
+// the badge already says it. Where the text is unclear or contradicts itself nothing is shown: a
+// missing pill costs a glance, a wrong one costs trust.
+
+/// A proof longer than this many lines folds after its first ones.
+priv const PROOF_LINES: u64 = 18
+
+/// How many commits, and how many checks, one card names.
+priv const MAX_FACTS: u64 = 3
+priv const MAX_CHECKS: u64 = 8
+
+/// The longest first paragraph that is a decision's call as a whole, in bytes.
+priv const MAX_CALL: u64 = 200
+
+/// The text of a block of schema `name`: `block_text_html`, below what its kind of card puts first.
+pub fn schema_text_html(mut b: HtmlBuf, name: str, text: str, streams: Vec<str>) {
+    if json_body(text) is .Some(_) { return block_text_html(mut b, text, streams) }
+    match name {
+        "proof" => proof_html(mut b, text, streams),
+        "finding" => {
+            finding_facts(mut b, text)
+            block_text_html(mut b, text, streams)
+        },
+        "decision" => decision_html(mut b, text, streams),
+        "handoff" => handoff_html(mut b, text, streams),
+        _ => block_text_html(mut b, text, streams),
+    }
+}
+
+/// `lines` as Markdown in a box of their own.
+priv fn md_part(mut b: HtmlBuf, mut scan: Scan, lines: Vec<str>, streams: Vec<str>) {
+    b.open("div")
+    b.attr("class", "md")
+    md_blocks(mut b, mut scan, lines, streams, 0)
+    b.close("div")
+}
+
+/// One pill: a quiet label and what it says. `tone` is `good`, `warn`, `bad` or nothing.
+priv struct Fact {
+    key: str
+    value: str
+    tone: str
+    title: str = ""
+}
+
+priv fn facts_html(mut b: HtmlBuf, facts: Vec<Fact>) {
+    if facts.is_empty() { return }
+    b.open("div")
+    b.attr("class", "facts")
+    for f in facts {
+        b.open("span")
+        b.attr("class", if f.tone.is_empty() { "fact" } else { "fact fact--${f.tone}" })
+        if !f.title.is_empty() { b.attr("title", f.title) }
+        if !f.key.is_empty() {
+            b.elem("span", "fact-key", f.key)
+            b.text(" ")
+        }
+        b.text(f.value)
+        b.close("span")
+    }
+    b.close("div")
+}
+
+// ---------------------------------------------------------------- typed cards: words
+
+/// A run of letters, digits and `_`, by its place in the text. `1,024` and `0.5` are one word.
+/// It starts and ends beside an ASCII byte, so cutting there never splits a character.
+@derive(Copy)
+priv struct Word {
+    at: u64
+    end: u64
+}
+
+priv fn words_of(s: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_word(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let at: u64 = i
+        while i < s.len() && (is_word(s.byte(i)) || joins_digits(s, i)) { i += 1 }
+        out.push(Word { at, end: i })
+    }
+    out
+}
+
+priv fn joins_digits(s: str, i: u64) -> bool {
+    (s.byte(i) == ',' || s.byte(i) == '.') && is_digit(byte_before(s, i)) && is_digit(byte_or_space(s, i + 1))
+}
+
+/// Word `i`, or nothing past the last.
+priv fn word(s: str, ws: Vec<Word>, i: u64) -> str { if i < ws.len() { s[ws[i].at..ws[i].end].clone() } else { "" } }
+
+/// What stands between word `i` and the one after it.
+priv fn gap(s: str, ws: Vec<Word>, i: u64) -> str {
+    if i + 1 >= ws.len() { return "\n" }
+    s[ws[i].end..ws[i + 1].at].clone()
+}
+
+/// Whether only spaces and Markdown marks part word `i` from the next one.
+priv fn near(s: str, ws: Vec<Word>, i: u64) -> bool { bare(gap(s, ws, i)).is_empty() && i + 1 < ws.len() }
+
+/// `s` without its spaces, stars and backticks; a line's end stays.
+priv fn bare(s: str) -> str { s.replace(" ", "").replace("*", "").replace("`", "") }
+
+/// Whether the sentence ends between word `i` and the next one.
+priv fn stops(s: str, ws: Vec<Word>, i: u64) -> bool {
+    let g: str = gap(s, ws, i)
+    g.contains("\n") || g.contains(";") || g.contains(". ")
+}
+
+priv fn one_of(w: str, set: [str]) -> bool {
+    for x in set {
+        if x == w { return true }
+    }
+    false
+}
+
+/// `w` as a count, with or without thousands separators.
+priv fn count_of(w: str) -> Option<u64> {
+    if w.is_empty() || w.len() > 12 || !is_digit(w.byte(0)) { return .None }
+    let n: u64 = 0
+    for i in 0..w.len() {
+        let c: u8 = w.byte(i)
+        if c == ',' { continue }
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+// ---------------------------------------------------------------- typed cards: proof@1
+
+/// What a proof says of its tests: how many passed, out of how many, and how many failed.
+@derive(Copy)
+priv struct Tally {
+    passed: Option<u64>
+    total: u64
+    failed: Option<u64>
+}
+
+/// Words before a number that make it a name and not a count: "attempt 2 failed".
+priv const ORDINALS: [str; 17] = [
+    "attempt", "step", "run", "test", "phase", "try", "case", "exit", "status", "code", "issue", "pr", "round", "job", "check", "build", "part",
+]
+
+/// The largest tally in `low`, a lowercased text whose words are `ws`, and the most failures it
+/// names anywhere.
+priv fn tally_of(low: str, ws: Vec<Word>) -> Tally {
+    let t = Tally { passed: .None, total: 0, failed: .None }
+    for i in 0..ws.len() {
+        let .Some(n) = count_of(word(low, ws, i)) else { continue }
+        if !near(low, ws, i) { continue }
+        let j: u64 = i + 1
+        if one_of(word(low, ws, j), ["test", "tests", "checks", "cases", "specs", "assertions"]) && near(low, ws, j) { j += 1 }
+        let verb: str = word(low, ws, j)
+        let good: bool = one_of(verb, ["passed", "passing", "pass"])
+        if !good && !one_of(verb, ["failed", "failing", "failures", "failure"]) { continue }
+        let before: u8 = byte_before(low, ws[i].at)
+        // `679/681 passed` and `679 of 681 passed`.
+        let part: Option<u64> = .None
+        if i >= 1 && gap(low, ws, i - 1) == "/" { part = count_of(word(low, ws, i - 1)) }
+        if i >= 2 && word(low, ws, i - 1) == "of" && near(low, ws, i - 1) && near(low, ws, i - 2) { part = count_of(word(low, ws, i - 2)) }
+        if part is .None {
+            if before == '-' || before == '/' || before == '#' || before == '.' { continue }
+            if i >= 1 && near(low, ws, i - 1) && one_of(word(low, ws, i - 1), ORDINALS) { continue }
+        }
+        let got: u64 = part ?? n
+        if got > n { continue }
+        if good {
+            if t.passed is .None || n > t.total {
+                t.passed = .Some(got)
+                t.total = n
+            }
+        } else if got >= (t.failed ?? 0) {
+            t.failed = .Some(got)
+        }
+    }
+    t
+}
+
+priv fn tally_fact(t: Tally) -> Option<Fact> {
+    let failed: u64 = t.failed ?? 0
+    let value: str = ""
+    let short: bool = false
+    if t.passed is .Some(p) {
+        short = p < t.total
+        value.push(if short { "${p}/${t.total} passed" } else { "${p} passed" })
+    }
+    if t.failed is .Some(f) { value.push(if value.is_empty() { "${f} failed" } else { ", ${f} failed" }) }
+    if value.is_empty() { return .None }
+    .Some(Fact { key: "tests", value, tone: if failed > 0 { "bad" } else if short { "warn" } else { "good" } })
+}
+
+/// The commits `text` names, shortened, each once. A hash has the length git gives one, and a
+/// digit and a letter unless it is marked as code or called a commit, since some are all digits.
+/// Ids, colours and other digests are left out.
+priv fn commits_of(text: str, ws: Vec<Word>) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    for i in 0..ws.len() {
+        if out.len() >= MAX_FACTS { break }
+        let w = ws[i]
+        let n: u64 = w.end - w.at
+        if (n < 7 || n > 12) && n != 40 { continue }
+        let before: u8 = byte_before(text, w.at)
+        let after: u8 = byte_or_space(text, w.end)
+        let named: bool = i >= 1 && near(text, ws, i - 1) && one_of(lower_ascii(word(text, ws, i - 1)), ["commit", "commits", "sha", "revision", "rev"])
+        if !is_commit(text[w.at..w.end], named || (before == '`' && after == '`')) { continue }
+        if before == '#' || before == '-' || after == '-' { continue }
+        if before == '/' && (i == 0 || word(text, ws, i - 1) != "commit") { continue }
+        if i >= 1 && one_of(lower_ascii(word(text, ws, i - 1)), ["root", "hash", "payload", "blake3", "sha256", "md5", "digest", "id", "cap", "token", "seq", "fence"]) { continue }
+        let short: str = text[w.at..w.at + 7].clone()
+        let seen: bool = false
+        for f in out { if f.value == short { seen = true } }
+        if !seen { out.push(Fact { key: "commit", value: short, tone: "", title: text[w.at..w.end].clone() }) }
+    }
+    out
+}
+
+/// Whether `w` is hexadecimal and, unless `marked`, no plain number and no word.
+priv fn is_commit(w: str, marked: bool) -> bool {
+    let digits: u64 = 0
+    for i in 0..w.len() {
+        let c: u8 = w.byte(i)
+        if is_digit(c) { digits += 1 } else if c < 'a' || c > 'f' { return false }
+    }
+    marked || (digits > 0 && digits < w.len())
+}
+
+/// A command that checks the work, where the text names it: its name, and the word after it.
+priv struct Check {
+    name: str
+    next: u64
+}
+
+/// The check named at word `i`: a known command, or a script called `verify-...`.
+priv fn check_at(low: str, ws: Vec<Word>, i: u64) -> Option<Check> {
+    let w: str = word(low, ws, i)
+    if w == "verify" {
+        let j: u64 = i
+        while j - i < 6 && gap(low, ws, j) == "-" { j += 1 }
+        if j == i || ws[j].end - ws[i].at > 32 { return .None }
+        let name: str = low[ws[i].at..ws[j].end].clone()
+        if gap(low, ws, j) == "." && one_of(word(low, ws, j + 1), ["mjs", "js", "sh", "py", "ts"]) { j += 1 }
+        return .Some(Check { name, next: j + 1 })
+    }
+    let verbs: Vec<str> = match w {
+        "blood" => ["check", "test", "lint", "build"],
+        "cargo" => ["check", "test", "clippy", "build"],
+        "go" => ["test", "vet", "build"],
+        "npm" => ["test"],
+        _ => [],
+    }
+    if !verbs.is_empty() && gap(low, ws, i) == " " && verbs.contains(word(low, ws, i + 1)) {
+        return .Some(Check { name: "${w} ${word(low, ws, i + 1)}", next: i + 2 })
+    }
+    .None
+}
+
+/// What the rest of a sentence says of a check. `tone` is empty when it says nothing certain.
+priv struct Verdict {
+    tone: str
+    label: str
+}
+
+/// Words that make a sentence say less than its verdict: a plan, a condition, a denial, the past.
+priv const HEDGES: [str; 23] = [
+    "not", "never", "cannot", "without", "skip", "skipped", "until", "unless", "if", "when", "should", "must", "would", "will", "pending", "before",
+    "longer", "todo", "previously", "expected", "t", "to", "used",
+]
+
+priv const FAULTS: [str; 8] = ["fault", "faults", "error", "errors", "failed", "failures", "failure", "failing"]
+priv const REMARKS: [str; 6] = ["warning", "warnings", "finding", "findings", "diagnostics", "issues"]
+
+/// The verdict in the words from `from` to `to`. The worst one counts.
+priv fn verdict_of(low: str, ws: Vec<Word>, from: u64, to: u64) -> Verdict {
+    let none = Verdict { tone: "", label: "" }
+    let best = Verdict { tone: "", label: "" }
+    let j: u64 = from
+    while j < to {
+        let w: str = word(low, ws, j)
+        if one_of(w, HEDGES) { return none }
+        let tone: str = ""
+        let label: str = ""
+        let step: u64 = 1
+        if w == "no" || count_of(w) is .Some(_) {
+            let n: u64 = count_of(w) ?? 0
+            // "0 faults", "2 new faults".
+            for k in 1..3 {
+                if j + k >= to || !tone.is_empty() { continue }
+                let noun: str = word(low, ws, j + k)
+                let fault: bool = one_of(noun, FAULTS)
+                if fault || one_of(noun, REMARKS) || one_of(noun, ["passed", "passing"]) {
+                    tone = if n > 0 && fault { "bad" } else if n > 0 && one_of(noun, REMARKS) { "warn" } else { "good" }
+                    label = "${n} ${noun}"
+                    step = k + 1
+                } else if count_of(noun) is .Some(_) {
+                    break
+                }
+            }
+            if w == "no" && tone.is_empty() { return none }
+        } else if one_of(w, ["exit", "exits", "exited"]) {
+            let k: u64 = if one_of(word(low, ws, j + 1), ["status", "code", "with"]) { j + 2 } else { j + 1 }
+            if k < to && count_of(word(low, ws, k)) is .Some(n) {
+                tone = if n == 0 { "good" } else { "bad" }
+                label = "exit ${n}"
+                step = k + 1 - j
+            }
+        } else if one_of(w, ["ok", "pass", "passes", "passed", "passing", "cleanly"]) {
+            tone = "good"
+            label = "ok"
+        } else if one_of(w, ["clean", "green"]) {
+            // Not "on a clean checkout".
+            if j + 1 >= to || !near(low, ws, j) || one_of(word(low, ws, j + 1), ["and", "on", "with", "at", "in", "after"]) {
+                tone = "good"
+                label = "ok"
+            }
+        } else if one_of(w, ["fail", "fails", "failed", "failing", "broken", "red"]) {
+            tone = "bad"
+            label = "failed"
+        }
+        if badness(tone) > badness(best.tone) { best = Verdict { tone, label } }
+        j += step
+    }
+    best
+}
+
+priv fn badness(tone: str) -> u64 {
+    match tone {
+        "bad" => 3,
+        "warn" => 2,
+        "good" => 1,
+        _ => 0,
+    }
+}
+
+/// The checks `low` gives a verdict on, the worst first. `a && b ok` holds for both. A check that
+/// it calls both good and bad is left out.
+priv fn checks_of(low: str, ws: Vec<Word>) -> Vec<Fact> {
+    let named: Vec<Check> = []
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < ws.len() && named.len() < 64 {
+        if check_at(low, ws, i) is .Some(c) {
+            starts.push(i)
+            i = c.next
+            named.push(Check { name: c.name.clone(), next: c.next })
+        } else {
+            i += 1
+        }
+    }
+    // Backwards, so that a check that leads straight to the next one can take over its verdict.
+    let found: Vec<Fact> = []
+    let after = Verdict { tone: "", label: "" }
+    for back in 0..named.len() {
+        let at: u64 = named.len() - 1 - back
+        let from: u64 = named[at].next
+        let to: u64 = from
+        let limit: u64 = if at + 1 < starts.len() { starts[at + 1] } else { ws.len() }
+        while to < limit && to - from < 14 && !stops(low, ws, to - 1) { to += 1 }
+        let shared: bool = at + 1 < starts.len() && to == limit && !stops(low, ws, to - 1)
+        for j in from..to { if !one_of(word(low, ws, j), ["and", "then", "plus"]) { shared = false } }
+        let said: Verdict = if shared { Verdict { tone: after.tone.clone(), label: after.label.clone() } } else { verdict_of(low, ws, from, to) }
+        found.push(Fact { key: named[at].name.clone(), value: said.label.clone(), tone: said.tone.clone() })
+        after = said
+    }
+    let out: Vec<Fact> = []
+    for tone in ["bad", "warn", "good"] {
+        for back in 0..found.len() {
+            let f = found[found.len() - 1 - back]
+            if f.tone != tone || out.len() >= MAX_CHECKS { continue }
+            let fits: bool = true
+            for g in found { if g.key == f.key && !g.tone.is_empty() && g.tone != f.tone { fits = false } }
+            for g in out { if g.key == f.key { fits = false } }
+            if fits { out.push(Fact { key: f.key.clone(), value: f.value.clone(), tone: f.tone.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn proof_html(mut b: HtmlBuf, text: str, streams: Vec<str>) {
+    let low: str = lower_ascii(text)
+    let ws = words_of(low)
+    let facts = commits_of(text, ws)
+    let tally = tally_of(low, ws)
+    if tally_fact(tally) is .Some(f) { facts.push(f) }
+    for c in checks_of(low, ws) {
+        // The tally says it already.
+        let told: bool = (tally.passed is .Some(p) && c.value == "${p} passed") || (tally.failed is .Some(n) && c.value == "${n} failed")
+        if !told { facts.push(Fact { key: c.key.clone(), value: c.value.clone(), tone: c.tone.clone() }) }
+    }
+    facts_html(mut b, facts)
+    let lines = text_lines(text.trim())
+    let cut: u64 = if lines.len() > PROOF_LINES { fold_at(lines) } else { 0 }
+    if lines.len() <= PROOF_LINES { return block_text_html(mut b, text, streams) }
+    let scan = scan_for(text)
+    if cut > 0 { md_part(mut b, mut scan, lines.slice(0, cut), streams) }
+    b.open("details")
+    b.attr("class", "fold")
+    b.open("summary")
+    if cut == 0 { b.elem("span", "fold-peek", clip_text(peek_of(lines), 90)) }
+    b.elem("span", "fold-more", if cut == 0 { "All ${lines.len()} lines" } else { "${lines.len() - cut} more lines" })
+    b.close("summary")
+    md_part(mut b, mut scan, lines.slice(cut, lines.len()), streams)
+    b.close("details")
+}
+
+/// The first line that is text and not a fence's mark.
+priv fn peek_of(lines: Vec<str>) -> str {
+    for l in lines {
+        if !is_blank(l) && fence_open(l) == 0 { return l.trim() }
+    }
+    ""
+}
+
+/// The line a long text folds at, between two of its blocks or list items, or 0 when one block
+/// reaches across every place to fold.
+priv fn fold_at(lines: Vec<str>) -> u64 {
+    let best: u64 = 0
+    let fence: u64 = 0
+    for i in 0..std.num.min(lines.len(), 13) {
+        let l: str = lines[i].clone()
+        if fence > 0 {
+            if fence_closes(l, fence) { fence = 0 }
+            continue
+        }
+        let free: bool = i > 0 && !is_blank(l) && indent_of(l) == 0
+        if free && i >= 4 && (is_blank(lines[i - 1]) || heading_level(l) > 0 || list_mark(l) is .Some(_)) {
+            // A heading or a line that leads into a list stays with what it heads.
+            let above: u64 = i - 1
+            while above > 0 && is_blank(lines[above]) { above -= 1 }
+            if heading_level(lines[above]) == 0 && !lines[above].ends_with(":") { best = i }
+        }
+        fence = fence_open(l)
+    }
+    best
+}
+
+// ---------------------------------------------------------------- typed cards: finding@1
+
+/// The names of the severities, worst first, twice over: `P0` to `P4`, and in words.
+priv const SEVERITIES: [str; 9] = ["P0", "P1", "P2", "P3", "P4", "Critical", "High", "Medium", "Low"]
+
+/// Which of `SEVERITIES` the word `w` names. `letters` admits `C`, `H`, `M` and `L`.
+priv fn severity_of(w: str, letters: bool) -> Option<u64> {
+    if letters {
+        let short: [str; 4] = ["C", "H", "M", "L"]
+        for i in 0..4 { if short[i] == w { return .Some(i + 5) } }
+    }
+    for i in 0..9 {
+        if SEVERITIES[i] == w || (i >= 5 && lower_ascii(SEVERITIES[i]) == lower_ascii(w)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn severity_tone(i: u64) -> str {
+    let rank: u64 = if i >= 5 { i - 5 } else { i }
+    if rank < 2 { "bad" } else if rank == 2 { "warn" } else { "" }
+}
+
+/// How many findings of each severity `text` counts: `P0=0`, `C=0 H=1`, `High: 2`, `2 critical, 1 low`.
+priv fn severities_of(text: str, ws: Vec<Word>) -> Vec<Fact> {
+    let counts: Vec<Option<u64>> = [.None for _ in 0..9]
+    let distinct: u64 = 0
+    let sure: bool = false
+    for i in 0..ws.len() {
+        let w: str = word(text, ws, i)
+        let key: Option<u64> = .None
+        let n: Option<u64> = .None
+        let mark: str = bare(gap(text, ws, i))
+        if severity_of(w, mark == "=") is .Some(s) {
+            // "P1: 2 refunds are lost" counts nothing.
+            let listed: bool = !near(text, ws, i + 1) || severity_of(word(text, ws, i + 2), true) is .Some(_)
+            if mark == "=" || (mark == ":" && listed) {
+                key = .Some(s)
+                n = count_of(word(text, ws, i + 1))
+                if n is .Some(_) && w.len() > 1 { sure = true }
+            }
+        } else if count_of(w) is .Some(c) {
+            if near(text, ws, i) && (i == 0 || bare(gap(text, ws, i - 1)) != "=") && severity_of(word(text, ws, i + 1), false) is .Some(s) {
+                key = .Some(s)
+                n = .Some(c)
+            }
+        }
+        if key is .Some(s) && n is .Some(c) && counts[s] is .None {
+            counts[s] = .Some(c)
+            distinct += 1
+        }
+    }
+    let out: Vec<Fact> = []
+    if !sure && distinct < 2 { return out }
+    for s in 0..9 {
+        if counts[s] is .Some(c) { out.push(Fact { key: SEVERITIES[s].clone(), value: "${c}", tone: if c == 0 { "" } else { severity_tone(s) } }) }
+    }
+    out
+}
+
+/// The one severity a finding gives itself: its first word, or after `Severity:`.
+priv fn own_severity(text: str, ws: Vec<Word>) -> Option<Fact> {
+    for i in 0..ws.len() {
+        let at: u64 = if i == 0 { 0 } else { i + 1 }
+        if i > 0 && lower_ascii(word(text, ws, i)) != "severity" { continue }
+        if i > 0 && bare(gap(text, ws, i)) != ":" && bare(gap(text, ws, i)) != "=" { continue }
+        // "High memory use" is no severity.
+        let .Some(s) = severity_of(word(text, ws, at), false) else { continue }
+        if i == 0 && s >= 5 && near(text, ws, 0) { continue }
+        return .Some(Fact { key: "severity", value: SEVERITIES[s].clone(), tone: severity_tone(s) })
+    }
+    .None
+}
+
+/// Whether `low` has one of `phrases` that nothing around it denies.
+priv fn asks(low: str, phrases: [str]) -> bool {
+    for p in phrases {
+        let from: u64 = 0
+        while (try low.find_from(p, from)).ok() is .Some(at) {
+            from = at + p.len()
+            if byte_or_space(low, from) == 's' { from += 1 }
+            if is_word(byte_before(low, at)) { continue }
+            let denied: bool = false
+            let head: str = low[low.floor_char_boundary(if at > 24 { at - 24 } else { 0 })..at].clone()
+            let lead = words_of(head)
+            if lead.len() > 0 {
+                let last = lead[lead.len() - 1]
+                let between: str = head[last.end..].clone()
+                denied = bare(between).is_empty() && one_of(head[last.at..last.end], ["no", "not", "without", "zero", "0", "any"])
+            }
+            let tail: str = low[from..low.floor_char_boundary(std.num.min(low.len(), from + 24))].clone()
+            let next = words_of(tail)
+            if next.len() > 0 && one_of(word(tail, next, 0), ["none", "no", "0"]) && !tail[..next[0].at].contains(".") { denied = true }
+            if !denied { return true }
+        }
+    }
+    false
+}
+
+priv fn finding_facts(mut b: HtmlBuf, text: str) {
+    let low: str = lower_ascii(text)
+    let ws = words_of(text)
+    let facts: Vec<Fact> = []
+    if asks(low, ["decision needed", "decision required", "needs a decision", "needs your decision", "need a decision", "needs a human", "human decision", "your call"]) {
+        facts.push(Fact { key: "", value: "Decision needed", tone: "warn" })
+    }
+    if asks(low, ["open question"]) { facts.push(Fact { key: "", value: "Open questions", tone: "warn" }) }
+    let counted = severities_of(text, ws)
+    if counted.is_empty() {
+        if own_severity(text, ws) is .Some(f) { facts.push(f) }
+    }
+    for f in counted { facts.push(Fact { key: f.key.clone(), value: f.value.clone(), tone: f.tone.clone() }) }
+    facts_html(mut b, facts)
+}
+
+// ---------------------------------------------------------------- typed cards: decision@1
+
+/// The call that a decision opens with, and the text after it.
+priv struct Call {
+    call: str
+    rest: Vec<str>
+}
+
+priv fn decision_html(mut b: HtmlBuf, text: str, streams: Vec<str>) {
+    b.open("div")
+    b.attr("class", "call")
+    b.elem("span", "call-tag", "Decision")
+    let .Some(c) = call_of(text_lines(text), true) else {
+        b.close("div")
+        return block_text_html(mut b, text, streams)
+    }
+    let scan = scan_for(text)
+    b.open("p")
+    b.attr("class", "call-text")
+    md_inline(mut b, mut scan, c.call, streams, 0, false)
+    b.close("p")
+    b.close("div")
+    if skip_blank(c.rest, 0) < c.rest.len() { md_part(mut b, mut scan, c.rest, streams) }
+}
+
+/// The call: a heading, a short first paragraph, or the first sentence of a longer one. A text that
+/// opens with a list, a quote or code has none.
+priv fn call_of(lines: Vec<str>, first: bool) -> Option<Call> {
+    let at: u64 = skip_blank(lines, 0)
+    if at >= lines.len() { return .None }
+    if heading_level(lines[at]) > 0 {
+        let title: str = undecorated(lines[at][heading_level(lines[at])..].trim())
+        // A heading that only says "Decision" heads the call.
+        if one_of(lower_ascii(title), ["", "decision"]) { return if first { call_of(lines.slice(at + 1, lines.len()), false) } else { .None } }
+        return .Some(Call { call: title, rest: lines.slice(at + 1, lines.len()) })
+    }
+    if interrupts(lines[at]) { return .None }
+    let end: u64 = at + 1
+    while end < lines.len() && !interrupts(lines[end]) && !gives_reasons(lines[end]) { end += 1 }
+    let para: str = undecorated(std.text.join(lines.slice(at, end), "\n").trim())
+    if para.is_empty() { return if first { call_of(lines.slice(end, lines.len()), false) } else { .None } }
+    let cut: u64 = if para.len() <= MAX_CALL { para.len() } else { sentence_end(para) }
+    if cut == 0 { return .None }
+    let rest: Vec<str> = text_lines(para[cut..].trim())
+    for i in end..lines.len() { rest.push(lines[i].clone()) }
+    .Some(Call { call: para[..cut].clone(), rest })
+}
+
+/// `s` without the "Decision:" in front that the badge says already.
+priv fn undecorated(s: str) -> str {
+    let low: str = lower_ascii(s)
+    for lead in ["**decision:**", "**decision**:", "decision:"] {
+        if low.starts_with(lead) { return s[lead.len()..].trim() }
+    }
+    s.clone()
+}
+
+/// Whether `line` starts on the reasons: `Why:`, `**Rationale:**`.
+priv fn gives_reasons(line: str) -> bool {
+    let low: str = lower_ascii(line).replace("*", "")
+    for lead in ["why:", "rationale:", "reason:", "reasons:", "because:", "context:", "alternatives:", "rejected:", "consequences:"] {
+        if low.starts_with(lead) { return true }
+    }
+    false
+}
+
+/// Where the first sentence of `s` ends, if it is short and splits no code, emphasis or link.
+priv fn sentence_end(s: str) -> u64 {
+    let ticks: u64 = 0
+    let stars: u64 = 0
+    let open: u64 = 0
+    for i in 0..std.num.min(s.len(), MAX_CALL + 1) {
+        let c: u8 = s.byte(i)
+        if c == '`' { ticks += 1 }
+        if c == '*' { stars += 1 }
+        if c == '[' || c == '(' { open += 1 }
+        if (c == ']' || c == ')') && open > 0 { open -= 1 }
+        let ends: bool = (c == '.' || c == '!' || c == '?') && is_space(byte_or_space(s, i + 1))
+        // Not the end: "e.g. this", "i.e. that".
+        let abbreviated: bool = i >= 2 && s.byte(i - 2) == '.'
+        if ends && !abbreviated && ticks % 2 == 0 && stars % 2 == 0 && open == 0 { return i + 1 }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- typed cards: handoff@1
+
+/// How many parts one handoff is drawn in; the rest of a longer one stays in its last part.
+priv const MAX_PARTS: u64 = 24
+
+/// A part of a handoff: `done`, `next`, `watch`, or nothing for text under no known heading.
+priv struct Part {
+    kind: str
+    label: str
+    lines: Vec<str>
+}
+
+priv fn part_kind(title: str) -> str {
+    let t: str = lower_ascii(title)
+    if one_of(t, ["done", "completed", "finished", "what is done", "what's done", "shipped"]) { return "done" }
+    if one_of(t, ["next", "next up", "next step", "next steps", "next action", "to do", "todo", "remaining", "outstanding", "outstanding work", "what's next"]) { return "next" }
+    if one_of(t, ["blocked", "blocked on", "blocked by", "blockers", "watch out", "watch-out", "watch out for", "watch-outs", "risks", "gotchas", "caveats", "warnings"]) { return "watch" }
+    ""
+}
+
+/// The part that starts on `line`, as a heading (`## Next`) or a label (`**Next:** text`, `Next:`).
+priv fn part_at(line: str) -> Option<Part> {
+    let level: u64 = heading_level(line)
+    if level > 0 {
+        let title: str = label_text(line[level..])
+        return .Some(Part { kind: part_kind(title), label: title, lines: [] })
+    }
+    let colon: u64 = line.find(":") ?? 0
+    if colon == 0 || colon > 24 {
+        // `**Next**` alone on its line.
+        if !line.starts_with("**") || !line.trim().ends_with("**") || line.len() > 32 || part_kind(label_text(line)).is_empty() { return .None }
+        return .Some(Part { kind: part_kind(label_text(line)), label: label_text(line), lines: [] })
+    }
+    let title: str = label_text(line[..colon])
+    if part_kind(title).is_empty() { return .None }
+    // The stars around a label open before it and close on either side of the colon.
+    let from: u64 = colon + 1
+    if line.starts_with("**") && !line[2..colon].contains("**") {
+        if !line[from..].starts_with("**") { return .None }
+        from += 2
+    }
+    .Some(Part { kind: part_kind(title), label: title, lines: [line[from..].trim()] })
+}
+
+priv fn label_text(s: str) -> str {
+    let t: str = s.replace("*", "").trim()
+    if t.ends_with(":") { t[..t.len() - 1].trim() } else { t }
+}
+
+priv fn parts_of(lines: Vec<str>) -> Vec<Part> {
+    let out: Vec<Part> = [Part { kind: "", label: "", lines: [] }]
+    let fence: u64 = 0
+    // The level of the heading that opened the current part, 0 for none.
+    let level: u64 = 0
+    for l in lines {
+        let here: u64 = heading_level(l)
+        if fence > 0 {
+            if fence_closes(l, fence) { fence = 0 }
+        } else if out.len() < MAX_PARTS && part_at(l) is .Some(p) && (!p.kind.is_empty() || (!out[out.len() - 1].kind.is_empty() && here <= level)) {
+            level = here
+            // An unknown heading ends the part above it and stays a heading.
+            let first: Vec<str> = if p.kind.is_empty() { [l.clone()] } else { p.lines.clone() }
+            out.push(Part { kind: p.kind.clone(), label: p.label.clone(), lines: first })
+            continue
+        } else {
+            fence = fence_open(l)
+        }
+        out[out.len() - 1].lines.push(l.clone())
+    }
+    out
+}
+
+priv fn handoff_html(mut b: HtmlBuf, text: str, streams: Vec<str>) {
+    let parts = parts_of(text_lines(text))
+    if parts.len() == 1 { return block_text_html(mut b, text, streams) }
+    let scan = scan_for(text)
+    b.open("div")
+    b.attr("class", "parts")
+    for p in parts {
+        let empty: bool = skip_blank(p.lines, 0) >= p.lines.len()
+        if p.kind.is_empty() {
+            if !empty { md_part(mut b, mut scan, p.lines, streams) }
+            continue
+        }
+        b.open("section")
+        b.attr("class", "part part--${p.kind}")
+        b.elem("h4", "part-name", p.label)
+        if empty { b.elem("p", "muted", "Nothing written.") } else { md_part(mut b, mut scan, p.lines, streams) }
+        b.close("section")
+    }
+    b.close("div")
+}
+
 // ---------------------------------------------------------------- JSON
 
 /// `text` as JSON, when all of it is one object or array.
