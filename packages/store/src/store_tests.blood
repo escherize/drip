@@ -670,3 +670,82 @@ test "a gate event with a malformed header is refused" {
         }
     }
 }
+
+test "verdict events and 9-bit CapRights survive SQLite persistence, redaction, and verified replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-verdicts-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "drip.db")
+        let (token, task, secret, live) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.new()
+            let boot = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Ada")?)?
+            let token = boot.token
+            let stream = drip.domain.StreamKey.parse("DRIP")?
+            let _ = eng.run(token, .CreateStream { key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Drip")? })?
+            let .Node(task) = eng.run(token, .CreateNode {
+                stream: stream.clone(), parent: .None, title: drip.domain.NonEmptyTitle.parse("Verified")?,
+                labels: [drip.event.Label.of("verify", "2")],
+            })? else { fail std.NotFound {} }
+            let scope = drip.ocap.CapScope.stream_only(stream)
+            let rev_req = drip.ocap.CapRequest { scope: scope.clone(), rights: drip.ocap.CapRights { read: true, verify: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn }
+            let .Spawned(v1) = eng.run(token, .SpawnBot { display: drip.domain.NonEmptyTitle.parse("v1")?, request: rev_req.clone() })? else { fail std.NotFound {} }
+            let .Spawned(v2) = eng.run(token, .SpawnBot { display: drip.domain.NonEmptyTitle.parse("v2")?, request: rev_req })? else { fail std.NotFound {} }
+            let at = eng.seq()
+            let _ = eng.run(v1.token, .RecordVerdict { node: task.clone(), passed: false, comment: "é:;雪 fail secret" })?
+            let _ = eng.run(v1.token, .RecordVerdict { node: task.clone(), passed: true, comment: "ok now" })?
+            let _ = eng.run(v2.token, .RecordVerdict { node: task.clone(), passed: true, comment: "lgtm" })?
+            let .Some(e) = eng.event_at(at)? else { fail std.NotFound {} }
+            (token, task, e.payload_hash, eng.events()?)
+        }
+        for redacted in [false, true] {
+            provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+                let eng = drip.engine.Engine.open()?
+                let kept = eng.events()?
+                assert kept.len() == live.len() + (if redacted { 1 } else { 0 })
+                assert kept[0..live.len()].to_vec() == live
+                let verdicts = [e.kind.clone() for e in kept if e.kind is .VerdictRecorded { .. }]
+                assert verdicts.len() == 3
+                assert verdicts[0] is .VerdictRecorded { passed, .. } && !passed
+                assert verdicts[1] is .VerdictRecorded { passed, .. } && passed
+                assert verdicts[2] is .VerdictRecorded { passed, .. } && passed
+                assert eng.payload_text(secret) == .Some(if redacted { drip.event.TOMBSTONE } else { "é:;雪 fail secret" })
+                let standing = eng.state().verdict_standing(task, drip.engine.MANUAL_EPOCH)
+                assert standing.satisfied && standing.passed.len() == 2 && standing.failed.is_empty()
+                assert verify_full_replay()?.len == eng.seq()
+                if !redacted { let _ = eng.run(token, .RedactPayload { payload: secret, reason: "leak" })? }
+            }
+        }
+    }
+}
+
+test "a verdict event or 9-bit CapabilityMinted with a malformed header is refused" {
+    let actor = drip.domain.PrincipalId.parse("p_ada")?
+    let node = drip.domain.NodeKey.parse("DRIP-1")?
+    let cap = drip.domain.CapId.parse("cap_1")?
+    let th = drip.domain.RawToken.parse("drip_testtokentesttokentesttokentest1")?.hash()
+    for kind in [
+        drip.event.EventKind.VerdictRecorded { node: node.clone(), passed: true, subject_seq: 5 },
+        drip.event.EventKind.VerdictRecorded { node: node.clone(), passed: false, subject_seq: 0 },
+        drip.event.EventKind.CapabilityMinted {
+            cap: cap.clone(), holder: actor.clone(), parent: .None,
+            scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights.from_bits(511),
+            max_bot_depth: 8, expires_at: .None, token_hash: th.clone(),
+        },
+        drip.event.EventKind.CapabilityMinted {
+            cap, holder: actor.clone(), parent: .None,
+            scope: drip.ocap.CapScope.everywhere(), rights: drip.ocap.CapRights.from_bits(255),
+            max_bot_depth: 8, expires_at: .None, token_hash: th,
+        },
+    ] {
+        let hasher = drip.event.new_hasher()
+        let draft = drip.event.Draft { at: 1, actor: actor.clone(), cap: .None, kind: kind.clone(), payload_hash: drip.event.empty_payload() }
+        let e = drip.event.seal(0, move draft, drip.event.genesis_prev(), mut hasher)
+        let text = encode_header(e)?
+        let row = EventRow { seq: ordinal(0), header: text.clone(), event_hash: e.hash.to_hex(), merkle_root: e.root.to_hex() }
+        assert decode_event(row)? == e
+        for (from, to) in [("4:pass", "4:PASS"), ("4:fail", "5:maybe"), ("3:511", "3:512"), ("15:VerdictRecorded", "15:VerdictRecordet")] {
+            let bad: str = text.replace(from, to)
+            if bad != text { assert (try decode_event(EventRow { header: bad, ..row.clone() })).is_err() }
+        }
+    }
+}

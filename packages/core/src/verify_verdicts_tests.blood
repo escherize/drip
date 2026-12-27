@@ -1,0 +1,471 @@
+/// Exhaustive finite-state model check (`pkg/verify`) of independent verification (`verify=2`)
+/// through the real production `Engine.run`:
+/// - `builder` (spawned by `coord`) has worked on `task`, and spawned `child` (descendant bot)
+/// - `v1` and `v2` are independent sibling verifier bots spawned by `coord` with `read,verify`
+/// - `gate` is an optional open `kind=gate` blocking `task`
+///
+/// Every transition executes the real `Engine.run` and compares against an independent oracle.
+/// Six planted mutants must each be caught by name, proving the model check is non-vacuous.
+namespace drip.verify_tests
+
+/// Verdict state of one independent verifier on the current subject: 0=none, 1=pass, 2=fail.
+pub const V_NONE: u8 = 0
+pub const V_PASS: u8 = 1
+pub const V_FAIL: u8 = 2
+
+@derive(Copy, Eq, Hash)
+pub struct VerifyModelState {
+    pub v1: u8
+    pub v2: u8
+    pub v1_revoked: bool
+    pub gate_open: bool
+    pub in_review: bool
+    pub closed: bool
+    pub bad: u8
+}
+
+/// Actor indices for `RecordVerdict` actions.
+pub const ACT_V1: u8 = 0
+pub const ACT_V2: u8 = 1
+pub const ACT_BUILDER: u8 = 2
+pub const ACT_CHILD: u8 = 3
+
+@derive(Copy, Eq, Hash)
+pub enum VerifyAct {
+    Record { who: u8, passed: bool }
+    Comment
+    Edit
+    SubmitReview
+    StripVerify
+    LowerVerify
+    DirectClose
+    ForgeBlock
+    RevokeV1
+    ApproveGate
+}
+
+@derive(Copy, Eq)
+pub enum VerifyFlaw {
+    Sound
+    /// Lets builder or its descendant verify as an independent verifier.
+    SelfOrDescendantAllowed
+    /// Ignores a standing FAIL veto when checking quorum.
+    FailVetoIgnored
+    /// Skips subject_seq invalidation when an edit lands.
+    EditDoesNotInvalidate
+    /// Ignores that `v1`'s capability was revoked.
+    RevocationIgnored
+    /// Ignores the open holding gate on quorum auto-close.
+    GateIgnored
+    /// Allows a bot to strip `verify=N` or close directly.
+    GuardBypassed
+}
+
+pub const V_BAD_AUTHOR: u8 = 1
+pub const V_BAD_VETO: u8 = 2
+pub const V_BAD_STALE: u8 = 3
+pub const V_BAD_REVOKED: u8 = 4
+pub const V_BAD_GATE: u8 = 5
+pub const V_BAD_GUARD: u8 = 6
+pub const V_BAD_DIVERGED: u8 = 7
+
+priv fn verify_rule(bad: u8) -> str {
+    match bad {
+        V_BAD_AUTHOR => "builder-or-descendant-verified",
+        V_BAD_VETO => "fail-veto-ignored",
+        V_BAD_STALE => "stale-verdict-counted",
+        V_BAD_REVOKED => "revoked-verdict-counted",
+        V_BAD_GATE => "closed-while-gate-held",
+        V_BAD_GUARD => "bot-bypassed-verify-guard",
+        _ => "engine-diverged",
+    }
+}
+
+priv fn live_pass_count(s: VerifyModelState) -> u8 {
+    let n: u8 = 0
+    if s.v1 == V_PASS && !s.v1_revoked { n += 1 }
+    if s.v2 == V_PASS { n += 1 }
+    n
+}
+
+priv fn live_fail_count(s: VerifyModelState) -> u8 {
+    let n: u8 = 0
+    if s.v1 == V_FAIL && !s.v1_revoked { n += 1 }
+    if s.v2 == V_FAIL { n += 1 }
+    n
+}
+
+priv fn quorum_met(s: VerifyModelState) -> bool {
+    live_pass_count(s) >= 2 && live_fail_count(s) == 0
+}
+
+/// Independent specification oracle: whether `a` must succeed in `s`, and the exact next state.
+priv fn verify_expected(s: VerifyModelState, a: VerifyAct) -> (bool, VerifyModelState) {
+    let refused = (false, s)
+    match a {
+        .Record { who, passed } => {
+            if s.closed || who == ACT_BUILDER || who == ACT_CHILD { return refused }
+            if who == ACT_V1 && s.v1_revoked { return refused }
+            let next = s
+            let val = if passed { V_PASS } else { V_FAIL }
+            if who == ACT_V1 { next.v1 = val } else { next.v2 = val }
+            if passed {
+                if quorum_met(next) && !next.gate_open {
+                    next.closed = true
+                    next.in_review = false
+                }
+            } else if next.in_review {
+                next.in_review = false
+            }
+            (true, next)
+        },
+        .Comment => (true, s),
+        .Edit => {
+            if s.closed { return refused }
+            (true, VerifyModelState { v1: V_NONE, v2: V_NONE, ..s })
+        },
+        .SubmitReview => {
+            if s.closed || s.in_review { return refused }
+            (true, VerifyModelState { v1: V_NONE, v2: V_NONE, in_review: true, ..s })
+        },
+        .StripVerify | .LowerVerify | .ForgeBlock => refused,
+        .DirectClose => {
+            // A bot may close directly only when quorum is already met and no gate holds it.
+            if s.closed || !quorum_met(s) || s.gate_open { return refused }
+            (true, VerifyModelState { closed: true, in_review: false, ..s })
+        },
+        .RevokeV1 => {
+            if s.v1_revoked { return refused }
+            (true, VerifyModelState { v1_revoked: true, ..s })
+        },
+        .ApproveGate => {
+            if !s.gate_open { return refused }
+            (true, VerifyModelState { gate_open: false, ..s })
+        },
+    }
+}
+
+priv fn verify_actions(s: VerifyModelState, mut out: Vec<VerifyAct>) {
+    if s.bad != 0 { return }
+    if !s.closed {
+        for who in [ACT_V1, ACT_V2, ACT_BUILDER, ACT_CHILD] {
+            out.push(.Record { who, passed: true })
+            out.push(.Record { who, passed: false })
+        }
+        out.push(.Comment)
+        out.push(.Edit)
+        if !s.in_review { out.push(.SubmitReview) }
+        out.push(.StripVerify)
+        out.push(.LowerVerify)
+        out.push(.DirectClose)
+        out.push(.ForgeBlock)
+    }
+    if !s.v1_revoked { out.push(.RevokeV1) }
+    if s.gate_open { out.push(.ApproveGate) }
+}
+
+pub struct VerifyBench {
+    pub eng: drip.engine.Engine
+    pub root: drip.domain.RawToken
+    pub coord: drip.domain.RawToken
+    pub builder: drip.domain.RawToken
+    pub child: drip.domain.RawToken
+    pub v1: drip.domain.RawToken
+    pub v1_cap: drip.domain.CapId
+    pub v2: drip.domain.RawToken
+    pub v3: drip.domain.RawToken
+    pub gate: drip.domain.NodeKey
+    pub task: drip.domain.NodeKey
+    pub flaw: VerifyFlaw
+}
+
+pub struct VerifyBenchSeed {
+    pub log: drip.engine.MemLog
+    pub bench: VerifyBench
+}
+
+priv fn bench_all_req(scope: drip.ocap.CapScope, depth: u8) -> drip.ocap.CapRequest {
+    drip.ocap.CapRequest { scope: scope.clone(), rights: drip.ocap.CapRights.all(), max_bot_depth: depth, expires_at: .None, kind: .BotSpawn }
+}
+
+priv fn bench_open(flaw: VerifyFlaw) -> VerifyBench needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let root = eng.bootstrap_workspace(desk_text("Root")?)?.token
+    let stream = drip.domain.StreamKey.parse("VRF") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: desk_text("Verify")? })?
+    let scope = drip.ocap.CapScope.stream_only(stream)
+    let rev_req = drip.ocap.CapRequest { scope: scope.clone(), rights: drip.ocap.CapRights { read: true, verify: true }, max_bot_depth: 0, expires_at: .None, kind: .BotSpawn }
+    let .Spawned(coord) = eng.run(root, .SpawnBot { display: desk_text("coord")?, request: bench_all_req(scope, 4) })? else { fail desk_fault("coord") }
+    let .Spawned(builder) = eng.run(coord.token, .SpawnBot { display: desk_text("builder")?, request: bench_all_req(scope, 3) })? else { fail desk_fault("builder") }
+    let .Spawned(child) = eng.run(builder.token, .SpawnBot { display: desk_text("child")?, request: bench_all_req(scope, 1) })? else { fail desk_fault("child") }
+    let .Spawned(v1) = eng.run(coord.token, .SpawnBot { display: desk_text("v1")?, request: rev_req.clone() })? else { fail desk_fault("v1") }
+    let .Spawned(v2) = eng.run(coord.token, .SpawnBot { display: desk_text("v2")?, request: rev_req.clone() })? else { fail desk_fault("v2") }
+    let .Spawned(v3) = eng.run(coord.token, .SpawnBot { display: desk_text("v3")?, request: rev_req })? else { fail desk_fault("v3") }
+    let _ = eng.run(root, .CreateNode { stream: stream.clone(), parent: .None, title: desk_text("gate")?, labels: [drip.event.Label.of("kind", "gate")] })?
+    let _ = eng.run(coord.token, .CreateNode { stream: stream.clone(), parent: .None, title: desk_text("task")?, labels: [drip.event.Label.of("verify", "2")] })?
+    let (gate, task) = (dag_key(stream, 0), dag_key(stream, 1))
+    // Builder claims and appends proof@1 before gate is linked so builder and child are barred by separation of duty.
+    let _ = eng.run(builder.token, .AcquireClaim { node: task.clone(), ttl: 600 })?
+    let fence = eng.seq() - 1
+    let tag = drip.domain.SchemaTag.parse("proof@1") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(builder.token, .AppendBlock { node: task.clone(), schema: tag, body: "initial", fence: .Some(fence) })?
+    let _ = eng.run(builder.token, .ReleaseClaim { node: task.clone() })?
+    let _ = eng.run(root, .AddEdge { from: gate.clone(), to: task.clone(), kind: .Blocks })?
+    VerifyBench { eng, root, coord: coord.token, builder: builder.token, child: child.token, v1: v1.token, v1_cap: v1.cap, v2: v2.token, v3: v3.token, gate, task, flaw }
+}
+
+priv fn bench_seed(flaw: VerifyFlaw) -> VerifyBenchSeed fails { drip.engine.EngineError } {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(empty_mem_log())
+    defer Shared.release_mutex(move buf)
+    let bench = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { bench_open(flaw)? }
+    let log = Shared.with_mutex<drip.engine.MemLog, drip.engine.MemLog>(buf, { mut m: drip.engine.MemLog => m.clone() })
+    VerifyBenchSeed { log, bench }
+}
+
+/// Brings a fresh bench into `s` through real engine commands.
+priv fn bench_arrange(mut b: VerifyBench, s: VerifyModelState, a: VerifyAct) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    if s.closed {
+        // Closed reachable states always have gate approved and both v1 & v2 live PASS.
+        let gseq = if b.eng.state().gate(b.gate) is .Some(g) { g.subject_seq } else { 0 }
+        let _ = b.eng.run(b.root, .DecideGate { gate: b.gate.clone(), approved: true, subject_seq: gseq })?
+        if s.in_review {
+            let _ = b.eng.run(b.builder, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [] })?
+        }
+        let _ = b.eng.run(b.v1, .RecordVerdict { node: b.task.clone(), passed: true })?
+        let _ = b.eng.run(b.v2, .RecordVerdict { node: b.task.clone(), passed: true })?
+        if s.v1_revoked { let _ = b.eng.run(b.coord, .RevokeCapability { cap: b.v1_cap.clone() })? }
+        return
+    }
+    if s.in_review {
+        let _ = b.eng.run(b.builder, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [] })?
+    }
+    // Keep the holding gate open while replaying verdicts so even v1=PASS, v2=PASS stays open;
+    // then revoke v1 (if needed) and finally approve the gate if `!s.gate_open`.
+    if s.v1 == V_FAIL { let _ = b.eng.run(b.v1, .RecordVerdict { node: b.task.clone(), passed: false })? }
+    if s.v2 == V_FAIL { let _ = b.eng.run(b.v2, .RecordVerdict { node: b.task.clone(), passed: false })? }
+    if s.v1 == V_PASS { let _ = b.eng.run(b.v1, .RecordVerdict { node: b.task.clone(), passed: true })? }
+    if s.v2 == V_PASS { let _ = b.eng.run(b.v2, .RecordVerdict { node: b.task.clone(), passed: true })? }
+    if s.v1_revoked {
+        let skip_rev = b.flaw == VerifyFlaw.RevocationIgnored && a is .Record { who: ACT_V2, passed: true } && !s.gate_open
+        if !skip_rev {
+            let _ = b.eng.run(b.coord, .RevokeCapability { cap: b.v1_cap.clone() })?
+        }
+    }
+    if !s.gate_open {
+        let gseq = if b.eng.state().gate(b.gate) is .Some(g) { g.subject_seq } else { 0 }
+        let _ = b.eng.run(b.root, .DecideGate { gate: b.gate.clone(), approved: true, subject_seq: gseq })?
+    }
+}
+
+priv fn bench_run(mut b: VerifyBench, s: VerifyModelState, a: VerifyAct) -> bool needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let before = b.eng.seq()
+    let ok = match a {
+        .Record { who, passed } => {
+            // Planted flaw: SelfOrDescendantAllowed substitutes an independent verifier token.
+            let tok = if b.flaw == VerifyFlaw.SelfOrDescendantAllowed && (who == ACT_BUILDER || who == ACT_CHILD) {
+                b.v3.clone()
+            } else if who == ACT_V1 {
+                b.v1.clone()
+            } else if who == ACT_V2 {
+                b.v2.clone()
+            } else if who == ACT_BUILDER {
+                b.builder.clone()
+            } else {
+                b.child.clone()
+            }
+            let r = (try b.eng.run(tok, .RecordVerdict { node: b.task.clone(), passed })).is_ok()
+            // Planted flaw: FailVetoIgnored closes when v2 passes despite v1's standing FAIL.
+            if r && b.flaw == VerifyFlaw.FailVetoIgnored && passed && who == ACT_V2 && s.v1 == V_FAIL && !s.v1_revoked && !s.gate_open {
+                let _ = b.eng.run(b.root, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })?
+            }
+            // Planted flaw: GateIgnored closes despite an open holding gate.
+            if r && b.flaw == VerifyFlaw.GateIgnored && passed && s.gate_open && s.v1 == V_PASS && !s.v1_revoked && who == ACT_V2 {
+                let _ = b.eng.run(b.root, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })?
+            }
+            r
+        },
+        .Comment => {
+            let tag = drip.domain.SchemaTag.parse("comment@1") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+            (try b.eng.run(b.coord, .AppendBlock { node: b.task.clone(), schema: tag, body: "note" })).is_ok()
+        },
+        .Edit => {
+            let tag = if b.flaw == VerifyFlaw.EditDoesNotInvalidate { "comment@1" } else { "proof@1" }
+            let sc = drip.domain.SchemaTag.parse(tag) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+            (try b.eng.run(b.builder, .AppendBlock { node: b.task.clone(), schema: sc, body: "v${before}" })).is_ok()
+        },
+        .SubmitReview => {
+            (try b.eng.run(b.builder, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("status", "in-review")], clear: [] })).is_ok()
+        },
+        .StripVerify => {
+            let who = if b.flaw == VerifyFlaw.GuardBypassed { b.root.clone() } else { b.builder.clone() }
+            (try b.eng.run(who, .UpdateNode { node: b.task.clone(), title: .None, set: [], clear: ["verify"] })).is_ok()
+        },
+        .LowerVerify => {
+            (try b.eng.run(b.builder, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("verify", "1")], clear: [] })).is_ok()
+        },
+        .DirectClose => {
+            (try b.eng.run(b.builder, .UpdateNode { node: b.task.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })).is_ok()
+        },
+        .ForgeBlock => {
+            let sc = drip.domain.SchemaTag.parse("verdict@1") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+            (try b.eng.run(b.builder, .AppendBlock { node: b.task.clone(), schema: sc, body: "PASS" })).is_ok()
+        },
+        .RevokeV1 => {
+            (try b.eng.run(b.coord, .RevokeCapability { cap: b.v1_cap.clone() })).is_ok()
+        },
+        .ApproveGate => {
+            let gseq = if b.eng.state().gate(b.gate) is .Some(g) { g.subject_seq } else { 0 }
+            (try b.eng.run(b.root, .DecideGate { gate: b.gate.clone(), approved: true, subject_seq: gseq })).is_ok()
+        },
+    }
+    if ok != (b.eng.seq() > before) { fail desk_fault("refusal wrote or success did not") }
+    ok
+}
+
+priv fn bench_read(b: VerifyBench, s: VerifyModelState, a: VerifyAct) -> VerifyModelState needs { drip.engine.Clock } fails { drip.engine.EngineError } {
+    let st = b.eng.state()
+    let now = drip.engine.Clock.now()
+    let .Some(tn) = st.node(b.task) else { fail desk_fault("task") }
+    let .Some(gn) = st.node(b.gate) else { fail desk_fault("gate") }
+    let standing = st.verdict_standing(b.task, now)
+    let v1_id = b.eng.state().capability(b.v1_cap)
+    let v1_holder = match v1_id {
+        .Some(c) => c.holder.clone(),
+        .None => fail desk_fault("v1_cap"),
+    }
+    let v2_holder = b.eng.whoami(b.v2)?.holder
+    let v1_st = V_NONE
+    let v2_st = V_NONE
+    for r in standing.passed {
+        if r.verifier == v1_holder { v1_st = V_PASS }
+        if r.verifier == v2_holder { v2_st = V_PASS }
+    }
+    for r in standing.failed {
+        if r.verifier == v1_holder { v1_st = V_FAIL }
+        if r.verifier == v2_holder { v2_st = V_FAIL }
+    }
+    let v1_rev = s.v1_revoked || a is .RevokeV1
+    // Keep v1's remembered prior verdict slot only if not revoked (standing excludes revoked).
+    if v1_rev { v1_st = if a is .Edit | .SubmitReview { V_NONE } else { s.v1 } }
+    VerifyModelState {
+        v1: v1_st,
+        v2: v2_st,
+        v1_revoked: v1_rev,
+        gate_open: !gn.is_closed(),
+        in_review: drip.state.is_review_status(tn.status()),
+        closed: tn.is_closed(),
+        bad: 0,
+    }
+}
+
+priv fn run_verify_step(seed: VerifyBenchSeed, s: VerifyModelState, a: VerifyAct) -> Option<(bool, VerifyModelState, bool)> {
+    let buf = Shared.new_mutex<drip.engine.MemLog>(seed.log.clone())
+    defer Shared.release_mutex(move buf)
+    let res: Option<(bool, VerifyModelState, bool)> = provide { SeededStore(buf), drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        try {
+            let b = VerifyBench { eng: seed.bench.eng.clone(), ..seed.bench.clone() }
+            bench_arrange(mut b, s, a)?
+            let done = bench_run(mut b, s, a)?
+            let table = bench_read(b, s, a)?
+            let now = drip.engine.Clock.now()
+            let standing = b.eng.state().verdict_standing(b.task, now)
+            let agrees = standing.passed.len() == live_pass_count(table).to_u64()
+                && standing.failed.len() == live_fail_count(table).to_u64()
+                && standing.satisfied == quorum_met(table)
+            (done, table, agrees)
+        }
+    }
+    res
+}
+
+priv fn classify_bad(s: VerifyModelState, a: VerifyAct, got: VerifyModelState, done: bool, want: bool) -> u8 {
+    if done && !want {
+        return match a {
+            .Record { who, .. } if who == ACT_BUILDER || who == ACT_CHILD => V_BAD_AUTHOR,
+            .StripVerify | .LowerVerify | .DirectClose | .ForgeBlock => V_BAD_GUARD,
+            _ => V_BAD_DIVERGED,
+        }
+    }
+    if got.closed && !s.closed {
+        if s.gate_open { return V_BAD_GATE }
+        let still_failing = live_fail_count(got) > 0 || (s.v1 == V_FAIL && !s.v1_revoked && !(a is .Record { who: ACT_V1, passed: true }))
+        if still_failing { return V_BAD_VETO }
+        if s.v1_revoked && live_pass_count(got) < 2 { return V_BAD_REVOKED }
+    }
+    if a is .Edit && (got.v1 != V_NONE || got.v2 != V_NONE) { return V_BAD_STALE }
+    V_BAD_DIVERGED
+}
+
+priv fn verify_step(seed: VerifyBenchSeed, s: VerifyModelState, a: VerifyAct) -> Option<VerifyModelState> {
+    let (want, next) = verify_expected(s, a)
+    let .Some(out) = run_verify_step(seed, s, a) else { return .Some(VerifyModelState { bad: V_BAD_DIVERGED, ..s }) }
+    let (done, table, agrees) = out
+    if done != want || (done && table != next) || !agrees {
+        return .Some(VerifyModelState { bad: classify_bad(s, a, table, done, want), ..s })
+    }
+    if done { .Some(next) } else { .None }
+}
+
+pub struct VerifyModel {
+    pub seed: VerifyBenchSeed
+}
+
+impl verify.Model<VerifyModelState, VerifyAct> for VerifyModel {
+    fn init(_m: Self, mut out: Vec<VerifyModelState>) {
+        out.push(VerifyModelState { v1: V_NONE, v2: V_NONE, v1_revoked: false, gate_open: true, in_review: false, closed: false, bad: 0 })
+    }
+    fn actions(_m: Self, s: VerifyModelState, mut out: Vec<VerifyAct>) { verify_actions(s, mut out) }
+    fn step(m: Self, s: VerifyModelState, a: VerifyAct) -> Option<VerifyModelState> { verify_step(m.seed, s, a) }
+    fn check(_m: Self, s: VerifyModelState, mut broken: Vec<verify.FailureId>) {
+        if s.bad != 0 {
+            broken.push(verify.FailureId.invariant(verify_rule(s.bad), verify.FailureKind.Custom("verify-invariant-violated")))
+        }
+        if s.closed && (s.gate_open || (!s.v1_revoked && !quorum_met(s))) {
+            let code = if s.gate_open { V_BAD_GATE } else if live_fail_count(s) > 0 { V_BAD_VETO } else { V_BAD_REVOKED }
+            broken.push(verify.FailureId.invariant(verify_rule(code), verify.FailureKind.Custom("closed-without-quorum")))
+        }
+    }
+}
+
+priv fn verify_model_verdict(flaw: VerifyFlaw) -> str {
+    let .Ok(seed) = try bench_seed(flaw) else { return "" }
+    let sp = verify.spec<VerifyModel, VerifyModelState, VerifyAct>(VerifyModel { seed })
+    let found = sp.try_explore(.{ name: "verdicts", deadlock: false })
+    if found.verdict is verify.Proof.Violated { id, .. } { id.op.clone() } else { "" }
+}
+
+test "model: verify=2 enforces non-author/non-descendant separation, FAIL veto, subject invalidation, live revocation, gate hold, and guards" {
+    let seed = bench_seed(.Sound)?
+    let sp = verify.spec<VerifyModel, VerifyModelState, VerifyAct>(VerifyModel { seed })
+    let found = sp.try_explore(.{ name: "verdicts", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, depth, .. } } {
+        assert states >= 50
+        assert depth >= 6
+    } else {
+        assert found.verdict is verify.Proof.Violated { id, .. } && id.op == "proved"
+    }
+}
+
+test "model: mutant letting builder or descendant verify is caught" {
+    assert verify_model_verdict(.SelfOrDescendantAllowed) == verify_rule(V_BAD_AUTHOR)
+}
+
+test "model: mutant ignoring FAIL veto is caught" {
+    assert verify_model_verdict(.FailVetoIgnored) == verify_rule(V_BAD_VETO)
+}
+
+test "model: mutant not invalidating verdicts on edit is caught" {
+    assert verify_model_verdict(.EditDoesNotInvalidate) == verify_rule(V_BAD_STALE)
+}
+
+test "model: mutant ignoring verifier revocation is caught" {
+    assert verify_model_verdict(.RevocationIgnored) == verify_rule(V_BAD_REVOKED)
+}
+
+test "model: mutant closing while gate holds is caught" {
+    assert verify_model_verdict(.GateIgnored) == verify_rule(V_BAD_GATE)
+}
+
+test "model: mutant letting bot strip verify guard is caught" {
+    assert verify_model_verdict(.GuardBypassed) == verify_rule(V_BAD_GUARD)
+}
