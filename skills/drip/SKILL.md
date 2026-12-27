@@ -20,23 +20,29 @@ A scope covers its level and everything below it. Work at the level you were giv
 
 ## MCP tools or commands
 
-If your client lists tools named `drip_...`, use them first and the CLI for the rest. They act with their own credential, so check `drip_whoami` as well as `drip whoami`. The loop is `drip_claim_ready`, `drip_show`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete`. No tool sets a status: use `drip edit`. Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md).
+If you have a shell, prefer the `drip` CLI with `--json` and `--json-errors`. It covers the full surface, including `drip edit`, `drip attach-file`, offline `drip plan preview`, `drip view`, `drip log`, replay, and `drip backup`.
+
+Use `drip mcp --profile NAME` for clients without a shell, or to give a spawned worker a cleanly isolated scoped profile without injecting environment variables. When using MCP tools, check `drip_whoami`; the loop is `drip_claim_ready`, `drip_show`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete` (no MCP tool sets a status: use `drip edit`). Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md); see [docs/skill.md](https://github.com/escherize/drip/blob/main/docs/skill.md) for the concierge onboarding guide and [docs/recipes.md](https://github.com/escherize/drip/blob/main/docs/recipes.md) for live-verified playbooks.
 
 ## Commands
 
 Run `drip -h` for the full list on one screen and `drip COMMAND -h` for a command's flags.
 
 ```sh
+drip status --json                               # safe read-first check of binary, config, server, streams, local DB/skills (exits 0)
 drip dag --under DRIP-42                         # work tree and Ready Frontier
+drip dag --critical                              # longest open blocking chain and how many issues each unblocks
 drip dag --depth 0                               # top-level tree with rolled-up counts
 drip dag --milestones                            # kind=milestone release roots and gates
 drip ls --ready                                  # issues that can start now
+drip search "lexer panic"                        # BM25F search across titles, labels, and notes in scope
 drip show DRIP-42                                # an issue and its blocks
 drip show DRIP-42 --after 359                    # only blocks newer than seq 359
 drip whoami --check DRIP-42                      # what you may do to an issue or stream, and why
 drip new "Verify the importer" --parent DRIP-42 --body "Acceptance criteria"
 drip new "Verify the importer" --body - < body.md # a multiline description from stdin
 drip new "Ship v0.3.0" --milestone               # label kind=milestone
+drip plan preview --file plan.json               # offline plan check and critical-path preview (no server needed)
 drip new --file plan.json --dry-run              # check a whole plan of issues; writes nothing
 drip new --file plan.json --idem plan-1          # create it: parents first, then the links
 drip run DRIP-43 -- make test                    # hold the lease while a command runs
@@ -46,6 +52,7 @@ drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
 drip note DRIP-43 "Steering note"                # comment@1 or decision@1 need no fence
 drip note DRIP-43 proof@1 "$PROOF" --fence 118   # work blocks stay fenced to the holder
 drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
+drip attach-file DRIP-43 trace.log --fence 118   # attach png/jpg/webp/gif/txt/log/md/json (<= 5 MiB)
 drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
@@ -88,7 +95,7 @@ To follow one issue, read it once and then run the `next: drip show KEY --after 
   {"id": "b", "title": "Test", "parent": "m1", "needs": ["a"]}]}
 ```
 
-Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id` of the plan or an existing issue. A link given from both ends is made once. An unknown name, a bad label, or a cycle is refused before anything is written. Check with `--dry-run` first, and pass `--idem KEY` so that a retry resumes a run that stopped halfway.
+Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id` of the plan or an existing issue. A link given from both ends is made once. An unknown name, a bad label, or a cycle is refused before anything is written. Preview offline with `drip plan preview --file plan.json`, check online with `--dry-run`, and pass `--idem KEY` so that a retry resumes a run that stopped halfway.
 
 ## Run a command under a lease
 
@@ -133,8 +140,8 @@ A contested claim, stale fence, and cycle rejection exit 4 with structured confl
 
 ## Before editing
 
-1. Run `drip whoami --json --json-errors`. Check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment. `drip whoami --check TARGET` explains your access to one issue or stream. It exits 0 for a no as well, so read `check.in_scope` and `check.allowed_rights` in `--json`. With `--cap CAP_ID`, whoever may grant or spawn asks the same about a capability granted from theirs.
-2. Use `drip dag` to inspect the authorized graph. Follow `parent_of` from goals to work units and `blocks` from prerequisites to dependents. Find the Ready Frontier and inspect the selected node's blockers and active claim.
+1. Run `drip status --json` first as a safe, read-only check of the binary, config, server, streams, and local skill directories (it always exits 0 and never prints tokens). Then run `drip whoami --json --json-errors` to check the principal, stream, subtree, rights, expiration, and remaining delegation depth against the assignment. `drip whoami --check TARGET` explains your access to one issue or stream. It exits 0 for a no as well, so read `check.in_scope` and `check.allowed_rights` in `--json`. With `--cap CAP_ID`, whoever may grant or spawn asks the same about a capability granted from theirs.
+2. Use `drip dag --critical` (or `drip dag`) and `drip search` to inspect the authorized graph and prior notes. Follow `parent_of` from goals to work units and `blocks` from prerequisites to dependents. Find the Ready Frontier and inspect the selected node's blockers and active claim.
 3. Read the selected node's blocks and visible parent, sibling, and prerequisite context. Search visible `finding@1` blocks for exact repo-relative paths and enclosing directories before opening files. Check each finding's revision against the current checkout. Ask for a scoped handoff when context is outside your subtree.
 4. Acquire the node's exclusive lease before changing code or shared artifacts. Treat the claim response and its `fence` token as authoritative. Pass `--fence` on updates, work blocks (`proof@1`, `finding@1`, `handoff@1`, `body@1`), renewals, release, and completion while the node is claimed; any authorized writer may append unfenced `comment@1` or `decision@1` steering notes on a claimed issue (if `--fence` is passed, it is still strictly checked). Renew with `drip claim KEY --fence N --ttl 2h` ahead of expiry; `--ttl` counts from now, even if that is sooner than the old end. Without `--ttl` a new lease lasts 1h, and a renewal lasts at least 1h and never cuts the lease short. A lease never outlasts the capability it was taken with. If you lose the lease, pause mutations, preserve local changes, and tell the coordinator what remains.
 
