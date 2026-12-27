@@ -296,6 +296,33 @@ try {
   assert.equal(await p.evaluate(() => window.stayed && document.querySelector('.dag-stage').style.transform.match(/scale.*/)[0]), moves);
   ok('a new description and a new issue appear in place, with the selection and the zoom kept');
 
+  // Replay steps in place: what the reader had on stays on, and the past offers nothing to change.
+  const last = await p.evaluate(() => Number(document.querySelector('.app').getAttribute('data-live-seq')));
+  await p.goto(`${base}/s/REL/dag/${k.top}?at=${last}`);
+  await p.locator('.dag-frame.is-live').waitFor();
+  await p.locator('[data-dag-critical]').click();
+  await p.fill('[data-dag-filter]', 'Step');
+  await p.locator('[data-dag-zoom="in"]').click();
+  const looks = () => p.evaluate(() => {
+    const bar = document.querySelector('.scrub.is-replay').getBoundingClientRect(), strip = document.querySelector('.ms-strip').getBoundingClientRect();
+    return {
+      stayed: window.stayed === true, lit: document.querySelector('.dag-frame').classList.contains('is-lit'), filter: document.querySelector('[data-dag-filter]').value,
+      zoom: document.querySelector('.dag-stage').style.transform.match(/scale.*/)[0], clipped: strip.top < bar.bottom - 1 && strip.bottom > bar.bottom + 1,
+      changes: document.querySelectorAll('#content :is(.di-plan,.di-cut,form[method="post"])').length,
+    };
+  });
+  await p.evaluate(() => { window.stayed = true; });
+  const had = await looks();
+  assert(had.lit && !had.clipped && had.changes === 0);
+  for (const by of [-1, -1, 1]) {
+    const from = new URL(p.url()).searchParams.get('at');
+    await p.locator(`[data-scrub-step="${by}"],[data-scrub-step="+${by}"]`).first().click();
+    await p.waitForFunction(was => new URL(window.location).searchParams.get('at') !== was, from);
+    await p.locator('.scrub:not([aria-busy="true"])').waitFor();
+    assert.deepEqual(await looks(), had);
+  }
+  ok('replay steps keep the critical path, the filter and the zoom, clip nothing and offer no changes');
+
   // The milestone over a deep issue.
   await p.goto(`${base}/n/${k.steps[0]}`);
   assert.equal(await p.locator('.milestone-line').innerText(), `Milestone: ${k.top}`);
