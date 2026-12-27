@@ -1,0 +1,333 @@
+/// Attachments over the real router and a real SQLite store, with `http.Call.Loopback` in place of a
+/// socket.
+namespace drip.server
+
+/// Everything an attachment needs but the app: `provide` it, then `DripApp(h), DripApp.Blobs(h)`.
+priv bundle MediaKernel = { std.sys.Clock.Live, std.sys.Stdio.Capture, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter }
+
+priv const PNG: [u8; 12] = b"\x89PNG\r\n\x1a\nabcd"
+
+priv struct Answer {
+    status: u16
+    text: str
+    location: str
+}
+
+/// A POST of `body` as `kind`, with more headers, to `path`.
+priv fn send(path: str, kind: str, body: [u8], headers: Vec<(str, str)>) -> Answer needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("http://local${path}").with_bytes_body(std.slice.to_vec(body)).with_header("Content-Type", kind)?
+    for x in headers { req = req.with_header(x.0, x.1)? }
+    let r = http.Call.execute(req)?
+    Answer { status: r.status, text: r.text()?, location: r.header("location") ?? "" }
+}
+
+/// Uploads `body` to ENG-`n` as `token`.
+priv fn upload(token: str, n: u64, query: str, kind: str, body: [u8]) -> Answer needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    send("/api/v1/nodes/ENG-${n}/attachments${query}", kind, body, [("Authorization", "Bearer ${token}")])?
+}
+
+priv fn Answer.doc(r: Answer) -> AttachedDoc fails { std.json.Bad } {
+    assert r.status == 201
+    std.json.decode<AttachedDoc>(r.text)?
+}
+
+priv fn Answer.code(r: Answer) -> str {
+    match try std.json.decode<ErrorDoc>(r.text) {
+        .Ok(d) => d.error.code.clone(),
+        .Err(_) => "not an error document: ${r.text}",
+    }
+}
+
+priv fn fetch(token: str, hash: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.get("http://local/blobs/${hash}")
+    if !token.is_empty() { req = req.with_bearer(token)? }
+    http.Call.execute(req)?
+}
+
+/// Redacts the block of event `seq` on ENG-`n`.
+priv fn redact_block(root: str, n: u64, seq: u64) needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    for b in std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-${n}/blocks", root, "")?.text)? {
+        if b.seq == seq { assert api(.Post, "/blobs/${b.payload}/redact", root, "{\"reason\":\"leak\"}")?.status == 200 }
+    }
+}
+
+priv fn stored() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT COUNT(*) FROM media_blobs".scalar<i64>()? }
+
+/// A multipart body with boundary `XyZ`, from parts given as headers and content.
+priv fn multipart(parts: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts {
+        b.push_str("--XyZ\r\n${p.0}\r\n\r\n")
+        b.push_bytes(p.1)
+        b.push_str("\r\n")
+    }
+    b.push_str("--XyZ--\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn text_part(name: str, value: str) -> (str, Vec<u8>) { ("Content-Disposition: form-data; name=\"${name}\"", std.bytes.of_str(value)) }
+
+priv fn file_part(filename: str, kind: str, body: [u8]) -> (str, Vec<u8>) {
+    ("Content-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: ${kind}", std.slice.to_vec(body))
+}
+
+test "an image, a photo and a text come back as they were sent, safe to open" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let png = upload(root, 2, "?filename=shot.png&alt=A%20cat", "image/png", PNG)?.doc()?
+            assert png.hash == drip.event.digest_of(PNG).to_hex() && png.url == "/blobs/${png.hash}"
+            assert png.filename == "shot.png" && png.mime == "image/png" && png.bytes == 12 && png.alt == "A cat"
+            let blocks = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-2/blocks", root, "")?.text)?
+            assert blocks.len() == 1 && blocks[0].schema == "attachment@1" && blocks[0].seq == png.seq
+            assert blocks[0].body == .Some("{\"hash\":\"${png.hash}\",\"url\":\"${png.url}\",\"filename\":\"shot.png\",\"mime\":\"image/png\",\"bytes\":12,\"alt\":\"A cat\"}")
+
+            let got = fetch(root, png.hash)?
+            assert got.status == 200 && got.bytes() == PNG && got.header("content-type") == .Some("image/png")
+            assert got.header("content-security-policy") == .Some("default-src 'none'; sandbox")
+            assert got.header("x-content-type-options") == .Some("nosniff")
+            assert got.header("cache-control") == .Some("private, immutable")
+            assert got.header("content-disposition") == .Some("inline; filename=\"shot.png\"")
+
+            let jpeg = upload(root, 2, "?filename=a.jpg", "image/jpeg", b"\xff\xd8\xff\xe0 rest")?.doc()?
+            assert fetch(root, jpeg.hash)?.header("content-type") == .Some("image/jpeg")
+            assert upload(root, 2, "", "image/gif", b"GIF89a....")?.doc()?.filename == "attachment.gif"
+            assert upload(root, 2, "", "image/webp", b"RIFF\x04\x00\x00\x00WEBPVP8 ")?.doc()?.mime == "image/webp"
+
+            // Text is only ever downloaded, whatever it holds.
+            let text = upload(root, 2, "?filename=n%C3%B6te.txt", "Text/Plain; charset=utf-8", b"<script>alert(1)</script>")?.doc()?
+            let note = fetch(root, text.hash)?
+            assert note.header("content-type") == .Some("text/plain; charset=utf-8")
+            assert note.header("content-disposition") == .Some("attachment; filename=\"n_te.txt\"; filename*=UTF-8''n%C3%B6te.txt")
+            assert upload(root, 2, "", "application/json", b"{}")?.status == 201 && upload(root, 2, "", "text/markdown", b"# Hi")?.status == 201
+            assert api(.Get, "/verify-log", root, "")?.status == 200
+        }
+    }
+}
+
+test "what is not an allowed file, or not what it says, is refused and not stored" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let before = log_len(root)?
+            let html: Vec<u8> = b"<!DOCTYPE html><script>alert(1)</script>"
+            let svg: Vec<u8> = b"<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>"
+            for kind in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+                for body in [html.clone(), svg.clone()] { assert upload(root, 2, "?filename=a.png", kind, body)?.code() == "unsupported_media_type" }
+            }
+            for kind in ["text/html", "image/svg+xml", "text/html; x=image/png", "application/octet-stream", "application/xhtml+xml", "application/x-www-form-urlencoded", "image/png,text/html"] {
+                let r = upload(root, 2, "?filename=a.png", kind, PNG)?
+                assert r.status == 415 && r.code() == "unsupported_media_type"
+            }
+            assert upload(root, 2, "", "image/jpeg", PNG)?.status == 415
+            assert upload(root, 2, "", "image/webp", b"RIFF")?.status == 415
+            assert upload(root, 2, "", "text/plain", PNG)?.status == 415 && upload(root, 2, "", "text/plain", b"a\x00b")?.status == 415
+            assert upload(root, 2, "", "text/plain", [])?.status == 400
+            assert upload(root, 2, "?fence=x", "text/plain", b"x")?.status == 400
+            assert upload(root, 2, "?alt=${"a".repeat(1001)}", "text/plain", b"x")?.status == 400
+            assert upload(root, 99, "", "image/png", PNG)?.status == 404
+            assert stored()? == 0 && log_len(root)? == before
+        }
+    }
+}
+
+test "a file may hold 5 MiB and not a byte more" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let most = std.bytes.of_str("a".repeat(MAX_ATTACHMENT))
+            let doc = upload(root, 2, "", "text/plain", most)?.doc()?
+            assert doc.bytes == MAX_ATTACHMENT && fetch(root, doc.hash)?.bytes().len() == MAX_ATTACHMENT
+            most.push('a')
+            let over = upload(root, 2, "", "text/plain", most)?
+            assert over.status == 413 && stored()? == 1
+        }
+    }
+}
+
+test "file names lose their path and whatever could disguise them" {
+    for (raw, want) in [
+        ("../../etc/passwd", "passwd"), ("C:\\Users\\me\\a.png", "a.png"), ("a\r\nX: y.png", "aX: y.png"), ("\u{202e}gpj.exe", "gpj.exe"),
+        ("", "attachment.png"), ("..", "attachment.png"), ("dir/", "attachment.png"), (" a b.png ", "a b.png"), ("\u{0}\u{7f}", "attachment.png"),
+    ] {
+        assert safe_filename(raw, .Png) == want
+    }
+    assert safe_filename("é".repeat(200), .Png).len() == MAX_FILENAME
+    assert disposition(.Png, "a\"; x=\\.png") == "inline; filename=\"a_; x=_.png\"; filename*=UTF-8''a%22%3B%20x%3D%5C.png"
+}
+
+test "only who may read a block that names a file can fetch it" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let secret = upload(root, 3, "?filename=s.png", "image/png", PNG)?.doc()?
+            let inside = bot(root, "in", "subtree:ENG-3", "\"read\",\"write\"", 0)?.token ?? ""
+            let outside = bot(root, "out", "subtree:ENG-2", "\"read\",\"write\"", 0)?.token ?? ""
+            let mute = bot(root, "mute", "subtree:ENG-3", "\"write\"", 0)?.token ?? ""
+            let reader = bot(root, "reader", "subtree:ENG-3", "\"read\"", 0)?.token ?? ""
+            assert fetch(inside, secret.hash)?.status == 200 && fetch(reader, secret.hash)?.status == 200
+            assert fetch("", secret.hash)?.status == 401 && fetch(mute, secret.hash)?.status == 403
+            // A file out of reach answers just as one that never was.
+            let never = "0".repeat(64)
+            let (hidden, none) = (fetch(outside, secret.hash)?, fetch(outside, never)?)
+            assert hidden.status == 404 && none.status == 404
+            assert std.text.replace(hidden.text()?, secret.hash, never) == none.text()?
+            assert fetch(root, "x")?.status == 400
+
+            assert upload(outside, 3, "", "image/png", PNG)?.code() == "out_of_scope"
+            assert upload(reader, 3, "", "image/png", PNG)?.code() == "missing_right"
+            // Knowing the hash is not enough to grant oneself the file, by any way to write a block.
+            let forged = std.json.encode<BlockBody>(BlockBody { schema: "attachment@1", body: std.json.encode<drip.store.Attachment>(drip.store.Attachment { hash: secret.hash.clone(), url: secret.url.clone(), filename: "s.png", mime: "image/png", bytes: 12 }), expected_node_seq: .None, fence: .None })
+            assert api(.Post, "/nodes/ENG-2/blocks", outside, forged)?.status == 400
+            let cookie = signed_in(outside)?
+            let csrf = csrf_in(page("/n/ENG-2", cookie)?)
+            assert !csrf.is_empty() && form("/n/ENG-2/blocks", cookie, "_csrf=${csrf}&schema=attachment%401&body=x")?.status == 400
+            assert fetch(outside, secret.hash)?.status == 404
+            // Whoever has the file itself may attach it, and then reads their own copy under their name.
+            assert upload(outside, 2, "?filename=mine.png", "image/png", PNG)?.status == 201 && stored()? == 1
+            assert fetch(outside, secret.hash)?.header("content-disposition") == .Some("inline; filename=\"mine.png\"")
+        }
+    }
+}
+
+test "redacting an attachment takes the file away once nothing else refers to it" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let first = upload(root, 3, "", "image/png", PNG)?.doc()?
+            let second = upload(root, 2, "", "image/png", PNG)?.doc()?
+            let inside = bot(root, "in", "subtree:ENG-3", "\"read\"", 0)?.token ?? ""
+            let outside = bot(root, "out", "subtree:ENG-4", "\"read\"", 0)?.token ?? ""
+            redact_block(root, 3, first.seq)?
+            assert stored()? == 1 && fetch(root, first.hash)?.status == 200
+            // In this reader's reach there was one, and it is gone.
+            assert fetch(inside, first.hash)?.status == 410 && fetch(outside, first.hash)?.status == 404
+            redact_block(root, 2, second.seq)?
+            assert stored()? == 0
+            let gone = fetch(root, first.hash)?
+            assert gone.status == 410 && gone.text()?.contains("\"gone\"") && gone.header("cache-control") == .Some("no-store")
+            assert fetch(outside, first.hash)?.status == 404
+            let log = std.json.decode<VerifyDoc>(api(.Get, "/verify-log", root, "")?.text)?
+            assert log.ok
+            // Attached anew, it is there again.
+            assert upload(root, 2, "", "image/png", PNG)?.status == 201 && fetch(root, first.hash)?.status == 200
+        }
+        // The state is replayed from the store alone, as after a restart.
+        let again = ServerState.new(drip.engine.Engine.open()?)
+        let h2 = ServerHandle.new(move again)
+        defer h2.release()
+        provide { DripApp(h2), DripApp.Blobs(h2), http.Call.Loopback } {
+            let hash = drip.event.digest_of(PNG).to_hex()
+            let inside = bot(root, "later", "subtree:ENG-3", "\"read\"", 0)?.token ?? ""
+            assert fetch(inside, hash)?.status == 410 && fetch(root, hash)?.status == 200
+        }
+    }
+}
+
+test "an upload to a claimed issue needs its fence, and a refused one leaves nothing behind" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let claim = api(.Post, "/nodes/ENG-4/claim", root, "{}")?.applied()?.claim ?? fail std.NotFound {}
+            assert upload(root, 4, "", "image/png", PNG)?.status == 409 && upload(root, 4, "?fence=${claim.fence + 1}", "image/png", PNG)?.code() == "stale_fence"
+            assert stored()? == 0
+            assert upload(root, 4, "?fence=${claim.fence}", "image/png", PNG)?.status == 201 && stored()? == 1
+        }
+    }
+}
+
+test "an upload retried under its key is the first one again" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let to = "/api/v1/nodes/ENG-2/attachments"
+            let who: Vec<(str, str)> = [("Authorization", "Bearer ${root}"), ("Idempotency-Key", "k"), ("X-Filename", "a.png"), ("X-Alt", "Cat")]
+            let first = send(to, "image/png", PNG, who)?.doc()?
+            assert first.filename == "a.png" && first.alt == "Cat"
+            let again = send(to, "image/png", PNG, who)?
+            assert again.status == 200 && std.json.decode<AttachedDoc>(again.text)?.seq == first.seq
+            who[2] = ("X-Filename", "b.png")
+            assert send(to, "image/png", PNG, who)?.code() == "idempotency_key_reused"
+            // Nor does a late retry bring back what was redacted in between.
+            redact_block(root, 2, first.seq)?
+            who[2] = ("X-Filename", "a.png")
+            assert send(to, "image/png", PNG, who)?.status == 200 && stored()? == 0 && fetch(root, first.hash)?.status == 410
+        }
+    }
+}
+
+test "a browser uploads with a form, under its session's anti-forgery token" {
+    provide { MediaKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Blobs(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/n/ENG-2", cookie)?)
+            let kind = "multipart/form-data; boundary=XyZ"
+            // Content that holds something like the boundary is still one part.
+            let content: Vec<u8> = b"\x89PNG\r\n\x1a\n\r\n--XyQ\r\n--Xy"
+            let file = file_part("C:\\pics\\cat.png", "image/png", content)
+            let body = multipart([text_part("_csrf", csrf), file.clone(), text_part("alt", "A cat")])
+            let r = send("/n/ENG-2/attachments", kind, body, [("Cookie", cookie.clone())])?
+            assert r.status == 303 && r.location == "/n/ENG-2"
+            let doc = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-2/blocks", root, "")?.text)?[0].attachment() ?? fail std.NotFound {}
+            assert doc.filename == "cat.png" && doc.alt == "A cat"
+            let seen = http.Call.execute(http.ClientRequest.get("http://local${doc.url}").with_header("Cookie", cookie)?)?
+            assert seen.status == 200 && seen.bytes() == content
+
+            let before = log_len(root)?
+            for bad in [multipart([file.clone()]), multipart([text_part("_csrf", "c_wrong"), file.clone()])] {
+                assert send("/n/ENG-2/attachments", kind, bad, [("Cookie", cookie.clone())])?.status == 403
+            }
+            for (name, value) in [("Origin", "http://evil.example"), ("Sec-Fetch-Site", "cross-site")] {
+                assert send("/n/ENG-2/attachments", kind, body, [("Cookie", cookie.clone()), (name.clone(), value.clone())])?.status == 403
+            }
+            assert send("/n/ENG-2/attachments", kind, body, [])?.status == 401
+            let api_path = "/api/v1/nodes/ENG-2/attachments"
+            assert send(api_path, kind, multipart([file.clone()]), [("Cookie", cookie.clone())])?.status == 403
+            assert send(api_path, "image/png", PNG, [("Cookie", cookie.clone())])?.status == 403
+            assert log_len(root)? == before
+            assert send(api_path, kind, multipart([file.clone()]), [("Cookie", cookie.clone()), ("X-CSRF-Token", csrf.clone())])?.status == 201
+        }
+    }
+}
+
+test "a malformed form is refused" {
+    let whole = multipart([file_part("a.png", "image/png", PNG)])
+    assert parts_of(whole, "XyZ")?.len() == 1
+    for boundary in ["", "Xy", "nope", "b".repeat(71)] { assert (try parts_of(whole, boundary)).is_err() }
+    // Cut short anywhere before its end mark, it is an error and never a trap.
+    for n in 0..whole.len() - 4 { assert (try parts_of(whole.view_of()[..n], "XyZ")).is_err() }
+    let many: Vec<(str, Vec<u8>)> = [text_part("x", "") for _ in 0..MAX_PARTS + 1]
+    assert (try parts_of(multipart(many), "XyZ")).is_err()
+    let two = multipart([file_part("a.png", "image/png", PNG), file_part("b.png", "image/png", PNG)])
+    assert (try form_upload(two, parts_of(two, "XyZ")?)).is_err()
+    assert header_param("form-data; name=\"file\"; filename=\"a \\\"b\\\"; c.png\"", "filename") == .Some("a \"b\"; c.png")
+    assert header_param("multipart/form-data; boundary=abc", "boundary") == .Some("abc")
+    assert header_param("form-data; name", "name") is .None && header_param("", "name") is .None
+}
+
+test "a server without a media store says so" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert upload(root, 1, "", "image/png", PNG)?.status == 501
+        }
+    }
+}

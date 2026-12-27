@@ -1,0 +1,122 @@
+namespace drip.store
+
+/// Attaches `content` to `node` as the server does, and returns the address of the block's body.
+priv fn attach(mut eng: drip.engine.Engine, token: drip.domain.RawToken, node: drip.domain.NodeKey, content: [u8]) -> merkle.Digest
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, Media } fails { drip.engine.EngineError, drip.domain.DomainError, drip.engine.StoreError } {
+    let hash = Media.put_media("text/plain", content, 7)?.to_hex()
+    let body = std.json.encode<Attachment>(Attachment { hash: hash.clone(), url: "/blobs/${hash}", filename: "a.txt", mime: "text/plain", bytes: content.len() })
+    let _ = eng.run(token, .AppendBlock { node: node.clone(), schema: drip.domain.SchemaTag.parse(ATTACHMENT_SCHEMA)?, body })?
+    let .Some(e) = eng.event_at(eng.seq() - 1)? else { fail drip.engine.EngineError.NotFound { what: "event" } }
+    e.payload_hash
+}
+
+test "media is stored once under the digest of its bytes" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
+        let bytes = std.bytes.of_str("hello")
+        let d = Media.put_media("text/plain", bytes, 5)?
+        assert d.to_hex() == std.enc.hex_str(std.hash.blake3(bytes))
+        assert Media.put_media("application/json", bytes, 9)? == d
+        assert Media.get_media(d)? == .Some(MediaBlob { mime: "text/plain", bytes, created_at: 5 })
+        assert sql"SELECT COUNT(*) FROM media_blobs".scalar<i64>()? == 1
+        assert Media.delete_media(d)? && !Media.delete_media(d)?
+        assert Media.get_media(d)? is .None
+    }
+}
+
+test "media that no longer matches its address is refused" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore } {
+        let d = Media.put_media("text/plain", std.bytes.of_str("hello"), 5)?
+        let other = std.bytes.of_str("jello")
+        let _ = sql"UPDATE media_blobs SET bytes = $other".exec()?
+        assert (try Media.get_media(d)) is .Err(_)
+    }
+}
+
+test "redacting the last attachment of a file deletes it, and only then" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let (token, node) = one_node(mut eng)?
+        let bytes = std.bytes.of_str("shared")
+        let first = attach(mut eng, token, node, bytes)?
+        let second = attach(mut eng, token, node, bytes)?
+        let kept = attach(mut eng, token, node, std.bytes.of_str("other"))?
+        // Neither a comment that quotes the attachment nor a label like its schema holds on to it.
+        let quote = eng.payload_text(first) ?? ""
+        let _ = post(mut eng, token, node, quote)?
+        let _ = eng.run(token, .UpdateNode { node: node.clone(), title: .None, set: [drip.event.Label.of("about", ATTACHMENT_SCHEMA)], clear: [] })?
+        let d = drip.event.digest_of(bytes)
+        assert !Media.delete_media(d)? && Media.redacted_refs(d)?.is_empty()
+        let _ = eng.run(token, .RedactPayload { payload: first, reason: "leak" })?
+        assert Media.get_media(d)? is .Some(_) && Media.redacted_refs(d)? == [first]
+        let _ = eng.run(token, .RedactPayload { payload: second, reason: "leak" })?
+        assert Media.get_media(d)? is .None && Media.redacted_refs(d)?.len() == 2
+        assert Media.get_media(drip.event.digest_of(std.bytes.of_str("other")))? is .Some(_)
+        assert eng.payload_text(kept) != .Some(drip.event.TOMBSTONE)
+        assert verify_full_replay()?.len == eng.seq()
+        // The same file may be attached again later.
+        let _ = attach(mut eng, token, node, bytes)?
+        assert Media.get_media(d)? is .Some(_)
+    }
+}
+
+test "a sweep drops what no block refers to" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.open()?
+        let (token, node) = one_node(mut eng)?
+        assert Media.sweep_media()? == 0
+        let _ = attach(mut eng, token, node, std.bytes.of_str("kept"))?
+        let orphan = Media.put_media("text/plain", std.bytes.of_str("orphan"), 1)?
+        assert Media.sweep_media()? == 1 && Media.get_media(orphan)? is .None
+        assert Media.get_media(drip.event.digest_of(std.bytes.of_str("kept")))? is .Some(_)
+    }
+}
+
+test "a redacted file leaves the disk, a backup carries the rest, and what it was survives a reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let copy = std.path.join(std.r#test.TempDir.path(dir), "backup.db")
+        let secret = std.bytes.of_str(big_secret())
+        let d = drip.event.digest_of(secret)
+        let payload = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let (token, node) = one_node(mut eng)?
+            let payload = attach(mut eng, token, node, secret)?
+            let _ = attach(mut eng, token, node, std.bytes.of_str("harmless"))?
+            let (in_db, in_wal) = on_disk(path)?
+            assert in_db + in_wal > 0
+            let _ = eng.run(token, .RedactPayload { payload, reason: "leaked" })?
+            assert on_disk(path)? == (0, 0)
+            let _ = backup_to(copy)?
+            payload
+        }
+        for file in [path, copy] {
+            provide { sql.sqlite.Open(file, .{}), SqliteStore } {
+                assert Media.get_media(d)? is .None && Media.redacted_refs(d)? == [payload]
+                assert Media.get_media(drip.event.digest_of(std.bytes.of_str("harmless")))? is .Some(_)
+                assert Media.sweep_media()? == 0
+            }
+        }
+    }
+}
+
+test "a database from before attachments gains the media tables in place" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let seq = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let _ = one_node(mut eng)?
+            let _ = sql"DROP TABLE media_blobs".exec()?
+            let _ = sql"DROP TABLE media_redactions".exec()?
+            eng.seq()
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            assert verify_full_replay()?.len == seq
+            let d = Media.put_media("text/plain", std.bytes.of_str("new"), 1)?
+            assert Media.get_media(d)? is .Some(_)
+        }
+    }
+}

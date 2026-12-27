@@ -1,0 +1,466 @@
+/// drip.server — Attachments: files that belong to a node.
+///
+/// An upload stores its bytes in `drip.store.Media` and appends one `attachment@1` block that names
+/// them, through the kernel like any other block. That block is what grants access: whoever may read
+/// it may fetch the file, and redacting it takes the file away. So only an upload may write one. If
+/// any block could name any hash, knowing a hash would be enough to read the file behind it.
+///
+/// What people upload is never trusted to be what it says: only the types of `MediaType` are taken,
+/// their content is checked, and they are served so that no browser runs them.
+namespace drip.server
+
+/// The largest file, in bytes.
+pub const MAX_ATTACHMENT: u64 = 5_242_880
+
+/// The largest upload: a file, and what a multipart form wraps around it.
+priv const MAX_UPLOAD: u64 = MAX_ATTACHMENT + 65_536
+
+/// The longest file name kept, and the longest `alt` taken, in bytes.
+priv const MAX_FILENAME: u64 = 200
+priv const MAX_ALT: u64 = 1000
+
+/// The most parts a multipart form may have, and the most bytes of headers in each.
+priv const MAX_PARTS: u64 = 16
+priv const MAX_PART_HEAD: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum BlobOp {
+    Attach
+    AttachForm
+    Fetch
+}
+
+/// What an upload answers with: the attachment as recorded, and the `seq` of its block.
+@derive(std.Json)
+pub struct AttachedDoc {
+    pub hash: str
+    pub url: str
+    pub filename: str
+    pub mime: str
+    pub bytes: u64
+    pub alt: str
+    pub seq: u64
+}
+
+/// An `attachment@1` block as a reader sees it, or `.None` if `b` is no such block or was redacted.
+pub fn BlockDoc.attachment(b: BlockDoc) -> Option<AttachedDoc> {
+    if b.schema != drip.store.ATTACHMENT_SCHEMA || b.redacted { return .None }
+    let .Some(a) = drip.store.attachment_in(b.body ?? "") else { return .None }
+    .Some(attached_doc(a, b.seq))
+}
+
+priv fn attached_doc(a: drip.store.Attachment, seq: u64) -> AttachedDoc {
+    AttachedDoc { hash: a.hash.clone(), url: a.url.clone(), filename: a.filename.clone(), mime: a.mime.clone(), bytes: a.bytes, alt: a.alt.clone(), seq }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What may be attached
+// ---------------------------------------------------------------------------------------------
+
+/// The types of file that may be attached. HTML and SVG are not among them: both can hold scripts.
+@derive(Copy, Eq, Show)
+pub enum MediaType {
+    Png
+    Jpeg
+    Webp
+    Gif
+    Text
+    Markdown
+    Json
+}
+
+pub const MEDIA_TYPES: [MediaType; 7] = [.Png, .Jpeg, .Webp, .Gif, .Text, .Markdown, .Json]
+
+pub fn MediaType.mime(t: MediaType) -> str {
+    match t {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Webp => "image/webp",
+        .Gif => "image/gif",
+        .Text => "text/plain",
+        .Markdown => "text/markdown",
+        .Json => "application/json",
+    }
+}
+
+/// The type a `Content-Type` value names, whatever its parameters.
+pub fn MediaType.parse(raw: str) -> Option<MediaType> {
+    let name = std.text.lower(std.text.splitn(raw, ";", 2)[0].trim())
+    for t in MEDIA_TYPES { if t.mime() == name { return .Some(t) } }
+    .None
+}
+
+/// The type of files whose name ends in `.${ext}`.
+pub fn MediaType.of_extension(ext: str) -> Option<MediaType> {
+    match std.text.lower(ext) {
+        "png" => .Some(.Png),
+        "jpg" | "jpeg" => .Some(.Jpeg),
+        "webp" => .Some(.Webp),
+        "gif" => .Some(.Gif),
+        "txt" | "text" | "log" => .Some(.Text),
+        "md" | "markdown" => .Some(.Markdown),
+        "json" => .Some(.Json),
+        _ => .None,
+    }
+}
+
+priv fn MediaType.extension(t: MediaType) -> str {
+    match t {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Webp => "webp",
+        .Gif => "gif",
+        .Text => "txt",
+        .Markdown => "md",
+        .Json => "json",
+    }
+}
+
+pub fn MediaType.is_image(t: MediaType) -> bool { t is .Png | .Jpeg | .Webp | .Gif }
+
+/// Whether `bytes` can be a file of this type: an image starts with its signature, and anything else
+/// is UTF-8 text.
+pub fn MediaType.fits(t: MediaType, bytes: [u8]) -> bool {
+    match t {
+        .Png => std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n"),
+        .Jpeg => std.bytes.starts_with(bytes, b"\xff\xd8\xff"),
+        .Webp => bytes.len() >= 12 && std.bytes.starts_with(bytes, b"RIFF") && std.bytes.starts_with(bytes[8..], b"WEBP"),
+        .Gif => std.bytes.starts_with(bytes, b"GIF87a") || std.bytes.starts_with(bytes, b"GIF89a"),
+        .Text | .Markdown | .Json => std.bytes.is_valid_utf8(bytes) && std.bytes.find_byte_opt(bytes, 0) is .None,
+    }
+}
+
+/// Whether `c` has no place in a line of text: control characters, and those that reorder or hide
+/// what is around them, which can make `gpj.exe` look like `exe.jpg`.
+priv fn is_unprintable(c: u32) -> bool {
+    c < 32 || (c >= 127 && c < 160) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+}
+
+/// `text` with each unprintable character replaced by `stand_in`.
+priv fn printable(text: str, stand_in: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if is_unprintable(c) { out.push(stand_in) } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// The last component of the path `raw`, on any system, made safe to show and to save under. A name
+/// that is no name at all becomes `attachment.png`, or whatever fits `t`.
+priv fn safe_filename(raw: str, t: MediaType) -> str {
+    let parts = std.text.split(std.text.replace(raw, "\\", "/"), "/")
+    let name = printable(parts[parts.len() - 1], "").trim()
+    if name.len() > MAX_FILENAME { name = name[0..name.floor_char_boundary(MAX_FILENAME)].trim() }
+    if std.text.replace(name, ".", "").trim().is_empty() { "attachment.${t.extension()}" } else { name }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading an upload
+// ---------------------------------------------------------------------------------------------
+
+/// A file as it was sent.
+priv struct Upload {
+    filename: str
+    kind: str
+    alt: str
+    fence: Option<u64>
+    /// Where it is in the request body.
+    from: u64
+    to: u64
+}
+
+/// One part of a multipart form. Its content is `body[from..to]`.
+priv struct Part {
+    name: str
+    filename: Option<str>
+    kind: str
+    from: u64
+    to: u64
+}
+
+priv fn bad_form(why: str) -> ApiError { ApiError.bad("multipart form: ${why}") }
+
+/// Parameter `name` of a header value such as `form-data; name="file"; filename="a.png"`.
+priv fn header_param(value: str, name: str) -> Option<str> {
+    let at = std.text.find_byte_in(value, 0, value.len(), ';')
+    while at < value.len() {
+        at += 1
+        let eq = std.text.find_byte_in(value, at, value.len(), '=')
+        if eq == value.len() { return .None }
+        let key = std.text.lower(value[at..eq].trim())
+        let got = std.bytes.Bytes.new()
+        at = eq + 1
+        while at < value.len() && value.byte(at) == ' ' { at += 1 }
+        if at < value.len() && value.byte(at) == '"' {
+            at += 1
+            while at < value.len() && value.byte(at) != '"' {
+                // Some clients escape these two, and others send the path C:\a.png as it is.
+                if value.byte(at) == '\\' && at + 1 < value.len() && (value.byte(at + 1) == '"' || value.byte(at + 1) == '\\') { at += 1 }
+                got.push_byte(value.byte(at))
+                at += 1
+            }
+            at = std.text.find_byte_in(value, at, value.len(), ';')
+        } else {
+            let end = std.text.find_byte_in(value, at, value.len(), ';')
+            got.push_str(value[at..end].trim())
+            at = end
+        }
+        if key == name { return (try got.to_str()).ok() }
+    }
+    .None
+}
+
+/// The parts of the `multipart/form-data` body `body` (RFC 7578).
+priv fn parts_of(body: [u8], boundary: str) -> Vec<Part> fails { ApiError } {
+    if boundary.is_empty() || boundary.len() > 70 { fail bad_form("no usable boundary") }
+    let first = std.bytes.of_str("--${boundary}")
+    if !std.bytes.starts_with(body, first) { fail bad_form("it does not start with its boundary") }
+    let next = std.bytes.of_str("\r\n--${boundary}")
+    let out: Vec<Part> = []
+    let at = first.len()
+    while !std.bytes.starts_with(body[at..], b"--") {
+        if !std.bytes.starts_with(body[at..], b"\r\n") { fail bad_form("a boundary is not on a line of its own") }
+        if out.len() == MAX_PARTS { fail bad_form("more than ${MAX_PARTS} parts") }
+        // The line break that ends the boundary also ends an empty list of headers.
+        let head_most = std.num.min(body.len(), at + MAX_PART_HEAD)
+        let head_end = std.bytes.find(body, at, head_most, b"\r\n\r\n")
+        if head_end == head_most { fail bad_form("a part has no end to its headers") }
+        let from = head_end + 4
+        let to = std.bytes.find(body, from, body.len(), next)
+        if to == body.len() { fail bad_form("it was cut short") }
+        let head = std.text.from_utf8_slice(body[at..head_end]) catch { _ => fail bad_form("a header is not UTF-8") }
+        let part = Part { name: "", filename: .None, kind: "", from, to }
+        for line in std.text.split(head, "\r\n") {
+            let kv = std.text.splitn(line, ":", 2)
+            if kv.len() != 2 { continue }
+            match std.text.lower(kv[0].trim()) {
+                "content-disposition" => {
+                    part.name = header_param(kv[1], "name") ?? ""
+                    part.filename = header_param(kv[1], "filename")
+                },
+                "content-type" => part.kind = kv[1].trim(),
+                _ => {},
+            }
+        }
+        out.push(part)
+        at = to + next.len()
+    }
+    out
+}
+
+/// The text of the first part called `name`, if there is one.
+priv fn field_in(body: [u8], parts: Vec<Part>, name: str) -> Option<str> fails { ApiError } {
+    for p in parts {
+        if p.name == name { return .Some(std.text.from_utf8_slice(body[p.from..p.to]) catch { _ => fail bad_form("field ${name} is not UTF-8") }) }
+    }
+    .None
+}
+
+priv fn fence_in_text(raw: Option<str>) -> Option<u64> fails { ApiError } {
+    let .Some(t) = raw else { return .None }
+    if t.trim().is_empty() { .None } else { .Some(number("fence", t)?) }
+}
+
+priv fn multipart_boundary(req: http.Request) -> Option<str> {
+    let kind = req.header("content-type") ?? ""
+    if std.text.lower(std.text.splitn(kind, ";", 2)[0].trim()) != "multipart/form-data" { return .None }
+    .Some(header_param(kind, "boundary") ?? "")
+}
+
+/// The file in a multipart form, in its one `file` field, with the fields `alt` and `fence`.
+priv fn form_upload(body: [u8], parts: Vec<Part>) -> Upload fails { ApiError } {
+    let files: Vec<Part> = [p.clone() for p in parts if p.name == "file"]
+    if files.len() != 1 { fail bad_form("send exactly one file, in the field 'file'") }
+    let f = files[0].clone()
+    Upload {
+        filename: f.filename ?? "", kind: f.kind.clone(), alt: field_in(body, parts, "alt")? ?? "",
+        fence: fence_in_text(field_in(body, parts, "fence")?)?, from: f.from, to: f.to,
+    }
+}
+
+/// The file that is the whole body of `req`. The query says what it is called, or else the headers
+/// `X-Filename` and `X-Alt`, which can carry only ASCII dependably.
+priv fn raw_upload(req: http.Request) -> Upload fails { ApiError } {
+    let q = query_of(req)?
+    Upload {
+        filename: value_of(q, "filename") ?? (req.header("x-filename") ?? ""),
+        kind: req.header("content-type") ?? "",
+        alt: value_of(q, "alt") ?? (req.header("x-alt") ?? ""),
+        fence: fence_in_text(value_of(q, "fence"))?, from: 0, to: req.body_bytes().len(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attaching
+// ---------------------------------------------------------------------------------------------
+
+priv fn allowed_types() -> str { std.text.join([t.mime() for t in MEDIA_TYPES], ", ") }
+
+/// The type of `bytes`, sent as `kind`, or why they are refused.
+priv fn checked_type(kind: str, bytes: [u8]) -> MediaType fails { ApiError } {
+    if bytes.len() == 0 { fail ApiError.bad("the file is empty") }
+    if bytes.len() > MAX_ATTACHMENT { fail ApiError.of(413, "too_large", "a file may hold at most ${MAX_ATTACHMENT} bytes; this one has ${bytes.len()}") }
+    let .Some(t) = MediaType.parse(kind) else { fail ApiError.of(415, "unsupported_media_type", "this type of file cannot be attached; allowed are ${allowed_types()}") }
+    if !t.fits(bytes) { fail ApiError.of(415, "unsupported_media_type", "the content of the file is not ${t.mime()}") }
+    t
+}
+
+/// The `Idempotency-Key` of `req` with a digest of what the upload asks for. Unlike `retry_of` it
+/// covers the headers that name the file, and not a form's boundary, which changes on every retry.
+priv fn upload_retry(req: http.Request, node: drip.domain.NodeKey, body: str, fence: Option<u64>) -> Option<Retry> fails { ApiError } {
+    let .Some(r) = retry_of(req)? else { return .None }
+    let b = std.bytes.Bytes.new()
+    for text in [REQUEST_DOMAIN, "attach", node.as_str(), body.clone(), if fence is .Some(f) { "${f}" } else { "" }] { drip.event.field(mut b, text) }
+    .Some(Retry { key: r.key, request: drip.event.digest_of(b) })
+}
+
+/// Stores the file `up` of `req` and attaches it to `node`. Answers whether an earlier request with
+/// the same key had done so.
+priv fn ServerState.attach(mut s: ServerState, c: Caller, node: drip.domain.NodeKey, req: http.Request, up: Upload) -> (AttachedDoc, bool)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Media, std.sys.Stdio } fails { ApiError } {
+    let bytes = req.body_bytes()[up.from..up.to]
+    let t = checked_type(up.kind, bytes)?
+    let alt = printable(up.alt, " ").trim()
+    if alt.len() > MAX_ALT { fail ApiError.bad("alt may hold at most ${MAX_ALT} bytes") }
+    let digest = drip.event.digest_of(bytes)
+    let hash = digest.to_hex()
+    let a = drip.store.Attachment { hash: hash.clone(), url: "/blobs/${hash}", filename: safe_filename(up.filename, t), mime: t.mime(), bytes: bytes.len(), alt }
+    let body = std.json.encode<drip.store.Attachment>(a)
+    let retry = upload_retry(req, node, body, up.fence)?
+    // The bytes go first, so that no block ever names a file that is not there.
+    let _ = drip.store.Media.put_media(a.mime, bytes, drip.engine.Clock.now()) catch { e => fail ApiError.from_engine(.Store(e.clone())) }
+    let ran = try s.apply(c, retry, .AppendBlock { node: node.clone(), schema: schema_tag(drip.store.ATTACHMENT_SCHEMA)?, body, expected_seq: .None, fence: up.fence })
+    let recorded = ran is .Ok(d) && !d.replayed
+    // Refused, or a retry of an upload whose block may have been redacted since: keep the bytes only
+    // if some block refers to them. Should this fail too, the answer stays what it was, and the next
+    // start drops them.
+    if !recorded && (try drip.store.Media.delete_media(digest)) is .Err(e) { std.sys.Stdio.eprintln("drip: deleting an unused file failed: ${e.why}") }
+    match move ran {
+        .Ok(d) => (attached_doc(a, d.seq), d.replayed),
+        .Err(e) => fail e,
+    }
+}
+
+/// `POST /api/v1/nodes/{key}/attachments`: the file as the body, or in a multipart form.
+priv fn ServerState.attach_api(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Media, std.sys.Stdio } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    c.need(.Write)?
+    let node = node_key(segment(req, 0))?
+    s.reach(c, node)?
+    let up = match multipart_boundary(req) {
+        .Some(boundary) => form_upload(req.body_bytes(), parts_of(req.body_bytes(), boundary)?)?,
+        .None => raw_upload(req)?,
+    }
+    let (doc, replayed) = s.attach(c, node, req, up)?
+    json<AttachedDoc>(if replayed { 200 } else { 201 }, doc)
+}
+
+/// `POST /n/{key}/attachments`: the multipart form of an issue's page, with the fields `_csrf`,
+/// `file` and, if need be, `alt` and `fence`.
+priv fn ServerState.attach_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Media, std.sys.Stdio } fails { ApiError } {
+    let c = s.authenticate(req)?
+    same_origin(req)?
+    not_cross_site(req)?
+    let .Some(boundary) = multipart_boundary(req) else { fail ApiError.of(415, "unsupported_media_type", "send the form as multipart/form-data") }
+    let parts = parts_of(req.body_bytes(), boundary)?
+    c.check_csrf(field_in(req.body_bytes(), parts, "_csrf")?)?
+    c.need(.Write)?
+    let node = node_key(segment(req, 0))?
+    s.reach(c, node)?
+    let _ = s.attach(c, node, req, form_upload(req.body_bytes(), parts)?)?
+    redirect(drip.web.node_path(node))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serving
+// ---------------------------------------------------------------------------------------------
+
+/// `filename` as a `Content-Disposition` value. Any other than plain ASCII is given twice: once made
+/// plain, and once in full, percent-encoded (RFC 6266).
+priv fn disposition(t: MediaType, filename: str) -> str {
+    let plain = ""
+    for c in filename.chars() {
+        if c < 32 || c > 126 || c == '"' || c == '\\' { plain.push("_") } else { std.text.push_char(mut plain, c) }
+    }
+    let out = "${if t.is_image() { "inline" } else { "attachment" }}; filename=\"${plain}\""
+    if plain != filename { out.push("; filename*=UTF-8''${drip.web.url_encode(filename)}") }
+    out
+}
+
+/// `GET /blobs/{hash}`, for whoever may read an `attachment@1` block that refers to it. If all such
+/// blocks in the caller's reach were redacted the answer is 410. Anything else is a 404 that does not
+/// tell a file out of reach from one that never was.
+priv fn ServerState.fetch_blob(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.store.Media } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let digest = merkle.Digest.from_hex(segment(req, 0)) catch { _ => fail ApiError.bad("a file is named by 64 hex characters") }
+    let hash = digest.to_hex()
+    let gone = drip.store.Media.redacted_refs(digest) catch { e => fail ApiError.from_engine(.Store(e.clone())) }
+    s.sync_events()?
+    let was_here = false
+    for e in s.event_log {
+        let .BlockAppended { node, schema } = e.kind else { continue }
+        if schema.as_str() != drip.store.ATTACHMENT_SCHEMA || !read_sees(s.engine.state(), c.eff.scope, node) { continue }
+        if s.engine.blobs().is_redacted(e.payload_hash) {
+            if gone.contains(e.payload_hash) { was_here = true }
+            continue
+        }
+        let .Some(a) = drip.store.attachment_in(s.engine.payload_text(e.payload_hash) ?? "") else { continue }
+        if a.hash != hash { continue }
+        // The same bytes may be attached under two types, so the block says which one this reader gets.
+        let .Some(t) = MediaType.parse(a.mime) else { continue }
+        let found = drip.store.Media.get_media(digest) catch { x => fail ApiError.from_engine(.Store(x.clone())) }
+        let .Some(m) = found else { break }
+        return blob_response(t, a.filename, m)
+    }
+    if was_here { fail ApiError.of(410, "gone", "this file was redacted") }
+    fail ApiError.not_found("file ${hash}")
+}
+
+priv fn blob_response(t: MediaType, filename: str, m: drip.store.MediaBlob) -> http.Response {
+    http.Response.bytes(200, m.bytes.clone())
+        .with_content_type(if t.is_image() { t.mime() } else { "${t.mime()}; charset=utf-8" })
+        .with_header("Content-Disposition", disposition(t, filename))
+        .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------------------------
+
+/// How much of a request body `action` takes.
+priv fn body_policy(action: Action) -> http.RoutePolicy {
+    if action is .Blob(.Attach | .AttachForm) { http.RoutePolicy { max_body: .Some(MAX_UPLOAD) } } else { http.RoutePolicy {} }
+}
+
+priv fn ServerState.answer_blob(mut s: ServerState, op: BlobOp, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Media, std.sys.Stdio } {
+    match op {
+        .Attach => match move (try s.attach_api(req)) {
+            .Ok(r) => guarded(r),
+            .Err(e) => guarded(error_json(e)),
+        },
+        .AttachForm => guarded(page_or_error(try s.attach_form(req))),
+        .Fetch => match move (try s.fetch_blob(req)) {
+            // The content at an address never changes, but the right to read it can end. Without a
+            // `max-age`, a browser may keep it but has to ask again before each use.
+            .Ok(r) => guarded(r).with_header("Cache-Control", "private, immutable"),
+            .Err(e) => guarded(error_json(e)),
+        },
+    }
+}
+
+/// `DripApp`, plus the routes that store and serve files. Everything else passes through, so a
+/// server without this layer needs no `drip.store.Media`.
+pub layer DripApp.Blobs(h: view ServerHandle): http.App
+    needs { http.App, drip.store.Media, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, std.sys.Stdio } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(.Blob(op)) = matched(req) else { return http.App.handle(mut req) }
+        Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => s.answer_blob(op, req) })
+    }
+    ..
+}
