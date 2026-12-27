@@ -50,6 +50,7 @@ root Fix UTF-8 boundary panic in lexer [backlog] [MILESTONE]
 └── verify Run full fuzz suite and interrogate diff [backlog] [P1] [CRITICAL] (blocked by: fix)
 Ready Frontier (2): repro, docs
 Critical path (3): repro -> fix -> verify
+(unblocks N) counts the open issues that wait for that one, directly or through others
 ```
 
 ## 2. Create the plan idempotently and inspect `--critical`
@@ -85,6 +86,7 @@ CORE-1 Fix UTF-8 boundary panic in lexer [backlog] [MILESTONE]
 └── CORE-5 Run full fuzz suite and interrogate diff [backlog] [P1] [CRITICAL] (blocked by: CORE-3)
 Ready Frontier (2): CORE-2, CORE-4
 Critical path (3): CORE-2 -> CORE-3 -> CORE-5
+(unblocks N) counts the open issues that wait for that one, directly or through others
 ```
 
 ## 3. Worker claims a unit and attaches structured evidence
@@ -147,6 +149,7 @@ CORE-1 Fix UTF-8 boundary panic in lexer [backlog] [MILESTONE]
 └── CORE-5 Run full fuzz suite and interrogate diff [backlog] [P1] [CRITICAL] (blocked by: CORE-3)
 Ready Frontier (2): CORE-3, CORE-4
 Critical path (2): CORE-3 -> CORE-5
+(unblocks N) counts the open issues that wait for that one, directly or through others
 ```
 
 `CORE-3` is now `[READY]` on the critical path, and `CORE-2`'s `finding@1` + `repro.log` remain permanently attached for the fix worker.

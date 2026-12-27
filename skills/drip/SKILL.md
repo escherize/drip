@@ -50,6 +50,10 @@ drip edit DRIP-43 --status in-review --fence 118
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
 drip inbox --after 359                           # mentions, notes, work to review, approvals, ready issues
+drip search "parser timeout" --status done        # titles, labels and notes, best match first; any of the words
+drip attach-file DRIP-43 shot.png --alt "Login"  # png, jpg, webp, gif, txt, log, md or json, at most 5 MiB
+drip dag --critical                              # the longest open chain, and what each issue holds up
+drip plan preview --file plan.json               # draw a plan and its critical path; needs no server
 drip gate                                        # gates that await a person's decision
 drip gate DRIP-9 --check                         # exits 0 only while an approval stands
 drip wait DRIP-43 --after 359 --timeout 10m      # sleep until the issue changes
@@ -94,11 +98,21 @@ Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id`
 
 `drip run KEY [--ttl DURATION] [--done] [--result TEXT] -- CMD...` claims KEY, runs CMD with `DRIP_NODE` and `DRIP_FENCE` set, renews the lease while CMD runs, and releases it when CMD ends. It exits with CMD's status. `--done` marks the issue done if CMD exits 0, and `--result` records text first; both are for whoever may close the issue. With `--fence N` it uses the lease you already hold and keeps it afterwards.
 
+## Search before you start
+
+`drip search WORDS` looks through the title, labels and notes of every issue you may read, closed ones too. One of the words is enough to match, and an issue key finds that issue first. Narrow it with `--stream`, `--status 'done|in-review'` and `--limit N` (1 to 100). If anything matches, the last line counts it. To search the workspace as it was after event N, ask the server for `GET /api/v1/search?q=WORDS&at=N`.
+
+## Attach a file, or take one back
+
+`drip attach-file KEY PATH` prints the address that serves the file to whoever may read the issue, and the command that takes it away again. To download it, send your token: `curl -H "Authorization: Bearer $DRIP_TOKEN" ADDRESS`. `drip show KEY --json` lists the files under `attachments`.
+
+`drip log --redact HASH` removes a text or a file for good. HASH is the `payload` that `drip show` prints for the block, or the hash in the file's address. It needs the `redact` right. The address then answers 410. If the same content is still readable in another block, a warning names each one.
+
 ## Look back in time
 
 `drip log --node KEY` lists each event about an issue: leases, links, and the revocation that ended a lease. To see the whole workspace as it was just after an event, ask the server, with your token as `Authorization: Bearer`:
 
-- `GET /api/v1/replay?marks=1000` lists the events you may see, each with its `seq`, `at`, `kind` and `node`.
+- `GET /api/v1/replay?marks=1000` lists the events you may see, each with its `seq`, `at`, `kind` and `node`. With `&stream=KEY`, `&subtree=KEY` or `&node=KEY` it lists only those that change that part, and `total` counts them.
 - `GET /api/v1/replay?at=SEQ&stream=KEY` answers with `dag.nodes`, `dag.ready`, `claims` and `agents` as they were. Compare `at=N-1` with `at=N` to see what event N changed.
 
 The graph, the agents page and saved views take the same `?at=SEQ` in the browser. What needs a person and who works on what right now is at `/control`; `GET /api/v1/pulse` answers the same as JSON, and `GET /pulse/stream` sends each change as it happens. All of them show only what your scope reaches.

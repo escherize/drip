@@ -1,0 +1,75 @@
+/// drip.server — `POST /api/v1/blobs/{hash}/redact`: takes a text, or an attached file, out of the log.
+///
+/// The kernel scrubs one payload. The same text or file may be there more than once, so the answer
+/// names the copies that are left. A reader who believes that a secret is gone must not be wrong.
+namespace drip.server
+
+/// Another block, still readable, that holds what was redacted.
+@derive(std.Json)
+pub struct CopyDoc {
+    pub node: str
+    /// The hash to redact it by.
+    pub payload: str
+}
+
+/// What a redaction did. `seq` is its event.
+@derive(std.Json)
+pub struct RedactedDoc {
+    pub seq: u64
+    pub replayed: bool
+    /// The hash that was redacted; not the one asked for if that was the hash of a file.
+    pub payload: str = ""
+    /// The issue it was on, if the caller may see it.
+    pub node: Option<str> = .None
+    /// What is left of it in the caller's sight. Null when that is unknown: the caller may not read, or
+    /// the text was gone before, as in a retry, so nothing can be compared with it.
+    pub copies: Option<Vec<CopyDoc>> = .None
+}
+
+/// The readable blocks in the caller's sight that hold `text` or attach the file named `file`.
+/// `s.event_log` must be up to date.
+priv fn ServerState.holding(s: ServerState, c: Caller, text: Option<str>, file: Option<str>) -> Vec<CopyDoc> {
+    let out: Vec<CopyDoc> = []
+    if !c.eff.rights.has(.Read) { return out }
+    for e in s.event_log {
+        let .BlockAppended { node, schema } = e.kind else { continue }
+        if !read_sees(s.engine.state(), c.eff.scope, node) { continue }
+        // A redacted payload reads as a marker, which is the same for all of them.
+        if s.engine.blobs().is_redacted(e.payload_hash) { continue }
+        let .Some(body) = s.engine.payload_text(e.payload_hash) else { continue }
+        let attached: Option<str> = if schema.as_str() != drip.store.ATTACHMENT_SCHEMA { .None } else if drip.store.attachment_in(body) is .Some(a) { .Some(a.hash.clone()) } else { .None }
+        let same_file = file is .Some(_) && attached == file
+        if same_file || text == .Some(body) { out.push(CopyDoc { node: node.as_str(), payload: e.payload_hash.to_hex() }) }
+    }
+    out
+}
+
+/// Redacts the payload in the path. It may also be named by the hash of the file it attaches, the one
+/// in `/blobs/{hash}`, as long as only one block does.
+fn ServerState.redact(mut s: ServerState, req: http.Request, c: Caller) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let payload = merkle.Digest.from_hex(segment(req, 0)) catch { _ => fail ApiError.bad("payload hash must be 64 hex characters") }
+    let reason = body_of<RedactBody>(req)?.reason.clone()
+    let retry = retry_of(req)?
+    c.need(.Redact)?
+    s.sync_events()?
+    if s.engine.payload_text(payload) is .None {
+        let blocks = s.holding(c, .None, .Some(payload.to_hex()))
+        if blocks.len() > 1 {
+            let each = std.text.join(["drip log --redact ${b.payload} (${b.node})" for b in blocks], "; ")
+            fail ApiError.of(409, "ambiguous", "${blocks.len()} blocks attach that file, and each is redacted on its own").hinted("Redact each: ${each}")
+        }
+        // Without one, the kernel answers a retry as it did the first time, or finds nothing.
+        if blocks.get_view(0) is .Some(b) { payload = merkle.Digest.from_hex(b.payload) catch { _ => fail ApiError.bad("payload hash must be 64 hex characters") } }
+    }
+    let text: Option<str> = if s.engine.blobs().is_redacted(payload) { .None } else { s.engine.payload_text(payload) }
+    let file: Option<str> = if text is .Some(t) && drip.store.attachment_in(t) is .Some(a) { .Some(a.hash.clone()) } else { .None }
+    let done = s.apply(c, retry, .RedactPayload { payload, reason })?
+    s.sync_events()?
+    let node: Option<str> = match s.engine.state().payload_node(payload) {
+        .Some(k) => if c.eff.rights.has(.Read) && read_sees(s.engine.state(), c.eff.scope, k) { .Some(k.as_str()) } else { .None },
+        .None => .None,
+    }
+    let copies: Option<Vec<CopyDoc>> = if text is .Some(_) && c.eff.rights.has(.Read) { .Some(s.holding(c, text, file)) } else { .None }
+    json<RedactedDoc>(200, RedactedDoc { seq: done.seq, replayed: done.replayed, payload: payload.to_hex(), node, copies })
+}

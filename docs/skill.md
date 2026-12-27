@@ -124,7 +124,7 @@ Pass `--json` (stdout) and `--json-errors` (stderr) in scripts. When stderr prin
 
 ## CLI vs. MCP
 
-- **If you have a shell, prefer the `drip` CLI with `--json` and `--json-errors`.** The CLI covers the entire surface: status edits (`drip edit`), offline `plan preview`, file attachments (`drip attach-file`), views, event logs, replay, and backups.
+- **If you have a shell, prefer the `drip` CLI with `--json` and `--json-errors`.** The CLI covers the entire surface: status edits (`drip edit`), offline `plan preview`, file attachments (`drip attach-file`, and `drip log --redact HASH` to remove one), views, event logs, and backups. Only the past needs HTTP: `GET /api/v1/replay?at=SEQ&stream=KEY` and `GET /api/v1/search?q=WORDS&at=SEQ`.
 - **Use `drip mcp --profile NAME`** for clients without a shell, or to give a spawned worker a cleanly isolated scoped profile without injecting environment variables (`claude mcp add drip -- drip mcp --profile worker-1`). `drip mcp` exposes up to 18 tools filtered by the profile's rights and is compiler-restricted from running commands or reading local files.
 
 See [MCP.md](MCP.md) and [llms-full.txt](llms-full.txt) for client configs (Claude Code, Antigravity, Codex, Cursor) and the full tool table.
