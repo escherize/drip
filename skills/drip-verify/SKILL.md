@@ -16,7 +16,7 @@ blood lint packages/core packages/store packages/web packages/server packages/cl
 blood build drip.cli.main -o drip
 ```
 
-Require executed tests and inspect their counts. Run the core suite containing the `pkg/verify` model checks. Record the explored bounds and any counterexample. Cover cycle rejection over both edge types, claim exclusivity and expiry, attenuation in each dimension, transitive revocation, gates that only a person closes, and deterministic event projection. Run the server loopback HTTP/SSE tests as part of the workspace suite.
+Require executed tests and inspect their counts. Run the core suite containing the `pkg/verify` model checks — including `packages/core/src/verify_verdicts_tests.blood` (`VerdictProof` exhaustive model check covering self/descendant-verification refusal, `FAIL` veto, `subject_seq` invalidation on edit, live revocation dropping standing passes, open gate holding auto-close, and bot guard bypasses, with 6 planted mutants verified caught). Record the explored bounds and any counterexample. Cover cycle rejection over both edge types, claim exclusivity and expiry, attenuation in each dimension, transitive revocation, gates that only a person closes, independent `verify=N` verdicts, and deterministic event projection. Run the server loopback HTTP/SSE tests as part of the workspace suite.
 
 ## Exercise the compiled binary
 
@@ -31,7 +31,8 @@ Start `drip up` on an isolated loopback endpoint with a fresh store. Create an i
 | Claim race | Run eligible claims on the same node concurrently. Exactly one succeeds. After expiry and reacquisition, deny release with the old lease. |
 | Revocation | Revoke the parent grant. Confirm the existing child token immediately fails on subsequent requests, including subsequent protected SSE delivery. |
 | Gate | As a bot, try `drip gate KEY --approve`, `drip edit KEY --status done`, `drip claim KEY` and an `approval@1` note: each exits 4. As a person, change the evidence, then approve with the old `--expected-seq`: it exits 4. Approve the current version: `--check` exits 0 and the dependent is ready. |
-| MCP | Start `drip mcp --profile NAME`. Compare the tools listed with the rights. Claim, submit proof and complete one issue. Spawn a worker and confirm that no answer holds its token. Revoke it: its profile is gone and its next call fails. |
+| Verdict | Create a `--verifiers 3` issue. As a builder, verify `drip done`, `edit --status done`, `--clear-label verify`, lowering `verify`, forging `verdict@1`, self-verifying, and a builder-spawned child verifying all exit 4. With sibling `read,verify` verifiers, confirm `FAIL` vetoes auto-close and bounces `in-review` → `todo` (`verdict_failed` in builder inbox), a new `proof@1` invalidates prior passes (`subject_moved`), `3/3` pass on the new subject auto-closes to `done`, and `drip revoke` drops a standing pass live on an open issue. |
+| MCP | Start `drip mcp --profile NAME`. Compare the 19 tools filtered by rights (including `drip_verify` for `verify`). Claim, submit proof and complete one issue. Spawn a worker and confirm that no answer holds its token. Revoke it: its profile is gone and its next call fails. |
 | Attachment | Attach a png and fetch its `/blobs/HASH`: 200 for a reader of the issue, 404 for a bot out of its reach, 401 without a credential. An `attachment@1` note is refused. Redact the block's payload hash: the address answers 410. |
 | Search | Search for a word in an issue outside a bot's subtree: the bot gets a total of 0. Redact a block: its words no longer match. |
 | Critical path | Chain three issues and run `drip dag --critical`: all three are `[CRITICAL]` and the first `unblocks 2`. Close it: two are left. |

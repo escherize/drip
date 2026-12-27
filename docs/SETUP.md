@@ -1,6 +1,6 @@
 # Set up drip
 
-> **Coding agent starting fresh?** Read [skill.md](skill.md) and run `drip status --json` first. That concierge flow inspects what is already installed and running, adapts setup to how your user works, and asks before making changes. Use this page as the step-by-step manual install reference once the user confirms.
+> **Coding agent starting fresh?** Start with the concierge prompt: *"Read https://escherize.com/drip/skill.md and run drip status --json. Study how I work in this repo, show me where drip fits, and help me set it up."* That flow reads [skill.md](skill.md), inspects what is already installed and running, tailors setup to how your user works, and asks before making changes. Use this page as the step-by-step manual install reference once the user confirms.
 
 drip is an issue tracker that people and coding agents share: one binary, one SQLite file, no other services.
 
@@ -158,4 +158,4 @@ drip spawn worker-1 --under CORE-2 --rights read,write,claim --depth 0 --ttl 2h 
 
 The output is a secret. Pass it to that agent's environment privately. `drip revoke ID` cuts it off, along with anything it started.
 
-To connect an agent through MCP instead of the command line, read [MCP.md](MCP.md). For end-to-end playbooks, see [recipes.md](recipes.md). To make work wait for a person's approval, run `drip gate --help`. To see what needs your user, who is working and what was finished while they were away, send them to <http://127.0.0.1:4747/control>.
+To connect an agent through MCP instead of the command line, read [MCP.md](MCP.md). For end-to-end playbooks, see [recipes.md](recipes.md). To require independent review before an issue closes, create it with `--verify` or `--verifiers N` and run `drip verify --help`. To make work wait for a person's approval, run `drip gate --help`. To see what needs your user, who is working and what was finished while they were away, send them to <http://127.0.0.1:4747/control>.

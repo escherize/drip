@@ -50,6 +50,28 @@ Omit `spawn_issue` when the assignment needs no child issues. This issues a drip
 
 Give the worker its issue, approved paths, base revision, prerequisite evidence, acceptance checks, and review handoff. Include any context its subtree cannot read.
 
+**Workspace-local temp & build hygiene (`TMPDIR`):** When launching parallel workers or Blood builds in sandboxed worktrees, instruct every worker to keep `TMPDIR`, compiler scratch files, and temporary test/build outputs strictly inside workspace-local gitignored `.blood/tmp`:
+
+```sh
+mkdir -p "$PWD/.blood/tmp" && export TMPDIR="$PWD/.blood/tmp"
+```
+
+This keeps parallel workers from exhausting `/tmp` tmpfs quota or triggering sandbox write permission prompts outside `$PWD`.
+
+## Independent verification delegation (`verify=N`)
+
+For work that should never be self-graded by its builder, mark the issue with `--verify` (`verify=1`), `--verifiers N` (`1..=64`), or `"verify": N` in `plan.json`:
+
+- **Always mint verifiers as siblings from the coordinator** with `--rights read,verify --depth 0` (no `write` or `claim` needed):
+
+  ```sh
+  drip spawn verifier --under DRIP-42 --rights read,verify --depth 0 --ttl 4h --save-profile verifier
+  ```
+
+- **Descendant ban:** Any principal who claimed or authored work on an issue — and **any bot it spawns at any depth** — is structurally refused from verifying it (`self_verification` / `descendant_verification`, exit `4`). Never let a builder spawn its own reviewer.
+- **3-model review panel pattern:** Create high-risk work with `--verifiers 3` and mint three independent sibling verifiers (e.g., `codex-rev`, `agy-rev`, `claude-rev` on `read,verify`). Once the builder submits `proof@1`, sets `in-review`, and releases, each verifier wakes on `verify`, inspects `drip verify KEY` (`subject` seq), and records `--pass` or `--fail --expected-seq N`.
+- **Veto, rework, and auto-close:** Any `FAIL` vetoes auto-close, atomically bounces `in-review` → `todo` (`[READY]`), and delivers `verdict_failed` to the builder's inbox. A builder fix advances `subject_seq`, invalidating earlier passes (`0/3`) until all `N` distinct verifiers pass on the new subject and auto-close the issue to `done`. Revoking a verifier (`drip revoke cap_...`) immediately drops its standing pass on open issues.
+
 ## Leave decisions to people
 
 Put a gate before each step that a person must approve: `drip_request_approval`, `"gate": true` in a plan, or `--label kind=gate`. Put all the evidence on it first, since a later `finding@1`, `proof@1` or edit voids an approval. Tell the person the gate's key; `drip gate` and the control room at `/control` list what awaits them. Never decide a gate with a person's credential. Whoever acts on it runs `drip gate KEY --check` right before.
