@@ -1,0 +1,97 @@
+/// The control room over HTTP: how far back it looks, and deciding a gate from it. The harness is in
+/// `server_tests.blood`, the gate in `gates_http_tests.blood`.
+namespace drip.server
+
+test "the control room looks back as far as its address says, and refuses what it cannot read" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"labels\":{\"status\":\"done\"}}")?.status == 200
+            let done = drip.engine.Clock.now()
+            drip.engine.ClockControl.advance(7200)
+            for x in [("", true), ("?window=1h", false), ("?window=6h", true), ("?window=7d", true), ("?since=${done}", true), ("?since=${done + 1}", false), ("?since=18446744073709551615", false), ("?stream=ENG&window=1h", false)] {
+                let (query, there) = x
+                let r = page("/control${query}", cookie)?
+                assert r.status == 200 && r.text.contains("data-ctl-id=\"done:ENG-4:") == there
+            }
+            for query in ["?window=2h", "?window=all", "?since=yesterday", "?since=-1", "?since=99999999999999999999999", "?since=1&window=1h"] { assert page("/control${query}", cookie)?.status == 400 }
+            assert page("/control?count=1&window=6h", cookie)?.status == 200
+        }
+    }
+}
+
+test "a gate decided from the control room leads back to it, for the span it was at" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let cookie = signed_in(root)?
+            let room = page("/control?window=6h", cookie)?
+            assert room.text.contains("name=\"next\" value=\"/control?window=6h\"")
+            let seen = the_gate(root)?.subject_seq
+            let base = "_csrf=${csrf_in(room)}&subject_seq=${seen}"
+            let no = form("/n/ENG-5/gate", cookie, "${base}&approve=false&comment=not+yet&next=%2Fcontrol%3Fwindow%3D6h")?
+            assert no.status == 303 && no.location == "/control?window=6h" && check_code(root)? == "gate_rejected"
+            let yes = form("/n/ENG-5/gate", cookie, "${base}&approve=true&next=%2Fcontrol")?
+            assert yes.status == 303 && yes.location == "/control" && check_code(root)? == "ok"
+        }
+    }
+}
+
+test "a decision goes on to the control room or nowhere, and a refused one is not made" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/control", cookie)?)
+            let seen = the_gate(root)?.subject_seq
+            let before = log_len(root)?
+            for bad in ["", "https://evil.example", "//evil.example", "/\\evil.example", "/control//evil.example", "/controls", "/control@evil.example", "/control?x=\r\nSet-Cookie: a=b", "/control?x=\\", " /control", "/n/ENG-1", "/session/end", "javascript:alert(1)"] {
+                let r = form("/n/ENG-5/gate", cookie, "_csrf=${csrf}&approve=true&subject_seq=${seen}&next=${drip.web.url_encode(bad)}")?
+                assert r.status == 400 && r.location.is_empty()
+            }
+            assert log_len(root)? == before && check_code(root)? == "gate_pending"
+        }
+    }
+}
+
+test "a stale decision from the control room is the conflict page, not a way back" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/control", cookie)?)
+            let seen = the_gate(root)?.subject_seq
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"two tests fail\"}")?.status == 201
+            let r = form("/n/ENG-5/gate", cookie, "_csrf=${csrf}&approve=true&subject_seq=${seen}&next=%2Fcontrol")?
+            assert r.status == 409 && r.location.is_empty() && r.text.contains("two tests fail") && check_code(root)? == "gate_pending"
+        }
+    }
+}
+
+test "a bot sees the gate in the control room without a form, and is refused if it posts one" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let token = bot(root, "strong", "*", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let cookie = signed_in(token)?
+            let room = page("/control", cookie)?
+            assert room.status == 200 && room.text.contains("data-ctl-id=\"decide:ENG-5\"")
+            for no in ["/n/ENG-5/gate", "name=\"approve\"", "Approve or reject"] { assert !room.text.contains(no) }
+            let (csrf, seen, before) = (csrf_in(room), the_gate(token)?.subject_seq, log_len(root)?)
+            assert !csrf.is_empty()
+            for yes in [true, false] { assert form("/n/ENG-5/gate", cookie, "_csrf=${csrf}&approve=${yes}&subject_seq=${seen}&next=%2Fcontrol")?.status == 403 }
+            assert log_len(root)? == before && check_code(root)? == "gate_pending"
+        }
+    }
+}

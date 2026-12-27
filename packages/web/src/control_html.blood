@@ -11,7 +11,7 @@ namespace drip.web
 /// How long before its end a lease counts as ending.
 pub const LEASE_ENDING: u64 = 300
 
-/// How long an issue counts as just unlocked, or as recently finished.
+/// How long an issue counts as just unlocked.
 pub const RECENT_FOR: u64 = 3600
 
 /// How many ready and how many finished issues the page lists before it only counts the rest.
@@ -19,6 +19,51 @@ pub const CONTROL_LISTED: u64 = 12
 
 /// How many pieces of evidence a decision names before it points at the gate.
 priv const CONTROL_EVIDENCE: u64 = 3
+
+// ---------------------------------------------------------------- while the reader was away
+
+/// How far back finished work still counts as news.
+@derive(Copy, Eq, Show)
+pub enum Away {
+    /// One of `away_windows`, which moves with the clock.
+    Last(Window)
+    /// Everything since this moment, itself included: the one the reader caught up at.
+    Since(u64)
+}
+
+/// The spans on offer, shortest first.
+priv fn away_windows() -> Vec<Window> {
+    [Window { count: 1, unit: .Hour }, Window { count: 6, unit: .Hour }, Window { count: 24, unit: .Hour }, Window { count: 7, unit: .Day }]
+}
+
+/// What a page that asks for nothing shows: the last 24 hours.
+pub fn Away.usual() -> Away { .Last(Window { count: 24, unit: .Hour }) }
+
+/// The `?window=` of the control room, or `.None` when it is not one of those on offer.
+pub fn Away.of_window(raw: str) -> Option<Away> {
+    for w in away_windows() { if w.name() == raw { return .Some(.Last(w)) } }
+    .None
+}
+
+priv fn Away.holds(a: Away, at: u64, now: u64) -> bool {
+    match a {
+        .Last(w) => now < at + w.seconds(),
+        .Since(t) => at >= t,
+    }
+}
+
+/// The address of the control room of `stream`, looking back as far as `away`.
+priv fn control_path(stream: Option<drip.domain.StreamKey>, away: Option<Away>) -> str {
+    let q: Vec<str> = []
+    if stream is .Some(s) { q.push("stream=${s.as_str()}") }
+    if away is .Some(a) {
+        q.push(match a {
+            .Last(w) => "window=${w.name()}",
+            .Since(t) => "since=${t}",
+        })
+    }
+    with_query(CONTROL_PATH, q, [])
+}
 
 // ---------------------------------------------------------------- what is so
 
@@ -80,7 +125,7 @@ pub struct Ready {
     pub unlock: Option<Unlock>
 }
 
-/// An issue that is `done` since less than an hour ago, and who made it so.
+/// An issue that was `done` while the reader was away, and who made it so.
 pub struct Finished {
     pub key: drip.domain.NodeKey
     pub who: drip.domain.PrincipalId
@@ -119,8 +164,8 @@ priv struct Trail {
 
 /// What needs a person, who is working, what is ready and what was finished, at `now`. Only issues
 /// that `scope` covers count: a scoped state also holds stubs of others. `events` are those the reader may see,
-/// oldest first.
-pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scope: drip.ocap.CapScope, now: u64) -> Control {
+/// oldest first. Finished work goes back as far as `away`.
+pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scope: drip.ocap.CapScope, away: Away, now: u64) -> Control {
     let leases: Map<drip.domain.NodeKey, drip.state.Claim> = Map.new()
     for c in st.live_claims(now) {
         if control_covers(st, scope, c.node) { leases.insert(c.node.clone(), c.clone()) }
@@ -151,8 +196,8 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
         if !control_covers(st, scope, n.key) { continue }
         // Under a lease that outlives it, a done issue is still among the running work.
         if n.is_closed() {
-            if !leases.contains(n.key) && log.done.get_cloned(n.key) is .Some((who, at)) && now < at + RECENT_FOR {
-                next = std.num.min(next, at + RECENT_FOR)
+            if !leases.contains(n.key) && log.done.get_cloned(n.key) is .Some((who, at)) && away.holds(at, now) {
+                if away is .Last(w) { next = std.num.min(next, at + w.seconds()) }
                 finished.push(Finished { key: n.key.clone(), who, at })
             }
             continue
@@ -307,12 +352,14 @@ priv fn unlock_of(st: drip.state.WorldState, log: Trail, n: drip.state.Node) -> 
 
 // ---------------------------------------------------------------- the page
 
-/// The control room, for the whole of what the viewer reaches or for one `stream` of it.
-pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], v: Viewer, stream: Option<drip.domain.StreamKey>, now: u64) -> SafeHtml {
+/// The control room, for the whole of what the viewer reaches or for one `stream` of it. `asked` is
+/// how far back its address says to look; without it, `Away.usual`.
+pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], v: Viewer, stream: Option<drip.domain.StreamKey>, asked: Option<Away>, now: u64) -> SafeHtml {
+    let away: Away = asked ?? Away.usual()
     // A replayed page has no grant, but its reader still has a scope.
     let seen = (try drip.ocap.resolve(st, v.cap, 0)).ok()
     let all: Control = match seen {
-        .Some(e) => control_of(st, events, e.scope, now),
+        .Some(e) => control_of(st, events, e.scope, away, now),
         .None => Control { needs: [], working: [], ready: [], finished: [], next: .None },
     }
     let c: Control = match stream {
@@ -321,7 +368,14 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     }
     let b: HtmlBuf = HtmlBuf.new()
     page_head(mut b, "Workspace", "Control room", "")
-    control_streams(mut b, reachable_streams(st, seen), stream)
+    b.open("div")
+    b.attr("class", "ctl-top")
+    b.attr("data-ctl-top", "1")
+    b.attr("data-seen", "drip.caught.${v.principal.as_str()}")
+    if stream is .Some(s) { b.attr("data-seen-stream", s.as_str()) }
+    control_streams(mut b, reachable_streams(st, seen), stream, asked)
+    away_strip(mut b, c, stream, away, now)
+    b.close("div")
     b.open("div")
     b.attr("class", "ctl")
     b.attr("data-control", "1")
@@ -329,7 +383,8 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     b.attr("data-needs-total", "${all.needs.len()}")
     if c.next is .Some(t) { b.attr("data-next", "${t}") }
     control_open(mut b, "needs", "Needs you", c.needs.len(), "Nothing needs you.")
-    for x in c.needs { need_item(mut b, st, blobs, v, x, now) }
+    let here: str = control_path(stream, asked)
+    for x in c.needs { need_item(mut b, st, blobs, v, x, here, now) }
     control_close(mut b, 0)
     control_open(mut b, "working", "Happening now", c.working.len(), "Nobody is working right now.")
     for x in c.working { working_item(mut b, st, blobs, x, now) }
@@ -337,7 +392,10 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     control_open(mut b, "ready", "Ready next", c.ready.len(), "Nothing is ready to be claimed.")
     for i in 0..std.num.min(c.ready.len(), CONTROL_LISTED) { ready_item(mut b, st, c.ready[i], now) }
     control_close(mut b, c.ready.len())
-    control_open(mut b, "finished", "Recently finished", c.finished.len(), "Nothing was finished in the last hour.")
+    control_open(mut b, "finished", "Recently finished", c.finished.len(), match away {
+        .Last(w) => "Nothing was finished in the last ${w.span()}.",
+        .Since(_) => "Nothing was finished since your last visit.",
+    })
     for i in 0..std.num.min(c.finished.len(), CONTROL_LISTED) { finished_item(mut b, st, c.finished[i], now) }
     control_close(mut b, c.finished.len())
     b.close("div")
@@ -358,14 +416,87 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     app_page(st, v, AppNav { stream: stream.clone(), active: "control", crumbs }, "Control room", b.finish())
 }
 
-/// The way from one stream to another, when there is more than one.
-priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, on: Option<drip.domain.StreamKey>) {
+/// What happened while the reader was away, in a line, and how far back that goes. The spans are
+/// links, so they work without a script. The one since the last visit and the button that ends it
+/// need one, since only the browser knows when that was: `.ctl-js` hides them until it runs.
+priv fn away_strip(mut b: HtmlBuf, c: Control, stream: Option<drip.domain.StreamKey>, away: Away, now: u64) {
+    b.open("section")
+    b.attr("class", "ctl-away")
+    b.attr("aria-labelledby", "ctl-away")
+    b.open("div")
+    b.attr("class", "ctl-away-say")
+    b.open("h2")
+    b.attr("class", "ctl-away-head")
+    b.attr("id", "ctl-away")
+    b.elem("span", "", "While you were away")
+    b.text(" ")
+    b.open("span")
+    b.attr("class", "ctl-away-span")
+    match away {
+        .Last(w) => b.text("in the last ${w.span()}"),
+        .Since(t) => {
+            b.text("since ")
+            control_time(mut b, "ago", t, now)
+        },
+    }
+    b.close("span")
+    b.close("h2")
+    b.open("p")
+    b.attr("class", "ctl-digest")
+    for x in [("finished", c.finished.len(), "finished"), ("needs", c.needs.len(), "waiting on you"), ("working", c.working.len(), "active now")] {
+        let (id, n, what) = x
+        if id != "finished" { b.elem("span", "ctl-dot", " · ") }
+        b.open("a")
+        b.attr("href", "#ctl-${id}")
+        if n == 0 { b.attr("class", "is-none") } else if id == "needs" { b.attr("class", "is-due") }
+        b.elem("b", "", "${n}")
+        b.text(" ${what}")
+        b.close("a")
+    }
+    b.close("p")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "ctl-away-do")
+    b.open("nav")
+    b.attr("class", "chips")
+    b.attr("aria-label", "How far back to look")
+    let since: bool = away is .Since(_)
+    away_pill(mut b, control_path(stream, if since { .Some(away) } else { .None }), "Since last visit", "Finished since you last marked yourself caught up", "since", since)
+    for w in away_windows() {
+        away_pill(mut b, control_path(stream, .Some(.Last(w))), w.name(), "Finished in the last ${w.span()}", w.name(), away == .Last(w))
+    }
+    b.close("nav")
+    b.open("button")
+    b.attr("class", "btn btn--sm ctl-js")
+    b.attr("type", "button")
+    // A moment that leaves out all that is counted here, even what was finished this very second.
+    let newest: u64 = if c.finished.is_empty() { 0 } else { c.finished[0].at + 1 }
+    b.attr("data-catch-up", "${std.num.max(now, newest)}")
+    b.text("Mark caught up")
+    b.close("button")
+    b.close("div")
+    b.close("section")
+}
+
+priv fn away_pill(mut b: HtmlBuf, href: str, label: str, what: str, name: str, on: bool) {
+    b.open("a")
+    b.attr("class", "chip ctl-win${if name == "since" { " ctl-js" } else { "" }}${if on { " is-on" } else { "" }}")
+    b.attr("href", href)
+    b.attr("title", what)
+    b.attr("data-away", name)
+    if on { b.attr("aria-current", "true") }
+    b.text(label)
+    b.close("a")
+}
+
+/// The way from one stream to another, when there is more than one. It keeps how far back to look.
+priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, on: Option<drip.domain.StreamKey>, asked: Option<Away>) {
     if streams.len() < 2 { return }
     b.open("nav")
     b.attr("class", "chips")
     b.attr("aria-label", "Streams")
-    control_chip(mut b, CONTROL_PATH, "All streams", on is .None)
-    for s in streams { control_chip(mut b, "${CONTROL_PATH}?stream=${s.key.as_str()}", s.key.as_str(), on == .Some(s.key.clone())) }
+    control_chip(mut b, control_path(.None, asked), "All streams", on is .None)
+    for s in streams { control_chip(mut b, control_path(.Some(s.key.clone()), asked), s.key.as_str(), on == .Some(s.key.clone())) }
     b.close("nav")
 }
 
@@ -451,7 +582,7 @@ priv fn control_note(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
     if !line.is_empty() { b.elem("p", "ctl-note", line) }
 }
 
-priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, x: Need, now: u64) {
+priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, x: Need, here: str, now: u64) {
     let (id, tone, word, anchor): (str, str, str, str) = match x.reason {
         .Decision => ("decide", "badge--amber", "Decision", "gate"),
         .LeaseEnding => ("lease", "badge--red", "Lease ending", "claim"),
@@ -487,8 +618,13 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
     }
     b.close("span")
     b.close("p")
-    control_note(mut b, st, blobs, x.key)
-    if x.reason is .Decision { decide_here(mut b, st, v, x.key) }
+    if x.reason is .Decision {
+        // What is being decided: the newest finding or description.
+        if latest_note(st, blobs, x.key, ["finding@1", "body@1"]) is .Some((bl, line)) { noted(mut b, st, bl, line, now) }
+        decide_here(mut b, st, v, x.key, here)
+    } else {
+        control_note(mut b, st, blobs, x.key)
+    }
     if x.proof is .Some(seq) {
         b.open("a")
         b.attr("class", "btn btn--sm")
@@ -499,9 +635,10 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
     b.close("li")
 }
 
-/// The decision on gate `k`, folded: its evidence, and the same form as on its own page. Without the
-/// form for a viewer who cannot decide; the link to the gate says why.
-priv fn decide_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey) {
+/// The decision on gate `k`, folded, so that no single tap approves anything: its evidence, and the
+/// same form as on its own page, which comes back to `here`. Nothing for a viewer who cannot decide,
+/// such as any bot; the link to the gate says why.
+priv fn decide_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey, here: str) {
     let .Some(n) = st.node(k) else { return }
     let .Some(g) = st.gate(k) else { return }
     if gate_refusal(st, v, n, 0) is .Some(_) { return }
@@ -509,8 +646,8 @@ priv fn decide_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: dri
     b.attr("class", "ctl-decide")
     b.open("summary")
     b.attr("class", "btn btn--sm")
-    b.attr("aria-label", "Decide ${k.as_str()}")
-    b.text("Decide")
+    b.attr("aria-label", "Approve or reject ${k.as_str()}")
+    b.text("Approve or reject")
     b.close("summary")
     let proofs = evidence_of(st, k)
     b.open("p")
@@ -529,6 +666,7 @@ priv fn decide_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: dri
     b.close("p")
     form_open(mut b, gate_action(k), v, "form ctl-form")
     hidden_field(mut b, "subject_seq", "${g.subject_seq}")
+    hidden_field(mut b, "next", here)
     area_field(mut b, fld("ctl-comment-${k.as_str()}", "comment", "Comment (needed to reject)"), "", "", true)
     b.open("div")
     b.attr("class", "btn-row")
@@ -543,19 +681,15 @@ priv fn decide_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: dri
     b.close("p")
 }
 
-/// Whether blocks of schema `tag` tell how the work on an issue goes.
-priv fn is_progress(tag: str) -> bool {
-    match tag {
-        "comment@1" | "finding@1" | "handoff@1" | "proof@1" | "decision@1" => true,
-        _ => false,
-    }
-}
+/// The kinds of block that tell how the work on an issue goes.
+priv fn progress_tags() -> Vec<str> { ["comment@1", "finding@1", "handoff@1", "proof@1", "decision@1"] }
 
-/// The newest note on issue `k` that can still be read, and what it says in a line.
-priv fn latest_note(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey) -> Option<(drip.state.Block, str)> {
+/// The newest block on issue `k` of a schema in `tags` that can still be read, and what it says in a
+/// line.
+priv fn latest_note(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, tags: Vec<str>) -> Option<(drip.state.Block, str)> {
     let out: Option<(drip.state.Block, str)> = .None
     for bl in st.blocks_of(k) {
-        if !is_progress(bl.schema.as_str()) || blobs.is_redacted(bl.payload) { continue }
+        if !tags.contains(bl.schema.as_str()) || blobs.is_redacted(bl.payload) { continue }
         let line: str = note_line(blobs.text(bl.payload) ?? "")
         if !line.is_empty() { out = .Some((bl.clone(), line)) }
     }
@@ -579,10 +713,15 @@ priv fn note_line(text: str) -> str {
 /// How the work on issue `k` goes: its latest note, with what kind it is, whose and how old. Before
 /// the first one, what the issue is about.
 priv fn progress_note(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, now: u64) {
-    let .Some((bl, line)) = latest_note(st, blobs, k) else {
+    let .Some((bl, line)) = latest_note(st, blobs, k, progress_tags()) else {
         control_note(mut b, st, blobs, k)
         return
     }
+    noted(mut b, st, bl, line, now)
+}
+
+/// Block `bl` in short: its schema, author and age over the `line` it says.
+priv fn noted(mut b: HtmlBuf, st: drip.state.WorldState, bl: drip.state.Block, line: str, now: u64) {
     b.open("div")
     b.attr("class", "ctl-live")
     b.open("p")
@@ -688,14 +827,18 @@ priv fn control_rail_link(mut b: HtmlBuf, v: Viewer, active: bool) {
 /// keeps the comment, but a decision whose evidence changed folds up and says so: nobody approves
 /// what they have not seen.
 ///
+/// How far back to look is in the address, so what follows a pulse asks for the same. A span changes
+/// both without leaving the page. When the reader last caught up is kept in `localStorage`, for each
+/// principal and each stream: catching up on all streams counts for every one, not the other way.
+///
 /// The form of a gate is sent from here, so that a decision does not leave the page. Without a script
-/// it goes to the gate's own page.
+/// it posts and comes back to this page.
 priv fn control_script() -> str {
     let js: str = "(function(){"
     js.push(motion_script())
     js.push(r##"
-var root=document.querySelector('[data-control]'),app=document.querySelector('.app');
-if(!root||!app||!app.hasAttribute('data-live-seq')||!window.fetch||!window.DOMParser)return;
+var root=document.querySelector('[data-control]'),top=document.querySelector('[data-ctl-top]'),app=document.querySelector('.app');
+if(!root||!top||!app||!app.hasAttribute('data-live-seq')||!window.fetch||!window.DOMParser)return;
 app.setAttribute('data-live-patch','control');
 function all(sel,el){return Array.prototype.slice.call((el||root).querySelectorAll(sel));}
 
@@ -718,7 +861,7 @@ function tick(){
     el.classList.toggle('is-low',s<300);
   });
   all('[data-since]').forEach(function(el){put(el,span(Math.max(0,t-Number(el.getAttribute('data-since')))));});
-  all('[data-ago]').forEach(function(el){var s=Math.max(0,t-Number(el.getAttribute('data-ago')));put(el,s<=2?'just now':span(s)+' ago');});
+  all('[data-ago]').concat(all('[data-ago]',top)).forEach(function(el){var s=Math.max(0,t-Number(el.getAttribute('data-ago')));put(el,s<=2?'just now':span(s)+' ago');});
 }
 function run(){clearInterval(timer);timer=0;if(!document.hidden){tick();timer=setInterval(tick,1000);}}
 function clock(){
@@ -788,20 +931,75 @@ function ease(spots){
   glide(spots,els,name,'[data-ctl-id]');
   spots.forEach(function(f,id){if(!here.has(id)){ghost(f.el,f.host,f.dx,f.dy,f.w);}});
 }
+// Gives `el` the children of `fresh`, keeping the elements that are already there.
+function alike(el,fresh){
+  var a=Array.from(el.childNodes),b=Array.from(fresh.childNodes);
+  if(a.length!==b.length||a.some(function(n,i){return n.nodeName!==b[i].nodeName;})){el.replaceChildren.apply(el,b.map(copy));return;}
+  a.forEach(function(n,i){
+    var f=b[i];
+    if(n.nodeType!==1){if(n.nodeValue!==f.nodeValue){n.nodeValue=f.nodeValue;}return;}
+    Array.from(n.attributes).forEach(function(x){if(!f.hasAttribute(x.name)){n.removeAttribute(x.name);}});
+    Array.from(f.attributes).forEach(function(x){if(!/^on/i.test(x.name)&&n.getAttribute(x.name)!==x.value){n.setAttribute(x.name,x.value);}});
+    alike(n,f);
+  });
+}
 function draw(doc){
-  var fresh=doc.querySelector('[data-control]');if(!fresh)throw new Error('no control room');
+  var fresh=doc.querySelector('[data-control]'),head=doc.querySelector('[data-ctl-top]');if(!fresh||!head)throw new Error('no control room');
   var was=ids();
   sweep(root);
   var spots=calm()?null:look(movers(),name);
+  alike(top,head);visit();
   ['data-now','data-next','data-needs-total'].forEach(function(a){if(fresh.hasAttribute(a)){root.setAttribute(a,fresh.getAttribute(a));}else{root.removeAttribute(a);}});
   all('[data-ctl]').forEach(function(part){merge(part,fresh.querySelector('[data-ctl="'+part.getAttribute('data-ctl')+'"]'));});
   var is=ids(),more=is.filter(function(x){return was.indexOf(x)<0;}).map(function(x){return x.split(':')[1];});
   if(more.length){put(document.querySelector('[data-ctl-say]'),'Needs you: '+more.slice(0,6).join(', ')+(more.length>6?' and '+(more.length-6)+' more':'')+'.');}
   else if(was.length&&!is.length){put(document.querySelector('[data-ctl-say]'),'Nothing needs you.');}
+  else if(going){put(document.querySelector('[data-ctl-say]'),top.querySelector('.ctl-digest').textContent);}
   clock();run();
   if(spots){ease(spots);}
   window.dispatchEvent(new CustomEvent('drip:needs',{detail:Number(root.getAttribute('data-needs-total'))}));
 }
+
+// ---- since the last visit
+
+var KEY=top.getAttribute('data-seen'),OF=top.getAttribute('data-seen-stream'),kept={};
+function saved(key){
+  var raw=kept[key];
+  try{raw=window.localStorage.getItem(key)||raw;}catch(x){}
+  return /^[1-9][0-9]{0,11}$/.test(raw||'')?Number(raw):0;
+}
+function caught(){return Math.max(saved(KEY),OF?saved(KEY+'.'+OF):0);}
+function save(t){
+  var key=OF?KEY+'.'+OF:KEY;kept[key]=String(t);
+  try{window.localStorage.setItem(key,kept[key]);}catch(x){}
+}
+function newest(){return Number(top.querySelector('[data-catch-up]').getAttribute('data-catch-up'));}
+function since(t){
+  var u=new URL(window.location.href);u.searchParams.delete('window');u.searchParams.set('since',t);
+  return u.pathname+u.search;
+}
+function visit(){top.querySelector('[data-away="since"]').setAttribute('href',since(caught()||newest()));}
+// The first visit is what the next one looks back to.
+if(!caught()){save(newest());}
+visit();top.setAttribute('data-ready','1');
+window.addEventListener('storage',function(e){if(e.key===null||e.key.indexOf(KEY)===0){visit();}});
+
+function here(){return window.location.pathname+window.location.search;}
+var drawn=here(),going=false;
+// Shows this same page for another span.
+function go(to){
+  if(to!==here()){window.history.pushState(null,'',to);}
+  going=true;misses=0;top.setAttribute('aria-busy','true');
+  if(asking){again=true;return;}
+  clearTimeout(soon);ask();
+}
+top.addEventListener('click',function(e){
+  if(e.target.closest('[data-catch-up]')){save(newest());go(since(newest()));return;}
+  var a=e.target.closest('[data-away]');
+  if(!a||e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+  e.preventDefault();go(a.getAttribute('href'));
+});
+window.addEventListener('popstate',function(){if(here()!==drawn){go(here());}});
 
 // ---- following the pulse
 
@@ -813,13 +1011,21 @@ function due(wait){
 }
 function ask(){
   soon=0;asking=true;stale=false;
-  fetch(window.location.pathname+window.location.search,{credentials:'same-origin',cache:'no-store'}).then(function(r){
+  var at=here();
+  fetch(at,{credentials:'same-origin',cache:'no-store'}).then(function(r){
     // Signed out, or no longer allowed here: asking again would not help.
     if(r.status>=400&&r.status<500){misses=9;}
     if(!r.ok)throw new Error(String(r.status));
     return r.text();
-  }).then(function(text){draw(new DOMParser().parseFromString(text,'text/html'));misses=0;}).catch(function(){misses++;}).then(function(){
+  }).then(function(text){
+    // The reader chose another span meanwhile.
+    if(at!==here()){again=true;return;}
+    draw(new DOMParser().parseFromString(text,'text/html'));
+    drawn=at;going=false;misses=0;top.removeAttribute('aria-busy');
+  }).catch(function(){misses++;}).then(function(){
     asking=false;
+    // As a link would: the browser says what is wrong.
+    if(going&&misses){window.location.reload();return;}
     if(again||(misses&&misses<6)){again=false;due(misses?misses*2000:0);}
   });
 }
@@ -845,7 +1051,7 @@ root.addEventListener('submit',function(e){
   form.setAttribute('aria-busy','true');
   say.textContent=button.value==='true'?'Approving...':'Rejecting...';
   fetch(form.getAttribute('action'),{method:'POST',body:body,credentials:'same-origin',redirect:'manual'}).then(function(r){
-    // The answer to a decision that was made is a redirect to the gate.
+    // The answer to a decision that was made is a redirect.
     say.textContent=r.type==='opaqueredirect'||r.ok?(button.value==='true'?'Approved.':'Rejected.'):
       r.status===409?'Nothing was decided: the gate has changed. Open it to see what is new.':'Nothing was decided. Open the gate to see why.';
   }).catch(function(){say.textContent='No answer from the server. Open the gate to see whether it was decided.';}).then(function(){
@@ -865,12 +1071,27 @@ pub fn control_css() -> str {
 .rail-control .glyph{color:var(--cyan)}
 .rail-count{flex:none;min-width:20px;margin-left:auto;padding:4px 6px;border-radius:999px;background:var(--amber);color:var(--amber-ink);text-align:center;font:700 var(--fs-0)/1 var(--mono)}
 .rail-count[hidden]{display:none}
+.ctl-top{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}
+.ctl-away{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s-3) var(--s-5);padding:var(--s-3) var(--s-4);border:var(--hair-2);border-radius:var(--r-3);background:var(--bg-1)}
+.ctl-away-say{min-width:0}
+.ctl-away-head{font:500 var(--fs-2)/1.4 var(--sans);letter-spacing:0;color:var(--text-2)}
+.ctl-away-span{color:var(--muted);font-weight:400;font-variant-numeric:tabular-nums}
+.ctl-digest{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--s-2);margin-top:2px;font:400 var(--fs-3)/1.5 var(--sans)}
+.ctl-digest a{display:inline-flex;align-items:baseline;gap:5px;color:var(--text)}
+.ctl-digest b{font:600 var(--fs-4)/1.3 var(--mono);font-variant-numeric:tabular-nums}
+.ctl-digest .is-due b{color:var(--amber)}
+.ctl-digest .is-none{color:var(--muted)}
+.ctl-dot{color:var(--faint)}
+.ctl-away-do{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2) var(--s-4);min-width:0}
+.ctl-win{height:26px;transition:color .15s var(--ease),background-color .15s var(--ease),border-color .15s var(--ease)}
+.ctl-top:not([data-ready]) .ctl-js{display:none}
+.ctl-top[aria-busy] .ctl-digest{opacity:.7}
 .ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto auto 1fr;gap:var(--s-5)}
 .ctl-part{min-width:0}
 .ctl-part--needs{grid-row:1/4}
 .ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--needs{grid-row:auto;grid-column:1/-1}
 @media (min-width:1081px){.ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--working{grid-row:2/4}}
-.ctl-head{display:flex;align-items:center;gap:var(--s-2);min-height:20px;margin-bottom:var(--s-3);font:600 var(--fs-3)/1.2 var(--sans)}
+.ctl-head{scroll-margin-top:64px;display:flex;align-items:center;gap:var(--s-2);min-height:20px;margin-bottom:var(--s-3);font:600 var(--fs-3)/1.2 var(--sans)}
 .ctl-head:focus{outline:0}
 .ctl-head .badge[hidden],.ctl-empty[hidden],.ctl-more[hidden]{display:none}
 .ctl-part--needs .ctl-head .badge{border-color:rgba(255,178,36,.28);background:var(--amber-wash);color:var(--amber)}
@@ -892,6 +1113,7 @@ pub fn control_css() -> str {
 .ctl-cue{margin-bottom:2px;color:var(--muted);font:500 var(--fs-1)/1.4 var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .ctl-cue::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--cyan);vertical-align:1px}
 .ctl-latest{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;color:var(--text-2)}
+.ctl-item--decide .ctl-cue::before{background:var(--amber)}
 .ctl-decide{width:100%}
 .ctl-decide summary{width:fit-content;list-style:none}
 .ctl-decide summary::-webkit-details-marker{display:none}
@@ -904,10 +1126,17 @@ pub fn control_css() -> str {
 @keyframes ctl-new{from{border-color:var(--cyan);background:color-mix(in srgb,var(--cyan) 9%,var(--panel))}}
 .ctl-item.is-over{position:relative;z-index:1}
 @media (max-width:1080px){.ctl{grid-template-columns:minmax(0,1fr);grid-template-rows:none}.ctl-part--needs{grid-row:auto}
+  .ctl-top .chip,.ctl-top .btn,.ctl-item .btn{height:44px;padding:0 var(--s-4);font-size:var(--fs-2)}
+  .ctl-top .chip{min-width:44px;justify-content:center;padding:0 14px}
+  .ctl-digest a,.ctl-evidence a{min-height:44px;align-items:center}
+  .ctl-evidence{align-items:center}.ctl-evidence a{display:inline-flex;overflow-wrap:anywhere}
+  .ctl-link{position:relative}.ctl-link::after{content:"";position:absolute;inset:-12px 0}
   .rail-control .rail-count{position:absolute;top:-2px;right:0;min-width:16px;padding:3px 4px;font-size:9px}}
 @media (max-width:720px){.rail-control{height:36px;margin-bottom:0}
-  .ctl-item .btn{height:44px;padding:0 var(--s-4);font-size:var(--fs-2)}.ctl-form .btn-row .btn{flex:1;justify-content:center}
+  .ctl-away-do{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--s-2);width:100%}.ctl-away-do .chips{display:contents}
+  .ctl-away-do .ctl-js{order:1;grid-column:span 2;justify-content:center;padding:0 var(--s-1);font-size:var(--fs-1)}
+  .ctl-form .btn-row .btn{flex:1;justify-content:center}
   .ctl-form .textarea{font-size:16px}}
-@media (prefers-reduced-motion:reduce){.ctl-item.is-new{animation:none}}
+@media (prefers-reduced-motion:reduce){.ctl-item.is-new{animation:none}.ctl-win{transition:none}}
 "##
 }
