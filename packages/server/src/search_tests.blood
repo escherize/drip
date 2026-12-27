@@ -1,0 +1,173 @@
+/// Tests of `GET /api/v1/search` and of the critical path in the graph document. The harness is in
+/// `server_tests.blood`.
+namespace drip.server
+
+/// The answer to `/search?${query}`, which must be a 200.
+priv fn searched(query: str, token: str) -> SearchDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/search?${query}", token, "")?
+    assert r.status == 200
+    std.json.decode<SearchDoc>(r.text)?
+}
+
+priv fn hit_keys(d: SearchDoc) -> Vec<str> { [h.key.clone() for h in d.hits] }
+
+/// Adds a block as `token` and returns the hash of its text.
+priv fn wrote(node: str, schema: str, body: str, token: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    assert api(.Post, "/nodes/${node}/blocks", token, "{\"schema\":\"${schema}\",\"body\":${std.json.encode<str>(body)}}")?.status == 201
+    let all = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/${node}/blocks", token, "")?.text)?
+    all[all.len() - 1].payload.clone()
+}
+
+test "search answers with ranked hits, its filters and its refusals" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Ops\"}")?.status == 201
+            assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"Open valve\",\"labels\":{\"status\":\"done\"}}")?.status == 201
+            let _ = wrote("ENG-1", "finding@1", "An **open** question", root)?
+
+            let r = api(.Get, "/search?q=ENG-4+open", root, "")?
+            assert r.kind.starts_with("application/json") && r.text.starts_with("{\"query\":\"ENG-4 open\",\"total\":4,\"hits\":[{\"key\":\"ENG-4\",\"stream\":\"ENG\",\"title\":\"Open leaf\",\"status\":\"backlog\",\"score\":")
+            let doc = std.json.decode<SearchDoc>(r.text)?
+            assert hit_keys(doc) == ["ENG-4", "ENG-2", "OPS-1", "ENG-1"]
+            assert doc.hits[0].matched_in == ["key", "title"] && doc.hits[3].matched_in == ["finding@1"] && doc.hits[3].snippet == "An open question"
+            assert hit_keys(searched("q=open&stream=OPS", root)?) == ["OPS-1"] && hit_keys(searched("q=open&status=done", root)?) == ["OPS-1"]
+            let one = searched("q=open&limit=1", root)?
+            assert one.total == 4 && one.hits.len() == 1 && searched("q=open&limit=1000", root)?.hits.len() == 4
+            assert searched("q=nowhere", root)?.total == 0
+
+            for (query, status) in [("", 400u16), ("q=", 400), ("q=%21%3F", 400), ("q=a&limit=x", 400), ("q=a&stream=eng", 400), ("q=a&stream=NONE", 404), ("q=a&at=9999", 404), ("q=a&at=", 400)] {
+                assert api(.Get, "/search?${query}", root, "")?.status == status
+            }
+            assert api(.Get, "/search?q=${"a".repeat(MAX_QUERY_BYTES + 1)}", root, "")?.status == 400
+            let blind = bot(root, "blind", "*", "\"write\"", 0)?.token ?? ""
+            assert api(.Get, "/search?q=open", blind, "")?.code() == "missing_right"
+            assert api(.Get, "/search?q=open", "", "")?.status == 401
+        }
+    }
+}
+
+test "a scoped search neither shows, counts nor weighs what is out of scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            // A neighbour that the projection holds as a stub.
+            assert api(.Post, "/nodes/ENG-2/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let _ = wrote("ENG-2", "comment@1", "the leaf spring is loose", root)?
+            let queries: Vec<str> = ["leaf", "open", "spring leaf open", "ENG-4", "outside", "scope", "secret", "nightjar", "ENG-3", "ENG-1", "epic", "branch"]
+            let before: Vec<str> = []
+            for q in queries { before.push(api(.Get, "/search?q=${drip.web.url_encode(q)}", child, "")?.text.clone()) }
+            assert hit_keys(std.json.decode<SearchDoc>(before[0])?) == ["ENG-4", "ENG-2"]
+            // The parts of ENG-3's own name and what stands in for it find nothing.
+            for i in 4..9 { assert std.json.decode<SearchDoc>(before[i])?.total == 0 }
+            assert searched("q=nightjar", root)?.total == 1 && searched("q=secret", root)?.total == 1
+
+            // Any amount of text out of scope changes not one byte of the answers, scores included.
+            for i in 0..12 { assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"leaf open spring ${i}\",\"parent\":\"ENG-3\"}")?.status == 201 }
+            let _ = wrote("ENG-1", "proof@1", "leaf open spring ".repeat(300), root)?
+            for i in 0..queries.len() { assert api(.Get, "/search?q=${drip.web.url_encode(queries[i])}", child, "")?.text == before[i] }
+            assert searched("q=leaf", root)?.total == 15
+
+            // Nor does a scope reach other streams by naming them.
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Ops\"}")?.status == 201
+            assert api(.Get, "/search?q=leaf&stream=OPS", child, "")?.status == 403 && api(.Get, "/search?q=leaf&stream=NONE", child, "")?.status == 403
+            assert searched("q=leaf&stream=ENG", child)?.total == 2
+        }
+    }
+}
+
+test "a redacted block is not found, now or at any earlier event" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let payload = wrote("ENG-4", "comment@1", "the password is hunter2 for the leaf", root)?
+            let then = log_len(root)? - 1
+            assert hit_keys(searched("q=hunter2", root)?) == ["ENG-4"] && hit_keys(searched("q=hunter2&at=${then}", root)?) == ["ENG-4"]
+            assert api(.Post, "/blobs/${payload}/redact", root, "{\"reason\":\"leaked\"}")?.status == 200
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for token in [root, child] {
+                for at in ["", "&at=${then}"] {
+                    for q in ["hunter2", "password"] { assert searched("q=${q}${at}", token)?.total == 0 }
+                    let leaf = api(.Get, "/search?q=leaf${at}", token, "")?.text
+                    assert leaf.contains("\"matched_in\":[\"title\"]") && !leaf.contains("hunter2") && !leaf.contains("password")
+                }
+            }
+        }
+    }
+}
+
+test "?at= searches the workspace as it was, through today's reach" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let _ = wrote("ENG-4", "comment@1", "first draft", root)?
+            let then = log_len(root)? - 1
+            let was = [api(.Get, "/search?q=leaf+draft", root, "")?.text, api(.Get, "/search?q=leaf+draft", child, "")?.text]
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"Renamed twig\",\"labels\":{\"status\":\"done\"}}")?.status == 200
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"New leaf\",\"parent\":\"ENG-2\"}")?.status == 201
+            assert hit_keys(searched("q=leaf", root)?) == ["ENG-5"] && searched("q=twig", child)?.hits[0].status == "done"
+            assert api(.Get, "/search?q=leaf+draft&at=${then}", root, "")?.text == was[0]
+            assert api(.Get, "/search?q=leaf+draft&at=${then}", child, "")?.text == was[1]
+            let old = searched("q=ENG-4&at=${then}", child)?
+            assert old.hits[0].title == "Open leaf" && old.hits[0].status == "backlog" && searched("q=twig&at=${then}", root)?.total == 0
+            // What was hidden from them then, and is now, stays hidden; so does an event they may not see.
+            let hidden = wrote("ENG-3", "comment@1", "leaf in secret", root)?
+            assert !hidden.is_empty() && searched("q=secret&at=${then}", child)?.total == 0
+            assert api(.Get, "/search?q=leaf&at=${log_len(root)? - 1}", child, "")?.status == 404
+        }
+    }
+}
+
+test "the graph document names the critical path and what each issue holds up, within scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for t in ["Five", "Six"] { assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"$t\",\"parent\":\"ENG-2\"}")?.status == 201 }
+            for (from, to) in [("ENG-3", "ENG-4"), ("ENG-4", "ENG-5"), ("ENG-4", "ENG-6")] {
+                assert api(.Post, "/nodes/${to}/edges", root, "{\"from\":\"${from}\",\"kind\":\"blocks\"}")?.status == 201
+            }
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let all = std.json.decode<DagDoc>(api(.Get, "/streams/ENG/dag", root, "")?.text)?
+            assert all.critical_path == ["ENG-3", "ENG-4", "ENG-5"]
+            assert all.unblocks_count.get_cloned("ENG-3") == .Some(3) && all.unblocks_count.get_cloned("ENG-4") == .Some(2) && all.unblocks_count.get_cloned("ENG-5") == .Some(0)
+            // Out of their sight, ENG-3 is neither on the path nor counted, live or replayed.
+            let theirs = api(.Get, "/streams/ENG/dag", child, "")?.text
+            let part = std.json.decode<DagDoc>(theirs)?
+            assert part.critical_path == ["ENG-4", "ENG-5"] && part.unblocks_count.keys() == ["ENG-2", "ENG-4", "ENG-5", "ENG-6"]
+            let past = std.json.decode<ReplayDoc>(api(.Get, "/replay?at=${log_len(root)? - 5}", child, "")?.text)?
+            assert past.dag is .Some(d) && d.critical_path == ["ENG-2"]
+            // Below one issue, the document and its path are of that part alone.
+            let below = std.json.decode<DagDoc>(api(.Get, "/streams/ENG/dag?under=ENG-2", root, "")?.text)?
+            assert [n.key.clone() for n in below.nodes] == ["ENG-2", "ENG-4", "ENG-5", "ENG-6"] && below.critical_path == ["ENG-4", "ENG-5"] && below.edges.len() == part.edges.len()
+            assert api(.Get, "/streams/ENG/dag?under=ENG-99", root, "")?.status == 404 && api(.Get, "/streams/ENG/dag?under=ENG-3", child, "")?.status == 403
+        }
+    }
+}
+
+test "searching 1000 issues takes less than 20 ms" {
+    provide { std.sys.Clock.Live, drip.engine.TestKernel } {
+        let eng = drip.engine.Engine.new()
+        let b = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Ada")?)?
+        let stream = drip.domain.StreamKey.parse("ENG")?
+        let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Eng")? })?
+        for i in 0..1000 {
+            let title = drip.domain.NonEmptyTitle.parse("Issue ${i} about topic t${i % 37}")?
+            let _ = eng.run(b.token, .CreateNode { stream: stream.clone(), parent: .None, title, labels: [drip.event.Label.of("area", "core")], body: .Some("What issue ${i} is for. ${"Some more words about it. ".repeat(8)}") })?
+        }
+        let q = drip.search.Query { text: "topic t36 words" }
+        let ms = fastest({ => assert drip.search.search_nodes(eng.state(), eng.blobs(), eng.state().dag().nodes(), q).total == 1000 })
+        assert ms < 20
+    }
+}

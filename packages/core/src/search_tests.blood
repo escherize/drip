@@ -1,0 +1,246 @@
+/// Tests for `drip.search`, on worlds built through the real engine.
+namespace drip.tests
+
+/// `drip.search` over every node of `fx`.
+priv fn look(fx: Fx, text: str) -> drip.search.Found { look_with(fx, drip.search.Query { text: text.clone() }) }
+
+priv fn look_with(fx: Fx, q: drip.search.Query) -> drip.search.Found {
+    drip.search.search_nodes(fx.eng.state(), fx.eng.blobs(), fx.eng.state().dag().nodes(), q)
+}
+
+/// The numbers of the nodes found, best first.
+priv fn order(f: drip.search.Found) -> Vec<u64> { [h.key.number() for h in f.hits] }
+
+priv fn put_block(mut fx: Fx, node: drip.domain.NodeKey, schema: str, body: str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let _ = fx.eng.run(fx.root, .AppendBlock { node: node.clone(), schema: drip.domain.SchemaTag.parse(schema)?, body: body.clone(), expected_seq: .None, fence: .None })?
+}
+
+priv fn put_label(mut fx: Fx, node: drip.domain.NodeKey, key: str, value: str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = fx.eng.run(fx.root, .UpdateNode { node: node.clone(), title: .None, set: [drip.event.Label.of(key, value)], clear: [], expected_seq: .None, fence: .None })?
+}
+
+/// A stream `DRIP` with a node for each of `titles`.
+priv fn titled(titles: Vec<str>) -> Fx
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    for t in titles { let _ = mk_node(mut fx.eng, fx.root, fx.stream, .None, t)? }
+    fx
+}
+
+/// The payload of the newest block of `node`.
+priv fn newest_payload(fx: Fx, node: drip.domain.NodeKey) -> merkle.Digest {
+    let all = fx.eng.state().blocks_of(node)
+    all[all.len() - 1].payload
+}
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "search: words are runs of letters and digits, and a key is one word" {
+    assert drip.search.terms_of("Fix DRIP-125, the BM25F_ranker (café–Straße)!") == ["fix", "drip-125", "the", "bm25f", "ranker", "café", "straße"]
+    assert drip.search.terms_of("fix FIX Fix") == ["fix"] && drip.search.terms_of(" -- !? — ").is_empty()
+    // Neither a date, nor a slug, nor a key run into letters is a key.
+    assert drip.search.terms_of("2026-12-27") == ["2026", "12", "27"] && drip.search.terms_of("in-review") == ["in", "review"] && drip.search.terms_of("DRIP-12b") == ["drip", "12b"]
+}
+
+test "search: the score is BM25F with k1 1.2, b 0.75 and a smoothed IDF" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["alpha beta", "beta gamma delta epsilon", "zeta eta theta"])?
+        // One of three titles holds alpha: idf = ln(2.5/1.5 + 1). It has 2 words where the mean is 3.
+        let idf = std.f64.ln(2.5 / 1.5 + 1.0)
+        let tf = 3.0 / (0.25 + 0.75 * 2.0 / 3.0)
+        let found = look(fx, "ALPHA")
+        assert order(found) == [1] && found.total == 1 && near(found.hits[0].score, idf * 2.2 * tf / (1.2 + tf))
+        assert order(look(fx, "beta")) == [1, 2]
+        let none = look(fx, "omega")
+        assert none.total == 0 && none.hits.is_empty() && look(fx, " ?! ").total == 0
+    }
+}
+
+test "search: a rare term outranks a common one" {
+    provide { drip.engine.TestKernel } {
+        let titles: Vec<str> = ["server plan" for _ in 0..8]
+        titles.push("quasar plan")
+        let found = look(titled(titles)?, "server quasar")
+        assert found.total == 9 && order(found)[0] == 9
+        assert found.hits[0].score > 3.0 * found.hits[1].score
+    }
+}
+
+test "search: the shorter of two texts wins, and a long proof does not beat a crisp title" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Long note", "Short note", "Fix the deadlock", "Nightly run", "Full run", "Other"])?
+        put_block(mut fx, nth(fx, 1), "comment@1", "mutex ${"and more words that say nothing here ".repeat(10)}")?
+        put_block(mut fx, nth(fx, 2), "comment@1", "mutex and little else")?
+        assert order(look(fx, "mutex")) == [2, 1]
+
+        // 200 lines that mention it now and then, and 200 that all do.
+        let (some, every) = ("", "")
+        for i in 0..200 {
+            some.push("ok step ${i} finished ${if i % 10 == 0 { "deadlock absent" } else { "in time" }}\n")
+            every.push("step ${i} deadlock deadlock deadlock\n")
+        }
+        put_block(mut fx, nth(fx, 4), "proof@1", some)?
+        put_block(mut fx, nth(fx, 5), "proof@1", every)?
+        let found = look(fx, "deadlock")
+        assert order(found) == [3, 5, 4] && found.hits[0].matched_in == ["title"] && found.hits[1].matched_in == ["proof@1"]
+    }
+}
+
+test "search: among equals the node that has more of the terms comes first" {
+    provide { drip.engine.TestKernel } {
+        let found = look(titled(["render cache", "render cache flush", "cache queue slot", "other thing here"])?, "flush render cache")
+        assert order(found) == [2, 1, 3]
+    }
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["One", "Two", "Three", "Four"])?
+        put_block(mut fx, nth(fx, 1), "finding@1", "the parser is slow")?
+        put_block(mut fx, nth(fx, 2), "finding@1", "parser and lexer slow")?
+        assert order(look(fx, "lexer parser")) == [2, 1]
+    }
+}
+
+test "search: a key comes first, then the keys it starts, then what mentions it" {
+    provide { drip.engine.TestKernel } {
+        let titles: Vec<str> = ["N" for _ in 0..12]
+        titles[1] = "DRIP-1 DRIP-1 drip-1"
+        titles[2] = "One"
+        let fx = titled(titles)?
+        put_block(mut fx, nth(fx, 3), "comment@1", "see DRIP-1 and DRIP-1")?
+        let found = look(fx, "drip-1")
+        assert order(found) == [1, 10, 11, 12, 2, 3] && found.hits[0].matched_in == ["key"] && found.hits[4].matched_in == ["title"]
+        // Other words do not displace it, and a bare number is enough.
+        assert order(look(fx, "one drip-1"))[0] == 1 && order(look(fx, "11")) == [11]
+        // With other words a number is only a number.
+        assert order(look(fx, "one 11")) == [3]
+        // A mentioned key also answers for its parts.
+        assert order(look(fx, "drip")) == [2, 3]
+    }
+}
+
+test "search: fields weigh title, labels, blocks, and equals go by key" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Aaa bbb", "Aaa ccc", "Aaa parser", "Aaa ddd", "Aaa ddd"])?
+        put_block(mut fx, nth(fx, 1), "body@1", "parser")?
+        put_label(mut fx, nth(fx, 2), "area", "parser")?
+        for i in [1u64, 3, 4, 5] { put_label(mut fx, nth(fx, i), "area", "other")? }
+        for i in 2u64..=5 { put_block(mut fx, nth(fx, i), "body@1", "nothing")? }
+        let found = look(fx, "parser")
+        assert order(found) == [3, 2, 1]
+        assert found.hits[1].matched_in == ["labels"] && found.hits[1].snippet == "area=parser"
+        assert found.hits[2].matched_in == ["body@1"] && found.hits[2].snippet == "parser"
+        assert order(look(fx, "ddd")) == [4, 5]
+        assert look(fx, "ddd").hits[0].score == look(fx, "ddd").hits[1].score
+    }
+}
+
+test "search: redacted text is neither found nor shown, nor does it count" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Rotate keys", "Secret codename", "Plain"])?
+        put_block(mut fx, nth(fx, 1), "comment@1", "rotate hunter2 now")?
+        let payload = newest_payload(fx, nth(fx, 1))
+        let title_payload = (fx.eng.node(nth(fx, 2)) ?? fail NotFound {}).title_payload
+        assert order(look(fx, "hunter2")) == [1] && order(look(fx, "codename")) == [2]
+        let before = fx.eng.state().to_owned()
+
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload, reason: "leaked" })?
+        let _ = fx.eng.run(fx.root, .RedactPayload { payload: title_payload, reason: "leaked" })?
+        for q in ["hunter2", "codename", "redacted", "tombstone"] { assert look(fx, q).total == 0 }
+        let found = look(fx, "rotate")
+        assert order(found) == [1] && found.hits[0].matched_in == ["title"] && found.hits[0].snippet == "Rotate keys"
+        // A state from before the redaction does not know of it, but the text is gone all the same.
+        let q = drip.search.Query { text: "hunter2" }
+        assert drip.search.search_nodes(before, fx.eng.blobs(), before.dag().nodes(), q).total == 0
+        for h in drip.search.search_nodes(before, fx.eng.blobs(), before.dag().nodes(), drip.search.Query { text: "rotate now" }).hits {
+            assert !h.snippet.contains("hunter2") && h.matched_in == ["title"]
+        }
+        // Nor does a node found in another way show the title it had.
+        let named = drip.search.search_nodes(before, fx.eng.blobs(), before.dag().nodes(), drip.search.Query { text: "DRIP-2" })
+        assert order(named) == [2] && named.hits[0].title == drip.event.TOMBSTONE && !named.hits[0].snippet.contains("codename")
+    }
+}
+
+test "search: an attachment is found by its name and description, not by its digest or address" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Pictures", "Other"])?
+        let digest = "ab12".repeat(16)
+        put_block(mut fx, nth(fx, 1), "attachment@1", "{\"hash\":\"${digest}\",\"url\":\"/blobs/${digest}\",\"filename\":\"login-page.png\",\"mime\":\"image/png\",\"bytes\":4096,\"alt\":\"The broken button\"}")?
+        for q in [digest, "blobs", "mime", "4096", "hash"] { assert look(fx, q).total == 0 }
+        let found = look(fx, "login button")
+        assert found.hits[0].matched_in == ["attachment@1"] && found.hits[0].snippet == "login-page.png; The broken button"
+    }
+}
+
+test "search: a snippet is one plain line of about 140 bytes around the best mention" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Notes", "Json", "Common", "Unicode"])?
+        let filler = "common words go here "
+        put_block(mut fx, nth(fx, 1), "finding@1", "## Heading\n\n${filler.repeat(20)}\n\n> The **`zebra`** crossed\tthe road\n\n${filler.repeat(20)}")?
+        put_block(mut fx, nth(fx, 2), "proof@1", "{\"summary\":\"All \\\"giraffes\\\" pass\",\"checks\":[{\"command\":\"make test\",\"result\":\"exit 0\",\"count\":12}],\"ok\":true}")?
+        put_block(mut fx, nth(fx, 3), "comment@1", "common")?
+        put_block(mut fx, nth(fx, 4), "comment@1", "${"é—".repeat(100)} lynx ${"é—".repeat(100)}")?
+        let one = look(fx, "common zebra").hits[0]
+        assert one.key == nth(fx, 1) && one.snippet.contains("The zebra crossed the road") && !one.snippet.contains("\n") && !one.snippet.contains("`")
+        assert one.snippet.starts_with("…") && one.snippet.ends_with("…") && one.snippet.len() > 100 && one.snippet.len() <= 146
+        // The mention is near the middle.
+        let at = one.snippet.find("zebra")?
+        assert at > 40 && at < 100
+        assert look(fx, "giraffes").hits[0].snippet == "All \"giraffes\" pass; make test; exit 0; 12"
+        // Names of members are not what the proof says.
+        assert look(fx, "checks").total == 0
+        assert look(fx, "lynx").hits[0].snippet.contains(" lynx ")
+    }
+}
+
+test "search: filters and the limit choose hits without moving scores" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Job" for _ in 0..105])?
+        let ops = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: etitle("Ops")? })?
+        let far = mk_node(mut fx.eng, fx.root, ops, .None, "Job")?
+        mark(mut fx, 2, "done")?
+        mark(mut fx, 3, "in-review")?
+        let all = look(fx, "job")
+        assert all.total == 106 && all.hits.len() == 20
+        assert look_with(fx, drip.search.Query { text: "job", limit: 3 }).hits.len() == 3
+        let most = look_with(fx, drip.search.Query { text: "job", limit: 5000 })
+        assert most.total == 106 && most.hits.len() == drip.search.MAX_LIMIT
+        let there = look_with(fx, drip.search.Query { text: "job", stream: .Some(ops.clone()) })
+        assert there.total == 1 && there.hits[0].key == far && there.hits[0].score == all.hits[0].score
+        assert order(look_with(fx, drip.search.Query { text: "job", status: .Some("done") })) == [2]
+        assert order(look_with(fx, drip.search.Query { text: "job", status: .Some("done|in-review") })) == [2, 3]
+        // A node without a status label is in the backlog.
+        assert look_with(fx, drip.search.Query { text: "job", status: .Some("backlog") }).total == 104
+    }
+}
+
+test "search: only the given keys show or count" {
+    provide { drip.engine.TestKernel } {
+        let titles: Vec<str> = ["Rare nebula" for _ in 0..6]
+        titles.push("Mild nebula")
+        titles.push("Plain")
+        let fx = titled(titles)?
+        let mine: Vec<drip.domain.NodeKey> = [nth(fx, 7), nth(fx, 8)]
+        let q = drip.search.Query { text: "nebula" }
+        let some = drip.search.search_nodes(fx.eng.state(), fx.eng.blobs(), mine, q)
+        assert order(some) == [7] && some.total == 1 && some.hits[0].score > look(fx, "nebula").hits[0].score
+        // As if the others did not exist.
+        provide { drip.engine.TestKernel } {
+            assert some.hits[0].score == look(titled(["Mild nebula", "Plain"])?, "nebula").hits[0].score
+        }
+    }
+}
+
+/// `look`, on so few allocations that the work per node cannot depend on how many nodes there are.
+@budget(max_heap_allocs: 60_000)
+priv fn frugal_look(fx: Fx, text: str) -> drip.search.Found { look(fx, text) }
+
+test "search: a thousand nodes take a few dozen allocations each" {
+    provide { drip.engine.TestKernel } {
+        let fx = titled(["Node ${i} about topic t${i % 37}" for i in 0..1000])?
+        for i in 1u64..=1000 { put_block(mut fx, nth(fx, i), "body@1", "What node ${i} is for. ${"Some more words about it. ".repeat(8)}")? }
+        let found = frugal_look(fx, "topic t36 words")
+        assert found.total == 1000 && found.hits[0].title.ends_with("t36") && found.hits.len() == 20
+    }
+}

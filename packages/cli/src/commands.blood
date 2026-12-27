@@ -43,6 +43,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Log => return log(inv, as_json)?,
         .Backup => return backup(inv, as_json)?,
         .Dag => if inv.value("--db") is .Some(path) { return dag_from_db(inv, path, as_json)? },
+        .PlanPreview => return plan_preview(inv, as_json)?,
         _ => {},
     }
     let s = connection(inv)?
@@ -51,6 +52,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Health => health(s, as_json)?,
         .Whoami => whoami(s, inv, as_json)?,
         .List => issue_list(s, inv, as_json)?,
+        .Search => search(s, inv, as_json)?,
         .New => if inv.has("--file") { plan_create(s, inv, idem, as_json)? } else { issue_create(s, inv, idem, as_json)? },
         .Show => issue_view(s, inv, as_json)?,
         .Edit => issue_update(s, inv, idem, as_json)?,
@@ -67,7 +69,7 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Invite => invite_create(s, inv, idem, as_json)?,
         .Revoke => revoke(s, inv, idem, as_json)?,
         .Agents => agents(s, inv, as_json)?,
-        .Up | .Run | .Skill | .SiteExport | .Login | .Profile | .Stream | .View | .Log | .Backup | .Mcp => fail CliError.usage("this command does not talk to a server"),
+        .Up | .Run | .Skill | .SiteExport | .Login | .Profile | .Stream | .View | .Log | .Backup | .Mcp | .PlanPreview => fail CliError.usage("this command does not talk to a server"),
     }
 }
 
@@ -435,6 +437,45 @@ priv fn issue_list(s: Server, inv: Invocation, as_json: bool) -> Reply needs { h
     either<Vec<drip.server.NodeDoc>>(as_json, kept, text)
 }
 
+/// The path of a search, with whichever filters are given.
+priv fn search_path(query: str, stream: Option<drip.domain.StreamKey>, status: Option<str>, limit: u64) -> str {
+    let out = "/search?limit=${limit}&q="
+    std.enc.push_percent(mut out, query, .Component)
+    if stream is .Some(k) { out.push("&stream=${k.as_str()}") }
+    if status is .Some(s) {
+        out.push("&status=")
+        std.enc.push_percent(mut out, s, .Component)
+    }
+    out
+}
+
+/// `ENG-4  [todo]  Fix the parser  (title, finding@1)`, and below it the text that matched, unless
+/// that is only the title again.
+priv fn hit_lines(h: drip.server.SearchHitDoc) -> str {
+    let (title, snippet) = (terminal_text(h.title), terminal_text(h.snippet))
+    let out = "${h.key}  [${terminal_text(h.status)}]  ${title}  (${terminal_text(std.text.join(h.matched_in, ", "))})\n"
+    if !snippet.is_empty() && snippet != title { out.push("    ${snippet}\n") }
+    out
+}
+
+priv fn search(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let query = inv.operands[0].clone()
+    let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
+        .Some(raw) => .Some(stream_key(raw)?),
+        .None => .None,
+    }
+    let limit = number_option(inv, "--limit")? ?? drip.search.DEFAULT_LIMIT
+    if limit == 0 || limit > drip.search.MAX_LIMIT { fail CliError.usage("--limit must be from 1 to ${drip.search.MAX_LIMIT}") }
+    let doc = decoded<drip.server.SearchDoc>(s.get(search_path(query, stream, inv.value("--status"), limit))?)?
+    let text = std.text.join([hit_lines(h) for h in doc.hits], "")
+    if doc.total > doc.hits.len() {
+        text.push("${doc.hits.len()} of ${doc.total} shown${if limit < drip.search.MAX_LIMIT { "; for more, --limit N up to ${drip.search.MAX_LIMIT}" } else { "" }}\n")
+    }
+    let r = either<drip.server.SearchDoc>(as_json, doc, text)
+    if doc.total == 0 { r.notes.push(Note.of("no_match", "nothing you may see matches ${echoed(query)}")) }
+    r
+}
+
 priv fn block_body(schema: str, body: str, expected: Option<u64>, fence: Option<u64>) -> str {
     std.json.encode<drip.server.BlockBody>(drip.server.BlockBody { schema: schema.clone(), body: body.clone(), expected_node_seq: expected, fence })
 }
@@ -800,6 +841,7 @@ priv struct DagAsk {
     stream: Option<drip.domain.StreamKey>
     under: Option<drip.domain.NodeKey>
     zoom: Zoom
+    critical: bool
 }
 
 priv fn dag_ask(inv: Invocation) -> DagAsk fails { CliError } {
@@ -808,6 +850,7 @@ priv fn dag_ask(inv: Invocation) -> DagAsk fails { CliError } {
         stream: named_stream(inv.operands.get_cloned(0), "--under", under)?,
         under,
         zoom: Zoom { depth: number_option(inv, "--depth")?, milestones: inv.has("--milestones") },
+        critical: inv.has("--critical"),
     }
 }
 
@@ -824,6 +867,10 @@ priv fn drawn(g: Graph, ask: DagAsk, as_json: bool) -> Reply fails { CliError } 
     } else {
         json_reply<ZoomDoc>(g.zoomed(ask.under, ask.zoom))
     }
+    // Whatever is open is on some path, so this server is too old to have looked for one.
+    if ask.critical && g.doc.critical_path.is_empty() && (part ?? g.doc).nodes.any({ n => !drip.state.is_closed_status(n.status) }) {
+        r.notes.push(Note.of("no_analysis", "this server does not tell the critical path; --critical had no effect"))
+    }
     if ask.zoom.milestones && !has_milestone(part ?? g.doc) {
         r.notes.push(Note.of("no_milestones", "no issue here is a milestone; make one with 'drip new --milestone' or 'drip edit KEY --label ${KIND_LABEL}=${MILESTONE}'"))
     }
@@ -832,13 +879,21 @@ priv fn drawn(g: Graph, ask: DagAsk, as_json: bool) -> Reply fails { CliError } 
 
 priv fn dag_from_db(inv: Invocation, path: str, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
     let ask = dag_ask(inv)?
-    drawn(db_graph(path, ask.stream)?, ask, as_json)?
+    let g = db_graph(path, ask.stream, ask.under)?
+    g.critical = ask.critical
+    drawn(g, ask, as_json)?
 }
 
 priv fn dag(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
     let ask = dag_ask(inv)?
     let key = stream_or_default(s, ask.stream)?
-    let g = Graph { doc: decoded<drip.server.DagDoc>(s.get("/streams/${key.as_str()}/dag")?)?, names: Map.new(), closed: [] }
+    let g = Graph { doc: decoded<drip.server.DagDoc>(s.get("/streams/${key.as_str()}/dag")?)?, names: Map.new(), closed: [], critical: ask.critical }
+    if ask.under is .Some(k) && g.doc.nodes.any({ n => n.key == k.as_str() }) && (as_json || ask.critical) {
+        // Only the server can tell the path of a part: that of the whole may lie outside it.
+        let own = decoded<drip.server.DagDoc>(s.get("/streams/${key.as_str()}/dag?under=${k.as_str()}")?)?
+        g.doc.critical_path = own.critical_path.clone()
+        g.doc.unblocks_count = own.unblocks_count.clone()
+    }
     if !as_json { s.annotate(mut g)? }
     drawn(g, ask, as_json)?
 }

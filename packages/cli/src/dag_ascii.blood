@@ -11,6 +11,8 @@ pub struct Graph {
     pub names: Map<str, str>
     /// Blockers outside the document that are known to be closed. Any other counts as open.
     pub closed: Set<str>
+    /// Whether to mark the critical path, and how much each issue holds up.
+    pub critical: bool = false
 }
 
 /// One stream of a replayed state, as the server would describe it to an unscoped reader.
@@ -40,6 +42,7 @@ pub fn Graph.of_state(st: drip.state.WorldState, stream: drip.domain.StreamKey, 
         if !row.is_empty() { g.doc.layers.push(row) }
     }
     for p in st.principals() { g.names.insert(p.id.as_str(), p.display.clone()) }
+    g.doc = g.doc.clone().with_analysis(drip.analysis.analyze_stream_dag(st, stream, .None))
     g
 }
 
@@ -247,13 +250,24 @@ pub fn Graph.render(g: Graph, focus: Option<drip.domain.NodeKey>, zoom: Zoom) ->
     }
     let ready = g.frontier(at, focus)
     out.push("Ready Frontier (${ready.len()})")
-    if !ready.is_empty() { out.push(": ${std.text.join(ready, ", ")}") }
+    if !ready.is_empty() { out.push(": ${terminal_text(std.text.join(ready, ", "))}") }
     out.push("\n")
+    if g.critical { out.push(critical_line(g.doc)) }
     out
 }
 
+/// Whether some open issue of `doc` waits for another. The path of a graph without links is one issue
+/// long and says nothing.
+priv fn has_critical_path(doc: drip.server.DagDoc) -> bool { doc.critical_path.len() > 1 }
+
+priv fn critical_line(doc: drip.server.DagDoc) -> str {
+    if !has_critical_path(doc) { return "Critical path: none, since no open issue here waits for another\n" }
+    "Critical path (${doc.critical_path.len()}): ${terminal_text(std.text.join(doc.critical_path, " -> "))}\n"
+}
+
 /// A graph document cut down by a `Zoom`: the fields of `drip.server.DagDoc` for the drawn issues,
-/// and what is below those that stand for more. `ready` still lists the whole frontier.
+/// and what is below those that stand for more. `ready` still lists the whole frontier, and
+/// `critical_path` and `unblocks_count` are still of the whole graph, or of all below the focus.
 @derive(std.Json)
 pub struct ZoomDoc {
     pub nodes: Vec<drip.server.NodeDoc>
@@ -261,6 +275,8 @@ pub struct ZoomDoc {
     pub layers: Vec<Vec<str>>
     pub ready: Vec<str>
     pub rollups: Map<str, Rollup>
+    pub critical_path: Vec<str> = []
+    pub unblocks_count: Map<str, u64> = Map.new()
 }
 
 /// What `render` draws, as data.
@@ -272,33 +288,29 @@ pub fn Graph.zoomed(g: Graph, focus: Option<drip.domain.NodeKey>, zoom: Zoom) ->
         kept.insert(g.doc.nodes[row.node].key.clone())
         if row.rollup is .Some(r) { rollups.insert(g.doc.nodes[row.node].key.clone(), r) }
     }
-    let part = g.only_nodes(kept)
-    ZoomDoc { nodes: part.nodes.clone(), edges: part.edges.clone(), layers: part.layers.clone(), ready: g.frontier(at, focus), rollups }
+    let part = g.doc.part(kept)
+    ZoomDoc {
+        nodes: part.nodes.clone(),
+        edges: part.edges.clone(),
+        layers: part.layers.clone(),
+        ready: g.frontier(at, focus),
+        rollups,
+        critical_path: g.doc.critical_path.clone(),
+        unblocks_count: g.doc.unblocks_count.clone(),
+    }
 }
 
-/// The part of the graph at and below `root`, or `.None` when `root` is not in it.
+/// The part of the graph at and below `root`, or `.None` when `root` is not in it. Its analysis is
+/// that of `g`.
 pub fn Graph.subtree(g: Graph, root: drip.domain.NodeKey) -> Option<drip.server.DagDoc> {
     let at = positions(g.doc)
     if !at.contains(root.as_str()) { return .None }
     let kept: Set<str> = []
     for i in g.at_and_below(at, [root.as_str()]) { kept.insert(g.doc.nodes[i].key.clone()) }
-    .Some(g.only_nodes(kept))
-}
-
-/// The document with only the nodes in `kept`, and every edge that touches one.
-priv fn Graph.only_nodes(g: Graph, kept: Set<str>) -> drip.server.DagDoc {
-    let out = drip.server.DagDoc { nodes: [], edges: [], layers: [], ready: [k.clone() for k in g.doc.ready if kept.contains(k)] }
-    for n in g.doc.nodes {
-        if kept.contains(n.key) { out.nodes.push(n.clone()) }
-    }
-    for e in g.doc.edges {
-        if kept.contains(e.from) || kept.contains(e.to) { out.edges.push(e.clone()) }
-    }
-    for l in g.doc.layers {
-        let row: Vec<str> = [k.clone() for k in l if kept.contains(k)]
-        if !row.is_empty() { out.layers.push(row) }
-    }
-    out
+    let part = g.doc.part(kept)
+    part.critical_path = g.doc.critical_path.clone()
+    part.unblocks_count = g.doc.unblocks_count.clone()
+    .Some(part)
 }
 
 /// Whether the three bytes from `at` on encode a mark that overrides the direction of text.
@@ -332,12 +344,13 @@ priv fn mention(display: str) -> str {
 
 /// Writes one issue's line, without its end.
 priv fn render_node(g: Graph, at: Map<str, u64>, node: drip.server.NodeDoc, mut out: str) {
-    out.push("${node.key} ${terminal_text(node.title)} [${terminal_text(node.status)}]")
+    out.push("${terminal_text(node.key)} ${terminal_text(node.title)} [${terminal_text(node.status)}]")
     if node.labels.get_view("priority") is .Some(priority) {
         out.push(" [P${terminal_text(priority)}]")
     }
     if is_milestone(node) { out.push(" [MILESTONE]") }
     if is_gate(node) { out.push(" [GATE]") }
+    if g.critical && has_critical_path(g.doc) && g.doc.critical_path.contains(node.key) { out.push(" [CRITICAL]") }
     if node.ready {
         out.push(" [READY]")
     } else if node.claim is .Some(claim) {
@@ -352,6 +365,7 @@ priv fn render_node(g: Graph, at: Map<str, u64>, node: drip.server.NodeDoc, mut 
             }
             if !closed { open.push(key.clone()) }
         }
-        if !open.is_empty() { out.push(" (blocked by: ${std.text.join(open, ", ")})") }
+        if !open.is_empty() { out.push(" (blocked by: ${terminal_text(std.text.join(open, ", "))})") }
     }
+    if g.critical && g.doc.unblocks_count.get_cloned(node.key) is .Some(n) && n > 0 { out.push(" (unblocks ${n})") }
 }
