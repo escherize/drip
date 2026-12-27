@@ -1,0 +1,183 @@
+/// drip.analysis — What stands between a set of nodes and done: the longest chain of remaining
+/// `blocks` edges, and how much each node holds up.
+///
+/// Only open nodes count, and only `blocks` edges with both ends open and in the set. A closed node
+/// is on no path and carries none: in `A -> B -> C` with `B` done, `A` no longer holds up `C`.
+/// `parent_of` edges play no part.
+///
+/// The answer depends on the graph alone, not on the order of the given keys or of the log: every
+/// tie goes to the key that sorts first as text (`DRIP-10` before `DRIP-2`).
+///
+/// Nothing here looks at who is asking. For a scoped reader, pass the state projected to their
+/// scope or keys they may see: nodes outside the set are neither named nor counted.
+namespace drip.analysis
+
+/// What `analyze_dag` found. Both maps hold exactly the open nodes of the set, in key order.
+@derive(Eq, Show)
+pub struct DagAnalysis {
+    /// The longest remaining chain, first blocker first; of several, the one whose keys sort first.
+    /// Empty exactly when no node is open. With open nodes but no edge between them it is the one
+    /// open node whose key sorts first, so test `critical_edges` to know whether anything waits.
+    pub critical_path: Vec<drip.domain.NodeKey>
+    /// The consecutive pairs of `critical_path`, each a `blocks` edge: one fewer than its nodes.
+    pub critical_edges: Vec<(drip.domain.NodeKey, drip.domain.NodeKey)>
+    /// How many distinct open nodes wait for this one, directly or through others.
+    pub unblocks_count: Map<drip.domain.NodeKey, u64>
+    /// How many nodes the longest chain starting here has, itself included: 1 when it blocks nothing.
+    pub depth_to_sink: Map<drip.domain.NodeKey, u64>
+}
+
+/// Analyzes the open nodes among `keys`. Repeated keys count once, unknown ones not at all.
+pub fn analyze_dag(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>) -> DagAnalysis {
+    let open: Vec<drip.domain.NodeKey> = []
+    for k in keys {
+        if st.node(k) is .Some(n) && !n.is_closed() { open.push(k.clone()) }
+    }
+    analyze_open(st.dag(), open)
+}
+
+/// Analyzes one stream, or the part of `subtree` (its root included) that is in that stream.
+pub fn analyze_stream_dag(st: drip.state.WorldState, stream: drip.domain.StreamKey, subtree: Option<drip.domain.NodeKey>) -> DagAnalysis {
+    let all = match subtree {
+        .Some(root) => st.dag().subtree(root),
+        .None => st.dag().nodes(),
+    }
+    let keys: Vec<drip.domain.NodeKey> = []
+    for k in all {
+        if k.stream() == stream { keys.push(k.clone()) }
+    }
+    analyze_dag(st, keys)
+}
+
+/// Analyzes the subgraph of `d` that `open` induces.
+priv fn analyze_open(d: drip.state.Dag, open: Vec<drip.domain.NodeKey>) -> DagAnalysis {
+    let keys = open.clone()
+    keys.sort()
+    keys.dedup()
+    let at: Map<drip.domain.NodeKey, u64> = Map.new()
+    for i in 0..keys.len() { at.insert(keys[i].clone(), i) }
+    let succ: Vec<Vec<u64>> = []
+    for k in keys {
+        let out: Vec<u64> = []
+        for b in d.blocking(k) {
+            if at.get_cloned(b) is .Some(j) { out.push(j) }
+        }
+        succ.push(out)
+    }
+    analyze_links(keys, succ)
+}
+
+/// Analyzes the graph where `keys[i]` blocks `keys[j]` for each `j` in `succ[i]`. `keys` is sorted,
+/// so the smaller index wins a tie.
+///
+/// The kernel admits no cycle. Were there one, the answer would be that of the graph without the
+/// edges `sinks_first` had to ignore, so it still ends and `critical_path` never repeats a node.
+priv fn analyze_links(keys: Vec<drip.domain.NodeKey>, succ: Vec<Vec<u64>>) -> DagAnalysis {
+    let n = keys.len()
+    let order = sinks_first(succ)
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    for r in 0..n { rank[order[r]] = r }
+
+    // The next node of the longest chain from each node; `n` ends it.
+    let next: Vec<u64> = Vec.filled(n, n)
+    let depth: Vec<u64> = Vec.filled(n, 1)
+    for i in order {
+        for j in succ[i] {
+            if rank[j] >= rank[i] { continue }
+            if depth[j] + 1 > depth[i] || (depth[j] + 1 == depth[i] && j < next[i]) {
+                depth[i] = depth[j] + 1
+                next[i] = j
+            }
+        }
+    }
+
+    let start = n
+    for i in 0..n {
+        if start == n || depth[i] > depth[start] { start = i }
+    }
+    let path: Vec<drip.domain.NodeKey> = []
+    let edges: Vec<(drip.domain.NodeKey, drip.domain.NodeKey)> = []
+    let cur = start
+    while cur < n {
+        path.push(keys[cur].clone())
+        if next[cur] < n { edges.push((keys[cur].clone(), keys[next[cur]].clone())) }
+        cur = next[cur]
+    }
+
+    let reach = count_downstream(succ, order, rank)
+    let unblocks: Map<drip.domain.NodeKey, u64> = Map.new()
+    let depths: Map<drip.domain.NodeKey, u64> = Map.new()
+    for i in 0..n {
+        unblocks.insert(keys[i].clone(), reach[i])
+        depths.insert(keys[i].clone(), depth[i])
+    }
+    DagAnalysis { critical_path: path, critical_edges: edges, unblocks_count: unblocks, depth_to_sink: depths }
+}
+
+/// Every index once, each after all it leads to: a topological order from the sinks up. If only
+/// nodes on or above a cycle are left, one on a cycle goes next as if its remaining edges were gone.
+priv fn sinks_first(succ: Vec<Vec<u64>>) -> Vec<u64> {
+    let n = succ.len()
+    let pred: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let waiting: Vec<u64> = []
+    let free: Vec<u64> = []
+    for i in 0..n {
+        for j in succ[i] { pred[j].push(i) }
+        waiting.push(succ[i].len())
+        if succ[i].is_empty() { free.push(i) }
+    }
+    let placed: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    while order.len() < n {
+        let i = (try free.pop()).ok() ?? on_a_cycle(succ, placed)
+        placed[i] = true
+        order.push(i)
+        for p in pred[i] {
+            waiting[p] -= 1
+            if waiting[p] == 0 && !placed[p] { free.push(p) }
+        }
+    }
+    order
+}
+
+/// A node on a cycle of the unplaced nodes, given that each of them leads to another one: a walk of
+/// as many steps as there are nodes has to end on one.
+priv fn on_a_cycle(succ: Vec<Vec<u64>>, placed: Vec<bool>) -> u64 {
+    let at: u64 = 0
+    while placed[at] { at += 1 }
+    for _ in 0..succ.len() {
+        for j in succ[at] {
+            if !placed[j] {
+                at = j
+                break
+            }
+        }
+    }
+    at
+}
+
+/// How many targets `count_downstream` handles at a time.
+priv const TARGETS_PER_SWEEP: u64 = 1024
+
+/// How many distinct nodes each node leads to, itself excluded. One bit per pair of nodes keeps a
+/// node reached along two ways from counting twice. The bits are swept in slices of
+/// `TARGETS_PER_SWEEP`, so that memory stays linear in the number of nodes, and below the size at
+/// which `std.BitMatrix.new` silently answers an empty matrix.
+priv fn count_downstream(succ: Vec<Vec<u64>>, order: Vec<u64>, rank: Vec<u64>) -> Vec<u64> {
+    let n = succ.len()
+    let counts: Vec<u64> = Vec.filled(n, 0)
+    let from: u64 = 0
+    while from < n {
+        let seen = std.BitMatrix.new(n, TARGETS_PER_SWEEP)
+        for i in order {
+            for j in succ[i] {
+                if rank[j] >= rank[i] { continue }
+                let _ = seen.row_union_changed(i, j)
+                if j >= from && j - from < TARGETS_PER_SWEEP { let _ = seen.set(i, j - from) }
+            }
+            counts[i] += seen.row_count_ones(i)
+        }
+        from += TARGETS_PER_SWEEP
+    }
+    counts
+}

@@ -1,0 +1,413 @@
+/// Tests for `drip.analysis`: on worlds built through the real engine, then on its private parts,
+/// where a model check compares every small graph with an oracle that shares no code with it.
+namespace drip.tests
+
+/// A stream `DRIP` of `n` nodes (`DRIP-1` to `DRIP-n`), where `a` blocks `b` for each `(a, b)`.
+priv fn blocks_world(n: u64, edges: Vec<(u64, u64)>) -> Fx
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    for _ in 0..n { let _ = mk_node(mut fx.eng, fx.root, fx.stream, .None, "N")? }
+    for e in edges {
+        let (a, b) = e
+        let _ = fx.eng.run(fx.root, .AddEdge { from: nth(fx, a), to: nth(fx, b), kind: .Blocks })?
+    }
+    fx
+}
+
+priv fn nth(fx: Fx, i: u64) -> drip.domain.NodeKey { drip.domain.NodeKey.of(fx.stream, i) }
+
+priv fn mark(mut fx: Fx, i: u64, status: str)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let node = nth(fx, i)
+    set_status(mut fx.eng, fx.root, node, status)?
+}
+
+priv fn analyze_all(fx: Fx) -> drip.analysis.DagAnalysis { drip.analysis.analyze_stream_dag(fx.eng.state(), fx.stream, .None) }
+
+/// The critical path as node numbers. Checks that the edges are its consecutive pairs.
+priv fn path_of(a: drip.analysis.DagAnalysis) -> Vec<u64> {
+    assert a.critical_edges.len() == a.critical_path.len().saturating_sub(1)
+    for i in 0..a.critical_edges.len() {
+        assert a.critical_edges[i] == (a.critical_path[i].clone(), a.critical_path[i + 1].clone())
+    }
+    [k.number() for k in a.critical_path]
+}
+
+/// `number:depth_to_sink/unblocks_count` of each analyzed node, in map order.
+priv fn figures(a: drip.analysis.DagAnalysis) -> str {
+    assert a.unblocks_count.keys() == a.depth_to_sink.keys()
+    let out: Vec<str> = []
+    a.depth_to_sink.for_each { k, depth => out.push("${k.number()}:${depth}/${a.unblocks_count.get_cloned(k) ?? 999}") }
+    std.text.join(out, " ")
+}
+
+test "analysis: with nothing open there is no critical path" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(0, [])?
+        assert path_of(analyze_all(fx)) == [] && figures(analyze_all(fx)) == ""
+    }
+    provide { drip.engine.TestKernel } {
+        let done = blocks_world(3, [(1, 2), (2, 3)])?
+        for i in 1..=3 { mark(mut done, i, if i == 2 { "cancelled" } else { "done" })? }
+        assert path_of(analyze_all(done)) == [] && figures(analyze_all(done)) == ""
+    }
+}
+
+test "analysis: open nodes that block nothing give a path of one, the key that sorts first" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(3, [])?
+        assert path_of(analyze_all(fx)) == [1] && analyze_all(fx).critical_edges.is_empty()
+        assert figures(analyze_all(fx)) == "1:1/0 2:1/0 3:1/0"
+        mark(mut fx, 1, "done")?
+        mark(mut fx, 2, "done")?
+        assert path_of(analyze_all(fx)) == [3]
+    }
+}
+
+test "analysis: a diamond counts its bottom once and takes the arm that sorts first" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(4, [(1, 3), (1, 2), (3, 4), (2, 4)])?
+        assert path_of(analyze_all(fx)) == [1, 2, 4]
+        assert figures(analyze_all(fx)) == "1:3/3 2:2/1 3:2/1 4:1/0"
+    }
+}
+
+test "analysis: the longest of several components wins, and a tie goes to the key that sorts first" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(9, [(1, 2), (5, 4), (4, 3), (8, 7), (7, 6)])?
+        assert path_of(analyze_all(fx)) == [5, 4, 3]
+        assert figures(analyze_all(fx)) == "1:2/1 2:1/0 3:1/0 4:2/1 5:3/2 6:1/0 7:2/1 8:3/2 9:1/0"
+        let _ = fx.eng.run(fx.root, .AddEdge { from: nth(fx, 9), to: nth(fx, 8), kind: .Blocks })?
+        assert path_of(analyze_all(fx)) == [9, 8, 7, 6]
+    }
+}
+
+test "analysis: keys sort as text, so DRIP-10 comes before DRIP-2" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(11, [(2, 3), (10, 11)])?
+        assert path_of(analyze_all(fx)) == [10, 11]
+    }
+}
+
+test "analysis: a closed node is on no path and carries none" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(6, [(1, 2), (2, 3), (3, 4), (5, 6)])?
+        assert path_of(analyze_all(fx)) == [1, 2, 3, 4]
+        mark(mut fx, 1, "done")?
+        assert path_of(analyze_all(fx)) == [2, 3, 4]
+        mark(mut fx, 1, "in-review")?
+        mark(mut fx, 3, "cancelled")?
+        // 1 -> 2 is left of the chain, and it ties with 5 -> 6.
+        assert path_of(analyze_all(fx)) == [1, 2]
+        assert figures(analyze_all(fx)) == "1:2/1 2:1/0 4:1/0 5:2/1 6:1/0"
+    }
+}
+
+test "analysis: a subtree sees only its own nodes and the edges between them" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let root = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+        let a = mk_node(mut fx.eng, fx.root, fx.stream, .Some(root.clone()), "A")?
+        let b = mk_node(mut fx.eng, fx.root, fx.stream, .Some(a.clone()), "B")?
+        let c = mk_node(mut fx.eng, fx.root, fx.stream, .Some(root.clone()), "C")?
+        let out = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Outside")?
+        // C -> B stays inside; B -> Outside and A -> Outside leave the epic.
+        for e in [(c.clone(), b.clone()), (b.clone(), out.clone()), (a.clone(), out.clone())] {
+            let (from, to) = e
+            let _ = fx.eng.run(fx.root, .AddEdge { from: from.clone(), to: to.clone(), kind: .Blocks })?
+        }
+        assert path_of(analyze_all(fx)) == [4, 3, 5]
+        let st = fx.eng.state()
+        let part = drip.analysis.analyze_stream_dag(st, fx.stream, .Some(root))
+        assert path_of(part) == [4, 3]
+        // The epic holds up nothing: `parent_of` is not `blocks`.
+        assert figures(part) == "1:1/0 2:1/0 3:1/0 4:2/1"
+        assert path_of(drip.analysis.analyze_stream_dag(st, fx.stream, .Some(b))) == [3]
+        assert path_of(drip.analysis.analyze_stream_dag(st, fx.stream, .Some(nth(fx, 99)))) == []
+        assert path_of(drip.analysis.analyze_stream_dag(st, sk("OTHER")?, .None)) == []
+        assert path_of(drip.analysis.analyze_stream_dag(st, sk("OTHER")?, .Some(nth(fx, 1)))) == []
+    }
+}
+
+test "analysis: an edge into another stream counts only when both ends are in the set" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(2, [(1, 2)])?
+        let other = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: other.clone(), title: title("Ops")? })?
+        let far = mk_node(mut fx.eng, fx.root, other, .None, "Far")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: nth(fx, 2), to: far.clone(), kind: .Blocks })?
+        assert path_of(analyze_all(fx)) == [1, 2]
+        let both = drip.analysis.analyze_dag(fx.eng.state(), [far.clone(), nth(fx, 1), nth(fx, 2)])
+        assert both.critical_path == [nth(fx, 1), nth(fx, 2), far.clone()]
+        assert both.unblocks_count.get_cloned(nth(fx, 1)) == .Some(2)
+    }
+}
+
+test "analysis: neither the order of keys and edges, nor repeated or unknown keys, change the answer" {
+    let edges: Vec<(u64, u64)> = [(1, 3), (2, 3), (3, 5), (3, 4), (4, 6), (5, 6)]
+    let backwards = edges.clone()
+    backwards.reverse()
+    let again = provide { drip.engine.TestKernel } { analyze_all(blocks_world(6, backwards)?) }
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(6, edges)?
+        let want = analyze_all(fx)
+        assert path_of(want) == [1, 3, 4, 6]
+        assert again == want && figures(again) == figures(want)
+        let messy = [nth(fx, i) for i in [6u64, 2, 99, 5, 1, 6, 3, 4, 2]]
+        let same = drip.analysis.analyze_dag(fx.eng.state(), messy)
+        assert same == want && figures(same) == figures(want)
+    }
+}
+
+test "analysis: a chain of 500 open nodes" {
+    provide { drip.engine.TestKernel } {
+        let fx = blocks_world(500, [(i, i + 1) for i in 1..500])?
+        let a = analyze_all(fx)
+        assert path_of(a) == [i for i in 1..=500]
+        for i in 1..=500 {
+            assert a.depth_to_sink.get_cloned(nth(fx, i)) == .Some(501 - i)
+            assert a.unblocks_count.get_cloned(nth(fx, i)) == .Some(500 - i)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The private parts
+// ---------------------------------------------------------------------------------------------
+
+namespace drip.analysis
+
+/// The numbers of the model's nodes, in the order their keys sort. That differs from the order of
+/// the numbers, which is the one the nodes are created in.
+priv const NUMBERS: [u64; 4] = [1, 10, 2, 20]
+
+priv const N: u64 = 4
+
+priv fn model_keys(s: drip.domain.StreamKey) -> Vec<drip.domain.NodeKey> { [drip.domain.NodeKey.of(s, x) for x in NUMBERS] }
+
+priv fn link_bit(from: u64, to: u64) -> u32 { 1u32 << (from * N + to).to_u32() }
+
+priv fn has_link(blocks: u32, from: u64, to: u64) -> bool { (blocks & link_bit(from, to)) != 0 }
+
+/// The real `Dag` with the edges of `blocks`; `.None` when it refuses one.
+priv fn dag_with(keys: Vec<drip.domain.NodeKey>, blocks: u32) -> Option<drip.state.Dag> {
+    let d = drip.state.Dag.new()
+    for i in [0u64, 2, 1, 3] { d.insert_node(keys[i].clone()) }
+    for f in 0..N {
+        for t in 0..N {
+            if has_link(blocks, f, t) && !d.try_link(keys[f], keys[t], .Blocks) { return .None }
+        }
+    }
+    .Some(d)
+}
+
+/// What the answer must be, from the definitions: tries every sequence of distinct open nodes, in
+/// key order, and closes the edge relation by Warshall's algorithm.
+priv struct Oracle {
+    path: Vec<u64>
+    depth: Vec<u64>
+    count: Vec<u64>
+}
+
+priv fn oracle(blocks: u32, closed: u8) -> Oracle {
+    let o = Oracle { path: [], depth: Vec.filled(N, 0), count: Vec.filled(N, 0) }
+    for i in 0..N { extend(mut o, blocks, closed, [i]) }
+    let reach = blocks
+    for i in 0..N {
+        for j in 0..N {
+            if is_shut(closed, i) || is_shut(closed, j) { reach = reach & ~link_bit(i, j) }
+        }
+    }
+    for via in 0..N {
+        for i in 0..N {
+            for j in 0..N {
+                if has_link(reach, i, via) && has_link(reach, via, j) { reach = reach | link_bit(i, j) }
+            }
+        }
+    }
+    for i in 0..N {
+        for j in 0..N {
+            if has_link(reach, i, j) { o.count[i] += 1 }
+        }
+    }
+    o
+}
+
+priv fn is_shut(closed: u8, i: u64) -> bool { (closed & (1u8 << i.to_u8())) != 0 }
+
+/// Records `path` if it is a chain, then every chain that goes on from it, smallest key first. At
+/// most `N` deep.
+priv fn extend(mut o: Oracle, blocks: u32, closed: u8, path: Vec<u64>) {
+    let last = path[path.len() - 1]
+    if is_shut(closed, last) { return }
+    if path.len() > 1 && !has_link(blocks, path[path.len() - 2], last) { return }
+    if path.len() > o.path.len() { o.path = path.clone() }
+    o.depth[path[0]] = std.num.max(o.depth[path[0]], path.len())
+    for i in 0..N {
+        if path.contains(i) { continue }
+        let longer = path.clone()
+        longer.push(i)
+        extend(mut o, blocks, closed, longer)
+    }
+}
+
+/// Every acyclic `blocks` graph on `N` nodes, with every choice of closed ones.
+@derive(Copy, Eq, Hash)
+pub struct WorkState {
+    pub blocks: u32
+    pub closed: u8
+}
+
+@derive(Copy, Eq, Hash)
+pub enum WorkAct {
+    Link { from: u8, to: u8 }
+    Flip { node: u8 }
+}
+
+/// A fault to plant in the analysis, which the check must then report.
+@derive(Copy, Eq)
+pub enum Fault {
+    None
+    /// Closed nodes are analyzed like open ones.
+    KeepsClosed
+    /// Counts ways to a node, not nodes.
+    CountsTwice
+}
+
+pub struct WorkModel {
+    pub keys: Vec<drip.domain.NodeKey>
+    pub fault: Fault
+}
+
+priv fn report(mut broken: Vec<verify.FailureId>, what: str) {
+    broken.push(verify.FailureId.invariant(what, verify.FailureKind.Custom("differs-from-oracle")))
+}
+
+priv fn work_check(m: WorkModel, s: WorkState, mut broken: Vec<verify.FailureId>) {
+    let .Some(d) = dag_with(m.keys, s.blocks) else {
+        report(mut broken, "build")
+        return
+    }
+    let open: Vec<drip.domain.NodeKey> = []
+    for i in 0..N {
+        // Last key first: the answer must not lean on the order it is asked in.
+        let j = N - 1 - i
+        if m.fault is .KeepsClosed || !is_shut(s.closed, j) { open.push(m.keys[j].clone()) }
+    }
+    let got = analyze_open(d, open)
+    if m.fault is .CountsTwice {
+        for i in 0..N {
+            let ways: u64 = 0
+            for b in d.blocking(m.keys[i]) {
+                if got.unblocks_count.get_cloned(b) is .Some(c) { ways += c + 1 }
+            }
+            if got.unblocks_count.contains(m.keys[i]) { got.unblocks_count.insert(m.keys[i].clone(), ways) }
+        }
+    }
+    let want = oracle(s.blocks, s.closed)
+    if got.critical_path != [m.keys[i].clone() for i in want.path] { report(mut broken, "path") }
+    let pairs: Vec<(drip.domain.NodeKey, drip.domain.NodeKey)> = []
+    for i in 1..want.path.len() { pairs.push((m.keys[want.path[i - 1]].clone(), m.keys[want.path[i]].clone())) }
+    if got.critical_edges != pairs { report(mut broken, "edges") }
+    for i in 0..N {
+        let shut = is_shut(s.closed, i)
+        let depth: Option<u64> = if shut { .None } else { .Some(want.depth[i]) }
+        let count: Option<u64> = if shut { .None } else { .Some(want.count[i]) }
+        if got.depth_to_sink.get_cloned(m.keys[i]) != depth { report(mut broken, "depth") }
+        if got.unblocks_count.get_cloned(m.keys[i]) != count { report(mut broken, "count") }
+    }
+}
+
+impl verify.Model<WorkState, WorkAct> for WorkModel {
+    fn init(_m: Self, mut out: Vec<WorkState>) { out.push(WorkState { blocks: 0, closed: 0 }) }
+    fn actions(_m: Self, s: WorkState, mut out: Vec<WorkAct>) {
+        for f in 0..N {
+            out.push(WorkAct.Flip { node: f.to_u8() })
+            for t in 0..N {
+                if f != t && !has_link(s.blocks, f, t) { out.push(WorkAct.Link { from: f.to_u8(), to: t.to_u8() }) }
+            }
+        }
+    }
+    fn step(m: Self, s: WorkState, a: WorkAct) -> Option<WorkState> {
+        match a {
+            .Flip { node } => .Some(WorkState { closed: s.closed ^ (1u8 << node), ..s }),
+            .Link { from, to } => {
+                let blocks = s.blocks | link_bit(from.to_u64(), to.to_u64())
+                if dag_with(m.keys, blocks) is .Some(_) { .Some(WorkState { blocks, ..s }) } else { .None }
+            },
+        }
+    }
+    fn check(m: Self, s: WorkState, mut broken: Vec<verify.FailureId>) { work_check(m, s, mut broken) }
+}
+
+test "model: the analysis agrees with the oracle on every graph of four nodes, open or closed" {
+    let keys = model_keys(drip.domain.StreamKey.parse("DAG")?)
+    let sp = verify.spec<WorkModel, WorkState, WorkAct>(WorkModel { keys, fault: .None })
+    let found = sp.try_explore(.{ name: "analysis", deadlock: false })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } {
+        // 543 labelled acyclic graphs on four nodes, times 16 choices of closed ones.
+        assert states == 543 * 16
+    } else {
+        assert false
+    }
+}
+
+test "model: analyzing closed nodes is caught" {
+    let keys = model_keys(drip.domain.StreamKey.parse("DAG")?)
+    let sp = verify.spec<WorkModel, WorkState, WorkAct>(WorkModel { keys, fault: .KeepsClosed })
+    assert sp.try_explore(.{ name: "analysis", deadlock: false }).verdict is verify.Proof.Violated { .. }
+}
+
+test "model: counting a diamond's bottom twice is caught" {
+    let keys = model_keys(drip.domain.StreamKey.parse("DAG")?)
+    let sp = verify.spec<WorkModel, WorkState, WorkAct>(WorkModel { keys, fault: .CountsTwice })
+    assert sp.try_explore(.{ name: "analysis", deadlock: false }).verdict is verify.Proof.Violated { id, .. } && id.op == "count"
+}
+
+test "analysis: on any graph of four nodes, cyclic or not, it ends with a real path" {
+    let keys = model_keys(drip.domain.StreamKey.parse("DAG")?)
+    let cyclic: u64 = 0
+    // Every choice of the 16 edges, self-loops included.
+    for blocks in 0u32..65536 {
+        let succ = [[t for t in 0..N if has_link(blocks, f, t)] for f in 0..N]
+        let a = analyze_links(keys, succ)
+        let path: Vec<u64> = []
+        for k in a.critical_path { path.push(keys.find_index { x => x == k } ?? N) }
+        let ok = !path.is_empty() && a.critical_edges.len() + 1 == path.len()
+        for i in 0..path.len() {
+            if path.slice(0, i).contains(path[i]) { ok = false }
+            if i > 0 && !has_link(blocks, path[i - 1], path[i]) { ok = false }
+        }
+        for k in keys {
+            let depth = a.depth_to_sink.get_cloned(k) ?? 0
+            let count = a.unblocks_count.get_cloned(k) ?? N
+            // A chain of `depth` nodes has `depth - 1` of them downstream.
+            if depth < 1 || depth > path.len() || count + 1 < depth || count >= N { ok = false }
+        }
+        assert ok
+        if dag_with(keys, blocks) is .None { cyclic += 1 }
+    }
+    assert cyclic == 65536 - 543
+}
+
+test "analysis: a cycle gives up one edge and leaves what hangs from it alone" {
+    let keys = model_keys(drip.domain.StreamKey.parse("DAG")?)
+    // 0 -> 1 -> 2 -> 1 and 2 -> 3: only the edge that closes the cycle goes.
+    let a = analyze_links(keys, [[1], [2], [1, 3], []])
+    assert a.critical_path == keys
+    assert a.unblocks_count.values() == [3, 2, 1, 0]
+}
+
+test "analysis: a chain across several sweeps of the counting, listed from its end" {
+    let s = drip.domain.StreamKey.parse("DAG")?
+    let n = 2 * TARGETS_PER_SWEEP + 500
+    let keys = [drip.domain.NodeKey.of(s, i + 1) for i in 0..n]
+    // Each index leads to the one before it, and to the last of them all.
+    let succ: Vec<Vec<u64>> = [[]]
+    for i in 1..n { succ.push(if i == 1 { [0] } else { [i - 1, 0] }) }
+    let order = sinks_first(succ)
+    assert order == [i for i in 0..n]
+    assert count_downstream(succ, order, order) == order
+    let a = analyze_links(keys, succ)
+    assert a.critical_path.len() == n && a.critical_path[0] == keys[n - 1] && a.critical_path[n - 1] == keys[0]
+}
