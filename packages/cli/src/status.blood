@@ -1,0 +1,690 @@
+/// drip.cli — `drip status`: read-only inspection of binary, config, server, workspace and local state.
+///
+/// Always exits 0 for valid invocations (even unconfigured, offline or unauthenticated), never
+/// writes to disk and never prints capability tokens.
+namespace drip.cli
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct StatusBinary {
+    pub version: str
+    pub path: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct StatusProfile {
+    pub name: str
+    pub url: str
+    pub default_stream: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct StatusEnv {
+    pub url: Option<str>
+    pub profile: Option<str>
+    pub token_set: bool
+}
+
+@derive(std.Json, Eq)
+pub struct StatusConfig {
+    pub path: Option<str>
+    pub exists: bool
+    pub active_profile: Option<str>
+    pub auth_source: str
+    pub profiles: Vec<StatusProfile>
+    pub env: StatusEnv
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct StatusWhoami {
+    pub principal: str
+    pub handle: str
+    pub name: str
+    pub kind: str
+    pub scope: str
+    pub rights: Vec<str>
+    pub expires_at: Option<u64>
+    pub max_bot_depth: u8
+}
+
+@derive(std.Json, Eq)
+pub struct StatusServer {
+    pub url: str
+    pub reachable: bool
+    pub version: Option<str>
+    pub error: Option<str>
+    pub authenticated: bool
+    pub auth_error: Option<str>
+    pub whoami: Option<StatusWhoami>
+}
+
+@derive(std.Json, Eq)
+pub struct StatusStream {
+    pub key: str
+    pub name: str
+    pub open: u64
+    pub ready: u64
+    pub claimed: u64
+    pub gates: u64
+}
+
+@derive(std.Json, Eq)
+pub struct StatusView {
+    pub slug: str
+    pub title: str
+    pub layout: str
+}
+
+@derive(std.Json, Eq)
+pub struct StatusWorkspace {
+    pub streams: Vec<StatusStream>
+    pub views: Vec<StatusView>
+    pub active_agents: u64
+    pub pending_gates: u64
+}
+
+@derive(std.Json, Eq)
+pub struct StatusDatabase {
+    pub path: str
+    pub exists: bool
+}
+
+@derive(std.Json, Eq)
+pub struct StatusSkillDir {
+    pub path: str
+    pub exists: bool
+    pub drip_skills: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct StatusLocal {
+    pub databases: Vec<StatusDatabase>
+    pub skill_dirs: Vec<StatusSkillDir>
+}
+
+@derive(std.Json, Eq)
+pub struct StatusDoc {
+    pub binary: StatusBinary
+    pub config: StatusConfig
+    pub server: StatusServer
+    pub workspace: Option<StatusWorkspace>
+    pub local: StatusLocal
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command
+// ---------------------------------------------------------------------------------------------
+
+priv fn status(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = resolve_status_target(inv)
+    let (server, workspace) = probe_server(resolved)
+    let doc = StatusDoc {
+        binary: StatusBinary { version: drip.core.version(), path: binary_path() },
+        config: resolved.config,
+        server,
+        workspace,
+        local: probe_local(),
+    }
+    either<StatusDoc>(as_json, doc, format_status(doc))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Secret scrubbing & identity parsing
+// ---------------------------------------------------------------------------------------------
+
+/// Removes any known secret or `drip_...` capability token from `text`.
+priv fn scrub_secrets(text: str, secrets: Vec<str>) -> str {
+    let out = without_tokens(text).replace("drip_[hidden]", "[hidden]")
+    for s in secrets {
+        let trimmed = s.trim()
+        if !trimmed.is_empty() && out.contains(trimmed) {
+            out = out.replace(trimmed, "[hidden]")
+        }
+    }
+    out
+}
+
+/// Splits a principal's display string into `(handle, name)`.
+/// `"Ada (@ada)"` -> `("ada", "Ada")`, `"@ada"` -> `("ada", "ada")`, `"worker-1"` -> `("worker-1", "worker-1")`.
+priv fn split_display(display: str) -> (str, str) {
+    let trimmed = display.trim()
+    if trimmed.ends_with(")") && (try trimmed.find("(@")).ok() is .Some(i) {
+        let handle = trimmed[i + 2..trimmed.len() - 1].trim()
+        let name = trimmed[0..i].trim()
+        if !handle.is_empty() {
+            return (handle.clone(), if name.is_empty() { handle } else { name })
+        }
+    }
+    if trimmed.starts_with("@") && trimmed.len() > 1 {
+        let handle = trimmed[1..].trim()
+        return (handle.clone(), handle)
+    }
+    (trimmed.clone(), trimmed)
+}
+
+priv fn binary_path() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if (try std.sys.Process.self_path()).ok() is .Some(p) && !p.is_empty() {
+        return .Some(p)
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        if (try raw.to_str()).ok() is .Some(p) && !p.is_empty() {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Config & auth resolution (mirrors profiles.blood without ever failing)
+// ---------------------------------------------------------------------------------------------
+
+priv struct ResolvedTarget {
+    config: StatusConfig
+    url: str
+    server: Option<Server>
+    url_error: Option<str>
+    auth_error: Option<str>
+    secrets: Vec<str>
+}
+
+priv fn resolve_profile_auth(
+    name: str,
+    p: StoredProfile,
+    target_url: str,
+    flag_token: Option<str>,
+) -> (Option<str>, str, Option<str>) {
+    if flag_token is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() { return (.Some(t.clone()), "flag", .None) }
+        return (.None, "none", .None)
+    }
+    if (try Server.at(target_url, .None)).ok() is .Some(parsed) {
+        if parsed.url != p.url {
+            return (.None, "none", .Some("saved token for profile '${name}' is withheld because target URL differs from profile URL"))
+        }
+        if !p.token.trim().is_empty() {
+            return (.Some(p.token.clone()), "profile", .None)
+        }
+    }
+    (.None, "none", .None)
+}
+
+priv fn resolve_status_target(inv: Invocation) -> ResolvedTarget needs { std.sys.Env, std.sys.Fs } {
+    let env_url = std.sys.Env.var_non_empty("DRIP_URL")
+    let env_profile = std.sys.Env.var_non_empty("DRIP_PROFILE")
+    let env_token_raw = std.sys.Env.var("DRIP_TOKEN")
+    let env_token_non_empty = std.sys.Env.var_non_empty("DRIP_TOKEN")
+    let env = StatusEnv {
+        url: env_url.clone(),
+        profile: env_profile.clone(),
+        token_set: env_token_non_empty.is_some(),
+    }
+
+    let flag_url = inv.value("--url")
+    let flag_token = inv.value("--token")
+    let flag_profile = inv.value("--profile")
+
+    let secrets: Vec<str> = []
+    if flag_token is .Some(t) && !t.trim().is_empty() { secrets.push(t.clone()) }
+    if env_token_non_empty is .Some(t) { secrets.push(t.clone()) }
+
+    let cfg_path = config_path()
+    let cfg_exists = match cfg_path {
+        .Some(p) => std.sys.Fs.exists(p) ?? false,
+        .None => false,
+    }
+    let cfg_error: Option<str> = .None
+    let stored = match try load_config() {
+        .Ok(c) => c,
+        .Err(e) => {
+            cfg_error = .Some(scrub_secrets(e.message, secrets))
+            StoredConfig { default: .None, profiles: Map.new() }
+        },
+    }
+
+    let profiles: Vec<StatusProfile> = []
+    for name in stored.profiles.keys_view() {
+        if stored.profiles.get_view(name) is .Some(p) {
+            if !p.token.trim().is_empty() { secrets.push(p.token.clone()) }
+            profiles.push(StatusProfile {
+                name: name.clone(),
+                url: p.url.clone(),
+                default_stream: p.stream.clone(),
+            })
+        }
+    }
+
+    // Mirrors `asked_profile` + `connection` in profiles.blood.
+    let explicit_profile: Option<str> = if flag_profile is .Some(raw) {
+        .Some(raw.clone())
+    } else if env_token_raw is .None {
+        env_profile.clone()
+    } else {
+        .None
+    }
+
+    let active_profile: Option<str> = .None
+    let target_url: str = flag_url.clone() ?? (env_url.clone() ?? DEFAULT_URL)
+    let raw_token: Option<str> = .None
+    let auth_source: str = "none"
+    let auth_error: Option<str> = .None
+
+    if explicit_profile is .Some(raw) {
+        match try ProfileName.parse(raw) {
+            .Ok(valid) => {
+                let name = valid.as_str()
+                if stored.profiles.get_view(name) is .Some(p) {
+                    let copied = StoredProfile {
+                        url: p.url.clone(),
+                        token: p.token.clone(),
+                        principal: p.principal.clone(),
+                        display: p.display.clone(),
+                        stream: p.stream.clone(),
+                    }
+                    active_profile = .Some(name.clone())
+                    target_url = flag_url.clone() ?? copied.url.clone()
+                    let (tok, src, aerr) = resolve_profile_auth(name, copied, target_url, flag_token)
+                    raw_token = tok
+                    auth_source = src
+                    auth_error = aerr
+                } else {
+                    if cfg_error is .None { cfg_error = .Some("profile '${name}' not found") }
+                    if flag_token is .Some(t) && !t.trim().is_empty() {
+                        raw_token = .Some(t.clone())
+                        auth_source = "flag"
+                    } else {
+                        auth_error = .Some("profile '${name}' not found")
+                    }
+                }
+            },
+            .Err(_) => {
+                let safe = scrub_secrets(terminal_text(raw), secrets)
+                if cfg_error is .None { cfg_error = .Some("invalid profile name '${safe}'") }
+                if flag_token is .Some(t) && !t.trim().is_empty() {
+                    raw_token = .Some(t.clone())
+                    auth_source = "flag"
+                } else {
+                    auth_error = .Some("invalid profile name '${safe}'")
+                }
+            },
+        }
+    } else {
+        let complete = flag_token is .Some(_) && (flag_url is .Some(_) || env_url is .Some(_))
+        let used_default = false
+        if env_token_raw is .None && !complete && stored.default is .Some(def_name) {
+            if stored.profiles.get_view(def_name) is .Some(p) {
+                let copied = StoredProfile {
+                    url: p.url.clone(),
+                    token: p.token.clone(),
+                    principal: p.principal.clone(),
+                    display: p.display.clone(),
+                    stream: p.stream.clone(),
+                }
+                active_profile = .Some(def_name.clone())
+                target_url = flag_url.clone() ?? (env_url.clone() ?? copied.url.clone())
+                let (tok, src, aerr) = resolve_profile_auth(def_name, copied, target_url, flag_token)
+                raw_token = tok
+                auth_source = src
+                auth_error = aerr
+                used_default = true
+            } else if cfg_error is .None {
+                cfg_error = .Some("default profile '${def_name}' not found in config")
+            }
+        }
+        if !used_default {
+            if flag_token is .Some(t) {
+                if !t.trim().is_empty() {
+                    raw_token = .Some(t.clone())
+                    auth_source = "flag"
+                }
+            } else if env_token_non_empty is .Some(t) {
+                raw_token = .Some(t.clone())
+                auth_source = "env"
+            }
+        }
+    }
+
+    let url_error: Option<str> = .None
+    let resolved_url = target_url.clone()
+    let server: Option<Server> = .None
+    match try Server.at(target_url, .None) {
+        .Err(e) => {
+            url_error = .Some(scrub_secrets(e.message, secrets))
+        },
+        .Ok(anon) => {
+            resolved_url = anon.url.clone()
+            match raw_token {
+                .Some(tok) => match try Server.at(anon.url, .Some(tok.clone())) {
+                    .Ok(authed) => server = .Some(authed),
+                    .Err(_) => {
+                        server = .Some(anon)
+                        auth_error = .Some("the capability token is malformed")
+                    },
+                },
+                .None => {
+                    server = .Some(anon)
+                    if auth_error is .None { auth_error = .Some("no capability token configured") }
+                },
+            }
+        },
+    }
+
+    ResolvedTarget {
+        config: StatusConfig {
+            path: cfg_path,
+            exists: cfg_exists,
+            active_profile,
+            auth_source,
+            profiles,
+            env,
+            error: cfg_error,
+        },
+        url: resolved_url,
+        server,
+        url_error,
+        auth_error,
+        secrets,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server & workspace probing
+// ---------------------------------------------------------------------------------------------
+
+priv fn probe_server(t: ResolvedTarget) -> (StatusServer, Option<StatusWorkspace>) needs { http.Call } {
+    let .Some(srv) = t.server else {
+        return (
+            StatusServer {
+                url: t.url.clone(),
+                reachable: false,
+                version: .None,
+                error: t.url_error.clone(),
+                authenticated: false,
+                auth_error: t.auth_error.clone(),
+                whoami: .None,
+            },
+            .None,
+        )
+    }
+
+    let health = match try { decoded<drip.server.HealthDoc>(srv.health()?)? } {
+        .Ok(h) => h,
+        .Err(e) => {
+            return (
+                StatusServer {
+                    url: srv.url.clone(),
+                    reachable: false,
+                    version: .None,
+                    error: .Some(scrub_secrets(e.message, t.secrets)),
+                    authenticated: false,
+                    auth_error: t.auth_error.clone(),
+                    whoami: .None,
+                },
+                .None,
+            )
+        },
+    }
+
+    if srv.token is .None {
+        return (
+            StatusServer {
+                url: srv.url.clone(),
+                reachable: true,
+                version: .Some(health.version.clone()),
+                error: .None,
+                authenticated: false,
+                auth_error: .Some(t.auth_error.clone() ?? "no capability token configured"),
+                whoami: .None,
+            },
+            .None,
+        )
+    }
+
+    let me = match try whoami_doc(srv) {
+        .Ok(w) => w,
+        .Err(e) => {
+            return (
+                StatusServer {
+                    url: srv.url.clone(),
+                    reachable: true,
+                    version: .Some(health.version.clone()),
+                    error: .None,
+                    authenticated: false,
+                    auth_error: .Some(scrub_secrets(e.message, t.secrets)),
+                    whoami: .None,
+                },
+                .None,
+            )
+        },
+    }
+
+    let (handle, name) = split_display(me.display)
+    let who = StatusWhoami {
+        principal: me.principal.clone(),
+        handle,
+        name,
+        kind: if me.is_bot { "bot" } else { "person" },
+        scope: me.scope.clone(),
+        rights: me.rights.clone(),
+        expires_at: me.expires_at,
+        max_bot_depth: me.max_bot_depth,
+    }
+    let ws = probe_workspace(srv, me.rights)
+    (
+        StatusServer {
+            url: srv.url.clone(),
+            reachable: true,
+            version: .Some(health.version.clone()),
+            error: .None,
+            authenticated: true,
+            auth_error: .None,
+            whoami: .Some(who),
+        },
+        ws,
+    )
+}
+
+priv fn probe_workspace(srv: Server, rights: Vec<str>) -> Option<StatusWorkspace> needs { http.Call } {
+    if !rights.contains("read") { return .None }
+    let .Ok(stream_list) = try stream_docs(srv) else { return .None }
+
+    let pulse = (try { decoded<drip.server.PulseDoc>(srv.get("/pulse")?)? }).ok()
+    let has_pulse = pulse is .Some(_)
+    let active_agents: u64 = 0
+    let pending_gates: u64 = 0
+    let gates_by_stream: Map<str, u64> = Map.new()
+
+    if pulse is .Some(p) {
+        pending_gates = p.gates.len()
+        let holders: Set<str> = []
+        for l in p.leases { holders.insert(l.holder.clone()) }
+        active_agents = holders.len()
+        for gk in p.gates {
+            if (try drip.domain.NodeKey.parse(gk)).ok() is .Some(nk) {
+                let sk = nk.stream().as_str()
+                let prev = gates_by_stream.lookup(sk) ?? 0
+                gates_by_stream.insert(sk, prev + 1)
+            }
+        }
+    }
+
+    let fallback_holders: Set<str> = []
+    let fallback_gates: u64 = 0
+    let streams: Vec<StatusStream> = []
+    for st in stream_list {
+        let (open, ready, claimed, node_gates): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        if (try { decoded<Vec<drip.server.NodeDoc>>(srv.get("/streams/${st.key}/nodes")?)? }).ok() is .Some(nodes) {
+            for n in nodes {
+                if !drip.state.is_closed_status(n.status) {
+                    open += 1
+                    if is_gate(n) { node_gates += 1 }
+                }
+                if n.ready { ready += 1 }
+                if n.claim is .Some(c) {
+                    claimed += 1
+                    if !has_pulse { fallback_holders.insert(c.holder.clone()) }
+                }
+            }
+        }
+        let gates = if has_pulse { gates_by_stream.lookup(st.key) ?? 0 } else { node_gates }
+        if !has_pulse { fallback_gates += node_gates }
+        streams.push(StatusStream { key: st.key.clone(), name: st.title.clone(), open, ready, claimed, gates })
+    }
+
+    if !has_pulse {
+        active_agents = fallback_holders.len()
+        pending_gates = fallback_gates
+    }
+
+    let views: Vec<StatusView> = []
+    if (try { decoded<Vec<drip.views.ViewDoc>>(srv.get("/views")?)? }).ok() is .Some(vdocs) {
+        for v in vdocs {
+            views.push(StatusView { slug: v.slug.clone(), title: v.title.clone(), layout: v.layout.clone() })
+        }
+    }
+
+    .Some(StatusWorkspace { streams, views, active_agents, pending_gates })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local filesystem probing (strictly read-only)
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(path)).is_ok()
+}
+
+priv fn probe_skill_dir(path: str) -> StatusSkillDir needs { std.sys.Fs } {
+    if !is_dir(path) {
+        return StatusSkillDir { path: path.clone(), exists: false, drip_skills: [] }
+    }
+    let found: Vec<str> = []
+    for name in skill_names() {
+        if is_dir(std.path.join(path, name)) { found.push(name.clone()) }
+    }
+    StatusSkillDir { path: path.clone(), exists: true, drip_skills: found }
+}
+
+priv fn probe_local() -> StatusLocal needs { std.sys.Env, std.sys.Fs } {
+    let db_paths: Vec<str> = [DEFAULT_DB]
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) {
+        db_paths.push(std.path.join(xdg, "drip/drip.db"))
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        db_paths.push(std.path.join(home, ".local/share/drip/drip.db"))
+    }
+    let databases: Vec<StatusDatabase> = [
+        StatusDatabase { path: p.clone(), exists: std.sys.Fs.exists(p) ?? false }
+        for p in db_paths
+    ]
+
+    let dir_paths: Vec<str> = [".claude/skills", ".agents/skills", ".cursor/skills"]
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        dir_paths.push(std.path.join(home, ".claude/skills"))
+        dir_paths.push(std.path.join(home, ".agents/skills"))
+    }
+    let skill_dirs: Vec<StatusSkillDir> = [probe_skill_dir(d) for d in dir_paths]
+
+    StatusLocal { databases, skill_dirs }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Human-readable output
+// ---------------------------------------------------------------------------------------------
+
+priv fn format_status(d: StatusDoc) -> str {
+    let out = "binary    drip ${terminal_text(d.binary.version)}"
+    if d.binary.path is .Some(p) { out.push(" (${terminal_text(p)})") }
+    out.push("\n")
+
+    let cfg_state: Vec<str> = [if d.config.exists { "exists" } else { "missing" }]
+    if d.config.active_profile is .Some(p) { cfg_state.push("profile: ${terminal_text(p)}") }
+    cfg_state.push("auth: ${terminal_text(d.config.auth_source)}")
+    if d.config.error is .Some(err) { cfg_state.push("error: ${terminal_text(err)}") }
+    out.push("config    ${terminal_text(d.config.path ?? "(none)")} (${std.text.join(cfg_state, "; ")})\n")
+
+    if !d.config.profiles.is_empty() {
+        let parts: Vec<str> = []
+        for p in d.config.profiles {
+            let stream_part = match p.default_stream {
+                .Some(s) => ", stream=${terminal_text(s)}",
+                .None => "",
+            }
+            parts.push("${terminal_text(p.name)} (${terminal_text(p.url)}${stream_part})")
+        }
+        out.push("profiles  ${std.text.join(parts, ", ")}\n")
+    }
+
+    let env_parts: Vec<str> = []
+    if d.config.env.url is .Some(u) { env_parts.push("DRIP_URL=${terminal_text(u)}") }
+    if d.config.env.profile is .Some(p) { env_parts.push("DRIP_PROFILE=${terminal_text(p)}") }
+    if d.config.env.token_set { env_parts.push("DRIP_TOKEN=set") }
+    if !env_parts.is_empty() { out.push("env       ${std.text.join(env_parts, " ")}\n") }
+
+    if d.server.reachable {
+        let ver = match d.server.version {
+            .Some(v) => ", drip ${terminal_text(v)}",
+            .None => "",
+        }
+        out.push("server    ${terminal_text(d.server.url)} (reachable${ver})\n")
+    } else {
+        let reason = match d.server.error {
+            .Some(err) => ": ${terminal_text(err)}",
+            .None => "",
+        }
+        out.push("server    ${terminal_text(d.server.url)} (unreachable${reason})\n")
+    }
+
+    if d.server.whoami is .Some(w) {
+        let shown = if w.name == w.handle { "@${terminal_text(w.handle)}" } else { "${terminal_text(w.name)} (@${terminal_text(w.handle)})" }
+        out.push("identity  ${shown} [${w.kind}] scope=${terminal_text(w.scope)} rights=${std.text.join(w.rights, ",")}\n")
+    } else {
+        let reason = match d.server.auth_error {
+            .Some(err) => " (${terminal_text(err)})",
+            .None => "",
+        }
+        out.push("auth      unauthenticated${reason}\n")
+    }
+
+    if d.workspace is .Some(ws) {
+        if ws.streams.is_empty() {
+            out.push("streams   none\n")
+        } else {
+            for i in 0..ws.streams.len() {
+                let s = ws.streams[i]
+                let prefix = if i == 0 { "streams   " } else { "          " }
+                out.push("${prefix}${terminal_text(s.key)} \"${terminal_text(s.name)}\"  open=${s.open} ready=${s.ready} claimed=${s.claimed} gates=${s.gates}\n")
+            }
+        }
+        if !ws.views.is_empty() {
+            out.push("views     ${std.text.join([terminal_text(v.slug) for v in ws.views], ", ")}\n")
+        }
+        out.push("activity  active_agents=${ws.active_agents} pending_gates=${ws.pending_gates}\n")
+    }
+
+    let present_dbs = [terminal_text(db.path) for db in d.local.databases if db.exists]
+    if present_dbs.is_empty() {
+        out.push("local db  none found (${std.text.join([terminal_text(db.path) for db in d.local.databases], ", ")})\n")
+    } else {
+        out.push("local db  ${std.text.join(present_dbs, ", ")}\n")
+    }
+
+    let present_skills: Vec<str> = []
+    for sd in d.local.skill_dirs {
+        if sd.exists {
+            let list = if sd.drip_skills.is_empty() { "no drip skills" } else { std.text.join(sd.drip_skills, ", ") }
+            present_skills.push("${terminal_text(sd.path)} (${list})")
+        }
+    }
+    if present_skills.is_empty() {
+        out.push("skills    none found\n")
+    } else {
+        out.push("skills    ${std.text.join(present_skills, "; ")}\n")
+    }
+
+    out
+}

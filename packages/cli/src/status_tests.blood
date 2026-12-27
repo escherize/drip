@@ -1,0 +1,360 @@
+/// Tests for `drip status [--json]`: cold start, warm workspace, offline/auth errors, and secret scrubbing.
+namespace drip.cli
+
+priv fn rooted_in(base: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(base, path) }
+}
+
+/// Roots relative filesystem reads in `base` and blocks every mutating operation so any accidental
+/// write during `drip status` is refused.
+priv layer ReadOnlyInDir(base: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(rooted_in(base, path))? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(rooted_in(base, path))? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(rooted_in(base, dir))? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(rooted_in(base, path))? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(rooted_in(base, path))? }
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path) }
+    fn write_os(path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path.to_str() ?? "") }
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path) }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path.to_str() ?? "") }
+    fn remove_tree(path: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path) }
+    fn rename(from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, from) }
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, from.to_str() ?? "") }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path.to_str() ?? "") }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path) }
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path) }
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EROFS, path.to_str() ?? "") }
+    ..
+}
+
+/// Runs `drip` with `env` variables and relative filesystem reads rooted at `cwd`.
+priv fn cli_status(cwd: str, env: Vec<(str, str)>, args: Vec<str>) -> Ran
+    needs {
+        http.Call, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?), ReadOnlyInDir(cwd) } { cli(args)? }
+}
+
+test "status cold start exits 0 with blank HOME, empty cwd, no server, and writes nothing" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient } {
+        provide { std.sys.Stdio.Capture } {
+            let home_dir = std.r#test.TempDir.with_prefix("drip-status-home")?
+            defer std.r#test.TempDir.close_quiet(move home_dir)
+            let cwd_dir = std.r#test.TempDir.with_prefix("drip-status-cwd")?
+            defer std.r#test.TempDir.close_quiet(move cwd_dir)
+            let home = std.r#test.TempDir.path(home_dir)
+            let cwd = std.r#test.TempDir.path(cwd_dir)
+            let port = closed_port()?
+            let url = "http://127.0.0.1:${port}"
+            let env: Vec<(str, str)> = [("HOME", home.clone())]
+
+            let r_json = cli_status(cwd, env, ["status", "--url", url.clone(), "--json"])?
+            assert r_json.status == 0 && r_json.err == ""
+            let doc = std.json.decode<StatusDoc>(r_json.out)?
+            assert doc.binary.version == drip.core.version()
+            assert doc.binary.path is .Some(p) && !p.is_empty()
+            assert doc.config.path == .Some(std.path.join(home, ".config/drip/config.json"))
+            assert !doc.config.exists && doc.config.active_profile is .None
+            assert doc.config.auth_source == "none" && doc.config.profiles.is_empty() && doc.config.error is .None
+            assert doc.config.env.url is .None && doc.config.env.profile is .None && !doc.config.env.token_set
+            assert doc.server.url == url && !doc.server.reachable && doc.server.version is .None
+            assert doc.server.error is .Some(_) && !doc.server.authenticated && doc.server.whoami is .None
+            assert doc.workspace is .None
+            assert doc.local.databases.len() == 2
+            assert doc.local.databases[0].path == DEFAULT_DB && !doc.local.databases[0].exists
+            assert doc.local.databases[1].path == std.path.join(home, ".local/share/drip/drip.db") && !doc.local.databases[1].exists
+            assert doc.local.skill_dirs.len() == 5
+            for sd in doc.local.skill_dirs { assert !sd.exists && sd.drip_skills.is_empty() }
+
+            let r_human = cli_status(cwd, env, ["status", "--url", url])?
+            assert r_human.status == 0 && r_human.err == ""
+            assert r_human.out.contains("drip ${drip.core.version()}")
+            assert r_human.out.contains("missing") && r_human.out.contains("auth: none")
+            assert r_human.out.contains("unreachable") && r_human.out.contains("unauthenticated")
+            assert r_human.out.contains("none found")
+
+            // Nothing was created on disk in either cwd or HOME.
+            assert std.sys.Fs.list(cwd)?.is_empty()
+            assert std.sys.Fs.list(home)?.is_empty()
+        }
+    }
+}
+
+test "status reports warm authenticated workspace, profiles, streams, views, agents, gates and local files" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let home_dir = std.r#test.TempDir.with_prefix("drip-status-warm-home")?
+                defer std.r#test.TempDir.close_quiet(move home_dir)
+                let cwd_dir = std.r#test.TempDir.with_prefix("drip-status-warm-cwd")?
+                defer std.r#test.TempDir.close_quiet(move cwd_dir)
+                let home = std.r#test.TempDir.path(home_dir)
+                let cwd = std.r#test.TempDir.path(cwd_dir)
+                let env: Vec<(str, str)> = [("HOME", home.clone())]
+
+                // Set up streams, ready/claimed/gate/closed issues, and a custom saved view.
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["stream", "OPS", "Operations"])?.status == 0
+                assert cli_as(root, ["new", "Ready task", "--stream", "ENG"])?.status == 0
+                assert cli_as(root, ["new", "Claimed task", "--stream", "ENG"])?.status == 0
+                assert cli_as(root, ["new", "Deploy approval?", "--stream", "ENG", "--label", "kind=gate"])?.status == 0
+                assert cli_as(root, ["new", "Finished task", "--stream", "ENG", "--label", "status=done"])?.status == 0
+                assert cli_as(root, ["new", "Ops ready", "--stream", "OPS"])?.status == 0
+                assert cli_as(root, ["claim", "ENG-2"])?.status == 0
+                let spec = "{\"slug\":\"core-only\",\"title\":\"Core only\",\"layout\":\"list\",\"stream\":\"ENG\",\"group_by\":null,\"columns\":[],\"filter\":[],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"
+                assert cli_as(root, ["view", "--save", spec])?.status == 0
+
+                // Save default profile + a scoped bot profile.
+                assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "main", "--stream", "ENG"])?.status == 0
+                assert cli_env(env, ["spawn", "worker-1", "--stream", "ENG", "--save-profile", "w1"])?.status == 0
+
+                // Create local DB and skill dirs in temp cwd + HOME.
+                std.sys.Fs.make_dir_all(std.path.join(cwd, ".drip"))?
+                std.sys.write_text(std.path.join(cwd, ".drip/drip.db"), "")?
+                std.sys.Fs.make_dir_all(std.path.join(cwd, ".agents/skills/drip"))?
+                std.sys.write_text(std.path.join(cwd, ".agents/skills/drip/SKILL.md"), "# drip\n")?
+                std.sys.Fs.make_dir_all(std.path.join(cwd, ".agents/skills/drip-worker"))?
+                std.sys.Fs.make_dir_all(std.path.join(home, ".claude/skills/drip-coordinator"))?
+
+                // Run `drip status --json` using the default saved profile.
+                let r_json = cli_status(cwd, env, ["status", "--json"])?
+                assert r_json.status == 0 && r_json.err == ""
+                let doc = std.json.decode<StatusDoc>(r_json.out)?
+                assert doc.config.exists && doc.config.active_profile == .Some("main") && doc.config.auth_source == "profile"
+                assert doc.config.error is .None
+                assert doc.config.profiles.len() == 2
+                assert doc.config.profiles[0] == StatusProfile { name: "main", url: "http://local", default_stream: .Some("ENG") }
+                assert doc.config.profiles[1] == StatusProfile { name: "w1", url: "http://local", default_stream: .Some("ENG") }
+
+                assert doc.server.url == "http://local" && doc.server.reachable
+                assert doc.server.version == .Some(drip.core.version()) && doc.server.error is .None
+                assert doc.server.authenticated && doc.server.auth_error is .None
+                let .Some(who) = doc.server.whoami else { fail std.NotFound {} }
+                assert who.handle == "ada" && who.name == "Ada" && who.kind == "person" && who.scope == "*"
+                assert who.rights.contains("read") && who.rights.contains("claim")
+
+                let .Some(ws) = doc.workspace else { fail std.NotFound {} }
+                assert ws.streams.len() == 2
+                assert ws.streams[0] == StatusStream { key: "ENG", name: "Engineering", open: 3, ready: 1, claimed: 1, gates: 1 }
+                assert ws.streams[1] == StatusStream { key: "OPS", name: "Operations", open: 1, ready: 1, claimed: 0, gates: 0 }
+                assert ws.views.any({ v => v.slug == "core-only" && v.title == "Core only" && v.layout == "list" })
+                assert ws.active_agents == 1 && ws.pending_gates == 1
+
+                assert doc.local.databases[0] == StatusDatabase { path: ".drip/drip.db", exists: true }
+                assert doc.local.databases[1] == StatusDatabase { path: std.path.join(home, ".local/share/drip/drip.db"), exists: false }
+                let found_agents = [sd.clone() for sd in doc.local.skill_dirs if sd.path == ".agents/skills"]
+                assert found_agents.len() == 1 && found_agents[0].exists && found_agents[0].drip_skills == ["drip", "drip-worker"]
+                let home_claude = [sd.clone() for sd in doc.local.skill_dirs if sd.path == std.path.join(home, ".claude/skills")]
+                assert home_claude.len() == 1 && home_claude[0].exists && home_claude[0].drip_skills == ["drip-coordinator"]
+
+                // Human output is concise and readable.
+                let r_human = cli_status(cwd, env, ["status"])?
+                assert r_human.status == 0 && r_human.err == ""
+                assert r_human.out.contains("profile: main") && r_human.out.contains("auth: profile")
+                assert r_human.out.contains("Ada (@ada) [person]")
+                assert r_human.out.contains("ENG \"Engineering\"  open=3 ready=1 claimed=1 gates=1")
+                assert r_human.out.contains("core-only")
+                assert r_human.out.contains("active_agents=1 pending_gates=1")
+                assert r_human.out.contains(".drip/drip.db")
+                assert r_human.out.contains(".agents/skills (drip, drip-worker)")
+
+                // Scoped bot profile sees only its stream (ENG) and reports kind=bot.
+                let r_bot = cli_status(cwd, env, ["status", "--profile", "w1", "--json"])?
+                assert r_bot.status == 0 && r_bot.err == ""
+                let bdoc = std.json.decode<StatusDoc>(r_bot.out)?
+                assert bdoc.config.active_profile == .Some("w1") && bdoc.config.auth_source == "profile"
+                assert bdoc.server.whoami is .Some(bw) && bw.kind == "bot" && bw.handle == "worker-1" && bw.scope == "stream:ENG"
+                assert bdoc.workspace is .Some(bws) && bws.streams.len() == 1 && bws.streams[0].key == "ENG"
+            }
+        }
+    }
+}
+
+test "status reports revoked, invalid, missing tokens, corrupt config and bad url while exiting 0" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-status-err")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let base = std.r#test.TempDir.path(dir)
+                let empty_env: Vec<(str, str)> = [("HOME", base.clone())]
+
+                // Reachable server with no token.
+                let no_tok = cli_status(base, empty_env, ["status", "--url", "http://local", "--json"])?
+                assert no_tok.status == 0 && no_tok.err == ""
+                let d0 = std.json.decode<StatusDoc>(no_tok.out)?
+                assert d0.server.reachable && !d0.server.authenticated && d0.server.auth_error is .Some(_) && d0.workspace is .None
+
+                // Reachable server with a revoked bot token.
+                let spawned = applied(cli_as(root, ["spawn", "gone", "--json"])?)?
+                let bot_tok = spawned.token ?? ""
+                let cap = spawned.cap ?? ""
+                assert cli_as(root, ["revoke", cap])?.status == 0
+                let rev = cli_status(base, empty_env, ["status", "--url", "http://local", "--token", bot_tok.clone(), "--json"])?
+                assert rev.status == 0 && rev.err == ""
+                let d1 = std.json.decode<StatusDoc>(rev.out)?
+                assert d1.config.auth_source == "flag"
+                assert d1.server.reachable && !d1.server.authenticated && d1.server.auth_error is .Some(_)
+                assert d1.server.whoami is .None && d1.workspace is .None
+
+                // Malformed token still probes server health and exits 0.
+                let bad_tok = cli_status(base, empty_env, ["status", "--url", "http://local", "--token", "not-a-token", "--json"])?
+                assert bad_tok.status == 0 && bad_tok.err == ""
+                let d2 = std.json.decode<StatusDoc>(bad_tok.out)?
+                assert d2.server.reachable && !d2.server.authenticated && d2.server.auth_error == .Some("the capability token is malformed")
+
+                // Invalid URL exits 0 with server.error populated.
+                let bad_url = cli_status(base, empty_env, ["status", "--url", "not-a-url", "--json"])?
+                assert bad_url.status == 0 && bad_url.err == ""
+                let d3 = std.json.decode<StatusDoc>(bad_url.out)?
+                assert !d3.server.reachable && d3.server.error is .Some(_) && d3.workspace is .None
+
+                // Corrupt config.json exits 0 with config.error populated.
+                let bad_cfg = std.path.join(base, "bad.json")
+                std.sys.write_text(bad_cfg, "{broken")?
+                let corrupt = cli_status(base, [("HOME", base.clone()), ("DRIP_CONFIG", bad_cfg)], ["status", "--url", "http://local", "--json"])?
+                assert corrupt.status == 0 && corrupt.err == ""
+                let d4 = std.json.decode<StatusDoc>(corrupt.out)?
+                assert d4.config.exists && d4.config.error is .Some(_) && d4.server.reachable
+
+                // Invalid flags or extra operands still exit 2.
+                assert cli_status(base, empty_env, ["status", "--bogus"])?.status == 2
+                assert cli_status(base, empty_env, ["status", "extra"])?.status == 2
+
+                // `drip health` remains hidden from overview but still works directly.
+                assert cli_as(root, ["health"])?.status == 0
+                assert !help_text("").contains("  health  ")
+                assert help_text("").contains("  status  ")
+            }
+        }
+    }
+}
+
+test "status never leaks DRIP_TOKEN, --token or saved profile tokens in stdout or stderr" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-status-sec")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let base = std.r#test.TempDir.path(dir)
+                let cfg_path = std.path.join(base, "config.json")
+                let env_secret = "drip_secret_env_token_0123456789abcdef0123456789abcdef"
+                let flag_secret = "drip_secret_flag_token_fedcba9876543210fedcba9876543210"
+                let prof_secret = "drip_secret_prof_token_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+                // Save a real profile (root token) and a second profile with prof_secret.
+                let cfg_env: Vec<(str, str)> = [("DRIP_CONFIG", cfg_path.clone()), ("HOME", base.clone())]
+                assert cli_env(cfg_env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "real"])?.status == 0
+                let raw_cfg = std.json.decode<StoredConfig>(std.sys.Fs.read_text(cfg_path)?)?
+                raw_cfg.profiles.insert("other", StoredProfile { url: "http://local", token: prof_secret.clone(), principal: .None, display: .None, stream: .None })
+                std.sys.write_text(cfg_path, std.json.encode<StoredConfig>(raw_cfg))?
+
+                let secrets: Vec<str> = [root.clone(), env_secret.clone(), flag_secret.clone(), prof_secret.clone(), "drip_secret_"]
+                let full_env: Vec<(str, str)> = [
+                    ("HOME", base.clone()),
+                    ("DRIP_CONFIG", cfg_path.clone()),
+                    ("DRIP_URL", "http://local"),
+                    ("DRIP_TOKEN", env_secret.clone()),
+                ]
+
+                let cases: Vec<(Vec<(str, str)>, Vec<str>)> = [
+                    (cfg_env.clone(), ["status"]),
+                    (cfg_env.clone(), ["status", "--json"]),
+                    (full_env.clone(), ["status"]),
+                    (full_env.clone(), ["status", "--json"]),
+                    (full_env.clone(), ["status", "--token", flag_secret.clone()]),
+                    (full_env.clone(), ["status", "--token", flag_secret.clone(), "--json"]),
+                    (full_env.clone(), ["status", "--token", root.clone()]),
+                    (full_env.clone(), ["status", "--token", root.clone(), "--json"]),
+                ]
+
+                for (env, args) in cases {
+                    let r = cli_status(base, env, args)?
+                    assert r.status == 0 && r.err == ""
+                    let combined = "${r.out}\n${r.err}"
+                    for s in secrets { assert !combined.contains(s) }
+                    // No `drip_` token prefix anywhere (ignoring the JSON key `"drip_skills"`).
+                    let scrubbed = combined.replace("\"drip_skills\"", "")
+                    assert !scrubbed.contains("drip_")
+                }
+            }
+        }
+    }
+}
+
+test "status scrubs tokens even if a misbehaving server echoes them in an error body" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            let dir = std.r#test.TempDir.with_prefix("drip-status-stub")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let base = std.r#test.TempDir.path(dir)
+            let secret = "drip_secret_echoed_by_server_1234567890abcdef1234567890"
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, "{\"status\":\"ok\",\"version\":\"0.6.0\"}")
+            http.ClientStubCtrl.on_get("/api/v1/whoami", 401, "{\"error\":{\"code\":\"unauthenticated\",\"message\":\"rejected ${secret}\"},\"hint\":null}")
+
+            let env: Vec<(str, str)> = [("HOME", base.clone()), ("DRIP_TOKEN", secret.clone())]
+            let runs: Vec<Vec<str>> = [["status", "--url", "http://local"], ["status", "--url", "http://local", "--json"]]
+            for args in runs {
+                let r = cli_status(base, env, args)?
+                assert r.status == 0 && r.err == ""
+                assert !r.out.contains(secret) && !r.out.contains("drip_secret_")
+                let without_key = r.out.replace("\"drip_skills\"", "")
+                assert !without_key.contains("drip_")
+            }
+        }
+    }
+}
+
+test "status tracks env auth_source, withheld profile tokens, and write-only capabilities" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.with_prefix("drip-status-auth")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let base = std.r#test.TempDir.path(dir)
+                let cfg_path = std.path.join(base, "config.json")
+                let cfg_env: Vec<(str, str)> = [("HOME", base.clone()), ("DRIP_CONFIG", cfg_path.clone())]
+                assert cli_env(cfg_env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "main"])?.status == 0
+
+                // DRIP_TOKEN suppresses default profile and reports auth_source = "env".
+                let env_auth: Vec<(str, str)> = [
+                    ("HOME", base.clone()),
+                    ("DRIP_CONFIG", cfg_path.clone()),
+                    ("DRIP_URL", "http://local"),
+                    ("DRIP_TOKEN", root.clone()),
+                ]
+                let r_env = cli_status(base, env_auth, ["status", "--json"])?
+                assert r_env.status == 0 && r_env.err == ""
+                let d_env = std.json.decode<StatusDoc>(r_env.out)?
+                assert d_env.config.active_profile is .None && d_env.config.auth_source == "env"
+                assert d_env.config.env.token_set && d_env.config.env.url == .Some("http://local")
+                assert d_env.server.authenticated
+
+                // Saved profile token is withheld when --url points at a different server.
+                let r_diff = cli_status(base, cfg_env, ["status", "--url", "http://other", "--json"])?
+                assert r_diff.status == 0 && r_diff.err == ""
+                let d_diff = std.json.decode<StatusDoc>(r_diff.out)?
+                assert d_diff.config.active_profile == .Some("main") && d_diff.config.auth_source == "none"
+                assert !d_diff.server.authenticated && d_diff.server.auth_error is .Some(err) && err.contains("withheld")
+
+                // A write-only bot authenticates cleanly, with workspace omitted gracefully.
+                let wo = applied(cli_as(root, ["spawn", "writer", "--rights", "write", "--json"])?)?.token ?? ""
+                let r_wo = cli_status(base, [("HOME", base.clone())], ["status", "--url", "http://local", "--token", wo, "--json"])?
+                assert r_wo.status == 0 && r_wo.err == ""
+                let d_wo = std.json.decode<StatusDoc>(r_wo.out)?
+                assert d_wo.server.reachable && d_wo.server.authenticated && d_wo.workspace is .None
+                assert d_wo.server.whoami is .Some(w) && w.kind == "bot" && w.rights == ["write"]
+            }
+        }
+    }
+}
