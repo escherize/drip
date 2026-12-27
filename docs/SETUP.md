@@ -137,6 +137,17 @@ drip log --verify    # ok N events
 
 Your database, tokens and profiles stay as they are. Run `drip skill --install` again in each repository (passing your harness's skill directory if not `.claude/skills`), because the skills may have changed too.
 
+## Next: plan, search and attach
+
+```sh
+drip plan preview --file plan.json         # draw a JSON plan and its critical path; needs no server
+drip dag --critical                        # mark the longest chain of open issues that wait for each other
+drip search "first release"                # titles, labels and notes, best match first
+drip attach-file CORE-2 shot.png --alt "What it shows"   # png, jpg, webp, gif, txt, log, md or json, up to 5 MiB
+```
+
+A claimed issue takes files only from its holder, who adds `--fence N`. Attachments live in the same database, so `drip backup` copies them too. In the browser, Cmd+K or Ctrl+K searches as you type, and the graph has a **Critical path** button.
+
 ## Next: hand out work
 
 Do not share the root token with other agents. Give each one a credential for a single issue:
@@ -147,4 +158,4 @@ drip spawn worker-1 --under CORE-2 --rights read,write,claim --depth 0 --ttl 2h 
 
 The output is a secret. Pass it to that agent's environment privately. `drip revoke ID` cuts it off, along with anything it started.
 
-To connect an agent through MCP instead of the command line, read [MCP.md](MCP.md). For end-to-end playbooks, see [recipes.md](recipes.md). To make work wait for a person's approval, run `drip gate --help`. To see what needs your user and who is working, send them to <http://127.0.0.1:4747/control>.
+To connect an agent through MCP instead of the command line, read [MCP.md](MCP.md). For end-to-end playbooks, see [recipes.md](recipes.md). To make work wait for a person's approval, run `drip gate --help`. To see what needs your user, who is working and what was finished while they were away, send them to <http://127.0.0.1:4747/control>.

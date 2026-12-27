@@ -30,10 +30,12 @@ Start `drip up` on an isolated loopback endpoint with a fresh store. Create an i
 | Child bot | Claim a ready in-scope issue, add typed evidence, and release. Deny access outside its subtree and bot spawning at depth zero. |
 | Claim race | Run eligible claims on the same node concurrently. Exactly one succeeds. After expiry and reacquisition, deny release with the old lease. |
 | Revocation | Revoke the parent grant. Confirm the existing child token immediately fails on subsequent requests, including subsequent protected SSE delivery. |
-
 | Gate | As a bot, try `drip gate KEY --approve`, `drip edit KEY --status done`, `drip claim KEY` and an `approval@1` note: each exits 4. As a person, change the evidence, then approve with the old `--expected-seq`: it exits 4. Approve the current version: `--check` exits 0 and the dependent is ready. |
 | MCP | Start `drip mcp --profile NAME`. Compare the tools listed with the rights. Claim, submit proof and complete one issue. Spawn a worker and confirm that no answer holds its token. Revoke it: its profile is gone and its next call fails. |
-| Control room | Open `/control` with a gate awaiting. Decide it: it leaves the list without a reload. A scoped reader sees only what is in reach. |
+| Attachment | Attach a png and fetch its `/blobs/HASH`: 200 for a reader of the issue, 404 for a bot out of its reach, 401 without a credential. An `attachment@1` note is refused. Redact the block's payload hash: the address answers 410. |
+| Search | Search for a word in an issue outside a bot's subtree: the bot gets a total of 0. Redact a block: its words no longer match. |
+| Critical path | Chain three issues and run `drip dag --critical`: all three are `[CRITICAL]` and the first `unblocks 2`. Close it: two are left. |
+| Control room | Open `/control` with a gate awaiting. Decide it: it leaves the list without a reload. "Mark caught up" and then finish an issue: "Since last visit" shows that one. A scoped reader sees only what is in reach. |
 
 Exercise the JSON output and exit codes from the [CLI contract](../drip/SKILL.md). Check rejected requests for absence of the requested mutation. Reconnect SSE and compare its ordered authorized events with a fresh projection. Shut down the server after collecting evidence.
 

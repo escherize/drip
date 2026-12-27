@@ -107,6 +107,15 @@ The kernel can also spend an approval on a single act (`Engine.use_gate`, event 
 - All read state (`WorldState`: streams, principals, capabilities, nodes, DAG edges, claims, schema blocks, saved views) is a **pure deterministic fold** over the event log (`drip.state.apply_event`).
 - Redacting a leaked secret replaces the blob bytes with a tombstone and appends a `PayloadRedacted` event. Payload hashes are salted per event, so each copy of a secret has its own hash and needs its own redaction. Causal order, `prev_hash` chaining, and the Merkle tree remain verifiable.
 
+### Attachments
+
+A file is stored once in the `media_blobs` table of the same database, under the BLAKE3 digest of its bytes. An ordinary `attachment@1` block names it, so v0.6 adds no event kind.
+
+- **Upload.** `drip attach-file`, `POST /api/v1/nodes/{key}/attachments` (the bytes with `?filename=`, or multipart), or the form on an issue's page. A file may hold 5 MiB and must be a png, jpg, webp, gif, txt, log, md or json whose content agrees with its type. HTML and SVG are refused, since both can hold scripts.
+- **The block is the grant.** `GET /blobs/{hash}` serves a file to whoever may read a block that refers to it. Knowing a hash gives nothing, so `attachment@1` can be written only by an upload: the other routes refuse it.
+- **Serving.** Same origin, `Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`, and `private` caching without a `max-age`. Only images open inline; the rest download.
+- **Redaction.** Redacting the last block that refers to a file deletes its bytes in the same transaction. The address then answers 410 to those who could read it, and 404 to everyone else.
+
 ---
 
 ### Events added in v0.5
@@ -121,6 +130,8 @@ The kernel can also spend an approval on a single act (`Engine.use_gate`, event 
 - **Proof.** The state is folded from the nearest of at most 32 keyframes and checked against the Merkle root that its event committed to.
 - **Redaction.** Text comes from the current blob store. What is redacted today is redacted at every earlier moment.
 - **Authority.** The caller is checked against the live state first, and sees of the past only what they may see today. For a scoped caller, an event out of sight answers exactly like one that never happened.
+- **Steps.** A graph's bar stops only at the events that touched what it draws. `GET /api/v1/replay/marks` lists them in `steps` for a `stream`, `subtree` or `node`. `?at=` still takes any event.
+- **Motion.** Going from one moment to another moves the cards that both have, and keeps the zoom, the filters and the critical path. With reduced motion nothing moves.
 - **Read-only.** A replayed page has no forms. The control room shows only the present.
 
 ### Pulse: what is happening now
@@ -138,11 +149,27 @@ The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, s
 - **Baked-in views:**
   - `board`: dark instrument-panel Linear-style Kanban board
   - `list`: compact scannable issue table with filters & Ready Frontier indicator
-  - `dag`: deterministic Sugiyama-layered DAG of HTML cards over laned SVG edges (dashed `parent_of` hierarchy, solid `blocks` arrows, Ready Frontier glow), with an inspector that says why each issue is in its state
-  - `control`: what needs a person (gates, leases about to end, proven work in review), who is working, plus Ready next and Recently finished
+  - `dag`: deterministic Sugiyama-layered DAG of HTML cards over laned SVG edges (dashed `parent_of` hierarchy, solid `blocks` arrows, Ready Frontier glow), with an inspector that says why each issue is in its state, lights the critical path, and adds or removes links in place
+  - `control`: what needs a person (gates, leases about to end, proven work in review), who is working, plus Ready next and Recently finished. A digest on top covers the last 1h, 6h, 24h or 7d, or the time since the reader's last visit, which only their browser knows. A person decides a gate in place
   - `agents`: live People & Bots delegation tree showing every capability's scope, depth, rights, and revocation status
   - `log`: live SSE tail of the hash-chained event log + Merkle root audit bar
 - **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view <slug>`.
+
+### Critical path
+
+`drip.analysis` finds the longest chain of open issues joined by `blocks` edges, and for each open issue how many others wait for it, directly or through others. Every edge counts as one: drip keeps no estimates, so this is a chain of issues and not a forecast in days. Closed issues are on no path, and ties go to the key that sorts first, so the same graph always gives the same answer. A `pkg/verify` model compares it with an independent oracle on every acyclic graph of four nodes.
+
+`drip dag --critical`, `drip plan preview` (which needs no server) and the graph's **Critical path** button show it.
+
+### Search
+
+`drip.search` ranks issues with BM25F over key, title, labels and blocks, in pure Blood and without a stored index. An issue whose key the query names comes first. Mentions in blocks together stay below half of one in a title, so that a long log does not outrank the issue about the same thing. The last word of a query also matches the words it starts, at half weight.
+
+A search runs on the caller's own projection. Issues out of reach neither show nor count in any total or score, and redacted text is never read. `drip search`, `drip_search`, `GET /api/v1/search` and the command palette (Cmd+K or Ctrl+K) all use it; `?at=` searches the workspace as it was.
+
+### Cards
+
+The UI draws `proof@1`, `finding@1`, `decision@1` and `handoff@1` with the verdict on top: commits, test counts and the checks it knows by name; severities and whether a decision is needed; the call; and Done, Next and Watch out. This is policy in the view. The kernel stores plain text and checks none of it, the whole text stays below, and a claim that is hedged or contradicts itself gets no pill.
 
 ---
 
