@@ -1,0 +1,151 @@
+/// drip.cli — `drip verify`: independent verification verdicts (`verify=N`).
+///
+/// An issue labelled `verify=N` requires `N` distinct independent verifiers holding `Right.Verify`
+/// to record `PASS` on its current `subject_seq`, with zero standing `FAIL` verdicts, before it
+/// auto-closes. Self-verification and descendant-verification are refused structurally by the kernel.
+namespace drip.cli
+
+/// What `drip verify --help` says beyond its first line.
+priv const VERIFY_HELP: str = """
+    An issue labelled verify=N requires N distinct independent verifiers holding the verify right
+    to record PASS on its current subject_seq, with zero standing FAIL verdicts, before it closes.
+    Without KEY this lists open verify=N issues: in STREAM, else your profile's stream, else all
+    you may see. With KEY it shows verification standing and evidence. With --pass or --fail it
+    records your verdict:
+      drip verify DRIP-9
+      drip verify DRIP-9 --pass --expected-seq 41 --comment "All checks verified"
+      drip verify DRIP-9 --fail --expected-seq 41 --comment "Edge case fails on empty input"
+    Create a verified issue with:
+      drip new "Harden parser" --verify
+      drip new "Ship protocol change" --verifiers 3
+    """
+
+/// What `drip verify` was asked to do.
+priv enum VerifyAct {
+    List(Option<drip.domain.StreamKey>)
+    Show(drip.domain.NodeKey)
+    Record { node: drip.domain.NodeKey, pass: bool, expected: Option<u64> }
+}
+
+/// One node's verification standing, facts, and blocks (for `drip verify KEY --json`).
+@derive(std.Json)
+priv struct VerifyReview {
+    standing: drip.server.NodeVerdictsDoc
+    node: drip.server.NodeDoc
+    blocks: Vec<drip.server.BlockDoc>
+}
+
+priv fn verify_key(inv: Invocation, what: str) -> drip.domain.NodeKey fails { CliError } {
+    let .Some(raw) = inv.operands.get_view(0) else { fail CliError.usage("missing KEY; usage: drip verify KEY${what[6..]}") }
+    if (try node_key(raw)).is_err() && (try stream_key(raw)) is .Ok(k) {
+        fail CliError.usage("${k.as_str()} is a stream, and '${what}' needs one issue; 'drip verify ${k.as_str()}' lists open verify=N issues")
+    }
+    node_key(raw)?
+}
+
+priv fn verify_act(inv: Invocation) -> VerifyAct fails { CliError } {
+    let (pass, fail_flag) = (inv.has("--pass"), inv.has("--fail"))
+    if pass && fail_flag { fail CliError.usage("--pass and --fail exclude each other; give one") }
+    if pass || fail_flag {
+        let what = if pass { "verify --pass" } else { "verify --fail" }
+        only(inv, what, 1, [if pass { "--pass" } else { "--fail" }, "--comment", "--expected-seq", "--idem"])?
+        return .Record { node: verify_key(inv, what)?, pass, expected: number_option(inv, "--expected-seq")? }
+    }
+    for f in ["--comment", "--expected-seq"] { if inv.has(f) { fail CliError.usage("${f} goes with --pass or --fail") } }
+    only(inv, "verify", 1, [])?
+    let .Some(raw) = inv.operands.get_view(0) else { return .List(.None) }
+    match try node_key(raw) {
+        .Ok(k) => .Show(k),
+        .Err(_) => .List(.Some(stream_named(raw)?)),
+    }
+}
+
+priv fn verify_command(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+    match verify_act(inv)? {
+        .List(named) => verify_list(s, if named is .Some(_) { named.clone() } else { s.stream.clone() }, as_json)?,
+        .Show(k) => verify_show(s, k.as_str(), as_json)?,
+        .Record { node, pass, expected } => {
+            let comment = decision_comment(inv)?
+            let doc = verify_record(s, node.as_str(), pass, expected, comment, idem)?
+            either<drip.server.VerdictRecordedDoc>(as_json, doc, verdict_recorded_text(doc))
+        },
+    }
+}
+
+priv fn verify_list(s: Server, stream: Option<drip.domain.StreamKey>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let path = "/verdicts"
+    if stream is .Some(k) { path.push("?stream=${k.as_str()}") }
+    let docs = decoded<Vec<drip.server.VerdictItemDoc>>(s.get(path)?)?
+    let text = if docs.is_empty() { "no issue awaits verification\n" } else { "" }
+    for v in docs {
+        let pill = if !v.failed.is_empty() { "[VERIFY FAIL]" } else { "[VERIFY ${v.passed.len()}/${v.required}]" }
+        let note: str = match v.conflict_reason {
+            .Some(why) => "  (conflict: ${why})",
+            .None => if v.can_verify { "" } else { "  (cannot verify)" },
+        }
+        text.push("${v.key}  [${terminal_text(v.status)}]  ${pill}  ${terminal_text(v.title)}${note}\n")
+    }
+    if docs.get_view(0) is .Some(v) { text.push("next: drip verify ${v.key}\n") }
+    either<Vec<drip.server.VerdictItemDoc>>(as_json, docs, text)
+}
+
+priv fn verify_show(s: Server, key: str, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let standing = decoded<drip.server.NodeVerdictsDoc>(s.get("/nodes/${key}/verdicts")?)?
+    let node = node_doc_of(s, key)?
+    let blocks = decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key}/blocks")?)?
+    let review = VerifyReview { standing: standing.clone(), node: node.clone(), blocks: blocks.clone() }
+    if as_json { return json_reply<VerifyReview>(review) }
+    let names = names_of(s)
+    let text = node_facts(node, around(s, node), names)
+    text.push("subject     seq=${standing.subject_seq}\n")
+    let passed_names = [named(e.verifier, names) for e in standing.passed]
+    let failed_names = [named(e.verifier, names) for e in standing.failed]
+    let author_names = [named(a, names) for a in standing.work_authors]
+    text.push("passed      ${standing.passed.len()}/${standing.required}${if passed_names.is_empty() { "" } else { " (${std.text.join(passed_names, ", ")})" }}\n")
+    if !failed_names.is_empty() { text.push("failed      ${standing.failed.len()} (${std.text.join(failed_names, ", ")})\n") }
+    if !author_names.is_empty() { text.push("builders    ${std.text.join(author_names, ", ")}\n") }
+    let eligibility: str = if standing.can_verify {
+        "yes"
+    } else if standing.conflict_reason is .Some(why) {
+        "no (${why})"
+    } else if standing.required == 0 {
+        "no (not a verify=N issue)"
+    } else if drip.state.is_closed_status(standing.status) {
+        "no (closed)"
+    } else {
+        "no (missing verify right)"
+    }
+    text.push("can verify  ${eligibility}\n")
+    text.push(blocks_text(s, key, blocks, names))
+    if standing.can_verify {
+        let seen = "--expected-seq ${standing.subject_seq}"
+        text.push("\nto fail it: drip verify ${key} --fail ${seen}\nnext: drip verify ${key} --pass ${seen}\n")
+    }
+    reply(text)
+}
+
+priv fn verify_record(
+    s: Server,
+    key: str,
+    pass: bool,
+    expected: Option<u64>,
+    comment: str,
+    idem: Option<str>,
+) -> drip.server.VerdictRecordedDoc needs { http.Call } fails { CliError } {
+    let body = drip.server.VerdictBody {
+        pass: .Some(pass),
+        expected_seq: expected,
+        comment: if comment.is_empty() { .None } else { .Some(comment.clone()) },
+    }
+    decoded<drip.server.VerdictRecordedDoc>(s.send(.Post, "/nodes/${key}/verdicts", std.json.encode<drip.server.VerdictBody>(body), idem)?)?
+}
+
+priv fn verdict_recorded_text(d: drip.server.VerdictRecordedDoc) -> str {
+    let verb = if d.passed { "passed" } else { "failed" }
+    let prefix = if d.replayed { "already " } else { "" }
+    let progress = "${d.standing.passed.len()}/${d.standing.required} passed"
+    let failed_note = if d.standing.failed.is_empty() { "" } else { ", ${d.standing.failed.len()} failed" }
+    let closed_note = if d.closed { " — quorum reached, closed to done" } else { "" }
+    let replay_note = if d.replayed { " (replayed)" } else { "" }
+    "${prefix}${verb} ${d.node} (${progress}${failed_note}, subject=${d.subject_seq}, seq=${d.seq})${closed_note}${replay_note}\n"
+}

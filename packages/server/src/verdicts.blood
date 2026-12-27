@@ -1,0 +1,260 @@
+/// drip.server — Independent verification verdicts (`verify=N`).
+///
+/// Any node labelled `verify=N` (`N` in `1..=64`) requires `N` distinct independent verifiers
+/// holding `Right.Verify` to record `PASS` on its current `verify_subject_seq`, with zero standing
+/// `FAIL` verdicts, before it auto-closes. Separation of duty (no self-verification and no
+/// descendant-verification at any bot depth) is proven structurally by the kernel's `VerdictProof`.
+namespace drip.server
+
+/// One live verdict record on a node's current subject.
+@derive(std.Json)
+pub struct VerdictEntryDoc {
+    pub seq: u64
+    pub verifier: str
+    pub cap: str
+    pub passed: bool
+    pub subject_seq: u64
+}
+
+/// Live verification standing of one node, from the caller's perspective.
+@derive(std.Json)
+pub struct VerdictStandingDoc {
+    pub required: u64
+    pub subject_seq: u64
+    pub passed: Vec<VerdictEntryDoc>
+    pub failed: Vec<VerdictEntryDoc>
+    pub satisfied: bool
+    pub can_verify: bool
+    pub conflict_reason: Option<str> = .None
+}
+
+/// One node as `GET /api/v1/verdicts` lists it.
+@derive(std.Json)
+pub struct VerdictItemDoc {
+    pub key: str
+    pub title: str
+    pub status: str
+    pub required: u64
+    pub subject_seq: u64
+    pub passed: Vec<VerdictEntryDoc>
+    pub failed: Vec<VerdictEntryDoc>
+    pub satisfied: bool
+    pub can_verify: bool
+    pub conflict_reason: Option<str> = .None
+}
+
+/// Detailed verification standing for one node: `GET /api/v1/nodes/{key}/verdicts`.
+@derive(std.Json)
+pub struct NodeVerdictsDoc {
+    pub key: str
+    pub title: str
+    pub status: str
+    pub required: u64
+    pub subject_seq: u64
+    pub passed: Vec<VerdictEntryDoc>
+    pub failed: Vec<VerdictEntryDoc>
+    pub satisfied: bool
+    pub can_verify: bool
+    pub conflict_reason: Option<str> = .None
+    pub work_authors: Vec<str>
+}
+
+/// Strict request body for `POST /api/v1/nodes/{key}/verdicts`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct VerdictBody {
+    pub pass: Option<bool> = .None
+    pub expected_seq: Option<u64> = .None
+    pub comment: Option<str> = .None
+}
+
+/// Response of `POST /api/v1/nodes/{key}/verdicts`.
+@derive(std.Json)
+pub struct VerdictRecordedDoc {
+    pub node: str
+    pub passed: bool
+    pub subject_seq: u64
+    pub seq: u64
+    pub closed: bool
+    pub replayed: bool
+    pub standing: VerdictStandingDoc
+}
+
+priv fn entry_doc(r: drip.state.VerdictRecord) -> VerdictEntryDoc {
+    VerdictEntryDoc {
+        seq: r.seq,
+        verifier: r.verifier.as_str(),
+        cap: r.cap.as_str(),
+        passed: r.passed,
+        subject_seq: r.subject_seq,
+    }
+}
+
+priv fn conflict_reason_for(st: drip.state.WorldState, k: drip.domain.NodeKey, who: drip.domain.PrincipalId) -> Option<str> {
+    match st.verify_conflict(k, who) {
+        .Some(author) => if author == who { .Some("self_verification") } else { .Some("descendant_verification") },
+        .None => .None,
+    }
+}
+
+priv fn standing_doc(st: drip.state.WorldState, c: Caller, n: drip.state.Node, now: u64) -> VerdictStandingDoc {
+    let vs = drip.engine.verdict_standing(st, n.key, now)
+    let conflict = conflict_reason_for(st, n.key, c.eff.holder)
+    let can_verify = !n.is_closed() && !n.is_gate() && vs.required >= 1 && c.eff.rights.has(.Verify) && conflict is .None
+    VerdictStandingDoc {
+        required: vs.required,
+        subject_seq: vs.subject_seq,
+        passed: [entry_doc(r) for r in vs.passed],
+        failed: [entry_doc(r) for r in vs.failed],
+        satisfied: vs.satisfied,
+        can_verify,
+        conflict_reason: conflict,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /api/v1/verdicts`: open `verify=N` nodes visible to the caller, oldest first.
+/// Optional `?stream=`, `?under=`, and `?state=open|all` (default `open`).
+pub fn ServerState.verdicts(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    let Place { stream, under } = s.place(c, value_of(q, "stream"), value_of(q, "under"))?
+    let all = match value_of(q, "state") ?? "open" {
+        "open" => false,
+        "all" => true,
+        _ => fail ApiError.bad("state must be 'open' or 'all'"),
+    }
+    let now = drip.engine.Clock.now()
+    let st = s.engine.state()
+    let out: Vec<VerdictItemDoc> = []
+    for n in st.nodes() {
+        if n.is_gate() || n.verify_required() == 0 { continue }
+        if !all && n.is_closed() { continue }
+        if !read_sees(st, c.eff.scope, n.key) || !drip.views.is_in_place(st, n.key, stream, under) { continue }
+        let sd = standing_doc(st, c, n, now)
+        out.push(VerdictItemDoc {
+            key: n.key.as_str(),
+            title: n.title.clone(),
+            status: n.status(),
+            required: sd.required,
+            subject_seq: sd.subject_seq,
+            passed: sd.passed,
+            failed: sd.failed,
+            satisfied: sd.satisfied,
+            can_verify: sd.can_verify,
+            conflict_reason: sd.conflict_reason,
+        })
+    }
+    json<Vec<VerdictItemDoc>>(200, out)
+}
+
+/// `GET /api/v1/nodes/{key}/verdicts`: detailed verification standing for one node, including
+/// `work_authors`.
+pub fn ServerState.node_verdicts(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let st = s.engine.state()
+    let n = read_node(st, c.eff.scope, node_key(segment(req, 0))?)?
+    let now = drip.engine.Clock.now()
+    let sd = standing_doc(st, c, n, now)
+    let authors = [a.as_str() for a in st.work_authors(n.key)]
+    json<NodeVerdictsDoc>(200, NodeVerdictsDoc {
+        key: n.key.as_str(),
+        title: n.title.clone(),
+        status: n.status(),
+        required: sd.required,
+        subject_seq: sd.subject_seq,
+        passed: sd.passed,
+        failed: sd.failed,
+        satisfied: sd.satisfied,
+        can_verify: sd.can_verify,
+        conflict_reason: sd.conflict_reason,
+        work_authors: authors,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------------------------
+
+priv fn ServerState.verdict_asked(s: ServerState, c: Caller, req: http.Request) -> drip.domain.NodeKey fails { ApiError } {
+    let k = node_key(segment(req, 0))?
+    s.reach(c, k)?
+    k
+}
+
+priv fn ServerState.record_verdict_cmd(
+    mut s: ServerState,
+    c: Caller,
+    retry: Option<Retry>,
+    node: drip.domain.NodeKey,
+    passed: bool,
+    expected_seq: Option<u64>,
+    comment: str,
+) -> VerdictRecordedDoc needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let cmd: drip.engine.Command = .RecordVerdict { node: node.clone(), passed, expected_seq, comment: comment.clone() }
+    let done = s.apply(c, retry, cmd)?
+    let subject_seq: u64 = match s.engine.event_at(done.seq) catch { e => fail ApiError.from_engine(e) } {
+        .Some(e) => match e.kind {
+            .VerdictRecorded { subject_seq: seq, .. } => seq,
+            _ => s.engine.state().verify_subject_seq(node),
+        },
+        .None => s.engine.state().verify_subject_seq(node),
+    }
+    let st = s.engine.state()
+    let now = drip.engine.Clock.now()
+    let n = st.node(node) ?? fail ApiError.not_found("node ${node.as_str()}")
+    let closed = n.is_closed()
+    let sd = standing_doc(st, c, n, now)
+    VerdictRecordedDoc {
+        node: node.as_str(),
+        passed,
+        subject_seq,
+        seq: done.seq,
+        closed,
+        replayed: done.replayed,
+        standing: sd,
+    }
+}
+
+/// `POST /api/v1/nodes/{key}/verdicts`.
+pub fn ServerState.record_verdict_api(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let k = s.verdict_asked(c, req)?
+    let b = body_of<VerdictBody>(req)?
+    let .Some(passed) = b.pass else { fail ApiError.bad("say 'pass': true or false") }
+    let doc = s.record_verdict_cmd(c, retry_of(req)?, k, passed, b.expected_seq, b.comment ?? "")?
+    json<VerdictRecordedDoc>(200, doc)
+}
+
+/// `POST /n/{key}/verdict`: browser form on `/n/KEY` for recording a Pass/Fail verdict.
+pub fn ServerState.verdict_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    same_origin(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    let back = back_to(form)?
+    let passed: bool = match value_of(form, "pass") ?? "" {
+        "true" => true,
+        "false" => false,
+        _ => fail ApiError.bad("say 'pass': true or false"),
+    }
+    let expected: Option<u64> = match value_of(form, "expected_seq") {
+        .Some(x) => .Some(number("expected_seq", x)?),
+        .None => .None,
+    }
+    let comment = http.Form.get_cloned(form, "comment") ?? ""
+    let k = s.verdict_asked(c, req)?
+    let _ = s.record_verdict_cmd(c, retry_of(req)?, k, passed, expected, comment)?
+    redirect(match back {
+        .Some(n) => n.as_str(),
+        .None => drip.web.node_path(k),
+    })
+}
