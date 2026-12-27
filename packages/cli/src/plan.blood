@@ -84,9 +84,19 @@ priv struct PlannedDoc {
 @derive(std.Json)
 priv struct PlanPreview {
     dry_run: bool
-    stream: str
+    /// Whether a server confirmed the stream and the existing issues that the plan names.
+    checked: bool
+    /// Null when neither the plan nor the command line names one.
+    stream: Option<str>
     create: Vec<PlannedDoc>
     edges: Vec<PlanEdge>
+    /// The new issues that could be started at once.
+    ready: Vec<str>
+    /// The longest chain of open issues that wait for each other: ids of the plan, and keys of the
+    /// existing issues it names. Links of those with others are left out.
+    critical_path: Vec<str>
+    /// How many of these issues wait for each, directly or through others.
+    unblocks_count: Map<str, u64>
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,14 +315,12 @@ priv fn existing_keys(plan: Plan) -> Vec<drip.domain.NodeKey> {
 }
 
 /// Refuses what only the server can tell: a stream or an issue that is not there, a parent in another
-/// stream, or a cycle that closes through links that already exist.
-priv fn check_against(s: Server, plan: Plan, stream: drip.domain.StreamKey) needs { http.Call } fails { CliError } {
+/// stream, or a cycle that closes through links that already exist. Returns the existing issues it names.
+priv fn check_against(s: Server, plan: Plan, stream: drip.domain.StreamKey) -> Map<str, drip.server.NodeDoc> needs { http.Call } fails { CliError } {
+    check_parents(plan, stream)?
     let sources: Set<str> = []
     for n in plan.nodes {
-        if n.parent is .Some(p) && p is .Existing(k) {
-            if k.stream() != stream { fail node_fault(n.id, "its parent ${k.as_str()} is not in stream ${stream.as_str()}") }
-            sources.insert(k.as_str())
-        }
+        if n.parent is .Some(p) && p is .Existing(k) { sources.insert(k.as_str()) }
     }
     let targets: Set<str> = []
     for e in plan.edges {
@@ -321,9 +329,17 @@ priv fn check_against(s: Server, plan: Plan, stream: drip.domain.StreamKey) need
     }
     let known: Vec<str> = [d.key.clone() for d in stream_docs(s)?]
     if !known.contains(stream.as_str()) { fail CliError.of(.NotFound, "not_found", "stream ${stream.as_str()} not found") }
-    for k in existing_keys(plan) { let _ = node_doc_of(s, k.as_str())? }
-    if sources.is_empty() || targets.is_empty() { return }
-    refuse_cycle(plan, s.paths(targets.items(), sources)?)?
+    let found: Map<str, drip.server.NodeDoc> = Map.new()
+    for k in existing_keys(plan) { found.insert(k.as_str(), node_doc_of(s, k.as_str())?) }
+    if !sources.is_empty() && !targets.is_empty() { refuse_cycle(plan, s.paths(targets.items(), sources)?)? }
+    found
+}
+
+/// Refuses a parent outside `stream`.
+priv fn check_parents(plan: Plan, stream: drip.domain.StreamKey) fails { CliError } {
+    for n in plan.nodes {
+        if n.parent is .Some(p) && p is .Existing(k) && k.stream() != stream { fail node_fault(n.id, "its parent ${k.as_str()} is not in stream ${stream.as_str()}") }
+    }
 }
 
 /// Which of `sources` each of `targets` already leads to through parents and links. An issue outside
@@ -424,9 +440,15 @@ priv fn plan_text(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { 
     bytes.to_str() catch { _ => fail CliError.usage("the plan on stdin is not UTF-8 text") }
 }
 
-priv fn plan_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Fs, std.sys.Stdio } fails { CliError } {
-    if inv.operands.get_view(0) is .Some(title) { fail CliError.usage("--file takes every title from the plan; leave out TITLE '${title}'") }
-    only(inv, "new --file", 0, ["--file", "--dry-run", "--stream", "--parent", "--idem"])?
+/// A plan as `--file` gives it, with where it goes.
+priv struct PlanFile {
+    plan: Plan
+    /// The stream that the command line, the plan or its parent names.
+    stream: Option<drip.domain.StreamKey>
+}
+
+/// Reads and checks the plan of `inv`, as far as that takes no server.
+priv fn plan_file(inv: Invocation) -> PlanFile needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let doc = plan_doc(plan_text(inv.value("--file") ?? "")?)?
     let under = node_option(inv, "--parent")?
     let flag = "--parent"
@@ -436,19 +458,45 @@ priv fn plan_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool
     }
     let asked = inv.value("--stream")
     if asked is .None { asked = doc.stream.clone() }
-    let named = named_stream(asked, flag, under)?
-    let plan = plan_of(doc.nodes, under)?
-    let stream = stream_or_default(s, named)?
-    check_against(s, plan, stream)?
+    let stream = named_stream(asked, flag, under)?
+    PlanFile { plan: plan_of(doc.nodes, under)?, stream }
+}
+
+/// What is odd about the labels of `plan`.
+priv fn plan_notes(plan: Plan) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for n in plan.nodes {
+        for x in label_notes(n.labels) { out.push(Note.of(x.code, "plan node '${n.id}': ${x.message}")) }
+    }
+    out
+}
+
+/// `drip plan preview`: nothing here can reach a server.
+priv fn plan_preview(inv: Invocation, as_json: bool) -> Reply needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if !inv.has("--file") { fail CliError.usage("missing --file PATH, the plan to preview") }
+    let given = plan_file(inv)?
+    if given.stream is .Some(k) { check_parents(given.plan, k)? }
+    let r = previewed(given.plan, given.stream, .None, as_json)?
+    r.notes.append_move(plan_notes(given.plan))
+    let named = std.text.join([k.as_str() for k in existing_keys(given.plan)], ", ")
+    if !named.is_empty() { r.notes.push(Note.of("not_looked_up", "${named} not looked up; 'drip new --file PATH --dry-run' asks the server about existing issues")) }
+    r
+}
+
+priv fn plan_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if inv.operands.get_view(0) is .Some(title) { fail CliError.usage("--file takes every title from the plan; leave out TITLE '${title}'") }
+    only(inv, "new --file", 0, ["--file", "--dry-run", "--stream", "--parent", "--idem"])?
+    let given = plan_file(inv)?
+    let plan = given.plan
+    let stream = stream_or_default(s, given.stream)?
+    let known = check_against(s, plan, stream)?
     let r = if inv.has("--dry-run") {
-        previewed(plan, stream, as_json)
+        previewed(plan, .Some(stream.clone()), .Some(known), as_json)?
     } else {
         let done = write_plan(s, plan, stream, idem)?
         either<PlanResult>(as_json, done, result_text(done))
     }
-    for n in plan.nodes {
-        for x in label_notes(n.labels) { r.notes.push(Note.of(x.code, "plan node '${n.id}': ${x.message}")) }
-    }
+    r.notes.append_move(plan_notes(plan))
     r
 }
 
@@ -457,9 +505,25 @@ priv fn result_text(d: PlanResult) -> str {
     "${made}${table([(terminal_text(c.id), "-> ${c.key}  ${terminal_text(c.title)}") for c in d.created])}"
 }
 
-priv fn previewed(plan: Plan, stream: drip.domain.StreamKey, as_json: bool) -> Reply {
-    let d = PlanPreview { dry_run: true, stream: stream.as_str(), create: [], edges: [] }
-    let text = "would create ${counted(plan.nodes.len(), "issue")} and ${counted(plan.edges.len(), "link")} in ${d.stream}; nothing was written\n"
+/// What `plan` would make: a list, then a drawing. `known` holds the existing issues it names, or is
+/// `.None` when no server was asked.
+priv fn previewed(plan: Plan, stream: Option<drip.domain.StreamKey>, known: Option<Map<str, drip.server.NodeDoc>>, as_json: bool) -> Reply fails { CliError } {
+    let g = rehearsed(plan, known ?? Map.new())?
+    let place: str = if stream is .Some(k) { " in ${k.as_str()}" } else { "" }
+    let d = PlanPreview {
+        dry_run: true,
+        checked: known is .Some(_),
+        stream: match stream {
+            .Some(k) => .Some(k.as_str()),
+            .None => .None,
+        },
+        create: [],
+        edges: [],
+        ready: g.doc.ready.clone(),
+        critical_path: g.doc.critical_path.clone(),
+        unblocks_count: g.doc.unblocks_count.clone(),
+    }
+    let text = "would create ${counted(plan.nodes.len(), "issue")} and ${counted(plan.edges.len(), "link")}${place}; nothing was written\n"
     let rows: Vec<(str, str)> = []
     for n in plan.nodes {
         let about = terminal_text(n.title.as_str())
@@ -478,5 +542,91 @@ priv fn previewed(plan: Plan, stream: drip.domain.StreamKey, as_json: bool) -> R
         text.push("  ${terminal_text(ref_text(e.from))} blocks ${terminal_text(ref_text(e.to))}\n")
         d.edges.push(PlanEdge { from: ref_text(e.from), to: ref_text(e.to), kind: "blocks" })
     }
+    text.push("\n${g.render(.None, Zoom {})}")
     either<PlanPreview>(as_json, d, text)
 }
+
+/// The status drawn for an existing issue that no server was asked about.
+priv const UNCHECKED: str = "unchecked"
+
+/// The graph `plan` would make, drawn from a throwaway workspace in memory in which it is carried
+/// out, so that what is ready and what is refused is decided by the same code as on a server. Its
+/// issues go by their ids. An existing one is there with its title and status, but none of its other
+/// links, and is never listed as ready.
+priv fn rehearsed(plan: Plan, known: Map<str, drip.server.NodeDoc>) -> Graph fails { CliError } {
+    provide { drip.engine.EventStore.Memory, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } { rehearse(plan, known)? }
+}
+
+/// `why` the rehearsal stopped, as the server would put it.
+priv fn stopped(what: str, why: drip.engine.EngineError) -> CliError { CliError.usage("${what}: ${drip.server.ApiError.from_engine(why).message}") }
+
+priv fn rehearse(plan: Plan, known: Map<str, drip.server.NodeDoc>) -> Graph
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { CliError } {
+    let (stream, top) = (stream_key("PLAN")?, title_of("Preview")?)
+    let eng = drip.engine.Engine.new()
+    let boot = eng.bootstrap_workspace(top) catch { e => fail stopped("cannot preview the plan", e) }
+    let _ = eng.run(boot.token, .CreateStream { key: stream.clone(), title: top }) catch { e => fail stopped("cannot preview the plan", e) }
+    // The engine numbers issues in the order they are made, so these are their names in that order.
+    let names: Vec<str> = []
+    let at: Map<str, drip.domain.NodeKey> = Map.new()
+    let existing = existing_keys(plan)
+    for k in existing {
+        let (title, status) = match known.get_view(k.as_str()) {
+            .Some(n) => (n.title.clone(), n.status.clone()),
+            .None => ("(existing issue)", UNCHECKED.clone()),
+        }
+        let shown = title_of(title)?
+        names.push(k.as_str())
+        at.insert(k.as_str(), drip.domain.NodeKey.of(stream, names.len()))
+        let _ = eng.run(boot.token, .CreateNode { stream: stream.clone(), parent: .None, title: shown, labels: [drip.event.Label.of("status", status)] }) catch {
+            e => fail stopped("cannot preview ${k.as_str()}", e),
+        }
+    }
+    for n in plan.nodes {
+        let parent: Option<drip.domain.NodeKey> = match n.parent {
+            .Some(p) => at.get_cloned(ref_text(p)),
+            .None => .None,
+        }
+        names.push(n.id.clone())
+        at.insert(n.id.clone(), drip.domain.NodeKey.of(stream, names.len()))
+        let labels: Vec<drip.event.Label> = [drip.event.Label.of(k, n.labels.get_cloned(k) ?? "") for k in n.labels.keys()]
+        let _ = eng.run(boot.token, .CreateNode { stream: stream.clone(), parent, title: n.title.clone(), labels }) catch { e => fail stopped("cannot create '${n.id}'", e) }
+    }
+    for e in plan.edges {
+        let (from, to) = (ref_text(e.from), ref_text(e.to))
+        let (.Some(a), .Some(b)) = (at.get_cloned(from), at.get_cloned(to)) else { continue }
+        let _ = eng.run(boot.token, .AddEdge { from: a, to: b, kind: .Blocks }) catch { why => fail stopped("cannot link ${from} to ${to}", why) }
+    }
+    let g = Graph.of_state(eng.state(), stream, drip.engine.Clock.now())
+    g.doc = renamed(g.doc, names, existing.len())
+    g.critical = true
+    g
+}
+
+/// `doc`, whose issue number `i` is called `names[i - 1]`. The first `existing` are not up for grabs.
+priv fn renamed(doc: drip.server.DagDoc, names: Vec<str>, existing: u64) -> drip.server.DagDoc {
+    let to: Map<str, str> = Map.new()
+    for i in 0..names.len() { to.insert("PLAN-${i + 1}", names[i].clone()) }
+    let out = doc.clone()
+    for i in 0..out.nodes.len() {
+        let n = doc.nodes[i].clone()
+        n.key = plan_name(to, n.key)
+        if n.parent is .Some(p) { n.parent = .Some(plan_name(to, p)) }
+        n.children = plan_names(to, n.children)
+        n.blocked_by = plan_names(to, n.blocked_by)
+        n.blocks = plan_names(to, n.blocks)
+        if names.slice(0, existing).contains(n.key) { n.ready = false }
+        out.nodes[i] = n
+    }
+    out.ready = [n.key.clone() for n in out.nodes if n.ready]
+    out.edges = [drip.server.EdgeDoc { from: plan_name(to, e.from), to: plan_name(to, e.to), kind: e.kind.clone() } for e in doc.edges]
+    out.layers = [plan_names(to, l) for l in doc.layers]
+    out.critical_path = plan_names(to, doc.critical_path)
+    out.unblocks_count = Map.new()
+    for k in doc.unblocks_count.keys() { out.unblocks_count.insert(plan_name(to, k), doc.unblocks_count.get_cloned(k) ?? 0) }
+    out
+}
+
+priv fn plan_name(to: Map<str, str>, key: str) -> str { to.get_cloned(key) ?? key.clone() }
+
+priv fn plan_names(to: Map<str, str>, keys: Vec<str>) -> Vec<str> { [plan_name(to, k) for k in keys] }

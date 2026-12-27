@@ -1,0 +1,162 @@
+/// Tests for `drip search`, the `drip_search` tool, `drip dag --critical` and `drip plan preview`.
+/// The harness is in `cli_tests.blood` and `mcp_tools_tests.blood`.
+namespace drip.cli
+
+test "search prints ranked issues with what matched, and says when there is more or nothing" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["stream", "OPS", "Operations"])?.status == 0
+                assert cli_as(root, ["new", "Fix the parser", "--stream", "ENG", "--label", "status=todo"])?.status == 0
+                assert cli_as(root, ["new", "Write docs", "--stream", "ENG"])?.status == 0
+                assert cli_as(root, ["new", "Deploy", "--stream", "OPS"])?.status == 0
+                assert cli_as(root, ["note", "ENG-2", "finding@1", "Explain how the **parser**\nrecovers"])?.status == 0
+                assert cli_as(root, ["search", "PARSER"])?.out == "ENG-1  [todo]  Fix the parser  (title)\nENG-2  [backlog]  Write docs  (finding@1)\n    Explain how the parser recovers\n"
+                // Words need no quotes, and those that are not found do no harm.
+                assert cli_as(root, ["search", "eng-2", "parser", "50%&x=1"])?.out.starts_with("ENG-2  [backlog]  Write docs  (key, finding@1)\n")
+                assert cli_as(root, ["search", "parser", "--limit", "1"])?.out.ends_with("  (title)\n1 of 2 shown; for more, --limit N up to 100\n")
+                assert cli_as(root, ["search", "parser", "--status", "todo|done"])?.out.starts_with("ENG-1 ") && cli_as(root, ["search", "deploy", "--stream", "ENG"])?.out == ""
+                let doc = std.json.decode<drip.server.SearchDoc>(cli_as(root, ["search", "parser", "--json"])?.out)?
+                assert doc.query == "parser" && doc.total == 2 && doc.hits[1].snippet == "Explain how the parser recovers"
+                let none = cli_as(root, ["search", "zebra"])?
+                assert none.status == 0 && none.out == "" && none.err.contains("nothing you may see matches 'zebra'")
+                let wrong: Vec<Vec<str>> = [["search"], ["search", "?!"], ["search", "x", "--limit", "0"], ["search", "x", "--limit", "101"], ["search", "x", "--stream", "eng"]]
+                for bad in wrong { assert cli_as(root, bad)?.status == 2 }
+                assert cli_as(root, ["search", "x", "--stream", "NONE"])?.status == 3
+
+                assert told(root, "drip_search", "{\"query\":\"parser\",\"limit\":1}")? == "2 found, 1 listed. Next: drip_show with a key."
+                let hits = tool(root, "drip_search", "{\"query\":\"parser\",\"status\":\"todo\"}")?.get("hits")?
+                assert hits.len() == 1 && hits.at(0)?.get("key")?.as_str() == .Some("ENG-1") && hits.at(0)?.get("snippet")?.as_str() == .Some("Fix the parser")
+            }
+        }
+    }
+}
+
+test "text that others wrote cannot steer the terminal of a search" {
+    let h = drip.server.SearchHitDoc { key: "ENG-1", stream: "ENG", title: "A\u{1b}[31m", status: "to\ndo", score: 1.0, matched_in: ["title"], snippet: "x\u{1b}]0;y" }
+    assert hit_lines(h) == "ENG-1  [to do]  A [31m  (title)\n    x ]0;y\n"
+}
+
+test "dag --critical marks the longest open chain and what each issue holds up" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Ship"])?.status == 0
+                assert cli_as(root, ["dag", "--critical"])?.out.ends_with("Critical path: none, since no open issue here waits for another\n")
+                for t in ["Design", "Build", "Test"] { assert cli_as(root, ["new", t.clone(), "--parent", "ENG-1"])?.status == 0 }
+                assert cli_as(root, ["new", "Order parts"])?.status == 0
+                for l in [["ENG-2", "ENG-3"], ["ENG-3", "ENG-4"], ["ENG-5", "ENG-2"]] { assert cli_as(root, ["link", l[0].clone(), l[1].clone()])?.status == 0 }
+                assert cli_as(root, ["dag", "--critical"])?.out == """
+                    ENG-1 Ship [backlog]
+                    ├── ENG-2 Design [backlog] [CRITICAL] (blocked by: ENG-5) (unblocks 2)
+                    ├── ENG-3 Build [backlog] [CRITICAL] (blocked by: ENG-2) (unblocks 1)
+                    └── ENG-4 Test [backlog] [CRITICAL] (blocked by: ENG-3)
+                    ENG-5 Order parts [backlog] [CRITICAL] [READY] (unblocks 3)
+                    Ready Frontier (1): ENG-5
+                    Critical path (4): ENG-5 -> ENG-2 -> ENG-3 -> ENG-4
+
+                    """
+                // Below one issue, the path is of that part alone, in text, in JSON and zoomed.
+                assert cli_as(root, ["dag", "--critical", "--under", "ENG-1"])?.out.ends_with("Critical path (3): ENG-2 -> ENG-3 -> ENG-4\n")
+                let part = std.json.decode<drip.server.DagDoc>(cli_as(root, ["dag", "--under", "ENG-1", "--json"])?.out)?
+                assert part.critical_path == ["ENG-2", "ENG-3", "ENG-4"] && part.unblocks_count.keys() == ["ENG-1", "ENG-2", "ENG-3", "ENG-4"] && part.unblocks_count.get_cloned("ENG-2") == .Some(2)
+                let far = std.json.decode<ZoomDoc>(cli_as(root, ["dag", "--depth", "0", "--json"])?.out)?
+                assert far.nodes.len() == 2 && far.critical_path.len() == 4 && far.unblocks_count.get_cloned("ENG-5") == .Some(3)
+                assert !cli_as(root, ["dag"])?.out.contains("ritical") && !cli_as(root, ["dag"])?.out.contains("unblocks")
+                assert cli_as(root, ["dag", "--critical", "--under", "ENG-9"])?.status == 3
+            }
+        }
+    }
+}
+
+priv const HOUSE: str = """
+    {"stream": "ENG", "nodes": [
+      {"id": "house", "title": "House", "milestone": true},
+      {"id": "roof", "title": "Roof", "parent": "house", "needs": ["walls"]},
+      {"id": "walls", "title": "Walls", "parent": "house", "needs": ["ENG-2"], "labels": ["area=brick"]},
+      {"id": "garden", "title": "Garden", "parent": "house"},
+      {"id": "ok", "title": "Move in?", "gate": true, "needs": ["roof"]}
+    ]}
+    """
+
+/// How `HOUSE` is drawn while ENG-2 is open, after ENG-2 itself.
+priv const HOUSE_DRAWN: str = """
+    house House [backlog] [MILESTONE]
+    ├── roof Roof [backlog] [CRITICAL] (blocked by: walls) (unblocks 1)
+    ├── walls Walls [backlog] [CRITICAL] (blocked by: ENG-2) (unblocks 2)
+    └── garden Garden [backlog] [READY]
+    ok Move in? [backlog] [GATE] [CRITICAL] (blocked by: roof)
+    Ready Frontier (1): garden
+    Critical path (4): ENG-2 -> walls -> roof -> ok
+
+    """
+
+test "plan preview draws a plan without a server" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let dir = std.r#test.TempDir.with_prefix("drip-preview")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = std.path.join(std.r#test.TempDir.path(dir), "plan.json")
+            std.sys.write_text(path, HOUSE)?
+            let r = cli(["plan", "preview", "--file", path.clone()])?
+            assert r.status == 0 && r.out.starts_with("would create 5 issues and 3 links in ENG; nothing was written\n") && r.err.contains("ENG-2 not looked up")
+            assert r.out.contains("ENG-2 (existing issue) [unchecked] [CRITICAL] (unblocks 3)\n") && r.out.ends_with(HOUSE_DRAWN)
+            let doc = std.json.decode<PlanPreview>(cli(["plan", "preview", "--file", path.clone(), "--json"])?.out)?
+            assert doc.dry_run && !doc.checked && doc.ready == ["garden"] && doc.critical_path == ["ENG-2", "walls", "roof", "ok"] && doc.unblocks_count.get_cloned("walls") == .Some(2)
+        }
+    }
+}
+
+test "a dry run draws the plan with what the server knows of existing issues" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-preview")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = std.path.join(std.r#test.TempDir.path(dir), "plan.json")
+            std.sys.write_text(path, HOUSE)?
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Lay bricks"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let dry: Vec<str> = ["new", "--file", path.clone(), "--dry-run"]
+                let open = cli_as(root, dry)?
+                assert open.err == "" && open.out.contains("ENG-2 Lay bricks [backlog] [CRITICAL] (unblocks 3)\n") && open.out.ends_with(HOUSE_DRAWN)
+                // Once that is done, what waited for it is ready.
+                assert cli_as(root, ["edit", "ENG-2", "--status", "done"])?.status == 0
+                let next = std.json.decode<PlanPreview>(cli_as(root, plus(dry, ["--json"]))?.out)?
+                assert next.checked && next.ready == ["walls", "garden"] && next.critical_path == ["walls", "roof", "ok"]
+            }
+        }
+    }
+}
+
+test "plan preview refuses what an import would, and needs a file" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let dir = std.r#test.TempDir.with_prefix("drip-preview")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = std.path.join(std.r#test.TempDir.path(dir), "plan.json")
+            let bad: Vec<(str, str)> = [
+                ("{\"nodes\":[]}", "has no nodes"), ("{\"nodes\":[{\"id\":\"a\",\"title\":\"A\",\"needs\":[\"b\"]},{\"id\":\"b\",\"title\":\"B\",\"needs\":[\"a\"]}]}", "has a cycle"),
+                ("{\"stream\":\"ENG\",\"nodes\":[{\"id\":\"a\",\"title\":\"A\",\"parent\":\"OPS-1\"}]}", "is not in stream ENG"),
+            ]
+            for b in bad {
+                std.sys.write_text(path, b.0)?
+                let r = cli(["plan", "preview", "--file", path.clone()])?
+                assert r.status == 2 && r.out == "" && r.err.contains(b.1)
+            }
+            assert cli(["plan", "preview"])?.err.contains("missing --file PATH") && cli(["plan"])?.status == 2 && cli(["plan", "preview", "--file", "${path}.no"])?.status == 3
+            // A plan that names no stream, and an id that would steer the terminal.
+            std.sys.write_text(path, "{\"nodes\":[{\"id\":\"a\\u001b[1m\",\"title\":\"A\"}]}")?
+            let r = cli(["plan", "preview", "--file", path.clone()])?
+            assert r.status == 0 && r.err == "" && r.out.starts_with("would create 1 issue and 0 links; nothing") && !r.out.contains("\u{1b}")
+            assert std.json.decode<PlanPreview>(cli(["plan", "preview", "--file", path.clone(), "--json"])?.out)?.stream is .None
+        }
+    }
+}

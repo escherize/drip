@@ -66,11 +66,12 @@ No tool changes a status. If your team reviews work in `in-review`, run `drip ed
 
 ## Tools
 
-A client is shown only the tools its rights allow. A bot with `read,write,claim` sees 13 of these 17.
+A client is shown only the tools its rights allow. A bot with `read,write,claim` sees 14 of these 18.
 
 | Tool | What it does | Right |
 | --- | --- | --- |
 | `drip_whoami` | Show your identity, scope, rights and expiry | none |
+| `drip_search` | Search titles, labels and notes, best match first | `read` |
 | `drip_ready` | List issues that are open, unblocked and unclaimed | `read` |
 | `drip_show` | Read an issue, its links, lease and newest notes | `read` |
 | `drip_check_access` | Explain what you may do to one issue or stream | `read` |

@@ -122,6 +122,12 @@ pub struct DagDoc {
     /// Node keys by Sugiyama layer.
     pub layers: Vec<Vec<str>>
     pub ready: Vec<str>
+    /// The longest chain of open nodes that block each other, first blocker first; one node when
+    /// nothing open waits for anything (`drip.analysis`). It and the counts are of `nodes` alone.
+    /// Servers before v0.6 leave both out.
+    pub critical_path: Vec<str> = []
+    /// How many open nodes wait for each open node, directly or through others.
+    pub unblocks_count: Map<str, u64> = Map.new()
 }
 
 @derive(std.Json)
@@ -929,6 +935,7 @@ pub enum ApiOp {
     Events
     EventStream
     Inbox
+    Search
     Wait
     VerifyLog
 }
@@ -1168,6 +1175,7 @@ priv fn ServerState.api_read(mut s: ServerState, op: ApiOp, req: http.Request, c
             return json<EventsDoc>(200, EventsDoc { events: [event_doc(e) for e in page.events], next_after: page.examined })
         },
         .EventStream => return s.event_stream(req, c)?,
+        .Search => return s.search(req, c)?,
         _ => {},
     }
     c.need(.Read)?
@@ -1219,7 +1227,15 @@ priv fn api_read_on(
         },
         .StreamDag => {
             let info = read_stream(st, scope, stream_key(segment(req, 0))?)?
-            json<DagDoc>(200, read_dag_doc(st, scope, now, info.key)?)
+            let doc = read_dag_doc(st, scope, now, info.key)?
+            if value_of(query_of(req)?, "under") is .Some(u) {
+                let root = read_node(st, scope, node_key(u)?)?.key
+                if root.stream() != info.key { fail ApiError.not_found("${root.as_str()} in stream ${info.key.as_str()}") }
+                let below: Set<str> = []
+                for k in st.dag().subtree(root) { below.insert(k.as_str()) }
+                doc = doc.part(below).analyzed(st)
+            }
+            json<DagDoc>(200, doc)
         },
         .Node => json<NodeDoc>(200, read_node_doc(st, now, read_node(st, scope, node_key(segment(req, 0))?)?)),
         .Edges => {
@@ -1317,6 +1333,39 @@ priv fn ServerState.access_check(s: ServerState, q: [(str, str)], c: Caller) -> 
     .Some(drip.ocap.explain_access(st, eff, target, now))
 }
 
+/// The part of `d` with only the nodes in `kept`, and every edge that touches one. Its analysis is
+/// left out: `DagDoc.analyzed` makes a new one.
+pub fn DagDoc.part(d: DagDoc, kept: Set<str>) -> DagDoc {
+    let layers: Vec<Vec<str>> = []
+    for l in d.layers {
+        let row: Vec<str> = [x.clone() for x in l if kept.contains(x)]
+        if !row.is_empty() { layers.push(row) }
+    }
+    DagDoc {
+        nodes: [n.clone() for n in d.nodes if kept.contains(n.key)],
+        edges: [e.clone() for e in d.edges if kept.contains(e.from) || kept.contains(e.to)],
+        layers,
+        ready: [x.clone() for x in d.ready if kept.contains(x)],
+    }
+}
+
+/// `d` with the critical path and the counts of its own nodes, which are in `st`.
+pub fn DagDoc.analyzed(move d: DagDoc, st: drip.state.WorldState) -> DagDoc {
+    let keys: Vec<drip.domain.NodeKey> = []
+    for n in d.nodes {
+        if (try drip.domain.NodeKey.parse(n.key)).ok() is .Some(k) { keys.push(k.clone()) }
+    }
+    d.with_analysis(drip.analysis.analyze_dag(st, keys))
+}
+
+/// `d` with what `found` says about it.
+pub fn DagDoc.with_analysis(move d: DagDoc, found: drip.analysis.DagAnalysis) -> DagDoc {
+    d.critical_path = keys_of(found.critical_path)
+    d.unblocks_count = Map.new()
+    found.unblocks_count.for_each { k, n => d.unblocks_count.insert(k.as_str(), n) }
+    d
+}
+
 /// The visible work graph of one stream.
 priv fn read_dag_doc(st: drip.state.WorldState, scope: drip.ocap.CapScope, now: u64, stream: drip.domain.StreamKey) -> DagDoc fails { ApiError } {
     let dag = st.dag()
@@ -1338,7 +1387,7 @@ priv fn read_dag_doc(st: drip.state.WorldState, scope: drip.ocap.CapScope, now: 
         let row: Vec<str> = [k.as_str() for k in l if members.contains(k)]
         if !row.is_empty() { doc.layers.push(row) }
     }
-    doc
+    doc.analyzed(st)
 }
 
 /// Server-Sent Events: every visible event after the cursor as a `drip-event` frame whose `id`

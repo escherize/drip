@@ -1,0 +1,77 @@
+/// drip.server — `GET /api/v1/search`: full-text search over what the caller may see.
+///
+/// The search runs on the caller's projection of the state and is handed only the keys in their
+/// reach. So neither a hit, a snippet, the total nor a score tells anything about the rest of the
+/// workspace. With `?at=` it runs on the workspace as it was, which `drip.server` shows them as
+/// replay does: through what they reach today, and without text that has been redacted since.
+namespace drip.server
+
+/// The longest query taken, in bytes.
+pub const MAX_QUERY_BYTES: u64 = 1024
+
+@derive(std.Json)
+pub struct SearchHitDoc {
+    pub key: str
+    pub stream: str
+    pub title: str
+    pub status: str
+    /// Higher is better; comparable only within one answer.
+    pub score: f64
+    /// `key`, `title`, `labels` or the schema of a block, such as `proof@1`.
+    pub matched_in: Vec<str>
+    /// One line of plain text around the best mention.
+    pub snippet: str
+}
+
+@derive(std.Json)
+pub struct SearchDoc {
+    pub query: str
+    /// How many issues match, listed or not.
+    pub total: u64
+    /// Best first.
+    pub hits: Vec<SearchHitDoc>
+}
+
+/// Answers `?q=`, narrowed by `?stream=` and `?status=`, with at most `?limit=` hits, as of `?at=`.
+pub fn ServerState.search(mut s: ServerState, req: http.Request, c: Caller) -> http.Response needs { drip.engine.EventStore } fails { ApiError } {
+    c.need(.Read)?
+    let q = query_of(req)?
+    let .Some(text) = value_of(q, "q") else {
+        fail ApiError.of(400, "missing_param", "give ?q=WORDS").hinted("?q=WORDS&stream=KEY&status=S&limit=N searches titles, labels and notes; &at=SEQ searches them as they were")
+    }
+    if text.len() > MAX_QUERY_BYTES { fail ApiError.bad("q must be at most ${MAX_QUERY_BYTES} bytes") }
+    if drip.search.terms_of(text).is_empty() { fail ApiError.bad("q must hold a letter or a digit") }
+    let limit = match value_of(q, "limit") {
+        .Some(n) => std.num.min(number("limit", n)?, drip.search.MAX_LIMIT),
+        .None => drip.search.DEFAULT_LIMIT,
+    }
+    let ask = drip.search.Query { text: text.clone(), stream: s.place(c, value_of(q, "stream"), .None)?.stream, status: value_of(q, "status"), limit }
+    let found = if http.Form.get_cloned(q, "at") is .Some(at) {
+        let past = s.past(c, at)?
+        find_in(past.moment.state, s.engine.blobs(), past.reach, ask)
+    } else if read_unscoped(c.eff.scope) {
+        let st = s.engine.state()
+        drip.search.search_nodes(st, s.engine.blobs(), st.dag().nodes(), ask)
+    } else {
+        let reach = drip.state.Reach.of(s.engine.state(), c.eff)
+        find_in(s.engine.state().project(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE), s.engine.blobs(), reach, ask)
+    }
+    json<SearchDoc>(200, SearchDoc {
+        query: text,
+        total: found.total,
+        hits: [SearchHitDoc {
+            key: h.key.as_str(),
+            stream: h.key.stream().as_str(),
+            title: h.title.clone(),
+            status: h.status.clone(),
+            score: std.f64.round(h.score * 1000.0) / 1000.0,
+            matched_in: h.matched_in.clone(),
+            snippet: h.snippet.clone(),
+        } for h in found.hits],
+    })
+}
+
+/// Searches those nodes of the projection `st` that `reach` holds, and none of its stubs.
+priv fn find_in(st: drip.state.WorldState, blobs: drip.event.BlobStore, reach: drip.state.Reach, q: drip.search.Query) -> drip.search.Found {
+    drip.search.search_nodes(st, blobs, [k.clone() for k in st.dag().nodes() if reach.nodes.contains(k)], q)
+}
