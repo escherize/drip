@@ -1,0 +1,65 @@
+/// `drip attach-file`, and what `drip_show` says of its files, against the real server and store.
+namespace drip.cli
+
+test "attach-file uploads a file, and show, MCP and redact deal with it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = std.r#test.TempDir.path(dir).clone()
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\nabcd"
+        let shot = std.path.join(at, "my shot&1.png")
+        std.sys.Fs.write(shot, png)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), drip.server.DripApp.Blobs(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let r = cli_as(root, ["attach-file", "eng-1", shot.clone(), "--alt", "A & B", "--json", "--idem", "k"])?
+                assert r.status == 0
+                let doc = std.json.decode<drip.server.AttachedDoc>(r.out)?
+                assert doc.filename == "my shot&1.png" && doc.mime == "image/png" && doc.alt == "A & B" && doc.bytes == 12
+                let again = cli_as(root, ["attach-file", "ENG-1", shot, "--alt", "A & B", "--idem", "k"])?
+                assert again.out == "attached my shot&1.png to ENG-1 seq=${doc.seq}\nhttp://local/blobs/${doc.hash}\n"
+                let served = http.Call.execute(http.ClientRequest.get("http://local${doc.url}").with_bearer(root)?)?
+                assert served.status == 200 && served.bytes() == png
+
+                let shown = tool(root, "drip_show", "{\"node\":\"ENG-1\",\"notes\":0}")?.get("attachments")?
+                assert shown.len() == 1 && text_in(shown.at(0)?, "url")? == doc.url && text_in(shown.at(0)?, "alt")? == "A & B" && number_in(shown.at(0)?, "seq")? == doc.seq
+
+                // While the issue is claimed, it takes the fence.
+                let claim = std.json.decode<drip.server.AppliedDoc>(cli_as(root, ["claim", "ENG-1", "--json"])?.out)?.claim ?? fail std.NotFound {}
+                let note = std.path.join(at, "NOTES.MD")
+                std.sys.write_text(note, "# Notes\n")?
+                assert cli_as(root, ["attach-file", "ENG-1", note.clone()])?.status == 4
+                assert cli_as(root, ["attach-file", "ENG-1", note, "--fence", "${claim.fence}"])?.status == 0
+
+                let s = Server.at("http://local", .Some(root.clone()))?
+                let IssueDoc { blocks, .. } = issue_doc(s, "ENG-1")?
+                assert [b.attachment() for b in blocks if b.attachment() is .Some(_)].len() == 2
+                assert cli_as(root, ["log", "--redact", blocks[0].payload.clone()])?.status == 0
+                assert http.Call.execute(http.ClientRequest.get("http://local${doc.url}").with_bearer(root)?)?.status == 410
+                assert issue_doc(s, "ENG-1")?.blocks[0].attachment() is .None
+                // Its text cannot be written by hand.
+                let forged = refusal(cli_as(root, ["note", "ENG-1", "attachment@1", "{}", "--fence", "${claim.fence}", "--json-errors"])?)?
+                assert forged.exit == 2 && forged.message.contains("uploading")
+            }
+        }
+    }
+}
+
+test "attach-file refuses a file the server would not take, before sending it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = std.r#test.TempDir.path(dir).clone()
+        for (name, text) in [("page.html", "<p>"), ("a.svg", "<svg/>"), ("noext", "x"), ("fake.png", "<html>"), ("empty.txt", "")] {
+            std.sys.write_text(std.path.join(at, name), text)?
+            assert (try attachable(std.path.join(at, name))) is .Err(e) && e.exit == Exit.Usage && e.message.contains(name)
+        }
+        assert (try attachable(at)) is .Err(e) && e.message.contains("not a regular file")
+        assert (try attachable(std.path.join(at, "gone.png"))) is .Err(e) && e.exit == Exit.NotFound
+        let big = std.path.join(at, "big.txt")
+        std.sys.write_text(big, "a".repeat(drip.server.MAX_ATTACHMENT + 1))?
+        assert (try attachable(big)) is .Err(e) && e.message.contains("at most 5242880")
+    }
+}

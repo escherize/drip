@@ -1,0 +1,158 @@
+/// drip.store — The bytes behind attachments.
+///
+/// An attachment is an ordinary `attachment@1` block, whose JSON body names its file by the BLAKE3
+/// digest of the content. The bytes themselves are no part of the event log: they sit in the
+/// `media_blobs` table, once per content, for as long as an unredacted block refers to them.
+/// Redacting the last such block deletes them in the same transaction that blanks its text.
+namespace drip.store
+
+/// The schema of the block that attaches a file to a node.
+pub const ATTACHMENT_SCHEMA: str = "attachment@1"
+
+/// How `drip.event.header_bytes` writes that schema: a length, then the text.
+priv const ATTACHMENT_FIELD: str = "%12:attachment@1;%"
+
+/// The body of an `attachment@1` block.
+@derive(std.Json, Eq, Show)
+pub struct Attachment {
+    /// The BLAKE3 digest of the content, in lowercase hex.
+    pub hash: str
+    /// Where the server serves it: `/blobs/{hash}`.
+    pub url: str
+    pub filename: str
+    pub mime: str
+    pub bytes: u64
+    pub alt: str = ""
+}
+
+/// Stored content.
+@derive(Eq, Show)
+pub struct MediaBlob {
+    pub mime: str
+    pub bytes: Vec<u8>
+    pub created_at: u64
+}
+
+pub service Media {
+    /// Stores `bytes` under their digest, which it returns. Content that is there already stays as
+    /// it is. Until an `attachment@1` block refers to it, `delete_media` and `sweep_media` drop it.
+    fn put_media(mime: str, bytes: [u8], at: u64) -> merkle.Digest fails { drip.engine.StoreError };
+    /// The content at `hash`; fails if it no longer matches its address.
+    fn get_media(hash: merkle.Digest) -> Option<MediaBlob> fails { drip.engine.StoreError };
+    /// Drops the content at `hash` unless an unredacted `attachment@1` block refers to it. Answers
+    /// whether anything was dropped.
+    fn delete_media(hash: merkle.Digest) -> bool fails { drip.engine.StoreError };
+    /// `delete_media` for all stored content: what an upload cut short left behind. Answers how much
+    /// was dropped. Only for a process that is alone on the database.
+    fn sweep_media() -> u64 fails { drip.engine.StoreError };
+    /// The payloads of the redacted `attachment@1` blocks that referred to `hash`. Their text is
+    /// gone, so nothing else can tell.
+    fn redacted_refs(hash: merkle.Digest) -> Vec<merkle.Digest> fails { drip.engine.StoreError };
+}
+
+@derive(sql.Row)
+priv struct MediaRow {
+    mime: str
+    bytes: Vec<u8>
+    size: i64
+    created_at: i64
+}
+
+/// An unredacted `attachment@1` block, by the address of its body.
+priv struct MediaRef {
+    payload: str
+    hash: str
+}
+
+/// The attachment that block body `text` describes, if it describes one.
+pub fn attachment_in(text: str) -> Option<Attachment> {
+    let .Some(a) = (try std.json.decode<Attachment>(text)).ok() else { return .None }
+    if (try digest(a.hash)).is_ok() { .Some(a) } else { .None }
+}
+
+priv fn create_media_tables(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS media_blobs(hash TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS media_redactions(payload TEXT PRIMARY KEY NOT NULL, hash TEXT NOT NULL)")?
+}
+
+/// Every unredacted `attachment@1` block of the log.
+priv fn live_refs(mut tx: sql.Tx) -> Vec<MediaRef> needs { sql.Db } fails { sql.Error, drip.engine.StoreError } {
+    let out: Vec<MediaRef> = []
+    // The pattern may also match a label or a title that quotes it; the decoded event decides.
+    for row in tx.query_as<EventRow>(sql"SELECT seq, header, event_hash, merkle_root FROM events WHERE header LIKE $ATTACHMENT_FIELD")? {
+        let e = decode_event(row)?
+        let ours = e.kind is .BlockAppended { schema, .. } && schema.as_str() == ATTACHMENT_SCHEMA
+        if !ours { continue }
+        let payload = e.payload_hash.to_hex()
+        let .Some(raw) = tx.scalar_opt<Vec<u8>>(sql"SELECT content FROM blobs WHERE address = $payload AND redacted_at IS NULL")? else { continue }
+        let .Some(text) = (try std.text.from_utf8(raw)).ok() else { continue }
+        if attachment_in(text) is .Some(a) { out.push(MediaRef { payload, hash: a.hash.clone() }) }
+    }
+    out
+}
+
+/// Before the block body at `payload` is blanked: if it is an attachment, notes what it referred to,
+/// and deletes that content unless another block still does.
+priv fn unlink_media(mut tx: sql.Tx, payload: str) needs { sql.Db } fails { sql.Error, drip.engine.StoreError } {
+    let refs = live_refs(mut tx)?
+    let hash: Option<str> = .None
+    for r in refs { if r.payload == payload { hash = .Some(r.hash.clone()) } }
+    let .Some(h) = hash else { return }
+    let _ = tx.exec(sql"INSERT OR IGNORE INTO media_redactions(payload, hash) VALUES($payload, $h)")?
+    if refs.any({ r => r.hash == h && r.payload != payload }) { return }
+    let _ = tx.exec(sql"DELETE FROM media_blobs WHERE hash = $h")?
+}
+
+priv fn insert_media(d: merkle.Digest, mime: str, bytes: [u8], at: u64) -> sql.Query {
+    let hash = d.to_hex()
+    let content = std.slice.to_vec(bytes)
+    let size = bytes.len().to_i64()
+    let created = at.to_i64()
+    sql"INSERT OR IGNORE INTO media_blobs(hash, mime, bytes, size, created_at) VALUES($hash, $mime, $content, $size, $created)"
+}
+
+priv fn media_row(d: merkle.Digest) -> Option<MediaBlob> needs { sql.Db } fails { drip.engine.StoreError } {
+    let hash = d.to_hex()
+    let found = sql"SELECT mime, bytes, size, created_at FROM media_blobs WHERE hash = $hash".query_opt<MediaRow>() catch { err => fail storage_error(err) }
+    let .Some(r) = found else { return .None }
+    if r.size != r.bytes.len().to_i64() || drip.event.digest_of(r.bytes) != d {
+        fail drip.engine.StoreError { why: "media ${hash} does not match its address" }
+    }
+    .Some(MediaBlob { mime: r.mime.clone(), bytes: r.bytes.clone(), created_at: r.created_at.to_u64() })
+}
+
+/// Deletes stored content that no unredacted block refers to: all of it, or only what is at `one`.
+priv fn drop_unreferenced(one: Option<str>) -> u64 needs { sql.Db } fails { sql.Error, drip.engine.StoreError } {
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        let stored = match one {
+            .Some(h) => tx.query_as<AddressRow>(sql"SELECT hash AS address FROM media_blobs WHERE hash = $h")?,
+            .None => tx.query_as<AddressRow>(sql"SELECT hash AS address FROM media_blobs")?,
+        }
+        if stored.is_empty() { return 0 }
+        let refs = live_refs(mut tx)?
+        let dropped: u64 = 0
+        for row in stored {
+            let h = row.address.clone()
+            if refs.any({ r => r.hash == h }) { continue }
+            let _ = tx.exec(sql"DELETE FROM media_blobs WHERE hash = $h")?
+            dropped += 1
+        }
+        dropped
+    })?
+}
+
+/// `drop_unreferenced`, as the only writer.
+priv fn drop_media(writer: Shared<Mutex<()>>, one: Option<str>) -> u64 needs { sql.Db } fails { drip.engine.StoreError } {
+    let done = Shared.with_mutex<(), Result<u64, drip.engine.StoreError>>(writer, { mut _guard: () =>
+        try {
+            drop_unreferenced(one) catch {
+                drip.engine.StoreError { why } => fail drip.engine.StoreError { why },
+                err => fail storage_error(err),
+            }
+        }
+    })
+    match move done {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}

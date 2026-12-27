@@ -100,6 +100,7 @@ priv fn initialize() -> Shared<Mutex<()>> needs { sql.Db, sql.sqlite.Sqlite } fa
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS idempotency_keys(actor TEXT NOT NULL, request_key TEXT NOT NULL, seq TEXT NOT NULL, command_hash TEXT NOT NULL DEFAULT '', PRIMARY KEY(actor, request_key))")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS checkpoints(version INTEGER NOT NULL, seq TEXT NOT NULL, head TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(version, seq))")?
         let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS pending_invites(id TEXT PRIMARY KEY NOT NULL, cap TEXT NOT NULL, sealed TEXT NOT NULL)")?
+        create_media_tables(mut tx)?
         // Keys recorded before requests were fingerprinted match no request, so reusing one is
         // refused rather than answered with an event it may not stand for.
         if !definition(mut tx, "idempotency_keys")?.contains("command_hash") {
@@ -127,9 +128,11 @@ priv fn scrub(d: merkle.Digest, at: u64) -> sql.Query {
     sql"UPDATE blobs SET content = $empty, redacted_at = $stamp WHERE address = $address"
 }
 
-/// Blanks the blob at `d` and notes that its old bytes still need purging, as part of `tx`.
-priv fn blank(mut tx: sql.Tx, d: merkle.Digest, at: u64) needs { sql.Db } fails { sql.Error } {
+/// Blanks the blob at `d` and notes that its old bytes still need purging, as part of `tx`. If it
+/// was the last block to refer to a file, the file goes with it.
+priv fn blank(mut tx: sql.Tx, d: merkle.Digest, at: u64) needs { sql.Db } fails { sql.Error, drip.engine.StoreError } {
     let address = d.to_hex()
+    unlink_media(mut tx, address)?
     if tx.exec(scrub(d, at))? == 0 { fail sql.Error.NotFound }
     let _ = tx.exec(sql"INSERT OR IGNORE INTO pending_purges(address) VALUES($address)")?
 }
@@ -267,7 +270,7 @@ priv fn newest_point(version: u64) -> Option<Checkpoint> needs { sql.Db } fails 
 
 /// Provide after sql.sqlite.Open(path, .{}) for WAL or sql.sqlite.Memory
 /// for an isolated database. The outer layer closes the pool on scope exit.
-pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+pub layer SqliteStore: drip.engine.EventStore, Checkpoints, Media needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let writer: Shared<Mutex<()>> = initialize()?
 
     fn commit(batch: drip.engine.Batch) fails { drip.engine.StoreError } {
@@ -310,17 +313,19 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
     fn blobs() -> drip.event.BlobStore fails { drip.engine.StoreError } { blob_rows()? }
 
     fn redact_blob(d: merkle.Digest, at: u64) fails { drip.engine.StoreError } {
-        let done = Shared.with_mutex<(), Result<(), sql.Error>>(writer, { mut _guard: () =>
+        let done = Shared.with_mutex<(), Result<(), drip.engine.StoreError>>(writer, { mut _guard: () =>
             try {
-                sql.tx_write(|mut tx: sql.Tx| -> () { blank(mut tx, d, at)? })?
-                purge()?
+                try {
+                    sql.tx_write(|mut tx: sql.Tx| -> () { blank(mut tx, d, at)? })?
+                    purge()?
+                } catch {
+                    drip.engine.StoreError { why } => fail drip.engine.StoreError { why },
+                    sql.Error.NotFound => fail drip.engine.StoreError { why: "no blob ${d.to_hex()}" },
+                    err => fail storage_error(err),
+                }
             }
         })
-        match done {
-            .Ok(_) => {},
-            .Err(.NotFound) => fail drip.engine.StoreError { why: "no blob ${d.to_hex()}" },
-            .Err(err) => fail storage_error(err),
-        }
+        if done is .Err(err) { fail err }
     }
 
     fn pending_purges() -> Vec<merkle.Digest> fails { drip.engine.StoreError } {
@@ -366,6 +371,23 @@ pub layer SqliteStore: drip.engine.EventStore, Checkpoints needs { sql.Db, sql.s
     }
 
     fn latest(version: u64) -> Option<Checkpoint> fails { drip.engine.StoreError } { newest_point(version)? }
+
+    fn put_media(mime: str, bytes: [u8], at: u64) -> merkle.Digest fails { drip.engine.StoreError } {
+        let d = drip.event.digest_of(bytes)
+        let _ = write(writer, insert_media(d, mime, bytes, at))?
+        d
+    }
+
+    fn get_media(hash: merkle.Digest) -> Option<MediaBlob> fails { drip.engine.StoreError } { media_row(hash)? }
+
+    fn delete_media(hash: merkle.Digest) -> bool fails { drip.engine.StoreError } { drop_media(writer, .Some(hash.to_hex()))? > 0 }
+
+    fn sweep_media() -> u64 fails { drip.engine.StoreError } { drop_media(writer, .None)? }
+
+    fn redacted_refs(hash: merkle.Digest) -> Vec<merkle.Digest> fails { drip.engine.StoreError } {
+        let h = hash.to_hex()
+        addresses(sql"SELECT payload AS address FROM media_redactions WHERE hash = $h")?
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
