@@ -14,10 +14,11 @@ Start with the installed `tommy-ca/pstack` host profile and invoke `/poteto-mode
 | Prerequisite artifact | `blocks` edge from producer to consumer |
 | Playbook choice or scope change | `decision@1` on the affected node |
 | Probe or delivery result | `proof@1` pinned to the tested revision |
+| Screenshot, log or trace | `drip attach-file` on the node it is evidence for |
 | Confirmed review finding | `finding@1` with reproduction and affected paths |
 | Review verdict | `decision@1` linking the evidence and disposition |
 
-Use [coordinator dispatch](../drip-coordinator/SKILL.md) for ready units. Use swarm when the playbook calls for parallel lanes. Give each lane a bounded subtree, a pinned revision, and an isolated write surface. Read-only reviewer lanes need only the authority their assignment uses.
+Use [coordinator dispatch](../drip-coordinator/SKILL.md) for ready units. Draw a playbook's plan with `drip plan preview --file PLAN` before you create it: the critical path is what parallel lanes cannot shorten. Use swarm when the playbook calls for parallel lanes. Give each lane a bounded subtree, a pinned revision, and an isolated write surface. Read-only reviewer lanes need only the authority their assignment uses.
 
 ## Kickoff template
 
@@ -44,4 +45,4 @@ Provide the credential privately and keep it out of the kickoff text. The [worke
 
 Apply pstack's prove-it-works principle at each unit boundary. For a behavioral claim, demand the command, exit status, observed versus expected behavior, and artifact identity. A swarm lane reports `PASS`, `ISSUES`, or `BLOCKED`; keep missing or blocked evidence explicit.
 
-For interrogate, freeze the candidate revision and scope reviewer access to the evidence they need. The lead reruns proposed reproductions at that revision and records confirmed findings with the disposition. Keep reviewer coverage gaps visible. Route fixes through new or reopened units and rerun affected checks on the updated revision. Accept the root only when the playbook's final gate has evidence.
+For interrogate, freeze the candidate revision and scope reviewer access to the evidence they need. The lead reruns proposed reproductions at that revision and records confirmed findings with the disposition. Start each `finding@1` with its severity (`P1: ...`), and search first (`drip search`) so that a known one is not filed twice. Keep reviewer coverage gaps visible. Route fixes through new or reopened units and rerun affected checks on the updated revision. Accept the root only when the playbook's final gate has evidence.

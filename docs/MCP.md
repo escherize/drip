@@ -57,12 +57,16 @@ If the client cannot find `drip`, give the full path from `command -v drip`. Wit
 
 1. `drip_whoami` shows who you are and what you may do.
 2. `drip_claim_ready` takes the next ready issue. Keep the `fence` it returns: later calls need it. To take a certain issue, call `drip_claim`.
-3. `drip_show` reads the issue.
+3. `drip_show` reads the issue and lists its attached files. `drip_search` finds what is already known about it: try it before you investigate, and before you create an issue.
 4. `drip_renew` extends the lease. Call it before `expires_at`, because nothing renews it for you.
 5. `drip_submit_proof` records each check with its `command`, `result` and `evidence`.
 6. `drip_complete` closes the issue. If someone else reviews it, call `drip_release` with a `handoff` that mentions them (`@handle`) instead.
 
 No tool changes a status. If your team reviews work in `in-review`, run `drip edit KEY --status in-review --fence N --profile worker-1` before `drip_release`. Otherwise the released issue is ready again and another worker may take it.
+
+No tool uploads a file, because none may open one. From a shell, run `drip attach-file KEY PATH --fence N --profile worker-1`.
+
+The web UI draws notes as cards that put the verdict first. `drip_submit_proof` has the right shape already. With `drip_note`, start a `finding@1` with its severity (`P1: ...`) and a `decision@1` with the call in one sentence, then `Why:`. Write a `handoff@1` as lines that start with `Done:`, `Next:` and `Watch out:`.
 
 ## Tools
 
@@ -71,9 +75,9 @@ A client is shown only the tools its rights allow. A bot with `read,write,claim`
 | Tool | What it does | Right |
 | --- | --- | --- |
 | `drip_whoami` | Show your identity, scope, rights and expiry | none |
-| `drip_search` | Search titles, labels and notes, best match first | `read` |
+| `drip_search` | Search titles, labels and notes in your scope, best match first | `read` |
 | `drip_ready` | List issues that are open, unblocked and unclaimed | `read` |
-| `drip_show` | Read an issue, its links, lease and newest notes | `read` |
+| `drip_show` | Read an issue, its links, lease, newest notes and attached files | `read` |
 | `drip_check_access` | Explain what you may do to one issue or stream | `read` |
 | `drip_inbox` | List mentions, steering notes, reviews, approvals and ready work | `read` |
 | `drip_check_gate` | Say whether a person's approval stands right now | `read` |
