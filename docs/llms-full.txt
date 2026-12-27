@@ -1,0 +1,472 @@
+# drip — Complete Reference (`llms-full.txt`)
+
+drip is a single-binary, SQLite-backed causal work tracker for people and coding agents, written 100% in Blood (`v0.0.22`).
+
+- Concierge front door: <https://escherize.com/drip/skill.md> (`docs/skill.md`, also served at `/skill.md` by any running `drip` server)
+- This full reference: <https://escherize.com/drip/llms-full.txt> (`docs/llms-full.txt`, also served at `/llms-full.txt` by any running `drip` server)
+- Source repository: <https://github.com/escherize/drip>
+- Manual install & fallback guide: `docs/SETUP.md`
+- MCP setup & protocol details: `docs/MCP.md`
+- Live-verified end-to-end playbooks: `docs/recipes.md` and `docs/recipes/*.md`
+
+---
+
+## 1. Architecture & Core Invariants
+
+### Bitter Lesson: Physics in the Kernel, Policy in Views and Skills
+
+drip keeps its kernel minimal and permanent while leaving workflow conventions (columns, review queues, statuses, agent playbooks) in declarative `ViewSpec` documents and skillfiles:
+
+- `packages/core` and `packages/web` declare `caps: []` in Blood — zero ambient filesystem, network, or process I/O.
+- `packages/store` persists an append-only SQLite WAL event log and content-addressed blob store.
+- `packages/server` serves the HTTP/1.1 + SSE API, web UI, OCap authentication, gates, replay, and live pulse stream.
+- `packages/cli` ships the native `drip` binary: server (`drip up`), CLI client, ASCII DAG & critical-path renderer, MCP server (`drip mcp`), and bundled skills (`drip skill`).
+
+### Causal Work DAG, Ready Frontier, and Critical Path
+
+- **Four organizational levels** with matching capability scopes:
+  - Workspace (`*`): one server, one SQLite DB, one event log (`drip up`).
+  - Stream (`stream:KEY`): one repository, product, or domain (`drip stream CORE "Core"`).
+  - Milestone (`subtree:KEY`): release or initiative, a root issue labelled `kind=milestone` (`drip new TITLE --milestone`).
+  - Issue (`subtree:KEY`): unit one worker can claim, finish, and prove (`drip new TITLE --parent MILESTONE`).
+- **Two directed edge kinds:**
+  - `parent_of` (`drip link PARENT CHILD --kind parent` or `--parent`): tree decomposition; parent and children share a stream.
+  - `blocks` (`drip link PREREQ DEPENDENT`): causal dependency from producer to dependent; may cross streams.
+  - Both edge graphs are strictly cycle-free. Cycle-closing edges are refused with exit `4`.
+- **Ready Frontier (`[READY]`):** An issue is `[READY]` iff it is open (status is not `in-review`, `done`, or `cancelled`), not a `kind=gate`, nobody holds an active lease on it, and every issue that blocks it and every child below it is closed (`done` or `cancelled`).
+  - Statuses are open strings; conventional statuses are `backlog`, `todo`, `in-progress`, `in-review`, `done`, `cancelled`. Only `done` and `cancelled` close an issue and unblock dependents.
+- **Critical path (`drip dag --critical` and `drip plan preview`):** Marks `[CRITICAL]` on the longest chain of open issues waiting on each other and prints `(unblocks N)` for how many open issues each node unlocks.
+
+### Exclusive Leases & Monotonic Fences
+
+- `drip claim KEY [--ttl DURATION]` acquires an exclusive lease (default `1h`, max `24h`, never outlasting the caller's capability expiry) and prints a monotonic integer `fence`.
+- `drip claim --ready [STREAM] [--under KEY] [--label K=V] [--wait DURATION]` atomically selects and claims one `[READY]` issue so concurrent workers never collide. Order: `priority=1` first, then `2`, `3`, `4`, then unprioritized, oldest first among equals. Exits `5` when nothing is ready.
+- While an issue is claimed, mutating its fields (`drip edit`), posting work blocks (`body@1`, `finding@1`, `proof@1`, `handoff@1`, `attachment@1` via `attach-file`), renewing (`drip claim KEY --fence N`), releasing (`drip release KEY --fence N`), or closing (`drip done KEY --fence N`) require the current `--fence N`.
+- Any authorized writer may append unfenced `comment@1` or `decision@1` steering notes to a claimed issue without breaking the holder's lease (if `--fence` is passed, it is still checked).
+- Renewal (`drip claim KEY --fence N [--ttl DURATION]`): with `--ttl`, sets expiry relative to now; without `--ttl`, extends to at least `1h` from now and never shortens an existing lease.
+- Explicit `drip claim KEY` on a non-gate blocked issue succeeds with a warning on stderr; explicit claim on a gate or anything waiting on an open gate is refused for bots (exit `4`).
+
+### Object Capabilities (OCap): Strict Attenuation & Instant Cascading Revocation
+
+- Every actor is a `Principal`: either `Person` or `Bot { owner, creator, depth }` (attributed to its human owner and immediate creator at `depth >= 1`).
+- Zero ambient authority: no global admin boolean. Every request presents a bearer `CapToken` (server stores only `blake3(token)`).
+- Every `Capability` carries:
+  - `scope`: `*`, `stream:KEY`, or `subtree:KEY`
+  - `rights`: subset of `read`, `write`, `claim`, `spawn_issue`, `spawn_bot`, `grant`, `redact`, `manage_views` (default for `spawn`/`invite`: `read,write,claim`)
+  - `max_bot_depth`: remaining delegation hops (`0` = leaf worker; cannot spawn bots)
+  - `expires_at`: optional Unix epoch seconds (`None` = until revoked)
+  - `parent_cap`: link back to the granting capability
+- **Attenuation lattice (`child <= parent`):** Child scope must narrow monotonically (subtree must equal or descend from parent subtree), child rights must be a subset of parent rights, bot spawn must strictly decrease `max_bot_depth` (`child < parent`), and child `expires_at` cannot exceed parent's.
+- **Transitive live chain:** Every request walks `cap -> parent_cap -> ... -> root`. Revoking any ancestor capability (`cap_...`) or principal (`p_...`) with `drip revoke ID` immediately invalidates every descendant token (exit `6`) and drops their active leases.
+
+### Linear Ghosts of Departed Proofs (GDP)
+
+`namespace drip.proofs` exports five compiler-sealed `linear struct` witnesses consumed exactly once by kernel mutations:
+
+| Witness | Minted by | Consumed by | Guarantee |
+| --- | --- | --- | --- |
+| `AuthProof` | `proofs.authorize` | Every mutating engine op | Live OCap chain + scope + right verified |
+| `AcyclicEdgeProof` | `proofs.prove_acyclic` | `add_edge`, `create_node` | No cycle can enter `parent_of` or `blocks` |
+| `HeldClaimProof` | `proofs.prove_claim_held` | `renew_claim`, `release_claim`, `complete_node` | Only active lease holder with live fence acts |
+| `AttenuationProof` | `proofs.prove_attenuation` | `mint_capability`, `spawn_bot` | No escalation of scope, rights, depth, or TTL |
+| `ApprovalProof` | `proofs.prove_approval` | `decide_gate` | Only a live `Person` decides a gate at reviewed `subject_seq` |
+
+### Merkle Event Log & Content-Addressed Redactable Blobs
+
+- All workspace state (`WorldState`) is a deterministic fold over the append-only SQLite `events` table (`seq`, `at`, `actor`, `cap_id`, `kind`, `payload_hash`, `prev_hash`, `root`).
+- Payload bytes live in a content-addressed blob table; payload hashes are salted per event, so identical text posted twice produces two distinct hashes.
+- `drip log --verify [--db PATH]` replays the log and verifies `prev_hash` chaining, payloads, and the Merkle root.
+- `drip log --redact HASH [--reason TEXT]` replaces the blob bytes with a tombstone and appends a `PayloadRedacted` event. The hash chain and Merkle root remain verifiable; redacted text stays tombstoned even in historical `?at=SEQ` replays. Redact every copy's hash (`drip show KEY` prints each block's hash).
+
+---
+
+## 2. CLI Reference
+
+### Global Flags & Credential Precedence
+
+Global flags (accepted before or after a command):
+- `--url URL` — Server address (or `DRIP_URL`; default: active profile's URL, else `http://127.0.0.1:4747`)
+- `--token TOKEN` — Capability token (prefer `DRIP_TOKEN` env var or `--profile` to keep tokens out of process listings)
+- `--profile NAME` — Saved profile (or `DRIP_PROFILE`, unless `DRIP_TOKEN` is set)
+- `--json` — Machine-readable JSON on stdout
+- `--json-errors` — Machine-readable JSON diagnostics on stderr (`{"error":{"code":...,"message":...,"exit":N},"hint":...}`)
+- `--help` / `-h` — Command help
+- `--version` / `-v` / `-V` — Print version (before any command)
+
+**Credential precedence:** `--token` / `--profile` > `DRIP_TOKEN` > `DRIP_PROFILE` > saved default profile. If `DRIP_TOKEN` is set in the environment (even empty), `DRIP_PROFILE` and the default profile are ignored so spawned workers never accidentally fall back to a human profile. A saved profile's token is only sent to the exact URL it was saved for.
+
+**Stream resolution:** Commands taking an optional stream (`dag`, `ls`, `new`, `claim --ready`, `wait`, `inbox`, `gate`) use the explicit stream or `--parent`/`--under` stream first, then the active profile's default stream (`drip stream --default KEY`), then the sole visible stream.
+
+### Exit Codes
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Success (including empty list/search/inbox results, `drip whoami --check`, and `drip status`) |
+| `1` | Transport, storage, or server error |
+| `2` | Bad usage or invalid input |
+| `3` | Resource not found in authorized projection |
+| `4` | Conflict, out of scope, missing right, cycle, stale fence, or unapproved/changed gate |
+| `5` | Nothing to do (no field changed, nothing ready to claim, or `drip wait` timed out) |
+| `6` | Missing, invalid, expired, or revoked credential |
+
+When stderr includes `hint: ...` (or JSON `"hint"`), follow it before retrying.
+
+### Complete Command Table
+
+#### Work
+- `drip dag [STREAM] [--under KEY] [--depth N] [--milestones] [--critical] [--db PATH]`
+  Draw the work tree, rollups, `[GATE]`/`[MILESTONE]`/`[READY]`/`[CRITICAL]` markers, and Ready Frontier. `--db PATH` reads a local SQLite file offline.
+- `drip ls [STREAM] [--ready] [--claimed] [--status S] [--label K=V...] [--under KEY] [--search Q]`
+  List issues. `--label` repeats and supports `K=A|B` alternation.
+- `drip search QUERY [--stream S] [--status ST] [--limit N]`
+  BM25F full-text search across titles, labels, and notes in authorized scope (`--status` supports `A|B`). Key matches rank first.
+- `drip new [TITLE] [--stream S] [--parent KEY] [--body TEXT|-] [--label K=V...] [--milestone] [--file PATH|-] [--dry-run] [--idem KEY]`
+  Create one issue or batch-create a JSON plan (`--file`). `--dry-run` validates online (including existing issue keys) without writing.
+- `drip plan preview --file PATH|- [--stream S] [--parent KEY]`
+  Offline plan validator and critical-path preview (no server or token required; writes nothing; external keys shown as `[unchecked]`).
+- `drip show KEY [--after SEQ]`
+  Show issue metadata, links, lease, blocks, payload hashes, and attachments. `--after SEQ` returns only newer blocks.
+- `drip edit KEY [--title T] [--status S] [--label K=V...] [--clear-label K...] [--expected-seq N] [--fence N] [--idem KEY]`
+  Update title, status, or labels.
+- `drip note KEY [SCHEMA] BODY|- [--expected-seq N] [--fence N] [--idem KEY]`
+  Append a block (default schema `comment@1`). Shorthand aliases `drip finding|decision|proof|handoff KEY BODY` expand to `drip note KEY <word>@1 BODY`.
+- `drip attach-file KEY PATH [--alt TEXT] [--fence N] [--idem KEY]`
+  Attach a file (`.png`, `.jpg`, `.webp`, `.gif`, `.txt`, `.log`, `.md`, `.json`, max 5 MiB) as an `attachment@1` block and print its `/blobs/<hash>` URL.
+- `drip link FROM TO [--kind parent|blocks] [--idem KEY]`
+  Add a `blocks` (default) or `parent` (`parent_of`) edge.
+- `drip unlink FROM TO [--kind parent|blocks] [--idem KEY]`
+  Remove a `blocks` or `parent` edge.
+- `drip gate [KEY|STREAM] [--approve | --reject] [--comment TEXT|-] [--expected-seq N] [--check] [--idem KEY]`
+  List pending gates, inspect a gate, make a person-only decision pinned to `--expected-seq`, or check whether an approval stands right now (`--check`, exits `0` if standing, `4` otherwise).
+
+#### Leases & Wakeups
+- `drip claim [KEY|STREAM] [--fence N] [--ttl DURATION] [--ready] [--under KEY] [--label K=V...] [--wait DURATION] [--idem KEY]`
+  Acquire a lease on `KEY`, renew an existing lease with `--fence N`, or atomically claim the next `[READY]` issue with `--ready`. Alias: `drip take`.
+- `drip release KEY --fence N [--idem KEY]`
+  Release a held lease without closing the issue.
+- `drip done KEY --fence N [--result TEXT|-] [--idem KEY]`
+  Close a claimed issue (`status=done`, ends lease, unblocks dependents); `--result` appends a `comment@1` first.
+- `drip run KEY [--ttl DURATION] [--fence N] [--done] [--result TEXT|-] -- CMD...`
+  Run `CMD` with `DRIP_NODE` and `DRIP_FENCE` set, auto-renewing the lease every half-TTL (default `15m`, min `4s`, max `24h`). Exits with `CMD`'s exit status (or `128 + signal`).
+- `drip wait [KEY|STREAM] [--ready] [--inbox] [--under KEY] [--label K=V...] [--after SEQ] [--at TIME] [--timeout DURATION]`
+  Block until an issue mutates (`KEY`), a ready issue appears (`--ready`), or an inbox item arrives (`--inbox`). Default timeout `30s`; exits `5` on timeout.
+- `drip inbox [STREAM] [--under KEY] [--after SEQ] [--at TIME] [--wait DURATION]`
+  Show mentions, steering notes, work to review (issues you created moved to `in-review` by another principal), and ready issues. Nothing is marked read; pass returned `cursor` as `--after` (and `at` as `--at` when non-null). Empty `--wait` exits `0`.
+
+#### People & Bots
+- `drip login [--token TOKEN] [--invite CODE] [--profile NAME] [--stream KEY] [--default]`
+  Validate a token (from `--token`, `--invite`, or stdin) and save it as a profile.
+- `drip profile [NAME] [--show] [--rm NAME]`
+  List saved profiles (`*` marks default), switch default profile, inspect active profile/config path (`--show`), or delete a local profile entry (`--rm`; does not revoke its token).
+- `drip whoami [--check TARGET] [--cap CAP_ID]`
+  Show active principal, scope, rights, depth, and expiry. `--check TARGET` explains access to a stream or issue (always exits `0`; inspect `check.in_scope` and `check.allowed_rights` in `--json`). `--cap CAP_ID` checks a child capability you granted.
+- `drip agents [--all]`
+  List people, bots, live capabilities, and active claims (`--all` includes expired capabilities).
+- `drip spawn HANDLE [--name DISPLAY] [--stream S] [--under KEY] [--rights R1,R2] [--depth N] [--ttl DURATION] [--save-profile NAME] [--env] [--idem KEY]`
+  Create a scoped bot. Token is shown once unless `--save-profile NAME` saves it silently. Also accepts `--scope stream:S|subtree:KEY` and alias `drip bot [create|add|new|spawn] HANDLE`.
+- `drip invite HANDLE [--name DISPLAY] [--stream S] [--under KEY] [--rights R1,R2] [--depth N] [--ttl DURATION] [--idem KEY]`
+  Create a single-use invite link for a person.
+- `drip revoke ID [--reason TEXT] [--idem KEY]`
+  Revoke a capability (`cap_...`) or principal (`p_...`) and every descendant immediately.
+
+#### Workspace
+- `drip up [--db PATH] [--host ADDR] [--port PORT] [--demo] [--founder-handle H] [--founder-name N]`
+  Run the server (defaults: `--db .drip/drip.db`, `--host 127.0.0.1`, `--port 4747`). Prints the bootstrap root token once on a new database.
+- `drip status`
+  Read-only diagnostic summary of binary, config, server, auth, workspace, and local databases/skills. Always exits `0`, never writes to disk, never prints tokens.
+- `drip health`
+  Liveness check that exits non-zero when the server is unreachable.
+- `drip stream [KEY] [NAME] [--accent HEX] [--default KEY] [--idem KEY]`
+  List streams, create one, or save a profile's default stream (`--default KEY`).
+- `drip view [SLUG] [--save JSON_FILE_OR_STR] [--rm SLUG] [--idem KEY]`
+  List built-in/saved views, run a view, save a `ViewSpec`, or delete a saved view.
+- `drip log [--after SEQ] [--node KEY] [--verify] [--db PATH] [--redact HASH] [--reason TEXT] [--idem KEY]`
+  Inspect the event log, verify hash chain and Merkle root (`--verify`, optionally offline with `--db PATH`), or redact a payload blob (`--redact HASH`).
+- `drip backup DEST [--db PATH]`
+  Create a replay-verified copy of a local SQLite database (safe alongside a running server; refuses to overwrite existing `DEST`).
+- `drip skill [NAME] [--install [DEST_DIR]]`
+  List bundled skills, print one, or install all 6 skills under `DEST_DIR` (default `.claude/skills`).
+- `drip mcp`
+  Run the stdio MCP server using the resolved profile/credential.
+- `drip site export [DEST_DIR] [--repo URL] [--site URL]`
+  Export the static landing site (maintainer command; default `DEST_DIR` is `docs`).
+
+### Exact `drip status --json` Output Schema (`StatusDoc`)
+
+```json
+{
+  "binary": {
+    "version": "0.5.0",
+    "path": "/home/user/.local/bin/drip"
+  },
+  "config": {
+    "path": "/home/user/.config/drip/profiles.json",
+    "exists": true,
+    "active_profile": "default",
+    "auth_source": "profile",
+    "profiles": [
+      { "name": "default", "url": "http://127.0.0.1:4747", "default_stream": "CORE" }
+    ],
+    "env": {
+      "url": null,
+      "profile": null,
+      "token_set": false
+    },
+    "error": null
+  },
+  "server": {
+    "url": "http://127.0.0.1:4747",
+    "reachable": true,
+    "version": "0.5.0",
+    "error": null,
+    "authenticated": true,
+    "auth_error": null,
+    "whoami": {
+      "principal": "p_...",
+      "handle": "alice",
+      "name": "Alice",
+      "kind": "person",
+      "scope": "*",
+      "rights": ["read", "write", "claim", "spawn_issue", "spawn_bot", "grant", "redact", "manage_views"],
+      "expires_at": null,
+      "max_bot_depth": 8
+    }
+  },
+  "workspace": {
+    "streams": [
+      { "key": "CORE", "name": "Core", "open": 4, "ready": 2, "claimed": 1, "gates": 0 }
+    ],
+    "views": [
+      { "slug": "board", "title": "Board", "layout": "board" }
+    ],
+    "active_agents": 1,
+    "pending_gates": 0
+  },
+  "local": {
+    "databases": [
+      { "path": ".drip/drip.db", "exists": false },
+      { "path": "/home/user/.local/share/drip/drip.db", "exists": true }
+    ],
+    "skill_dirs": [
+      { "path": ".claude/skills", "exists": true, "drip_skills": ["drip", "drip-coordinator", "drip-worker", "drip-pstack", "drip-views", "drip-verify"] },
+      { "path": ".agents/skills", "exists": false, "drip_skills": [] },
+      { "path": ".cursor/skills", "exists": false, "drip_skills": [] },
+      { "path": "/home/user/.claude/skills", "exists": false, "drip_skills": [] },
+      { "path": "/home/user/.agents/skills", "exists": false, "drip_skills": [] }
+    ]
+  }
+}
+```
+
+Field notes:
+- `config.auth_source` is one of `"flag"`, `"env"`, `"profile"`, or `"none"`.
+- `server.whoami` is `null` when unreachable or unauthenticated.
+- `workspace` is `null` when unreachable, unauthenticated, or lacking the `read` right.
+- All error strings are scrubbed so tokens never appear in output.
+
+---
+
+## 3. Structured Blocks & Blob Attachments
+
+### Schema Conventions (`name@version`)
+
+Schema tags are open conventions (the server accepts any `name@version` and does not validate body fields):
+
+| Schema | Fenced while claimed? | Purpose & recommended contents |
+| --- | --- | --- |
+| `body@1` | Yes | Issue description, acceptance criteria, write boundary, verification command (`drip new --body`). |
+| `comment@1` | No (unfenced) | Progress updates, questions, `@handle` mentions, steering notes. |
+| `finding@1` | Yes | Repo-relative paths, git revision, concrete observation, reproduction, consequence. |
+| `decision@1` | No (unfenced) | Settled policy/design choice or review verdict, rationale, affected keys, superseded decisions. |
+| `proof@1` | Yes | Tested revision/artifact, exact command, expected vs. observed result, exit status, evidence link/path. |
+| `handoff@1` | Yes | Deliverable location, current state, remaining work, first action for the next actor. |
+| `approval@1` | Kernel-managed | Recorded by `drip gate --approve` / `--reject` on a `kind=gate` issue; bots cannot forge it on gates. |
+| `attachment@1` | Yes | Metadata block created by `drip attach-file` linking a content-addressed blob at `/blobs/{hash}`. |
+
+### Same-Origin Blob Attachments (`drip attach-file`)
+
+- Command: `drip attach-file KEY PATH [--alt TEXT] [--fence N] [--idem KEY]`
+- Allowed extensions: `.png`, `.jpg`, `.webp`, `.gif`, `.txt`, `.log`, `.md`, `.json`; maximum size `5 MiB`.
+- File magic bytes / content must match the filename extension.
+- Served at `/blobs/{hash}` (same origin) **only** to callers authorized to read an `attachment@1` block referencing that blob.
+- Redacting the `attachment@1` block's payload hash (`drip log --redact HASH`) removes access to the file.
+
+---
+
+## 4. Search, Plans, Gates, Wakeups, Replay, Views, Backups, and Hosting
+
+### Full-Text BM25F Search
+
+- CLI: `drip search QUERY [--stream S] [--status ST] [--limit N]` (`--status` allows `A|B`, e.g. `done|in-review`).
+- HTTP: `GET /api/v1/search?q=WORDS&stream=KEY&status=S&limit=N&at=SEQ` (max query 1024 bytes; supports historical `?at=` replay search).
+- MCP: `drip_search` (`query`, optional `stream`, `status`, `limit`).
+- Searches strictly within the caller's authorized projection — hits, totals, snippets, and BM25F scores never leak out-of-scope or redacted content. An issue key (or key prefix) ranks first.
+
+### Declarative JSON Plans & Offline Preview
+
+```json
+{
+  "stream": "CORE",
+  "under": "CORE-1",
+  "nodes": [
+    {"id": "m1", "title": "Ship v1", "milestone": true, "body": "Acceptance criteria"},
+    {"id": "a", "title": "Build", "parent": "m1", "labels": ["priority=1"]},
+    {"id": "b", "title": "Test", "parent": "m1", "needs": ["a"]},
+    {"id": "ok", "title": "Release to prod?", "parent": "m1", "gate": true, "needs": ["b"]}
+  ]
+}
+```
+
+- Only `id` and `title` are required per node. Optional fields: `body`, `milestone`, `gate`, `labels`, `parent`, `blocks`, `needs`. Unknown JSON fields are rejected.
+- `parent`, `blocks`, and `needs` may reference another plan `id` or an existing issue key. `--stream` and `--parent` flags override `stream` and `under`.
+- `drip plan preview --file plan.json` validates structure, labels, and acyclicity offline and prints the tree, Ready Frontier, and critical path.
+- `drip new --file plan.json --dry-run` validates online against existing issue keys without writing.
+- `drip new --file plan.json --idem KEY` writes parents first, then links; retrying with the same `--idem` resumes cleanly without duplicates.
+
+### Human Approval Gates (`kind=gate`)
+
+- Create a gate with `--label kind=gate` (or `"gate": true` in a plan, or MCP `drip_request_approval`) and link `drip link GATE_KEY ACTION_KEY`.
+- Put all evidence on the gate before asking a person to decide.
+- Bots cannot claim a gate, decide a gate, close a gate, forge `approval@1`, change its `kind`, unlink dependents, or claim/close any issue waiting on an open gate (exit `4`).
+- Humans inspect with `drip gate [KEY]` (or `/control` / gate page) and decide with `drip gate KEY --approve|--reject --expected-seq N [--comment TEXT]`.
+- **Subject pinning & invalidation:** Decisions bind to `subject_seq` (the latest event modifying title, labels, incoming edges, or non-comment/non-approval blocks). Posting `comment@1` keeps an approval standing; posting `finding@1`/`proof@1`, editing the gate, or revoking the approver invalidates it (`gate_changed`, exit `4`).
+- Always run `drip gate KEY --check && <action>` (or MCP `drip_check_gate`) immediately before executing an irreversible action.
+
+### Waiting, Inbox, and Crash-Safe Cursors
+
+- `drip inbox [STREAM] [--under KEY] [--after SEQ] [--at TIME] [--wait DURATION]` surfaces `mention`, `steering_note`, `review` (issues you created moved to `in-review` by someone else), and `ready` items. Nothing is marked read on the server.
+- Persist `cursor` (and `at` when non-null) **after** handling each batch. When a lease expires without a new log event, `drip inbox` emits `--at TIME` (`at` in JSON) — pass both `--after` and `--at` on the next call to avoid duplicate alerts.
+- Timeout exit code distinction: `drip inbox --wait` exits `0` when nothing arrives; `drip wait` (`KEY`, `--ready`, `--inbox`) exits `5` on timeout.
+- `drip wait KEY` watches mutations/blocks/links on `KEY` itself (not blocker closes or lease releases); use `drip wait --ready --under PARENT` to wake when work unblocks.
+
+### Time-Travel Replay & Live Pulse
+
+- `GET /api/v1/replay?marks=N` returns visible event marks (`seq`, `at`, `kind`, `node`).
+- `GET /api/v1/replay?at=SEQ&stream=KEY` (or `?at=RFC3339`) folds from the nearest Merkle-verified keyframe and returns `root_ok`, `dag.nodes`, `dag.ready`, `claims`, and `agents` as of that event, filtered by the caller's **live** authority and current blob redactions.
+- Browser pages (`/s/KEY/dag`, `/agents`, saved views) accept `?at=SEQ` in read-only mode.
+- Live monitoring: `/control` (control room), `GET /api/v1/pulse` (JSON snapshot), and `GET /pulse/stream` (SSE stream scoped to caller; server caps at 200 pulse streams / 1000 waits globally, 16 / 32 per capability).
+
+### Declarative Views (`ViewSpec`)
+
+```json
+{
+  "slug": "import-proofs",
+  "title": "Import Proofs",
+  "layout": "board",
+  "stream": "CORE",
+  "group_by": "status",
+  "columns": ["priority", "area"],
+  "filter": ["team=import"],
+  "under_node": "CORE-1",
+  "has_schema": "proof@1",
+  "sort": ["priority", "number"],
+  "ready_only": false
+}
+```
+
+- Required: `slug`, `title`, `layout` (`board`, `list`, `dag`, `agents`, or `log`).
+- Filters: `key=value`, `key!=value`, `key?`, `!key`. Sort keys: `number`, `title`, `created`, `updated`, `priority`, `label:<key>` (prefix `-` for descending).
+- Manage with `drip view [SLUG]`, `drip view --save JSON_FILE_OR_STR`, `drip view --rm SLUG` (requires `manage_views`).
+
+### Backups & Hosting
+
+- **Online verified backup:** `drip backup DEST [--db PATH]` copies a local SQLite DB (safe while `drip up` is running), replays the copy to verify the chain and Merkle root, and refuses to overwrite an existing `DEST`. Inspect backups offline with `drip log --verify --db DEST` and `drip dag --db DEST`.
+- **Linux systemd user service:** Preview with `scripts/install-systemd.sh --dry-run` (or `~/.local/share/drip/install-systemd.sh --dry-run`), then install without `--dry-run`.
+- **Human web sign-in:** Capability token sign-in at `/signin` by default. Optional GitHub OAuth (`DRIP_GITHUB_CLIENT_ID`, `DRIP_GITHUB_CLIENT_SECRET`, explicit `DRIP_GITHUB_MAP`, dedicated revocable `DRIP_AUTH_ROOT_TOKEN`) and Tailscale Serve (`DRIP_TRUST_TAILSCALE=1` on isolated loopback hosts without untrusted local bots).
+
+---
+
+## 5. MCP Server (`drip mcp`)
+
+### CLI vs. MCP & Capability Isolation
+
+- Prefer the `drip` CLI with `--json` and `--json-errors` whenever you have a shell.
+- Use `drip mcp --profile NAME` for shell-less clients or to isolate a worker to a named profile without exporting secrets into its environment.
+- In Blood, `drip mcp`'s tool dispatcher declares only `http.Call`, `std.sys.Stdio`, and `ProfileSink`: no MCP tool can execute commands or read arbitrary local files. Consequently:
+  - `drip_show` returns all attached files in `attachments`, while uploading a file requires running `drip attach-file KEY PATH` in a shell.
+  - No MCP tool changes issue status (use `drip edit KEY --status in-review --fence N --profile NAME` before `drip_release` when a team uses `in-review`).
+  - No MCP tool approves or rejects a gate.
+- Serves MCP protocol versions `2026-07-28` (stateless `_meta`), `2025-11-25`, `2025-06-18`, and `2025-03-26` (tools only; no resources or prompts). Refusals return `isError: true` with `code`, `message`, and optional `hint`.
+
+### Client Configurations
+
+First mint a scoped bot profile without printing its token:
+
+```sh
+drip spawn worker-1 --under CORE-2 --rights read,write,claim --depth 0 --ttl 2h --save-profile worker-1
+```
+
+**Claude Code:**
+```sh
+claude mcp add drip -- drip mcp --profile worker-1
+```
+
+**Antigravity CLI:**
+```sh
+agy mcp add drip -- drip mcp --profile worker-1
+```
+
+**Codex** (`~/.codex/config.toml`):
+```toml
+[mcp_servers.drip]
+command = "drip"
+args = ["mcp", "--profile", "worker-1"]
+```
+
+**Cursor** (`.cursor/mcp.json` or `~/.cursor/mcp.json`):
+```json
+{
+  "mcpServers": {
+    "drip": { "command": "drip", "args": ["mcp", "--profile", "worker-1"] }
+  }
+}
+```
+
+### Complete MCP Tool Table (18 Tools)
+
+Clients only see tools permitted by their capability's rights (the server still enforces every call):
+
+| Tool | Required right(s) | Key arguments | Purpose |
+| --- | --- | --- | --- |
+| `drip_whoami` | none | none | Identity, scope, rights, depth, expiry. |
+| `drip_search` | `read` | `query`, `stream?`, `status?`, `limit?` | BM25F search across authorized issues and notes. |
+| `drip_ready` | `read` | `stream?`, `under?`, `labels?`, `limit?` | List open, unblocked, unclaimed `[READY]` issues. |
+| `drip_show` | `read` | `node`, `notes?` | Read issue, body, links, lease, newest notes, and `attachments`. |
+| `drip_check_access` | `read` | `target` | Explain allowed/denied rights and current lease holder on a stream or issue. |
+| `drip_inbox` | `read` | `after?`, `at?` | Mentions, steering notes, reviews, and ready work with cursor. |
+| `drip_check_gate` | `read` | `gate` | Check whether a person's gate approval stands right now. |
+| `drip_claim_ready` | `claim` | `stream?`, `under?`, `labels?`, `ttl?`, `wait_seconds?` (max 25), `idem?` | Atomically claim highest-priority ready issue. |
+| `drip_claim` | `claim` | `node`, `ttl?`, `idem?` | Acquire a lease on a specific issue. |
+| `drip_renew` | `claim` | `node`, `fence`, `ttl?`, `idem?` | Extend a held lease before `expires_at`. |
+| `drip_complete` | `claim` | `node`, `fence`, `idem?` | Mark a held issue `done` (call `drip_submit_proof` first). |
+| `drip_release` | `claim` (`+write` for `handoff`) | `node`, `fence`, `handoff?`, `idem?` | Release a lease without closing; optionally posts `handoff@1`. |
+| `drip_note` | `write` | `node`, `schema`, `body`, `fence?`, `idem?` | Append a typed block (`comment@1`, `finding@1`, `decision@1`, `handoff@1`, etc.). |
+| `drip_submit_proof` | `write` | `node`, `fence`, `checks` (`[{command,result,evidence}]`), `summary?`, `commit?`, `idem?` | Append a structured `proof@1` block. |
+| `drip_create_issue` | `spawn_issue` (`+write` for links) | `title`, `body?`, `parent?`, `blocks?`, `needs?`, `labels?`, `idem?` | Create an issue with optional parent/blocking links and labels. |
+| `drip_request_approval` | `spawn_issue`, `write` | `node`, `title`, `evidence`, `idem?` | Create a human-only `kind=gate` blocking `node` and return its URL. |
+| `drip_spawn_worker` | `spawn_bot` | `handle`, `under?`, `rights?`, `ttl?`, `depth?`, `idem?` | Spawn an attenuated bot, save its local profile silently, and return its MCP entry. |
+| `drip_revoke_worker` | `spawn_bot` | `cap`, `idem?` | Revoke a descendant capability (and everything under it) and remove local profiles. |
+
+---
+
+## 6. Live-Verified Recipes & Bundled Skills
+
+### Recipes (`docs/recipes.md`)
+
+1. **`docs/recipes/gate-on-human-approval.md`** — Create a `kind=gate` blocking an irreversible action, verify kernel refusal of bot claim/approval (exit `4`), pin human `--approve` to `--expected-seq`, guard execution with `drip gate KEY --check && ...`, and verify post-approval `finding@1` invalidation (`gate_changed`).
+2. **`docs/recipes/hand-back-an-issue.md`** — Avoid the bare-release re-dispatch trap by recording fenced `finding@1` + `handoff@1` and either linking an open blocker (`spawn_issue`) or parking in `--status in-review` before `drip release`, then verifying automatic return to `[READY]` when the blocker closes.
+3. **`docs/recipes/wake-a-coordinator.md`** — Sleep cleanly on `drip inbox --after SEQ --wait` and `drip wait --ready`, persist `cursor` and `at` across coordinator crashes, distinguish exit `0` vs. exit `5` timeouts, and preserve `--at TIME` after lease expiry.
+4. **`docs/recipes/scoped-contractor-access.md`** — Provision a read-only subtree auditor and a `--depth 1` delegating contractor, verify strict attenuation refusals (exit `4`), and cut off the entire branch + active child lease with one `drip revoke` (exit `6`).
+5. **`docs/recipes/pstack-and-skill-workflows.md`** — Run offline `drip plan preview`, idempotent `drip new --file plan.json --idem`, `drip dag --critical`, fenced `finding@1` + `drip attach-file` + `proof@1`, `drip search`, and reviewer `decision@1` + `drip done`.
+6. **`docs/recipes/multi-harness-dag.md`** — Coordinate separate scoped profiles (`claude-w1`, `codex-w2`, `antigravity-w3`) on one milestone, settle a concurrent claim race with exclusive leases, pass `finding@1` across harnesses, verify the Merkle log (`drip log --verify`), and inspect past state via `/api/v1/replay?at=SEQ`.
+
+### Bundled Skills (`drip skill --install [DEST_DIR]`)
+
+Install all 6 skills into your harness's skill directory (default `.claude/skills`, e.g. `drip skill --install .agents/skills`):
+
+- **`skills/drip/SKILL.md`** (`drip`) — Core CLI contract, DAG navigation, leases, gates, plans, structured blocks, and credential safety.
+- **`skills/drip-coordinator/SKILL.md`** (`drip-coordinator`) — Decompose goals into plans, dispatch the Ready Frontier, manage gates from `/control`, review proofs, and retire workers.
+- **`skills/drip-worker/SKILL.md`** (`drip-worker`) — Bounded single-node execution loop, lease renewal (`drip run`), `proof@1`/`finding@1`/`handoff@1` submission, and `in-review` release.
+- **`skills/drip-pstack/SKILL.md`** (`drip-pstack`) — Map `tommy-ca/pstack` playbooks, swarm lanes, and `/interrogate` verdicts onto a drip DAG.
+- **`skills/drip-views/SKILL.md`** (`drip-views`) — Author and verify declarative `ViewSpec` boards, lists, and evidence queues.
+- **`skills/drip-verify/SKILL.md`** (`drip-verify`) — End-to-end verification with Blood checks, `pkg/verify` model checking, Merkle log replay/redaction, and live multi-actor CLI/HTTP/SSE tests.
