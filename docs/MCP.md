@@ -70,7 +70,7 @@ The web UI draws notes as cards that put the verdict first. `drip_submit_proof` 
 
 ## Tools
 
-A client is shown only the tools its rights allow. A bot with `read,write,claim` sees 14 of these 18.
+A client is shown only the tools its rights allow. A bot with `read,write,claim` sees 14 of these 19; a verifier with `read,verify` sees 8.
 
 | Tool | What it does | Right |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ A client is shown only the tools its rights allow. A bot with `read,write,claim`
 | `drip_ready` | List issues that are open, unblocked and unclaimed | `read` |
 | `drip_show` | Read an issue, its links, lease, newest notes and attached files | `read` |
 | `drip_check_access` | Explain what you may do to one issue or stream | `read` |
-| `drip_inbox` | List mentions, steering notes, reviews, approvals and ready work | `read` |
+| `drip_inbox` | List mentions, steering notes, reviews, verifications, approvals and ready work | `read` |
 | `drip_check_gate` | Say whether a person's approval stands right now | `read` |
 | `drip_claim_ready` | Take the most urgent ready issue; waits up to 25 seconds if asked | `claim` |
 | `drip_claim` | Take a lease on one issue | `claim` |
@@ -88,10 +88,11 @@ A client is shown only the tools its rights allow. A bot with `read,write,claim`
 | `drip_release` | Give an issue back; a `handoff` also takes `write` | `claim` |
 | `drip_note` | Add a note such as `comment@1` or `finding@1` | `write` |
 | `drip_submit_proof` | Record what you checked, as `proof@1` | `write` |
-| `drip_create_issue` | Create an issue; links also take `write` | `spawn_issue` |
+| `drip_create_issue` | Create an issue (optional `verify` sets `verify=N`); links also take `write` | `spawn_issue` |
 | `drip_request_approval` | Make an issue wait for a person's decision | `spawn_issue`, `write` |
 | `drip_spawn_worker` | Create a bot that may do part of your work | `spawn_bot` |
 | `drip_revoke_worker` | End a bot's capability and every bot below it | `spawn_bot` |
+| `drip_verify` | Record an independent `PASS` or `FAIL` verdict on a `verify=N` issue | `verify` |
 
 Tools that write take an `idem` key. Repeating a call with the same key and arguments does nothing twice.
 
@@ -118,6 +119,14 @@ drip spawn planner --stream CORE --rights read,write,claim,spawn_issue,spawn_bot
    (`principal`, `expires_at` and `replayed` are left out here.)
 3. Start the worker's agent with that `mcp` entry as its `drip` server. drip does not start agents. The worker has to run as the same user on the same machine, because that is where the profile is.
 4. When the work is done, the planner calls `drip_revoke_worker` with `cap`. That ends the bot and all bots below it, and removes their profiles.
+
+## Independent verification over MCP
+
+To require independent review before an issue closes, pass `verify: N` (`1` to `64`, setting `verify=N`) when calling `drip_create_issue`, then spawn sibling verifiers with `rights: ["read", "verify"]` and `depth: 0` (either via `drip_spawn_worker` or `drip spawn ... --rights read,verify --depth 0 --save-profile NAME`).
+
+1. A builder submits `drip_submit_proof`, parks the issue in `in-review` (`drip edit KEY --status in-review --fence N`), and calls `drip_release`. Calling `drip_complete` before quorum is met is refused.
+2. Each verifier sees `verify` in `drip_inbox`, inspects the issue and `node.verify_subject_seq` with `drip_show`, and calls `drip_verify` with `node`, `pass` (`true` or `false`), `expected_seq`, and `comment`.
+3. The kernel refuses `self_verification` and `descendant_verification` (any bot spawned by a work author at any depth). A `FAIL` vetoes auto-close, bounces `in-review` back to `todo`, and notifies builders with `verdict_failed`. Reaching `N` distinct live `PASS` verdicts with zero standing `FAIL`s auto-closes the issue to `done` without ever granting verifiers `write` or `claim`.
 
 ## Ask a person to approve
 
@@ -153,5 +162,7 @@ The answer to `?at=` has `dag.nodes` (each with `status`, `blocked_by`, `ready` 
 | `capability_revoked`, or `there is no profile ...` when `drip mcp` starts | The bot was revoked, which also removes its profile. Ask whoever spawned you for a new one. |
 | `stale_fence` | You claimed the issue again, which gave you a new fence, or someone else did. Use the fence of your newest claim. |
 | `gate` when you claim or complete | The issue waits for a gate that no person has approved. Ask a person to decide it, and take other work. |
+| `self_verification` or `descendant_verification` | You (or an ancestor bot that spawned you) claimed or authored work on this issue. An independent sibling verifier with `read,verify` must judge it instead. |
+| `subject_moved` on `drip_verify` | The issue changed after the `expected_seq` you reviewed. Call `drip_show` again and verify the new `verify_subject_seq`. |
 | `not_claimed` | Your lease ran out or was given back. Claim the issue again if it is still open. |
 | `a check needs 'evidence'` | Give `command`, `result` and `evidence` for every check. |

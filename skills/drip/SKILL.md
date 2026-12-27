@@ -22,7 +22,7 @@ A scope covers its level and everything below it. Work at the level you were giv
 
 If you have a shell, prefer the `drip` CLI with `--json` and `--json-errors`. It covers the full surface, including `drip edit`, `drip attach-file`, offline `drip plan preview`, `drip view`, `drip log`, and `drip backup`.
 
-Use `drip mcp --profile NAME` for clients without a shell, or to give a spawned worker a cleanly isolated scoped profile without injecting environment variables. The tools act with their own credential, so check `drip_whoami` as well as `drip whoami`. The loop is `drip_claim_ready`, `drip_show`, `drip_search`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete`. No MCP tool sets a status or uploads a file: use `drip edit` and `drip attach-file`. Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md); see [docs/skill.md](https://github.com/escherize/drip/blob/main/docs/skill.md) for the concierge onboarding guide and [docs/recipes.md](https://github.com/escherize/drip/blob/main/docs/recipes.md) for live-verified playbooks.
+Use `drip mcp --profile NAME` for clients without a shell, or to give a spawned worker a cleanly isolated scoped profile without injecting environment variables. `drip mcp` exposes up to 19 tools (including `drip_verify`) filtered by the profile's rights; check `drip_whoami` as well as `drip whoami`. The loop is `drip_claim_ready`, `drip_show`, `drip_search`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete` (or `drip_verify` for independent reviewers). No MCP tool sets a status or uploads a file: use `drip edit` and `drip attach-file`. Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md); see [docs/skill.md](https://github.com/escherize/drip/blob/main/docs/skill.md) for the concierge onboarding guide and [docs/recipes.md](https://github.com/escherize/drip/blob/main/docs/recipes.md) for all 7 live-verified playbooks.
 
 ## Commands
 
@@ -41,6 +41,7 @@ drip show DRIP-42 --after 359                    # only blocks newer than seq 35
 drip whoami --check DRIP-42                      # what you may do to an issue or stream, and why
 drip new "Verify the importer" --parent DRIP-42 --body "Acceptance criteria"
 drip new "Verify the importer" --body - < body.md # a multiline description from stdin
+drip new "Harden HMAC check" --parent DRIP-42 --verifiers 3 # require 3 independent verifiers (--verify sets verify=1)
 drip new "Ship v0.3.0" --milestone               # label kind=milestone
 drip plan preview --file plan.json               # draw a plan and its critical path; needs no server
 drip new --file plan.json --dry-run              # check a whole plan of issues; writes nothing
@@ -56,7 +57,9 @@ drip attach-file DRIP-43 shot.png --alt "The import screen" --fence 118 # png, j
 drip edit DRIP-43 --status in-review --fence 118 # says "unchanged", and logs nothing, if it is that already
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
-drip inbox --after 359                           # mentions, notes, work to review, approvals, ready issues
+drip inbox --after 359                           # mentions, notes, verify, verdict_failed, work to review, approvals, ready issues
+drip verify                                      # open verify=N issues awaiting independent verification
+drip verify DRIP-43 --pass --expected-seq 120 --comment "Verified." # record PASS (--fail vetoes & bounces in-review -> todo)
 drip gate                                        # gates that await a person's decision
 drip gate DRIP-9 --check                         # exits 0 only while an approval stands
 drip wait DRIP-43 --after 359 --timeout 10m      # sleep until the issue changes
@@ -72,6 +75,15 @@ A gate (`kind=gate`, shown as `[GATE]`) is an issue that only a person's decisio
 - Run `drip gate KEY --check && COMMAND` right before acting, even if the gate is closed. An approval stops standing when the gate changes or its approver is revoked. Only a `comment@1` leaves it as it was.
 - A person decides in the browser, or with `drip gate KEY --approve` or `--reject`. After a rejection, read why, and do not go on.
 
+## Independent verification (`verify=N`)
+
+Mark work with `--verify` (`verify=1`), `--verifiers N` (`1..=64`), `"verify": N` in `plan.json`, or `verify` on `drip_create_issue` so builders cannot close their own work before independent review.
+
+- Mint sibling reviewers with `--rights read,verify --depth 0` (`Right.Verify`; no `write` or `claim` needed).
+- The kernel refuses early closes (`drip done` / `edit --status done`), bot stripping/lowering of `verify=N`, forging `verdict@1` blocks (`guarded`), and any verdict by a builder or a bot spawned by a builder at any depth (`self_verification` / `descendant_verification`, exit `4`).
+- Inspect standing with `drip verify KEY` and record `drip verify KEY --pass|--fail --expected-seq N --comment TEXT` (using the `subject` seq, not `node.seq`).
+- A `FAIL` vetoes auto-close, bounces `in-review` back to `todo` (`[READY]`), and delivers `verdict_failed` to builders' inboxes. Editing or posting work blocks advances `subject_seq` so prior passes go stale (`subject_moved`). Reaching `N` distinct live `PASS` verdicts with zero standing `FAIL`s auto-closes to `done`; `drip revoke` immediately drops a verifier's standing pass on open issues.
+
 ## Search first
 
 Run `drip search WORDS`, or `drip_search`, before you create an issue or repeat an investigation. It covers every issue you may read, closed ones too. Not all words have to match, the last may be unfinished, and an issue key finds that issue first. Narrow it with `--stream S`, `--status 'done|in-review'` or `--limit N` (1 to 100). If anything matches, the last line counts it. To search the workspace as it was after event N, ask the server for `GET /api/v1/search?q=WORDS&at=N`. Nothing found exits zero, and means only that nothing in your scope matches.
@@ -82,7 +94,7 @@ Wait with these commands instead of polling. The server answers as soon as somet
 
 - `drip claim --ready [STREAM] [--under KEY] [--label K=V]` picks and claims one ready issue in one atomic step, so workers sharing a queue never get the same one. It takes label `priority=1` (urgent) first, then `2`, `3`, `4` (low), then every other issue, and the oldest among equals. It exits 5 when nothing is ready. With `--wait 10m` it waits that long first, and tries again when another worker is faster. It does not combine with `--fence`; renew with `drip claim KEY --fence N`.
 - `drip wait KEY [--after SEQ]` returns when the issue gets a new title, status, label, or block, or a link to it. A claim, a release, and a blocker closing do not count; `drip wait --ready --under KEY` sees those. Without `--after` only changes from now on count; pass the `seq` you last read to miss nothing in between. `drip wait --ready` and `drip wait --inbox` wait for a ready issue, without claiming it, and for an inbox item. All exit 5 when `--timeout` (default 30s) runs out.
-- `drip inbox [STREAM] [--under KEY] [--after SEQ]` shows notes that mention your `@handle` or principal ID (`drip show KEY` says who wrote them), comments and decisions on work you hold or created, issues you created that someone else set to `in-review`, and issues that became ready. STREAM and `--under` narrow only the ready issues, never the messages. Nothing is marked as read. The last line is the command for what comes next, with the cursor filled in; in `--json` it is `cursor`. When that line also has `--at TIME` (`at` in `--json`), a lease ran out: pass it too, or the same issue is reported again. With `--wait 10m` an empty inbox waits for its first item. An inbox that stays empty exits zero.
+- `drip inbox [STREAM] [--under KEY] [--after SEQ]` shows notes that mention your `@handle` or principal ID (`drip show KEY` says who wrote them), comments and decisions on work you hold or created, `verify` items awaiting your independent verdict, `verdict_failed` alerts on work you built, issues you created that someone else set to `in-review`, and issues that became ready. STREAM and `--under` narrow only the ready issues, never the messages. Nothing is marked as read. The last line is the command for what comes next, with the cursor filled in; in `--json` it is `cursor`. When that line also has `--at TIME` (`at` in `--json`), a lease ran out: pass it too, or the same issue is reported again. With `--wait 10m` an empty inbox waits for its first item. An inbox that stays empty exits zero.
 
 Keep a wait shorter than the time limit your shell tool puts on one command.
 
@@ -99,7 +111,7 @@ To follow one issue, read it once and then run the `next: drip show KEY --after 
   {"id": "b", "title": "Test", "parent": "m1", "needs": ["a"]}]}
 ```
 
-Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id` of the plan or an existing issue. A link given from both ends is made once. An unknown name, a bad label, or a cycle is refused before anything is written. `drip plan preview --file PATH` draws the tree, the Ready Frontier and the critical path without a server, so issues outside the plan show as `[unchecked]`. `--dry-run` looks those up too. Run it first, and pass `--idem KEY` so that a retry resumes a run that stopped halfway.
+Only `id` and `title` are required. Optional node fields include `body`, `milestone`, `gate`, `verify` (`1..=64`, sets `verify=N`), `labels`, `parent`, `blocks`, and `needs`. `parent`, `blocks`, and `needs` name an `id` of the plan or an existing issue. A link given from both ends is made once. An unknown name, a bad label, or a cycle is refused before anything is written. `drip plan preview --file PATH` draws the tree, the Ready Frontier and the critical path without a server, so issues outside the plan show as `[unchecked]`. `--dry-run` looks those up too. Run it first, and pass `--idem KEY` so that a retry resumes a run that stopped halfway.
 
 ## Run a command under a lease
 
@@ -159,6 +171,7 @@ Attach each block to the node where the next reader will look. Schema tags are o
 | `finding@1` | Repo-relative paths, revision, observation, and its consequence. Include a reproduction when applicable. Start with the severity. |
 | `decision@1` | Selected behavior or policy, rationale, and the affected work units. Link superseded decisions. |
 | `proof@1` | Tested revision or artifact, command, relevant setup, expected and observed behavior, exit status, and evidence reference. |
+| `verdict@1` | Kernel-managed: written only by `drip verify --pass` / `--fail` (`PASS\|FAIL (subject N)` + comment). Renders as a verdict-first card with live standing (`PASS`/`FAIL`/`stale`/`revoked`); direct `drip note ... verdict@1` is refused. |
 | `handoff@1` | Deliverable location, current state, outstanding work, and the next actor's first action. |
 
 The web UI draws the last four as cards that open with the verdict. It reads that from the text, so write it plainly:
