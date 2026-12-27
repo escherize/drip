@@ -1,0 +1,23 @@
+# Recipes
+
+A recipe takes one outcome and works it end to end. Each command in a recipe was run against a real drip server, and each recipe ends with what was and was not verified.
+
+## Written
+
+| Recipe | You end up with |
+| --- | --- |
+| [Gate irreversible actions on a person's approval and wait](recipes/gate-on-human-approval.md) | A `kind=gate` issue blocking an action, proof that a bot cannot claim the action or decide the gate, a human `--approve` pinned to `--expected-seq`, a `--check && ...` guard, and proof that post-approval evidence invalidates the approval. |
+| [Hand an issue back instead of guessing](recipes/hand-back-an-issue.md) | A blocked worker that records `finding@1` and `handoff@1`, removes the issue from the Ready Frontier (by linking an open blocker or setting `in-review`) before `drip release`, and sees the original issue return to `[READY]` once the blocker closes. |
+| [Wake a coordinator and resume after a crash](recipes/wake-a-coordinator.md) | A coordinator that sleeps on `drip inbox --after SEQ --wait` and `drip wait --ready`, persists its cursor (`cursor` and `at`), survives a restart without missing a single event, and handles lease expiry without duplicate reports. |
+| [Give a contractor or sub-agent scoped, revocable access to one subtree](recipes/scoped-contractor-access.md) | A read-only leaf bot that cannot see siblings or mutate issues (exit 4), a delegating bot (`--depth 1`) that spawns an attenuated child, and a single `drip revoke` on the ancestor capability that cuts off both immediately (exit 6) and drops the child's lease. |
+| [Use drip as the record for a pstack or skill-driven workflow](recipes/pstack-and-skill-workflows.md) | An offline `drip plan preview`, an idempotent `drip new --file plan.json --idem`, critical-path tracking (`drip dag --critical`), fenced `finding@1` + `attach-file` + `proof@1` evidence, `drip search` lookup, and a reviewer `decision@1` + `drip done` close. |
+| [Run multiple coding harnesses on one shared DAG](recipes/multi-harness-dag.md) | Separate scoped profiles (`claude-w1`, `codex-w2`, `antigravity-w3`) sharing one milestone, an exclusive lease settling a concurrent claim race, cross-harness `finding@1` handoff, Merkle log verification (`drip log --verify`), and time-travel inspection via `/api/v1/replay?at=SEQ`. |
+
+## Planned
+
+| Recipe | drip already has | Missing |
+| --- | --- | --- |
+| Run an overnight software-factory loop | `drip claim --ready --wait`, `drip run KEY -- CMD`, `drip gate --check`, `drip revoke`, `--ttl` leases | A supervisor wrapper that spawns fresh agent sessions per claimed issue, enforces a token/cost budget, and halts on repeated failures. |
+| Turn labelled issues into GitHub PRs on a loop | `drip ls --ready --label`, `drip inbox --wait`, `drip note KEY proof@1`, `drip edit --status in-review`, `drip mcp` | A webhook or polling bridge syncing PR merge/review status back to `drip done` or rework `decision@1` blocks. |
+| Report weekly outcome rates and stall causes | `drip log`, `GET /api/v1/replay?marks=N`, `GET /api/v1/replay?at=SEQ`, `GET /api/v1/pulse`, saved views (`drip view --save`) | A built-in aggregation query or report command computing cycle time, rework rate, lease-expiry rate, and gate wait time across a date window. |
+| Share one backlog across machines over Tailscale or OAuth | `drip up --host`, `drip invite`, `drip login --invite`, `drip backup`, scoped capabilities | Built-in TLS termination or OIDC/GitHub OAuth login (currently relies on a reverse proxy or Tailscale plus invite tokens). |
