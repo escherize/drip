@@ -37,14 +37,14 @@ Send your agent:
 Read https://escherize.com/drip/skill.md and run drip status --json, then teach me what drip can do and help me set it up for how I work.
 ```
 
-Or try the [v0.6.0 release](https://github.com/escherize/drip/releases/tag/v0.6.0) yourself, with sample work loaded (Linux x86_64):
+Or try the [v0.6.0 release](https://github.com/escherize/drip/releases/tag/v0.6.0) yourself, with sample work loaded (Linux x86_64, glibc 2.38 or later):
 
 ```sh
 curl -fsSL https://github.com/escherize/drip/releases/download/v0.6.0/drip-v0.6.0-linux-x86_64.tar.gz | tar -xz
 cd drip-v0.6.0-linux-x86_64 && ./drip up --demo
 ```
 
-The first start prints a root token once, along with the address to sign in at. On other platforms, [build from source](#build-from-source).
+The first start prints a root token once, along with the address to sign in at. On older distributions, such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), and on other platforms, [build from source](#build-from-source).
 
 ### First commands
 
