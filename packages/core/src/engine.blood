@@ -1090,6 +1090,26 @@ priv fn Engine.check_fence(eng: Engine, h: drip.proofs.ClaimGrant) fails { Engin
     }
 }
 
+/// Whether the update would leave the title and every label of `node` as they are.
+priv fn Engine.is_unchanged(eng: Engine, node: drip.domain.NodeKey, title: Option<drip.domain.NonEmptyTitle>, set: Vec<drip.event.Label>, clear: Vec<str>) -> bool {
+    let .Some(n) = eng.state.node(node) else { return false }
+    if title is .Some(t) && t.as_str() != n.title { return false }
+    drip.state.merge_labels(n.labels, set, clear) == n.labels
+}
+
+/// Refuses if another process extended the log since this engine folded it, after catching up. A
+/// commit finds that out by itself; a command that appends nothing has to ask, or it would answer
+/// for a state that is gone.
+priv fn Engine.check_current(mut eng: Engine) needs { EventStore } fails { EngineError } {
+    let seq = eng.seq()
+    let newer = EventStore.events_from(seq, 1) catch { e => fail store_err(e) }
+    if newer.is_empty() { return }
+    eng.reload()?
+    fail EngineError.Stale { proof_seq: seq, state_seq: eng.seq() }
+}
+
+/// Appends one `NodeUpdated`, or nothing if the node already is what the update asks for. All that
+/// can refuse an update refuses one that changes nothing too.
 priv fn Engine.write_node(
     mut eng: Engine,
     g: drip.proofs.AuthGrant,
@@ -1104,6 +1124,7 @@ priv fn Engine.write_node(
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
     guard_relabel(eng, g, node, set, clear)?
+    if eng.is_unchanged(node, title, set, clear) { return eng.check_current()? }
     let text: str = match title {
         .Some(t) => t.as_str(),
         .None => "",
@@ -1653,6 +1674,8 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
 @derive(Eq)
 pub enum Outcome {
     Done
+    /// Nothing, for the node already was as an `UpdateNode` asked: the log has no new event.
+    Unchanged
     Principal(drip.domain.PrincipalId)
     Minted(Minted)
     Spawned(Spawned)
@@ -1757,6 +1780,7 @@ pub fn Engine.run(
             .Node(eng.create_node(move auth, move place, title, labels, body)?)
         },
         .UpdateNode { node, title, set, clear, expected_seq, fence } => {
+            let before = eng.seq()
             if fence is .Some(_) {
                 let (auth, held) = eng.claim_proofs(token, .Write, node, fence)?
                 eng.update_node_fenced(move auth, move held, title, set, clear, expected_seq)?
@@ -1764,7 +1788,7 @@ pub fn Engine.run(
                 let auth = eng.authorize(token, .Write, .Node(node.clone()))?
                 eng.update_node_cas(move auth, node, title, set, clear, expected_seq)?
             }
-            .Done
+            if eng.seq() == before { .Unchanged } else { .Done }
         },
         .AddEdge { from, to, kind } => {
             eng.need_reach(token, from)?
@@ -1854,7 +1878,8 @@ pub fn Engine.run(
 /// What `Engine.run_idempotent` did.
 @derive(Eq)
 pub struct Applied {
-    /// The `seq` of the first event the command appended; on a retry, the original one.
+    /// The `seq` of the first event the command appended; on a retry, the original one. For an
+    /// update that changed nothing it is the node's `updated_seq`.
     pub seq: u64
     /// The command's outcome, or `.None` when a retry was answered from the idempotency record
     /// without running the command again.
@@ -1898,17 +1923,22 @@ pub fn Engine.run_request(
         if cmd is .RedactPayload { payload, .. } { let _ = eng.finish_purge(payload)? }
         return Applied { seq: was.seq, outcome: .None }
     }
-    eng.idem = .Some(IdemEntry { actor, key: key.clone(), record: IdemRecord { seq: eng.seq(), request } })
+    eng.idem = .Some(IdemEntry { actor: actor.clone(), key: key.clone(), record: IdemRecord { seq: eng.seq(), request } })
     let ran = try eng.run_once(token, cmd)
     eng.idem = .None
-    match move ran {
-        .Ok(done) => done,
+    let done = match move ran {
+        .Ok(d) => d,
         .Err(e) => fail e,
     }
+    // No commit filed the key. Without it, a retry that comes after someone else's change would undo it.
+    if done.outcome is .Some(.Unchanged) {
+        EventStore.record_idem(actor, key, IdemRecord { seq: done.seq, request }) catch { e => fail store_err(e) }
+    }
+    done
 }
 
-/// `run`, reporting where in the log its events are. Only finishing an earlier redaction appends
-/// none; that answers as a retry of it.
+/// `run`, reporting where in the log its events are. Two commands may append none: finishing an
+/// earlier redaction, which answers as a retry of it, and an update that changes nothing.
 priv fn Engine.run_once(mut eng: Engine, token: drip.domain.RawToken, cmd: Command) -> Applied needs { EventStore, Clock, IdGen } fails { EngineError } {
     let first = eng.seq()
     let out = eng.run(token, cmd)?
@@ -1917,6 +1947,7 @@ priv fn Engine.run_once(mut eng: Engine, token: drip.domain.RawToken, cmd: Comma
             if e.kind is .PayloadRedacted { payload: p } && p == payload { return Applied { seq: e.seq, outcome: .None } }
         }
     }
+    if out is .Unchanged && cmd is .UpdateNode { node, .. } && eng.state.node(node) is .Some(n) { return Applied { seq: n.updated_seq, outcome: .Some(out) } }
     Applied { seq: first, outcome: .Some(out) }
 }
 

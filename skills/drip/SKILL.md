@@ -53,7 +53,7 @@ drip note DRIP-43 "Steering note"                # comment@1 or decision@1 need 
 drip note DRIP-43 proof@1 "$PROOF" --fence 118   # work blocks stay fenced to the holder
 drip note DRIP-43 proof@1 - --fence 118 < proof.md # a multiline body from stdin
 drip attach-file DRIP-43 shot.png --alt "The import screen" --fence 118 # png, jpg, webp, gif, txt, log, md or json, at most 5 MiB
-drip edit DRIP-43 --status in-review --fence 118
+drip edit DRIP-43 --status in-review --fence 118 # says "unchanged", and logs nothing, if it is that already
 drip release DRIP-43 --fence 118
 drip done DRIP-43 --fence 118                    # close it instead, as a reviewer
 drip inbox --after 359                           # mentions, notes, work to review, approvals, ready issues
@@ -86,7 +86,7 @@ Wait with these commands instead of polling. The server answers as soon as somet
 
 Keep a wait shorter than the time limit your shell tool puts on one command.
 
-To follow one issue, read it once and then run the `next: drip show KEY --after SEQ` line that ends the answer: it prints only newer blocks. `drip inbox` and `drip log` end with such a line too. `--json` never has it: use the last block's `seq`, the inbox's `cursor` and `at`, or the log's `next_after`.
+To follow one issue, read it once and then run the `next: drip show KEY --after SEQ` line that ends the answer: it prints only newer blocks. `drip inbox` and `drip log` end with such a line too. `--json` never has it: after `drip show KEY --json`, pass `node.updated_seq`. It covers what the last block's `seq` misses, such as a redaction, which advances it and brings the redacted block back in the next answer. For the inbox use its `cursor` and `at`, and for the log its `next_after`.
 
 ## Create a plan
 
@@ -112,7 +112,7 @@ Only `id` and `title` are required. `parent`, `blocks`, and `needs` name an `id`
 - `GET /api/v1/replay?marks=1000` lists the events you may see, each with its `seq`, `at`, `kind` and `node`. With `&stream=KEY`, `&subtree=KEY` or `&node=KEY` it lists only those that change that part, and `total` counts them.
 - `GET /api/v1/replay?at=SEQ&stream=KEY` answers with `dag.nodes`, `dag.ready`, `claims` and `agents` as they were. Compare `at=N-1` with `at=N` to see what event N changed.
 
-The graph, the agents page and saved views take the same `?at=SEQ` in the browser. What needs a person and who works on what right now is at `/control`; `GET /api/v1/pulse` answers the same as JSON, and `GET /pulse/stream` sends each change as it happens. All of them show only what your scope reaches.
+The graph, an issue's page (`/n/KEY`), the agents page and saved views take the same `?at=SEQ` in the browser. What needs a person and who works on what right now is at `/control`; `GET /api/v1/pulse` answers the same as JSON, and `GET /pulse/stream` sends each change as it happens. All of them show only what your scope reaches.
 
 ## Backups
 

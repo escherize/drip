@@ -118,19 +118,23 @@ A file is stored once in the `media_blobs` table of the same database, under the
 
 ---
 
+### Edits that change nothing
+
+An update that leaves the title and every label of an issue as they are appends no event. It is authorized, fenced and checked against `expected_node_seq` like any other first, and against the head of the stored log, so that an engine that is behind never calls an edit unchanged. The answer has `unchanged: true` and the issue's current `updated_seq`. Its idempotency key is filed, so that a late retry cannot undo what came after it.
+
 ### Events added in v0.5
 
 `GateDecided` holds the gate, the answer and the `subject_seq`; its comment is a redactable payload, so scrubbing the comment never changes what was decided. `GateUsed` is described above. v0.4 cannot open a log that holds either one. All other events keep their v0.4 bytes and hashes.
 
 ### Replay: the world at any event
 
-`?at=` on the graph, the agents page and saved views, and `GET /api/v1/replay?at=`, take a `seq` or an RFC 3339 time and show the workspace just after that event.
+`?at=` on the graph, an issue's page (`/n/KEY`), the agents page and saved views, and `GET /api/v1/replay?at=`, take a `seq` or an RFC 3339 time and show the workspace just after that event.
 
 - **Time.** The newest event time up to that moment serves as "now". A lease that was live then is drawn as live, with the time it had left then.
 - **Proof.** The state is folded from the nearest of at most 32 keyframes and checked against the Merkle root that its event committed to.
 - **Redaction.** Text comes from the current blob store. What is redacted today is redacted at every earlier moment.
 - **Authority.** The caller is checked against the live state first, and sees of the past only what they may see today. For a scoped caller, an event out of sight answers exactly like one that never happened.
-- **Steps.** A graph's bar stops only at the events that touched what it draws. `GET /api/v1/replay/marks` lists them in `steps` for a `stream`, `subtree` or `node`. `?at=` still takes any event.
+- **Steps.** The bar of a graph or an issue stops only at the events that touched what the page draws. `GET /api/v1/replay/marks` lists them in `steps` for a `stream`, `subtree` or `node`. `?at=` still takes any event.
 - **Motion.** Going from one moment to another moves the cards that both have, and keeps the zoom, the filters and the critical path. With reduced motion nothing moves.
 - **Read-only.** A replayed page has no forms. The control room shows only the present.
 

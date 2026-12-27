@@ -210,7 +210,8 @@ pub struct VerifyDoc {
 }
 
 /// What a write did. `seq` is its first event. A `replayed` answer reports the original run,
-/// without secrets: tokens and invite codes are shown exactly once.
+/// without secrets: tokens and invite codes are shown exactly once. One that is `unchanged` found the
+/// node as the update wants it: nothing was appended, and `seq` is the node's `updated_seq`.
 @derive(std.Json)
 pub struct AppliedDoc {
     pub seq: u64
@@ -223,6 +224,7 @@ pub struct AppliedDoc {
     pub invite: Option<str>
     pub invite_url: Option<str>
     pub claim: Option<ClaimDoc>
+    pub unchanged: bool = false
 }
 
 /// What concerns the caller (`drip.inbox.eval_inbox`).
@@ -243,15 +245,20 @@ pub struct RedeemedDoc {
 
 // ---------------------------------------------------------------------------------------------
 // Request bodies
+//
+// Each refuses a field it does not have: dropping a misspelt one would report success for something
+// that was not done.
 // ---------------------------------------------------------------------------------------------
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct StreamBody {
     pub key: str
     pub title: str
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct NodeBody {
     pub title: str
     pub parent: Option<str>
@@ -261,6 +268,7 @@ pub struct NodeBody {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct UpdateBody {
     pub title: Option<str>
     pub labels: Option<Map<str, str>>
@@ -271,6 +279,7 @@ pub struct UpdateBody {
 
 /// Exactly one of `from` and `to`; the node in the path is the other end.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct EdgeBody {
     pub kind: str
     pub from: Option<str>
@@ -278,6 +287,7 @@ pub struct EdgeBody {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct BlockBody {
     pub schema: str
     pub body: str
@@ -286,6 +296,7 @@ pub struct BlockBody {
 }
 
 @derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
 pub struct LeaseBody {
     pub ttl: Option<u64>
     pub fence: Option<u64>
@@ -293,6 +304,7 @@ pub struct LeaseBody {
 
 /// Where to look for work, and what kind. `labels` are `key=value`, where the value may be `a|b`.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct ClaimReadyBody {
     pub stream: Option<str> = .None
     pub under: Option<str> = .None
@@ -301,6 +313,7 @@ pub struct ClaimReadyBody {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct GrantBody {
     pub display: str
     /// `*`, `stream:KEY` or `subtree:KEY-1`; the caller's own scope when absent.
@@ -312,14 +325,21 @@ pub struct GrantBody {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct RedeemBody {
     pub code: str
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 pub struct RedactBody {
     pub reason: str
 }
+
+/// The body of a request whose path says it all.
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct NoBody {}
 
 // ---------------------------------------------------------------------------------------------
 // Parsing
@@ -334,8 +354,24 @@ priv fn body_of<T: std.Json>(req: http.Request) -> T fails { ApiError } {
     std.json.decode_bytes<T>(raw) catch { e => fail bad_json(e) }
 }
 
+/// The view in the body of `req`.
+priv fn asked_view(req: http.Request) -> drip.views.ViewDoc fails { ApiError } {
+    if drip.views.unknown_field(req.body_bytes()) is .Some(name) { fail unknown_field(name) }
+    body_of<drip.views.ViewDoc>(req)?
+}
+
+priv fn unknown_field(name: str) -> ApiError {
+    let cut = name.floor_char_boundary(std.num.min(name.len(), 64))
+    ApiError.of(400, "unknown_field", "request body: unknown field '${printable(name[0..cut], " ")}${if cut < name.len() { "..." } else { "" }}'")
+        .hinted("Nothing was changed. Check its spelling; ${REFERENCE_PATH} on this server lists the fields of every route")
+}
+
+/// What the derived decoder expects where a key is none of the fields.
+priv const KNOWN_FIELD: str = "a known field"
+
 /// Why a request body was not taken, naming the field if it got that far.
 priv fn bad_json(e: std.json.Bad) -> ApiError {
+    if e.expected == KNOWN_FIELD && e.field is .Some(f) { return unknown_field(f) }
     let where = if e.field is .Some(f) { "field '${f}'" } else { "byte ${e.at}" }
     let why = if e.found is .Missing { "${where} is missing" } else { "${where}: expected ${e.expected}" }
     ApiError.of(400, "invalid_json", "request body: ${why}")
@@ -862,6 +898,7 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
         },
         .Some(out) => match out {
             .Done => {},
+            .Unchanged => doc.unchanged = true,
             .Principal(p) => doc.principal = .Some(p.as_str()),
             .Minted(m) => {
                 doc.cap = .Some(m.cap.as_str())
@@ -1103,15 +1140,24 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
             s.known_scope(c, ask.scope)?
             .SpawnBot { display: ask.display.clone(), request: ask.request(c.eff, .BotSpawn, drip.engine.Clock.now())? }
         },
-        .RevokeCap => .RevokeCapability { cap: cap_id(segment(req, 0))? },
-        .RevokePrincipal => .RevokePrincipal { principal: principal_id(segment(req, 0))? },
+        .RevokeCap => {
+            let NoBody {} = body_of<NoBody>(req)?
+            .RevokeCapability { cap: cap_id(segment(req, 0))? }
+        },
+        .RevokePrincipal => {
+            let NoBody {} = body_of<NoBody>(req)?
+            .RevokePrincipal { principal: principal_id(segment(req, 0))? }
+        },
         .SaveView => {
-            let doc = body_of<drip.views.ViewDoc>(req)?
+            let doc = asked_view(req)?
             let spec = drip.views.ViewSpec.from_doc(doc) catch { e => fail from_view(e) }
             s.known(c, spec.under_node)?
             .SaveView { spec }
         },
-        .DeleteView => .DeleteView { slug: view_slug(segment(req, 0))? },
+        .DeleteView => {
+            let NoBody {} = body_of<NoBody>(req)?
+            .DeleteView { slug: view_slug(segment(req, 0))? }
+        },
         _ => fail ApiError.of(405, "method_not_allowed", "this endpoint is read-only"),
     }
 }

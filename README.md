@@ -37,11 +37,11 @@ Send your agent:
 Read https://escherize.com/drip/skill.md and run drip status --json, then teach me what drip can do and help me set it up for how I work.
 ```
 
-Or try the [v0.6.0 release](https://github.com/escherize/drip/releases/tag/v0.6.0) yourself, with sample work loaded (Linux x86_64, glibc 2.38 or later):
+Or try the [v0.6.1 release](https://github.com/escherize/drip/releases/tag/v0.6.1) yourself, with sample work loaded (Linux x86_64, glibc 2.38 or later):
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.6.0/drip-v0.6.0-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.6.0-linux-x86_64 && ./drip up --demo
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.6.1/drip-v0.6.1-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.6.1-linux-x86_64 && ./drip up --demo
 ```
 
 The first start prints a root token once, along with the address to sign in at. On older distributions, such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), and on other platforms, [build from source](#build-from-source).
@@ -107,7 +107,7 @@ All of it needs only the server and a browser, and each reader sees only what th
 - **Critical path**. The button on the graph lights the longest chain of open issues that wait for each other, and the inspector says how many open issues each one holds up. It counts issues, not hours: drip has no estimates.
 - **Plan on the graph**. With the right to write, select an issue and use **Plan** in the inspector to add a child, a blocker or a blocked issue, or to remove a link, with Undo. An issue's own page adds links in either direction: `From` or `To`.
 - **Live delegation tree** (`/agents`). New bots appear under whoever spawned them, with the issues they hold. Point at a revoke button to see everything that would end with it. "Working now" keeps only the branches that hold a lease.
-- **Replay**. Press **Replay** on the graph, the agents page or a saved view, then drag, step, or play it at 1, 4 or 16 events a second. On a graph the bar steps only over the events that touched it, and cards glide from one moment to the next. Nothing moves if your system asks for reduced motion. The bar shows the Merkle root of each moment and whether the log reaches it. `?at=` takes an event number or an RFC 3339 time, so a moment is a link: `/s/CORE/dag?at=120`.
+- **Replay**. Press **Replay** on the graph, an issue's page, the agents page or a saved view, then drag, step, or play it at 1, 4 or 16 events a second. On a graph or an issue the bar steps only over the events that touched it, and cards glide from one moment to the next. Nothing moves if your system asks for reduced motion. The bar shows the Merkle root of each moment and whether the log reaches it. `?at=` takes an event number or an RFC 3339 time, so a moment is a link: `/s/CORE/dag?at=120`.
 
 ## Plan, search and show your work
 

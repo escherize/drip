@@ -177,6 +177,80 @@ test "a failed idempotent command records nothing and can be retried under the s
     }
 }
 
+/// An edit of `n` that sets its title and `status`, and clears `clear`.
+priv fn edit_of(n: drip.domain.NodeKey, name: str, status: str, clear: Vec<str>, expected: Option<u64>) -> drip.engine.Command fails { drip.domain.DomainError } {
+    .UpdateNode { node: n.clone(), title: .Some(title(name)?), set: [drip.event.Label.of("status", status)], clear: clear.clone(), expected_seq: expected }
+}
+
+test "an edit that changes nothing appends nothing, and is still refused where any edit is" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        // The default status is no label, so writing it out is a change.
+        assert fx.eng.run(fx.root, edit_of(n, "Task", "backlog", [], .None)?)? == drip.engine.Outcome.Done
+        let _ = fx.eng.run(fx.root, edit_of(n, "Task", "todo", [], .None)?)?
+        let (seq, v, head) = (fx.eng.seq(), version_of(fx.eng, n)?, fx.eng.head())
+        drip.engine.ClockControl.advance(60)
+        // Clearing a label that is not there is no change either.
+        for same in [edit_of(n, "Task", "todo", [], .None)?, edit_of(n, "Task", "todo", ["area"], .None)?, edit_of(n, "Task", "todo", [], .Some(v))?] {
+            assert fx.eng.run(fx.root, same)? == drip.engine.Outcome.Unchanged
+        }
+        let done = fx.eng.run_idempotent(fx.root, .None, edit_of(n, "Task", "todo", [], .None)?)?
+        assert done.seq == v && done.outcome is .Some(.Unchanged)
+        assert fx.eng.seq() == seq && fx.eng.head() == head && version_of(fx.eng, n)? == v
+
+        assert (try fx.eng.run(fx.root, edit_of(n, "Task", "todo", [], .Some(v - 1))?)) is .Err(.Conflict { .. })
+        let reader = invite(mut fx.eng, fx.root, "Ann", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights.none().with(.Read), 0)?
+        assert (try fx.eng.run(reader.token, edit_of(n, "Task", "todo", [], .None)?)) is .Err(.Auth(.MissingRight { .. }))
+        let missing = edit_of(nk("DRIP-99")?, "Task", "todo", [], .None)?
+        assert (try fx.eng.run(fx.root, missing)).is_err()
+        // Under a lease it takes the fence, as any edit does.
+        let lease = fx.eng.run(fx.root, .AcquireClaim { node: n.clone(), ttl: 600 })?
+        let .Claimed(c) = lease else { fail drip.engine.EngineError.Invalid { why: "no lease" } }
+        assert (try fx.eng.run(fx.root, edit_of(n, "Task", "todo", [], .None)?)) is .Err(.Conflict { .. })
+        let same = drip.engine.Command.UpdateNode { node: n.clone(), title: .None, set: [drip.event.Label.of("status", "todo")], clear: [], fence: .Some(c.fence) }
+        assert fx.eng.run(fx.root, same)? == drip.engine.Outcome.Unchanged
+        // One real change among the rest is an event as before.
+        for (name, status) in [("Task 2", "todo"), ("Task 2", "done"), ("Task", "done")] {
+            let change = drip.engine.Command.UpdateNode { node: n.clone(), title: .Some(title(name)?), set: [drip.event.Label.of("status", status)], clear: [], fence: .Some(c.fence) }
+            assert fx.eng.run(fx.root, change)? == drip.engine.Outcome.Done
+        }
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "a retry of an edit that changed nothing does not undo what came after it" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        set_status(mut fx.eng, fx.root, n, "todo")?
+        let same = edit_of(n, "Task", "todo", [], .None)?
+        let first = fx.eng.run_idempotent(fx.root, .Some("k"), same)?
+        assert first.outcome is .Some(.Unchanged)
+        set_status(mut fx.eng, fx.root, n, "done")?
+        let after = fx.eng.seq()
+        let again = fx.eng.run_idempotent(fx.root, .Some("k"), same)?
+        assert again.seq == first.seq && again.outcome is .None
+        assert fx.eng.seq() == after && node_of(fx.eng, n)?.status() == "done"
+        assert (try fx.eng.run_idempotent(fx.root, .Some("k"), edit_of(n, "Task", "done", [], .None)?)) is .Err(.KeyReused)
+    }
+}
+
+test "an engine that is behind the log does not call an edit unchanged" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Task")?
+        set_status(mut fx.eng, fx.root, n, "todo")?
+        let other = drip.engine.Engine.open()?
+        set_status(mut other, fx.root, n, "done")?
+        // This engine still holds the issue as todo, which is no longer true.
+        let back = edit_of(n, "Task", "todo", [], .None)?
+        assert (try fx.eng.run(fx.root, back)) is .Err(.Stale { .. })
+        assert fx.eng.run(fx.root, back)? == drip.engine.Outcome.Done
+        assert node_of(fx.eng, n)?.status() == "todo"
+    }
+}
+
 test "events_after resumes a session cursor without gaps or repeats" {
     provide { drip.engine.TestKernel } {
         let fx = setup()?

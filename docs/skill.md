@@ -108,7 +108,7 @@ drip log --verify                                          # verify hash chain, 
 drip backup drip-backup.db                                 # verified online copy of local SQLite DB (no server needed)
 ```
 
-In a browser, `/control` shows pending gates, expiring leases, and active workers live; `/s/STREAM/dag?at=SEQ` and `GET /api/v1/replay?at=SEQ` rewind the workspace to any event.
+In a browser, `/control` shows pending gates, expiring leases, and active workers live; `/s/STREAM/dag?at=SEQ`, `/n/KEY?at=SEQ` and `GET /api/v1/replay?at=SEQ` rewind the workspace to any event.
 
 Pass `--json` (stdout) and `--json-errors` (stderr) in scripts. When stderr prints `hint: ...` (or JSON `"hint"`), follow it before guessing.
 
