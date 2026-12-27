@@ -57,6 +57,16 @@ const seed = async root => {
   k.shut = await make('Closed epic', { status: 'done' }, k.top);
   await make('Closed work', { status: 'done' }, k.shut);
   await api(`/nodes/${k.tasks[0]}/claim`, { ttl: 3500 });
+  // Open chains that need not cross, made in an order that would have them cross, and finished work
+  // that ties all of them together: with it on show, crossings cannot be avoided.
+  await api('/streams', { key: 'TAN', title: 'Tangle' });
+  const tan = async (title, labels = {}) => (await api('/streams/TAN/nodes', { title, labels })).node;
+  const row = async (name, labels) => { const out = []; for (let i = 0; i < 5; i++) out.push(await tan(`${name} ${i}`, labels)); return out; };
+  const [done, first, second, third] = [await row('Done', { status: 'done' }), await row('First'), await row('Second'), await row('Third')];
+  for (let i = 0; i < 5; i++) { await block(first[i], second[(i * 2 + 3) % 5]); await block(second[i], third[(i * 3 + 1) % 5]); }
+  for (let i = 0; i < 5; i++) for (const j of [0, 1, 2]) await block(done[i], first[(i + j * 2) % 5]);
+  k.open = [...first, ...second, ...third].sort();
+  k.api = api;
   return k;
 };
 
@@ -85,6 +95,24 @@ const pinned = async (p, key, what, act) => {
   assert(by <= 2, `${what}: ${key} moved by ${by}px`);
   assert.equal(await zoomOf(p), zoom, `${what}: the zoom changed`);
 };
+/// How often two dependencies on show cross that do not share an end, as drawn.
+const crossings = p => p.evaluate(() => {
+  const lines = [...document.querySelectorAll('.dag-edge--dep:not(.is-hidden)')].map(e => {
+    const n = Math.ceil(e.getTotalLength() / 6), at = [];
+    for (let i = 0; i <= n; i++) { const q = e.getPointAtLength(e.getTotalLength() * i / n); at.push([q.x, q.y]); }
+    return { from: e.dataset.from, to: e.dataset.to, at };
+  });
+  const side = (a, b, c) => Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+  let count = 0;
+  lines.forEach((l, i) => lines.slice(i + 1).forEach(m => {
+    if ([m.from, m.to].includes(l.from) || [m.from, m.to].includes(l.to)) return;
+    for (let a = 1; a < l.at.length; a++) for (let b = 1; b < m.at.length; b++) {
+      const [p1, p2, q1, q2] = [l.at[a - 1], l.at[a], m.at[b - 1], m.at[b]];
+      if (side(p1, p2, q1) !== side(p1, p2, q2) && side(q1, q2, p1) !== side(q1, q2, p2)) count++;
+    }
+  }));
+  return count;
+});
 const inView = async (p, key) => { const b = await at(p, key), v = await p.locator('.dag-wrap').boundingBox(); return b.x >= v.x - 1 && b.y >= v.y - 1 && b.x + b.width <= v.x + v.width + 1 && b.y + b.height <= v.y + v.height + 1; };
 const snap = (p, name) => shots && p.locator('.dag-frame').screenshot({ path: join(shots, `${name}.png`) });
 
@@ -220,6 +248,53 @@ try {
   await p.keyboard.press('Escape'); assert(await pill(p).isHidden() && await p.locator('.dag-frame.is-full').count());
   await p.keyboard.press('Escape'); assert.equal(await p.locator('.dag-frame.is-full').count(), 0);
   ok('hide done work; Reset filters, the level presets and Escape');
+
+  // A filter lays out anew what is left, with as few crossings as that needs.
+  await p.goto(`${base}/s/TAN/dag`);
+  assert.deepEqual(await drawn(p), k.open);
+  assert.equal(await crossings(p), 0, 'the open chains cross');
+  await p.locator('[data-dag-state="all"]').click();
+  assert(await crossings(p) > 0, 'with finished work on show there is nothing to untangle');
+  await p.locator('[data-dag-state="active"]').click();
+  assert.deepEqual(await drawn(p), k.open);
+  assert.equal(await crossings(p), 0, 'the open chains cross after a filter');
+  ok('a filtered graph is laid out without needless crossings');
+
+  // The critical path, and planning in the inspector.
+  await p.goto(`${base}/s/REL/dag`);
+  const critical = p.locator('[data-dag-critical]');
+  await critical.click();
+  assert.equal(await critical.getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await p.evaluate(() => [...document.querySelectorAll('.dag-cell.is-critical .dag-link')].map(e => e.dataset.key).sort()), [...k.steps, k.gate].sort());
+  await snap(p, 'critical');
+  await critical.click();
+  await card(p, k.side).click();
+  await p.locator('[data-dag-plan] summary').click();
+  await pinned(p, k.side, 'add a child', async () => {
+    await p.fill('[data-plan="child"] .di-input', 'Planned here');
+    await p.keyboard.press('Enter');
+    await p.locator('[data-plan-said] button').waitFor();
+  });
+  const born = (await p.locator('[data-plan-said]').textContent()).match(/REL-\d+/)[0];
+  assert.equal(await card(p, born).getAttribute('data-parent'), k.side);
+  await card(p, born).click();
+  await p.fill('[data-plan="edge"] .di-input', k.steps[0]);
+  await p.keyboard.press('Enter');
+  const tie = p.locator(`.dag-edge[data-from="${k.steps[0]}"][data-to="${born}"]`);
+  await tie.waitFor({ state: 'attached' });
+  await p.locator('.di-rel--needs .di-cut').click();
+  await tie.waitFor({ state: 'detached' });
+  ok('light the critical path; add a child and an edge, and remove the edge, without leaving the graph');
+
+  // News from others is drawn in place.
+  const moves = await p.evaluate(() => { window.stayed = true; return document.querySelector('.dag-stage').style.transform.match(/scale.*/)[0]; });
+  await k.api(`/nodes/${born}/blocks`, { schema: 'body@1', body: 'Words from another agent.' });
+  await p.locator('[data-di="text"]', { hasText: 'Words from another agent.' }).waitFor({ timeout: 10000 });
+  const late = (await k.api('/streams/REL/nodes', { title: 'Made elsewhere', parent: k.side })).node;
+  await card(p, late).waitFor({ timeout: 10000 });
+  assert.equal(await p.locator('[data-di="key"]').textContent(), born);
+  assert.equal(await p.evaluate(() => window.stayed && document.querySelector('.dag-stage').style.transform.match(/scale.*/)[0]), moves);
+  ok('a new description and a new issue appear in place, with the selection and the zoom kept');
 
   // The milestone over a deep issue.
   await p.goto(`${base}/n/${k.steps[0]}`);
