@@ -145,7 +145,7 @@ test "a page of the past is stamped, has no form and names what did not exist ye
             assert api(.Post, "/views", root, view_body("mine", "ENG-2"))?.status == 201
             let cookie = signed_in(root)?
             let last = log_len(root)? - 1
-            for path in ["/s/ENG/dag", "/s/ENG/dag/ENG-2", "/agents", "/v/dag", "/v/agents", "/v/mine", "/v/log"] {
+            for path in ["/s/ENG/dag", "/s/ENG/dag/ENG-2", "/n/ENG-2", "/agents", "/v/dag", "/v/agents", "/v/mine", "/v/log"] {
                 let live = page(path, cookie)?.text
                 let past = page("${path}?at=${last}", cookie)?
                 assert past.status == 200 && past.kind.starts_with("text/html")
@@ -162,6 +162,67 @@ test "a page of the past is stamped, has no form and names what did not exist ye
             assert api(.Get, "/replay?at=1&stream=NOPE", root, "")?.status == 404
             // The log as it was ends at its moment.
             assert !page("/v/log?at=3", cookie)?.text.contains("ViewSaved") && !page("/v/log?at=3", cookie)?.text.contains("view_saved")
+        }
+    }
+}
+
+test "an issue's page shows it as it was after each event that changed it" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let made = log_len(root)? - 1
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"first thoughts\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"noise\"}")?.status == 201
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"Renamed leaf\",\"labels\":{\"status\":\"in-review\"}}")?.status == 200
+            let last = log_len(root)? - 1
+
+            let born = page("/n/ENG-4?at=${made}", cookie)?
+            assert born.status == 200 && born.kind.starts_with("text/html")
+            assert born.text.contains("detail-title\">Open leaf<") && !born.text.contains("Renamed leaf") && !born.text.contains("first thoughts")
+            let noted = page("/n/ENG-4?at=${made + 1}", cookie)?.text
+            assert noted.contains("detail-title\">Open leaf<") && noted.contains("first thoughts") && !noted.contains("NodeUpdated")
+            // What changed another issue is no step, but its moment can still be asked for.
+            assert marks_of("?node=ENG-4", root)?.steps == .Some([made - 1, made, made + 1, last])
+            assert page("/n/ENG-4?at=${made + 2}", cookie)?.status == 200
+            let now = page("/n/ENG-4?at=${last}", cookie)?.text
+            assert now.contains("detail-title\">Renamed leaf<") && now.contains("first thoughts")
+            // One can look at the past, not act on it.
+            assert page("/n/ENG-4", cookie)?.text.contains("name=\"_csrf\"") && !now.contains("name=\"_csrf\"")
+
+            assert page("/n/ENG-4?at=${made - 1}", cookie)?.status == 404
+            assert page("/n/ENG-4?at=${made - 1}", cookie)?.text.contains("ENG-4 did not exist yet at event ${made - 1}")
+            let never = page("/n/ENG-99?at=${last}", cookie)?
+            assert never.status == 404 && !never.text.contains("did not exist yet")
+            assert page("/n/ENG-4?at=${last + 1}", cookie)?.status == 404 && page("/n/ENG-4?at=", cookie)?.status == 400
+            assert page("/n/ENG-4?at=${last}", "")?.location == signin_to("/n/ENG-4?at=${last}")
+        }
+    }
+}
+
+test "a scoped reader replays only the issues in their reach, without the events that are not" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            // ENG-4 waits for an issue that the bot may not see.
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let child = signed_in(bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? "")?
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"for the bot\"}")?.status == 201
+            let seen = log_len(root)? - 1
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"nightjar plans\"}")?.status == 201
+            let mine = page("/n/ENG-4?at=${seen}", child)?
+            assert mine.status == 200 && mine.text.contains("for the bot")
+            assert !mine.text.contains("Secret branch") && !mine.text.contains("nightjar")
+            // Refused as the live page refuses, whether or not the issue exists or existed then.
+            for path in ["/n/ENG-3", "/n/ENG-1", "/n/ENG-99"] {
+                for at in ["0", "${seen}"] { assert page("${path}?at=${at}", child)?.status == page(path, child)?.status && page("${path}?at=${at}", child)?.status == 403 }
+            }
+            // Nor can they stop at an event out of their sight.
+            assert page("/n/ENG-4?at=${seen + 1}", child)?.status == 404 && page("/n/ENG-4?at=${seen + 1}", signed_in(root)?)?.status == 200
         }
     }
 }
@@ -343,6 +404,8 @@ test "redacted text is at no seq" {
             let cookie = signed_in(root)?
             // Asked before, so that a keyframe or a cache could have kept the title.
             assert page("/s/ENG/dag?at=${note}", cookie)?.text.contains("sk-live-title")
+            let issue = page("/n/ENG-5?at=${note}", cookie)?.text
+            assert issue.contains("sk-live-title") && issue.contains("sk-live-note")
             assert api(.Get, "/replay?at=${note}&stream=ENG", root, "")?.text.contains("sk-live-title")
             let events = events_doc("/events", root)?.events
             for seq in [note - 1, note] {
@@ -354,11 +417,14 @@ test "redacted text is at no seq" {
                 let stream = if seq < 2 { "" } else { "&stream=ENG" }
                 let doc = api(.Get, "/replay?at=${seq}${stream}", root, "")?
                 assert doc.status == 200 && !doc.text.contains("sk-live")
-                for path in ["/s/ENG/dag", "/agents", "/v/dag", "/v/board", "/v/log"] {
+                for path in ["/s/ENG/dag", "/n/ENG-5", "/agents", "/v/dag", "/v/board", "/v/log"] {
                     assert !page("${path}?at=${seq}", cookie)?.text.contains("sk-live")
                 }
             }
             assert page("/s/ENG/dag?at=${note}", cookie)?.text.contains(drip.event.TOMBSTONE)
+            // The page of the issue is there with its title and note blanked, not refused.
+            let then = page("/n/ENG-5?at=${note}", cookie)?
+            assert then.status == 200 && then.text.split(drip.event.TOMBSTONE).len() > 2
         }
     }
 }
