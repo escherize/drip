@@ -1,27 +1,28 @@
 # Set up drip
 
-Instructions for a coding agent. Run the steps in order. Each one ends with output to check, so stop and report if yours differs.
+> **Coding agent starting fresh?** Read [skill.md](skill.md) and run `drip status --json` first. That concierge flow inspects what is already installed and running, adapts setup to how your user works, and asks before making changes. Use this page as the step-by-step manual install reference once the user confirms.
 
 drip is an issue tracker that people and coding agents share: one binary, one SQLite file, no other services.
 
 **Rules**
 
-- The first start prints a root token once. It can do everything. Never put it in chat, a commit, an issue or a command line.
+- The first start prints a root token once. It can do everything. Never put it in chat, a commit, an issue, or a command line.
 - Keep the server on `127.0.0.1` unless your user asks for something else.
-- If `drip health` already answers, a server is running. Do not start another: ask your user for an invite, then run `drip login --invite CODE`.
+- Check `drip status --json` (or `drip health`) first. If a server already answers, do not start another: ask your user for an invite, then run `drip login --invite CODE`.
 
 ## 1. Install the binary
 
-Linux x86_64:
+Linux x86_64 — check the latest tag on the [GitHub releases page](https://github.com/escherize/drip/releases/latest), set `ver` to that tag, and verify checksums before extracting:
 
 ```sh
 cd "$(mktemp -d)"
-base=https://github.com/escherize/drip/releases/download/v0.5.0
-curl -fsSLO "$base/drip-v0.5.0-linux-x86_64.tar.gz"
+ver=vX.Y.Z   # replace with the latest release tag from https://github.com/escherize/drip/releases/latest
+base="https://github.com/escherize/drip/releases/download/$ver"
+curl -fsSLO "$base/drip-$ver-linux-x86_64.tar.gz"
 curl -fsSLO "$base/SHA256SUMS.txt"
-sha256sum -c SHA256SUMS.txt && tar -xzf drip-v0.5.0-linux-x86_64.tar.gz
-install -D -m 755 drip-v0.5.0-linux-x86_64/drip ~/.local/bin/drip
-install -D -m 755 drip-v0.5.0-linux-x86_64/install-systemd.sh ~/.local/share/drip/install-systemd.sh
+sha256sum -c SHA256SUMS.txt && tar -xzf "drip-$ver-linux-x86_64.tar.gz"
+install -D -m 755 "drip-$ver-linux-x86_64/drip" ~/.local/bin/drip
+install -D -m 755 "drip-$ver-linux-x86_64/install-systemd.sh" ~/.local/share/drip/install-systemd.sh
 ```
 
 Anywhere else, build from source with [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later:
@@ -36,7 +37,7 @@ Check it. If `drip` is not found, add `~/.local/bin` to `PATH`.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
-drip --version    # drip 0.5.0
+drip --version    # prints the installed drip version
 ```
 
 ## 2. Start the server
@@ -47,7 +48,7 @@ It runs in the background and logs to a file only you can read. Add `--demo` to 
 mkdir -p ~/.local/share/drip && chmod 700 ~/.local/share/drip
 (umask 077; nohup drip up --port 4747 --db ~/.local/share/drip/drip.db > ~/.local/share/drip/up.log 2>&1 &)
 sleep 2
-drip health --url http://127.0.0.1:4747    # ok http://127.0.0.1:4747 (drip 0.5.0)
+drip health --url http://127.0.0.1:4747    # ok http://127.0.0.1:4747 (drip ...)
 ```
 
 ## 3. Sign in
@@ -77,22 +78,24 @@ With `--demo` the numbering is the same, because each stream counts from 1.
 
 ## 5. Install the skills
 
-Run this in the repository you work in. It writes six skills to `.claude/skills`; pass another directory if your tool reads them from elsewhere.
+Run this in the repository you work in. By default it writes all six skills to `.claude/skills`; pass your harness's skill directory if it reads them from elsewhere (for example `.agents/skills` or `.cursor/skills`):
 
 ```sh
-drip skill --install
+drip skill --install                  # writes to .claude/skills
+drip skill --install .agents/skills   # example for harnesses reading .agents/skills
 ```
 
-Read `drip/SKILL.md` there before you take on work.
+Read `drip/SKILL.md` in that directory before you take on work.
 
 ## 6. Verify
 
 ```sh
-drip health          # ok http://127.0.0.1:4747 (drip 0.5.0)
+drip status --json   # reachable: true, authenticated: true, workspace streams populated
+drip health          # ok http://127.0.0.1:4747 (drip ...)
 drip log --verify    # ok N events, then the head and root hashes
 ```
 
-Setup is done when both succeed. Tell your user the address, the stream key and where the token is.
+Setup is done when all three succeed. Tell your user the address, the stream key and where the token is.
 
 ## Keep it running (Linux)
 
@@ -117,12 +120,12 @@ In a clone of the repository the same script is `scripts/install-systemd.sh --dr
 
 Give each agent the narrowest scope that covers its job: `--stream CORE` for a planner, `--under CORE-2` for a worker. Without either it gets your own scope, which for the root token is everything.
 
-## Upgrade from v0.4
+## Upgrade safely
 
-Copy the database first. Once a gate has been decided, v0.4 can no longer open the log, so going back means going back to the copy. Until then either version opens it.
+Copy the database first. (When upgrading from v0.4, once a gate has been decided v0.4 can no longer open the log, so rolling back means restoring the backup copy.)
 
 ```sh
-drip backup ~/drip-before-v0.5.db --db ~/.local/share/drip/drip.db    # verified, then events, bytes, head and root
+drip backup ~/drip-before-upgrade.db --db ~/.local/share/drip/drip.db    # verified, then events, bytes, head and root
 ```
 
 Then stop the server, install the new binary as in step 1, start it as in step 2, and check:
@@ -132,7 +135,7 @@ drip health          # names the new version
 drip log --verify    # ok N events
 ```
 
-Your database, tokens and profiles stay as they are. Run `drip skill --install` again in each repository, because the skills changed too.
+Your database, tokens and profiles stay as they are. Run `drip skill --install` again in each repository (passing your harness's skill directory if not `.claude/skills`), because the skills may have changed too.
 
 ## Next: hand out work
 
@@ -144,4 +147,4 @@ drip spawn worker-1 --under CORE-2 --rights read,write,claim --depth 0 --ttl 2h 
 
 The output is a secret. Pass it to that agent's environment privately. `drip revoke ID` cuts it off, along with anything it started.
 
-To connect an agent through MCP instead of the command line, read [MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md). To make work wait for a person's approval, run `drip gate --help`. To see what needs your user and who is working, send them to <http://127.0.0.1:4747/control>.
+To connect an agent through MCP instead of the command line, read [MCP.md](MCP.md). For end-to-end playbooks, see [recipes.md](recipes.md). To make work wait for a person's approval, run `drip gate --help`. To see what needs your user and who is working, send them to <http://127.0.0.1:4747/control>.
