@@ -12,8 +12,13 @@ namespace drip.web
 /// may have changed it, at most every two seconds. Then the Milestone checkbox of the
 /// create form (it edits the labels field, which is what the server reads), and the keyboard layer of every app page: `g` chords, list and board cursor, quick actions, the
 /// command palette and the shortcut list. Static, authored here. It reads links and `data-*`
-/// attributes off the page and writes only through `textContent` and `classList`, so a title can
-/// never become markup.
+/// attributes off the page and writes only through `textContent`, text nodes and `classList`, so a
+/// title or a snippet can never become markup.
+///
+/// The palette lists what the page links to while it is empty, and after a `>`. Any other text is
+/// also searched for on the server, at the moment shown when the page is a replay. The hits of the
+/// text before stay until the new ones are there, so the list does not blink. Enter on one of those
+/// waits for the new list and opens its first row, unless the reader has moved to a row themselves.
 pub fn app_script() -> str {
     r##"(function(){
 var app=document.querySelector('.app'),state=document.querySelector('[data-live-state]'),pill=document.querySelector('[data-live-refresh]');
@@ -174,7 +179,13 @@ function filter(){
 }
 function toggleSheet(){if(sheet.open){sheet.close();}else{sheet.showModal();}}
 
-var entries=[],shown=[],active=0;
+var DELAY=140,SLOW=150,LIMIT=12,MAX_PAGES=5,HOLD=120;
+var STATES=['backlog','todo','in-progress','in-review','done','cancelled','blocked','ready'];
+// The words that the server searches by: runs of letters and digits, and issue keys.
+var WORD=/[a-z][a-z0-9]{1,9}-[0-9]+(?![\p{L}\p{N}])|[\p{L}\p{N}]+/giu;
+var entries=[],hits=[],total=0,shown=[],active=0;
+var timer=0,slow=0,asked=null,waiting=false,failed=false,picked=false,eager=false;
+input.placeholder='Search issues, or type > for commands';input.maxLength=256;
 function labelOf(a,href){
   var label;
   if(a.matches('.dag-link')){label=textOf(a,'.k')+' '+textOf(a,'.t');}
@@ -220,31 +231,126 @@ function score(label,q){
   }
   return i===q.length?1000+gaps:-1;
 }
+function moment(){return new URLSearchParams(window.location.search).get('at');}
+function words(text){return Array.from(text.matchAll(WORD),function(m){return m[0].toLowerCase();});}
+function el(name,cls,text){var x=document.createElement(name);x.className=cls;if(text){x.textContent=text;}return x;}
+// Appends `text` to `box`, with the words in `terms` marked. A key also answers for its two halves.
+function marked(box,text,terms){
+  var from=0;
+  Array.from(text.matchAll(WORD)).forEach(function(m){
+    var w=m[0].toLowerCase();
+    if(!terms.has(w)&&!w.split('-').some(function(half){return terms.has(half);}))return;
+    var mark=document.createElement('mark');mark.textContent=m[0];
+    box.appendChild(document.createTextNode(text.slice(from,m.index)));box.appendChild(mark);
+    from=m.index+m[0].length;
+  });
+  box.appendChild(document.createTextNode(text.slice(from)));
+  return box;
+}
+function query(){
+  var raw=input.value.trim(),command=raw.charAt(0)==='>';
+  return {text:command?raw.slice(1).trim():raw,command:command,full:!command&&words(raw).length>0};
+}
+function stop(){
+  clearTimeout(timer);clearTimeout(slow);
+  if(asked){asked.abort();}
+  asked=null;waiting=false;
+  palette.classList.remove('is-searching');results.removeAttribute('aria-busy');results.style.minHeight='';
+}
 function search(){
-  var q=input.value.trim().toLowerCase();
-  var hits=entries.map(function(item,i){return {item:item,score:score(item.label,q),at:i};}).filter(function(h){return h.score>=0;});
-  hits.sort(function(a,b){return a.score-b.score||a.at-b.at;});
-  shown=hits.map(function(h){return h.item;});
-  var key=q.toUpperCase();
+  var q=query(),tall=results.offsetHeight;
+  stop();failed=picked=eager=false;
+  if(q.full){
+    waiting=true;results.setAttribute('aria-busy','true');results.style.minHeight=Math.min(tall,HOLD)+'px';
+    timer=setTimeout(ask,DELAY);
+  }else{hits=[];total=0;}
+  draw('');
+}
+function ask(){
+  var mine=new AbortController(),at=moment();
+  clearTimeout(timer);asked=mine;
+  slow=setTimeout(function(){palette.classList.add('is-searching');},SLOW);
+  fetch('/api/v1/search?q='+encodeURIComponent(query().text)+(at?'&at='+encodeURIComponent(at):'')+'&limit='+LIMIT,{credentials:'same-origin',signal:mine.signal}).then(function(r){
+    if(!r.ok)throw new Error(String(r.status));
+    return r.json();
+  }).then(function(d){settle(mine,d.hits,d.total,false);},function(){settle(mine,[],0,true);});
+}
+// Only the newest request may change the list.
+function settle(mine,found,n,bad){
+  if(asked!==mine)return;
+  var enter=eager&&!bad,keep=picked&&shown[active]?shown[active].href:'';
+  stop();
+  eager=false;hits=found;total=n;failed=bad;
+  draw(keep);
+  if(enter&&shown[0]){run(shown[0]);}
+}
+function local(q){
+  var text=q.text.toLowerCase(),key=text.toUpperCase();
+  var found=entries.map(function(item,i){return {item:item,score:score(item.label,text),at:i};}).filter(function(h){
+    // Letters scattered over a title are no match next to a real search.
+    var loose=!q.full||failed||(!waiting&&!hits.length&&h.item.kind!=='Issue');
+    return h.score>=0&&(loose||h.score<1000);
+  });
+  found.sort(function(a,b){return a.score-b.score||a.at-b.at;});
+  found=found.map(function(h){return h.item;});
   if(/^[A-Z][A-Z0-9]{1,9}-[1-9][0-9]*$/.test(key)&&!entries.some(function(item){return item.href==='/n/'+key;})){
-    shown.unshift({href:'/n/'+key,label:'Open '+key,kind:'Issue'});
+    found.unshift({href:'/n/'+key,label:'Open '+key,kind:'Issue'});
+  }
+  return found;
+}
+function hitRow(li,h,terms){
+  var state=STATES.indexOf(h.status)<0?'todo':h.status,dot=el('span','dot dot--'+state);
+  // The marks in the title show the rest.
+  var where=h.matched_in.filter(function(x){return x!=='key'&&x!=='title';});
+  li.classList.add('palette-hit');dot.title=h.status;
+  li.appendChild(dot);
+  li.appendChild(marked(el('span','palette-key'),h.key,terms));
+  li.appendChild(marked(el('span','palette-text'),h.title,terms));
+  if(where.length){
+    var pill=el('span','palette-where',where[0]+(where.length>1?' +'+(where.length-1):''));
+    pill.title='Found in '+h.matched_in.join(', ');li.appendChild(pill);
+  }
+  if(h.snippet&&h.snippet!==h.title){li.appendChild(marked(el('span','palette-snippet'),h.snippet,terms));}
+}
+function plainRow(li,item){
+  var label=document.createElement('span'),kind=el('span','palette-kind',item.kind);
+  label.className='palette-text';label.textContent=item.label;
+  li.appendChild(label);li.appendChild(kind);
+}
+function say(q){
+  var text='';
+  if(waiting){text='';}
+  else if(failed){text=shown.length?'Search is not available right now. These are matches on this page.':'Search is not available right now, and nothing on this page matches.';}
+  else if(!shown.length){text=q.full?'Nothing matches. Search looks for whole words.':'No command or page matches.';}
+  else if(total>hits.length){text='The best '+hits.length+' of '+total+' issues that match.';}
+  none.textContent=text;none.hidden=!text;
+}
+// Draws the list, with the row that leads to `keep` active, or else the first.
+function draw(keep){
+  var q=query(),found=local(q),terms=new Set(words(q.text));
+  shown=found;
+  if(q.full){
+    var ranked=hits.map(function(h){return {href:'/n/'+encodeURIComponent(h.key),kind:'Issue',hit:h};});
+    var known=new Set(ranked.map(function(item){return item.href;}));
+    shown=found.filter(function(item){return item.kind!=='Issue';}).slice(0,MAX_PAGES).concat(ranked,
+      found.filter(function(item){return item.kind==='Issue'&&!known.has(item.href);}));
   }
   shown=shown.slice(0,100);
   results.textContent='';
   shown.forEach(function(item,i){
-    var li=document.createElement('li'),label=document.createElement('span'),kind=document.createElement('span');
-    li.className='palette-item';li.id='palette-item-'+i;li.setAttribute('role','option');
-    label.className='palette-text';label.textContent=item.label;
-    kind.className='palette-kind';kind.textContent=item.kind;
-    li.appendChild(label);li.appendChild(kind);
+    var li=el('li','palette-item');
+    li.id='palette-item-'+i;li.setAttribute('role','option');
+    if(item.hit){hitRow(li,item.hit,terms);}else{plainRow(li,item);}
     li.addEventListener('mousedown',function(e){e.preventDefault();});
-    li.addEventListener('mousemove',function(){if(active!==i){activate(i,true);}});
+    // The browser also reports a move when the list changes under a pointer at rest.
+    li.addEventListener('mousemove',function(e){if(!e.movementX&&!e.movementY)return;picked=true;if(active!==i){activate(i,true);}});
     li.addEventListener('click',function(){run(item);});
     results.appendChild(li);
   });
-  none.hidden=shown.length>0;
+  say(q);
   results.scrollTop=0;
-  activate(0,true);
+  var at=keep?shown.findIndex(function(item){return item.href===keep;}):0;
+  activate(Math.max(at,0),at<=0);
 }
 function activate(i,keepScroll){
   active=i;
@@ -256,7 +362,13 @@ function activate(i,keepScroll){
   input.setAttribute('aria-activedescendant',li.id);
   if(!keepScroll){li.scrollIntoView({block:'nearest'});}
 }
-function run(item){palette.close();if(item.run){item.run();}else{go(item.href);}}
+// In a replay an issue opens at the moment shown, or as it is now while the server cannot replay it.
+function visit(href){
+  var at=moment(),then=href+'?at='+encodeURIComponent(at);
+  if(!at||href.indexOf('/n/')!==0){go(href);return;}
+  fetch(then,{credentials:'same-origin'}).then(function(r){go(r.status===501?href:then);},function(){go(then);});
+}
+function run(item){palette.close();if(item.run){item.run();}else{visit(item.href);}}
 function openPalette(){
   if(palette.open)return;
   if(sheet.open){sheet.close();}
@@ -267,12 +379,14 @@ input.addEventListener('keydown',function(e){
   if(e.isComposing)return;
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault();
-    if(shown.length){activate((active+(e.key==='ArrowDown'?1:-1)+shown.length)%shown.length);}
+    if(shown.length){picked=true;eager=false;activate((active+(e.key==='ArrowDown'?1:-1)+shown.length)%shown.length);}
   }else if(e.key==='Enter'){
     e.preventDefault();
-    if(shown[active]){run(shown[active]);}
+    if(waiting&&!picked&&(!shown[active]||shown[active].kind==='Issue')){eager=true;if(!asked){ask();}}
+    else if(shown[active]){run(shown[active]);}
   }
 });
+palette.addEventListener('close',stop);
 [palette,sheet].forEach(function(d){d.addEventListener('click',function(e){if(e.target===d||e.target.closest('[data-close]')){d.close();}});});
 document.querySelectorAll('[data-palette-open]').forEach(function(btn){btn.addEventListener('click',openPalette);});
 
