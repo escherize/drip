@@ -25,7 +25,7 @@ install -D -m 755 "drip-$ver-linux-x86_64/drip" ~/.local/bin/drip
 install -D -m 755 "drip-$ver-linux-x86_64/install-systemd.sh" ~/.local/share/drip/install-systemd.sh
 ```
 
-Anywhere else, including Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source with [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later:
+Anywhere else, including Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source with [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or later:
 
 ```sh
 git clone https://github.com/escherize/drip && cd drip
