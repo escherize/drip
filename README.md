@@ -25,14 +25,14 @@ drip gives you hard primitives without forcing a rigid process. Your agent inspe
 
 ### Or try the demo yourself
 
-Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.2 release](https://github.com/escherize/drip/releases/tag/v0.7.2) with sample work preloaded:
+Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.3 release](https://github.com/escherize/drip/releases/tag/v0.7.3) with sample work preloaded:
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.2/drip-v0.7.2-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.7.2-linux-x86_64 && ./drip up --demo
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.3/drip-v0.7.3-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.7.3-linux-x86_64 && ./drip up --demo
 ```
 
-The first start prints a root token once and the local URL to open. On macOS or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
+To install drip as a resident background user service (`systemd --user` on Linux, `launchd` on macOS) and auto-save your local login profile in one step, run `drip up --daemon` (or `drip up --daemon --dry-run` to preview first). The first start prints a root token once and the local URL to open. On macOS or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
 
 ### Build from source
 

@@ -57,6 +57,79 @@ pub struct Opened {
     pub root_token: Option<drip.domain.RawToken>
 }
 
+/// Result of `init_workspace`: founds a brand-new database without starting HTTP listeners, so a
+/// daemon installer can auto-save the founder profile and keep the root token out of service logs.
+pub struct InitWorkspace {
+    pub db_path: str
+    pub founded: bool
+    pub root_token: Option<drip.domain.RawToken>
+    pub principal: Option<str>
+    pub display: Option<str>
+    pub has_demo: bool
+}
+
+/// Validates `asked`, opens the database under the exclusive server lock, and founds it if empty.
+/// When the database already has events, nothing is modified and `founded` is `false`.
+pub fn init_workspace(asked: ServerConfig) -> InitWorkspace
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServeError } {
+    let db_path = std.sys.Fs.resolve(asked.db_path) catch { e => fail ServeError.Workspace { why: "${asked.db_path}: ${e.kind}" } }
+    let cfg = ServerConfig { db_path: db_path.clone(), ..asked.clone() }
+    let _ = bind_addr(cfg.host)?
+    let founder = founder_title(cfg)?
+    let locked: Result<Result<InitWorkspace, ServeError>, std.sys.IoError> = try std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) {
+        try init_workspace_locked(cfg, founder.as_str())
+    }
+    match move locked {
+        .Ok(ran) => match move ran {
+            .Ok(res) => res,
+            .Err(e) => fail e,
+        },
+        .Err(std.sys.IoError { path, kind }) => {
+            if kind is .WouldBlock { fail ServeError.Workspace { why: "another drip server is already serving ${cfg.db_path}" } }
+            fail ServeError.Workspace { why: "${path}: ${kind}" }
+        },
+    }
+}
+
+priv fn init_workspace_locked(cfg: ServerConfig, founder_display: str) -> InitWorkspace
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ServeError } {
+    create_private(cfg.db_path)?
+    let ran: Result<InitWorkspace, ServeError> = try {
+        provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } {
+            try {
+                let Opened { state, root_token } = open_workspace(cfg, .None)?
+                let founded = root_token is .Some(_)
+                let principal: Option<str> = .None
+                if founded {
+                    if state.demo is .Some(d) {
+                        std.sys.Fs.write(demo_token_path(cfg), std.slice.to_vec(std.bytes.of_str(d.reveal()))) catch {
+                            e => fail ServeError.Workspace { why: "${demo_token_path(cfg)}: ${e}" },
+                        }
+                    }
+                    if root_token is .Some(t) && (try state.grant(t)).ok() is .Some(eff) {
+                        principal = .Some(eff.holder.as_str())
+                    }
+                }
+                if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal flush failed: ${e.why}") }
+                InitWorkspace {
+                    db_path: cfg.db_path.clone(),
+                    founded,
+                    root_token,
+                    principal,
+                    display: if founded { .Some(founder_display.clone()) } else { .None },
+                    has_demo: state.demo is .Some(_),
+                }
+            }
+        }
+    } catch {
+        e => fail ServeError.Workspace { why: "${cfg.db_path}: ${e}" },
+    }
+    match move ran {
+        .Ok(res) => res,
+        .Err(e) => fail e,
+    }
+}
+
 /// Replays and verifies the log, founding (and with `cfg.demo` seeding) the workspace if the log
 /// is empty. `demo_token` is the demo token an earlier run saved.
 pub fn open_workspace(cfg: ServerConfig, demo_token: Option<str>) -> Opened

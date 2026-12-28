@@ -1,0 +1,642 @@
+/// drip.cli — `drip up --daemon`: install, start, update or remove drip as a resident user service
+/// (`systemd --user` on Linux, `launchd` on macOS), pre-founding a fresh local workspace and
+/// auto-saving the founder login profile so the root token never lands in service logs.
+namespace drip.cli
+
+/// Service file permissions (`0644`): readable by systemd/launchd, writable only by owner.
+priv const SERVICE_FILE_MODE: u32 = 420
+
+/// Launchd label on macOS.
+priv const LAUNCHD_LABEL: str = "com.escherize.drip"
+
+/// How long to wait for the newly started daemon to answer `/api/v1/health` (50 × 100 ms = 5 s).
+priv const DAEMON_HEALTH_TRIES: u64 = 50
+priv const DAEMON_HEALTH_SLEEP_MS: i64 = 100
+
+/// Which resident user service manager this host offers.
+@derive(Copy, Eq, Show)
+pub enum ServicePlatform {
+    SystemdUser
+    Launchd
+    Unsupported
+}
+
+pub fn ServicePlatform.name(p: ServicePlatform) -> str {
+    match p {
+        .SystemdUser => "systemd-user",
+        .Launchd => "launchd",
+        .Unsupported => "unsupported",
+    }
+}
+
+/// Output of one service-manager subprocess.
+pub struct ServiceCmdOut {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Host boundary for service-manager detection and commands; tests substitute an in-memory layer.
+pub service DaemonSys {
+    fn detect() -> ServicePlatform
+    fn run_cmd(argv: Vec<str>) -> ServiceCmdOut fails { CliError }
+    fn uid() -> str fails { CliError }
+}
+
+pub layer DaemonSys.Live: DaemonSys needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn detect() -> ServicePlatform {
+        if std.sys.which("systemctl", .AllowScripts) is .Some(_) { return .SystemdUser }
+        if std.sys.which("launchctl", .AllowScripts) is .Some(_) { return .Launchd }
+        .Unsupported
+    }
+
+    fn run_cmd(argv: Vec<str>) -> ServiceCmdOut fails { CliError } {
+        let cmd = std.sys.argv_command(argv)
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => return ServiceCmdOut { ok: false, stdout: output.stdout, stderr: output.stderr },
+            std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "service_cmd_failed", "cannot run '${argv[0]}': ${kind}"),
+        }
+        ServiceCmdOut { ok: true, stdout: out.stdout, stderr: out.stderr }
+    }
+
+    fn uid() -> str fails { CliError } {
+        let out = std.sys.Process.run(std.sys.argv_command(["id", "-u"])) catch {
+            std.sys.Nonzero { output, .. } => fail CliError.of(.Failed, "service_cmd_failed", "'id -u' failed: ${output.stderr.trim()}"),
+            std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "service_cmd_failed", "cannot run 'id -u': ${kind}"),
+        }
+        let s = out.stdout.trim()
+        if s.is_empty() { fail CliError.of(.Failed, "service_cmd_failed", "'id -u' returned an empty user id") }
+        s
+    }
+}
+
+/// Structured result for `drip up --daemon --json`. Never includes raw capability tokens.
+@derive(std.Json, Eq)
+pub struct DaemonDoc {
+    pub action: str
+    pub platform: str
+    pub dry_run: bool
+    pub service_path: str
+    pub backup_path: Option<str>
+    pub db_path: str
+    pub url: str
+    pub founded: bool
+    pub profile: Option<str>
+    pub running: bool
+    pub commands: Vec<str>
+    pub warnings: Vec<str>
+    pub unit_text: Option<str>
+}
+
+/// Validated settings for `drip up --daemon`.
+priv struct DaemonPlan {
+    platform: ServicePlatform
+    cfg: drip.server.ServerConfig
+    bin: str
+    home: str
+    service_path: str
+    log_path: Option<str>
+    connect_url: str
+    trust_tailscale: bool
+    dry_run: bool
+    uninstall: bool
+    warnings: Vec<str>
+}
+
+/// Rejects ASCII control characters in paths or addresses written into service files.
+priv fn check_no_ctrl(flag: str, value: str) fails { CliError } {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c == 127 { fail CliError.usage("${flag} must not contain control characters") }
+    }
+}
+
+/// Rejects quotes, backslashes and `$` in the binary path (systemd applies stricter rules to argv[0]).
+priv fn check_systemd_bin(bin: str) fails { CliError } {
+    for i in 0..bin.len() {
+        let c = bin.byte(i)
+        if c == '"' || c == '\'' || c == '\\' || c == '$' {
+            fail CliError.usage("--bin must not contain quotes, backslashes or dollar signs: ${bin}")
+        }
+    }
+}
+
+/// Escapes one `ExecStart=` word for systemd (`\`, `"`, `%`, `$`) and wraps it in double quotes.
+pub fn systemd_word(raw: str) -> str {
+    let out = "\""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else if c == '%' {
+            out.push("%%")
+        } else if c == '$' {
+            out.push(r"$$")
+        } else {
+            out.push(raw[i..i + 1])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Escapes text for an XML `<string>` element in a macOS launchd plist.
+pub fn xml_escape(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else if c == '\'' {
+            out.push("&apos;")
+        } else {
+            out.push(raw[i..i + 1])
+        }
+    }
+    out
+}
+
+/// The `systemd --user` unit file for `plan`.
+pub fn render_systemd_unit(bin: str, cfg: drip.server.ServerConfig, trust_tailscale: bool) -> str {
+    let exec = "${systemd_word(bin)} up --host ${systemd_word(cfg.host)} --port ${cfg.port} --db ${systemd_word(cfg.db_path)}"
+    if cfg.demo { exec.push(" --demo") }
+    let env_line = if trust_tailscale { "Environment=DRIP_TRUST_TAILSCALE=1\n" } else { "" }
+    let out = "# Written by 'drip up --daemon'; run it again to change this file.\n"
+    out.push("[Unit]\nDescription=drip work graph server\n\n[Service]\nType=simple\n")
+    out.push("ExecStart=${exec}\n")
+    out.push(env_line)
+    out.push("Restart=on-failure\nRestartSec=2\n# Files the server creates are readable by you alone.\n")
+    out.push("UMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n")
+    out
+}
+
+/// The macOS `launchd` LaunchAgent plist for `plan`.
+pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: str, trust_tailscale: bool) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push("  <key>Label</key>\n  <string>${LAUNCHD_LABEL}</string>\n")
+    out.push("  <key>ProgramArguments</key>\n  <array>\n")
+    out.push("    <string>${xml_escape(bin)}</string>\n")
+    out.push("    <string>up</string>\n")
+    out.push("    <string>--host</string>\n")
+    out.push("    <string>${xml_escape(cfg.host)}</string>\n")
+    out.push("    <string>--port</string>\n")
+    out.push("    <string>${cfg.port}</string>\n")
+    out.push("    <string>--db</string>\n")
+    out.push("    <string>${xml_escape(cfg.db_path)}</string>\n")
+    if cfg.demo { out.push("    <string>--demo</string>\n") }
+    out.push("  </array>\n")
+    if trust_tailscale {
+        out.push("  <key>EnvironmentVariables</key>\n  <dict>\n    <key>DRIP_TRUST_TAILSCALE</key>\n    <string>1</string>\n  </dict>\n")
+    }
+    out.push("  <key>RunAtLoad</key>\n  <true/>\n")
+    out.push("  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n")
+    out.push("  <key>Umask</key>\n  <integer>63</integer>\n")
+    out.push("  <key>StandardOutPath</key>\n  <string>${xml_escape(log_path)}</string>\n")
+    out.push("  <key>StandardErrorPath</key>\n  <string>${xml_escape(log_path)}</string>\n")
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+/// Default database path for `--daemon`: `$XDG_DATA_HOME/drip/drip.db` else `$HOME/.local/share/drip/drip.db`.
+priv fn daemon_default_db(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "drip/drip.db")
+    }
+    std.path.join(home, ".local/share/drip/drip.db")
+}
+
+/// Normalizes a path to an absolute clean path for a service unit while preserving symlinks
+/// (so a symlink like `~/.local/bin/drip` stays pointing at the active version across upgrades).
+priv fn absolute_path(raw: str) -> str needs { std.sys.Fs } fails { CliError } {
+    if raw.starts_with("/") { return std.path.normalize(raw) }
+    let cwd = std.sys.Fs.resolve(".") catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot resolve current directory: ${e.kind}"),
+    }
+    std.path.normalize(std.path.join(cwd, raw))
+}
+
+/// Resolves the `drip` binary path to place in the service file.
+priv fn resolve_daemon_bin(inv: Invocation, home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let raw = match inv.value("--bin") {
+        .Some(p) => p.clone(),
+        .None => match binary_path() {
+            .Some(p) => p,
+            .None => std.sys.which("drip", .AllowScripts) ?? std.path.join(home, ".local/bin/drip"),
+        },
+    }
+    if raw.is_empty() { fail CliError.usage("--bin must not be empty") }
+    check_no_ctrl("--bin", raw)?
+    absolute_path(raw)?
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
+/// Local URL clients use to connect to a daemon listening on `host:port`.
+priv fn daemon_connect_url(host: str, port: u16) -> str {
+    let h = if host == "0.0.0.0" { "127.0.0.1" } else { host.clone() }
+    "http://${h}:${port}"
+}
+
+priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
+    needs { DaemonSys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail CliError.usage("HOME is not set; --daemon needs a home directory for user services")
+    }
+    let platform = DaemonSys.detect()
+    if platform == ServicePlatform.Unsupported {
+        fail CliError.of(.Failed, "no_service_manager", "no supported user service manager found (neither systemctl nor launchctl is on PATH)")
+            .hinted(.Some("run drip in the foreground instead: drip up --db ${daemon_default_db(home)}"))
+    }
+    let dry_run = inv.has("--dry-run")
+    let uninstall = inv.has("--uninstall")
+    let service_path = match platform {
+        .SystemdUser => std.path.join(home, ".config/systemd/user/drip.service"),
+        .Launchd => std.path.join(home, "Library/LaunchAgents/${LAUNCHD_LABEL}.plist"),
+        .Unsupported => "",
+    }
+    let log_path: Option<str> = match platform {
+        .Launchd => .Some(std.path.join(home, "Library/Logs/drip.log")),
+        _ => .None,
+    }
+    let port = number_option(inv, "--port")? ?? DEFAULT_PORT.to_u64()
+    if port == 0 || port > 65_535 { fail CliError.usage("--port must be from 1 to 65535 for --daemon") }
+    let host = inv.value("--host") ?? "127.0.0.1"
+    check_no_ctrl("--host", host)?
+    let raw_db = inv.value("--db") ?? daemon_default_db(home)
+    if raw_db.is_empty() { fail CliError.usage("--db must not be empty") }
+    check_no_ctrl("--db", raw_db)?
+    let db = absolute_path(raw_db)?
+    let cfg = drip.server.ServerConfig {
+        db_path: db.clone(),
+        host: host.clone(),
+        port: port.to_u16(),
+        demo: inv.has("--demo"),
+        founder_handle: inv.value("--founder-handle") ?? (std.sys.Env.var_non_empty("USER") ?? "founder"),
+        founder_name: inv.value("--founder-name") ?? "",
+    }
+    let warnings: Vec<str> = []
+    let trust_tailscale = inv.has("--trust-tailscale")
+    let bin = if uninstall { "" } else { resolve_daemon_bin(inv, home)? }
+    if !uninstall {
+        if platform == ServicePlatform.SystemdUser { check_systemd_bin(bin)? }
+        let ok_bin = match try std.sys.Fs.stat(bin) {
+            .Ok(st) => st.kind is .File && (st.mode & 73) != 0,
+            .Err(_) => false,
+        }
+        if !ok_bin {
+            let why = "no executable drip binary at ${bin}; build one with 'blood build drip.cli.main -o drip' or pass --bin PATH"
+            if dry_run { warnings.push(why) } else { fail CliError.of(.NotFound, "binary_not_found", why) }
+        }
+        if trust_tailscale {
+            warnings.push("--trust-tailscale trusts any process able to reach ${host}; do NOT enable it on a host where untrusted local coding agents share loopback access")
+            warnings.push("--trust-tailscale also requires DRIP_AUTH_ROOT_TOKEN (a dedicated revocable person capability with grant right, never the last live root)")
+            if !is_loopback_host(host) {
+                warnings.push("--trust-tailscale with --host ${host}: anyone who can reach that address directly can forge Tailscale's identity headers")
+            }
+        }
+    }
+    DaemonPlan {
+        platform,
+        cfg,
+        bin,
+        home,
+        service_path,
+        log_path,
+        connect_url: daemon_connect_url(host, port.to_u16()),
+        trust_tailscale,
+        dry_run,
+        uninstall,
+        warnings,
+    }
+}
+
+priv fn unit_content(p: DaemonPlan) -> str {
+    match p.platform {
+        .SystemdUser => render_systemd_unit(p.bin, p.cfg, p.trust_tailscale),
+        .Launchd => render_launchd_plist(p.bin, p.cfg, p.log_path ?? "", p.trust_tailscale),
+        .Unsupported => "",
+    }
+}
+
+priv fn planned_commands(p: DaemonPlan, uid: str) -> Vec<str> {
+    match p.platform {
+        .SystemdUser => if p.uninstall {
+            [
+                "systemctl --user disable --now drip.service",
+                "rm -f ${p.service_path}",
+                "systemctl --user daemon-reload",
+            ]
+        } else {
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user enable drip.service",
+                "systemctl --user restart drip.service",
+            ]
+        },
+        .Launchd => if p.uninstall {
+            [
+                "launchctl bootout gui/${uid} ${p.service_path}",
+                "rm -f ${p.service_path}",
+            ]
+        } else {
+            [
+                "launchctl bootout gui/${uid} ${p.service_path}",
+                "launchctl bootstrap gui/${uid} ${p.service_path}",
+                "launchctl kickstart -k gui/${uid}/${LAUNCHD_LABEL}",
+            ]
+        },
+        .Unsupported => [],
+    }
+}
+
+/// Atomically writes `text` to `path` (`0644`), keeping a differing previous file as `path.bak`.
+priv fn write_service_file(path: str, text: str) -> Option<str> needs { std.sys.Fs } fails { CliError } {
+    let dir = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { e => fail CliError.of(.Failed, "io_error", "cannot create ${dir}: ${e.kind}") }
+    let backup: Option<str> = .None
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(prev) && prev != text {
+        let bak = "${path}.bak"
+        std.sys.write_text(bak, prev) catch { e => fail CliError.of(.Failed, "io_error", "cannot write backup ${bak}: ${e.kind}") }
+        backup = .Some(bak)
+    }
+    let f = std.sys.AtomicFile.create(path, SERVICE_FILE_MODE) catch { e => fail CliError.of(.Failed, "io_error", "cannot write ${path}: ${e.kind}") }
+    match try std.sys.AtomicFile.write_all(f, std.bytes.of_str(text)) {
+        .Ok(_) => std.sys.AtomicFile.commit(move f) catch { e => fail CliError.of(.Failed, "io_error", "cannot save ${path}: ${e.kind}") },
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail CliError.of(.Failed, "io_error", "cannot write ${path}: ${e.kind}")
+        },
+    }
+    backup
+}
+
+/// Ensures the database parent directory exists, giving a newly created directory mode `0700`.
+priv fn ensure_db_dir(db_path: str) needs { std.sys.Fs } fails { CliError } {
+    let dir = std.path.parent(db_path) ?? "."
+    if std.sys.Fs.exists(dir) ?? false { return }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail CliError.of(.Failed, "io_error", "cannot create ${dir}: ${e.kind}") }
+    if (try std.sys.Fs.open(dir, .Read)).ok() is .Some(fd) {
+        if (try std.sys.set_file_mode(fd, 448)) is .Err(e) {
+            std.sys.Fs.close_quiet(move fd)
+            fail CliError.of(.Failed, "io_error", "cannot set permissions on ${dir}: ${e.kind}")
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Whether `db_path` already exists with non-empty data (so an active daemon owns it).
+priv fn db_already_populated(db_path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(db_path) {
+        .Ok(st) => st.len > 0,
+        .Err(_) => false,
+    }
+}
+
+/// Chooses a safe profile name for a newly founded local daemon without clobbering a remote `default`.
+priv fn pick_daemon_profile_name(c: StoredConfig, url: str, port: u16) -> str {
+    match c.profiles.get_view(FIRST_PROFILE) {
+        .None => FIRST_PROFILE.clone(),
+        .Some(old) => if old.url == url {
+            FIRST_PROFILE.clone()
+        } else {
+            match c.profiles.get_view("local") {
+                .None => "local",
+                .Some(loc) => if loc.url == url { "local" } else { "local-${port}" },
+            }
+        },
+    }
+}
+
+/// Auto-saves the founder login profile into `~/.config/drip/config.json` (`0600`).
+priv fn save_daemon_profile(url: str, port: u16, token: drip.domain.RawToken, principal: Option<str>, display: Option<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let .Some(path) = config_path() else { return .None }
+    let fresh = StoredProfile { url: url.clone(), token: token.reveal(), principal: principal.clone(), display: display.clone(), stream: .None }
+    let saved = locked(path) { => {
+        let c = load_config()?
+        let name = pick_daemon_profile_name(c, url, port)
+        let make_default = c.default is .None || name == FIRST_PROFILE
+        let _ = save_login(path, name, fresh, .None, make_default)?
+        name
+    } }?
+    .Some(saved)
+}
+
+/// Runs a required service-manager command, failing with an actionable hint on error.
+priv fn must_run_service(argv: Vec<str>, fallback_db: str) needs { DaemonSys } fails { CliError } {
+    let out = DaemonSys.run_cmd(argv)?
+    if !out.ok {
+        let detail = out.stderr.trim()
+        if detail.is_empty() { detail = out.stdout.trim() }
+        let msg = if detail.is_empty() { "'${std.text.join(argv, " ")}' failed" } else { "'${std.text.join(argv, " ")}' failed: ${detail}" }
+        fail CliError.of(.Failed, "service_failed", msg)
+            .hinted(.Some("if no user service session is active here, run in the foreground instead: drip up --db ${fallback_db}"))
+    }
+}
+
+/// Polls `/api/v1/health` until the daemon answers or the startup window expires.
+priv fn wait_daemon_healthy(p: DaemonPlan) needs { http.Call, std.sys.Clock } fails { CliError } {
+    let srv = Server.at(p.connect_url, .None)?
+    for i in 0..DAEMON_HEALTH_TRIES {
+        if (try srv.health()).is_ok() { return }
+        if i + 1 < DAEMON_HEALTH_TRIES { std.sys.Clock.sleep(std.time.millis(DAEMON_HEALTH_SLEEP_MS)) }
+    }
+    let logs = match p.platform {
+        .SystemdUser => "check logs with: journalctl --user -u drip -n 30",
+        .Launchd => "check logs in: ${p.log_path ?? "~/Library/Logs/drip.log"}",
+        .Unsupported => "",
+    }
+    fail CliError.of(.Failed, "daemon_unhealthy", "service was started, but ${p.connect_url}/api/v1/health did not answer within 5s").hinted(.Some(logs))
+}
+
+/// Entry point for `drip up --daemon`.
+pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, DaemonSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let p = build_daemon_plan(inv)?
+    let uid = if p.platform == ServicePlatform.Launchd { DaemonSys.uid()? } else { "" }
+    let cmds = planned_commands(p, uid)
+    let unit = if p.uninstall { "" } else { unit_content(p) }
+
+    let r = reply("")
+    for w in p.warnings { r.notes.push(Note.of("daemon_warning", w)) }
+
+    if p.dry_run {
+        let doc = DaemonDoc {
+            action: if p.uninstall { "uninstall" } else { "install" },
+            platform: p.platform.name(),
+            dry_run: true,
+            service_path: p.service_path.clone(),
+            backup_path: .None,
+            db_path: p.cfg.db_path.clone(),
+            url: p.connect_url.clone(),
+            founded: false,
+            profile: .None,
+            running: false,
+            commands: cmds.clone(),
+            warnings: p.warnings.clone(),
+            unit_text: if p.uninstall { .None } else { .Some(unit.clone()) },
+        }
+        let text = format_daemon_dry_run(p, cmds, unit)
+        let out = either<DaemonDoc>(as_json, doc, text)
+        out.notes = r.notes
+        return out
+    }
+
+    if p.uninstall {
+        match p.platform {
+            .SystemdUser => {
+                let _ = DaemonSys.run_cmd(["systemctl", "--user", "disable", "--now", "drip.service"])?
+                if std.sys.Fs.exists(p.service_path) ?? false {
+                    std.sys.Fs.remove(p.service_path) catch { e => fail CliError.of(.Failed, "io_error", "cannot remove ${p.service_path}: ${e.kind}") }
+                }
+                let _ = DaemonSys.run_cmd(["systemctl", "--user", "daemon-reload"])?
+            },
+            .Launchd => {
+                let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
+                if std.sys.Fs.exists(p.service_path) ?? false {
+                    std.sys.Fs.remove(p.service_path) catch { e => fail CliError.of(.Failed, "io_error", "cannot remove ${p.service_path}: ${e.kind}") }
+                }
+            },
+            .Unsupported => {},
+        }
+        let doc = DaemonDoc {
+            action: "uninstall",
+            platform: p.platform.name(),
+            dry_run: false,
+            service_path: p.service_path.clone(),
+            backup_path: .None,
+            db_path: p.cfg.db_path.clone(),
+            url: p.connect_url.clone(),
+            founded: false,
+            profile: .None,
+            running: false,
+            commands: cmds,
+            warnings: p.warnings.clone(),
+            unit_text: .None,
+        }
+        let out = either<DaemonDoc>(as_json, doc, "removed ${p.service_path}\ndatabase kept at ${p.cfg.db_path}\n")
+        out.notes = r.notes
+        return out
+    }
+
+    // Install / update path: ensure DB dir, pre-found if fresh, save profile, write unit, start, verify health.
+    ensure_db_dir(p.cfg.db_path)?
+    if p.log_path is .Some(lp) {
+        let ldir = std.path.parent(lp) ?? "."
+        std.sys.Fs.make_dir_all(ldir) catch { e => fail CliError.of(.Failed, "io_error", "cannot create ${ldir}: ${e.kind}") }
+    }
+
+    let founded = false
+    let root_token: Option<drip.domain.RawToken> = .None
+    let saved_profile: Option<str> = .None
+    let has_demo = false
+    if !db_already_populated(p.cfg.db_path) {
+        let init = drip.server.init_workspace(p.cfg) catch {
+            drip.server.ServeError.Config { why } => fail CliError.usage(why),
+            drip.server.ServeError.Workspace { why } => fail CliError.of(.Failed, "storage_error", why),
+            drip.server.ServeError.Io { why } => fail CliError.of(.Failed, "io_error", why),
+        }
+        founded = init.founded
+        has_demo = init.has_demo
+        if init.root_token is .Some(tok) {
+            saved_profile = save_daemon_profile(p.connect_url, p.cfg.port, tok, init.principal, init.display)?
+            root_token = .Some(tok)
+        }
+    }
+
+    let backup = write_service_file(p.service_path, unit)?
+
+    match p.platform {
+        .SystemdUser => {
+            must_run_service(["systemctl", "--user", "daemon-reload"], p.cfg.db_path)?
+            must_run_service(["systemctl", "--user", "enable", "drip.service"], p.cfg.db_path)?
+            must_run_service(["systemctl", "--user", "restart", "drip.service"], p.cfg.db_path)?
+        },
+        .Launchd => {
+            let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
+            must_run_service(["launchctl", "bootstrap", "gui/${uid}", p.service_path.clone()], p.cfg.db_path)?
+            let _ = DaemonSys.run_cmd(["launchctl", "kickstart", "-k", "gui/${uid}/${LAUNCHD_LABEL}"])?
+        },
+        .Unsupported => {},
+    }
+
+    wait_daemon_healthy(p)?
+
+    let doc = DaemonDoc {
+        action: "install",
+        platform: p.platform.name(),
+        dry_run: false,
+        service_path: p.service_path.clone(),
+        backup_path: backup.clone(),
+        db_path: p.cfg.db_path.clone(),
+        url: p.connect_url.clone(),
+        founded,
+        profile: saved_profile.clone(),
+        running: true,
+        commands: cmds,
+        warnings: p.warnings.clone(),
+        unit_text: .None,
+    }
+    let text = format_daemon_installed(p, uid, backup, founded, saved_profile, root_token, has_demo)
+    let out = either<DaemonDoc>(as_json, doc, text)
+    out.notes = r.notes
+    out
+}
+
+priv fn format_daemon_dry_run(p: DaemonPlan, cmds: Vec<str>, unit: str) -> str {
+    let out = "Dry run: nothing is changed.\n"
+    if p.uninstall {
+        out.push("\nWould stop and remove ${p.service_path} (keeping ${p.cfg.db_path}).\n")
+    } else {
+        out.push("\nWould write ${p.service_path}:\n\n${unit}\n")
+    }
+    out.push("Would run:\n")
+    for c in cmds { out.push("  ${c}\n") }
+    out
+}
+
+priv fn format_daemon_installed(
+    p: DaemonPlan,
+    uid: str,
+    backup: Option<str>,
+    founded: bool,
+    profile: Option<str>,
+    root_token: Option<drip.domain.RawToken>,
+    has_demo: bool,
+) -> str {
+    let out = ""
+    if backup is .Some(b) { out.push("kept previous service file as ${b}\n") }
+    out.push("installed ${p.service_path} (${p.platform.name()})\n")
+    if founded {
+        out.push("founded a new workspace in ${p.cfg.db_path}\n")
+        if profile is .Some(name) {
+            out.push("saved login profile '${name}' for ${p.connect_url} (drip CLI is ready to use)\n")
+        }
+        if root_token is .Some(tok) {
+            out.push("root token (shown once, keep it safe; never written to service logs): ${tok.reveal()}\n")
+            out.push("sign in to the web UI at ${p.connect_url}${drip.web.SIGNIN_PATH}\n")
+        }
+        if has_demo { out.push("read-only demo at ${p.connect_url}/demo\n") }
+    } else {
+        out.push("using existing workspace ${p.cfg.db_path}\n")
+    }
+    out.push("listening on ${p.connect_url}\n")
+    match p.platform {
+        .SystemdUser => out.push("manage: systemctl --user status drip | journalctl --user -u drip -f | drip up --daemon --uninstall\n"),
+        .Launchd => out.push("manage: launchctl print gui/${uid}/${LAUNCHD_LABEL} | tail -f ${p.log_path ?? "~/Library/Logs/drip.log"} | drip up --daemon --uninstall\n"),
+        .Unsupported => {},
+    }
+    out
+}

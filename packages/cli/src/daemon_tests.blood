@@ -1,0 +1,237 @@
+/// Tests for `drip up --daemon`: unit/plist generation, validation, dry-run, pre-founding +
+/// auto-profile save, idempotent updates, backup preservation, and uninstall.
+namespace drip.cli
+
+/// Test layer for `DaemonSys` that captures invoked commands without touching host systemd/launchd.
+priv layer FakeDaemonSys(
+    platform: ServicePlatform,
+    fail_on: Option<str>,
+    recorded: Shared<std.sync.Mutex<Vec<str>>>,
+): DaemonSys {
+    fn detect() -> ServicePlatform { platform }
+
+    fn run_cmd(argv: Vec<str>) -> ServiceCmdOut fails { CliError } {
+        let joined = std.text.join(argv, " ")
+        Shared.with_mutex<Vec<str>, ()>(recorded, { mut log: Vec<str> => log.push(joined.clone()) })
+        if fail_on is .Some(needle) && joined.contains(needle) {
+            return ServiceCmdOut { ok: false, stdout: "", stderr: "Failed to connect to bus" }
+        }
+        ServiceCmdOut { ok: true, stdout: "", stderr: "" }
+    }
+
+    fn uid() -> str fails { CliError } { "501" }
+}
+
+priv fn fake_cfg(db: str, host: str, port: u16, demo: bool) -> drip.server.ServerConfig {
+    drip.server.ServerConfig { db_path: db.clone(), host: host.clone(), port, demo, founder_handle: "ada", founder_name: "Ada" }
+}
+
+priv fn health_ok_json() -> str { "{\"ok\":true,\"version\":\"${drip.core.version()}\"}" }
+
+test "systemd and launchd templates escape special characters and honor flags" {
+    assert systemd_word("/a b/c%d$$e\"f\\g") == "\"/a b/c%%d$$$$e\\\"f\\\\g\""
+    assert xml_escape("a&b<c>d\"e'f") == "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+
+    let unit = render_systemd_unit("/opt/drip", fake_cfg("/data/a%b/drip.db", "127.0.0.1", 4747, true), true)
+    assert unit.contains("ExecStart=\"/opt/drip\" up --host \"127.0.0.1\" --port 4747 --db \"/data/a%%b/drip.db\" --demo\n")
+    assert unit.contains("Environment=DRIP_TRUST_TAILSCALE=1\n")
+    assert unit.contains("UMask=0077\n") && unit.contains("NoNewPrivileges=true\n")
+
+    let plain_unit = render_systemd_unit("/opt/drip", fake_cfg("/data/drip.db", "127.0.0.1", 4747, false), false)
+    assert !plain_unit.contains("DRIP_TRUST_TAILSCALE") && !plain_unit.contains("--demo")
+
+    let plist = render_launchd_plist("/opt/drip", fake_cfg("/Users/a&b/drip.db", "127.0.0.1", 4848, true), "/Users/a&b/drip.log", true)
+    assert plist.contains("<string>com.escherize.drip</string>")
+    assert plist.contains("<string>/Users/a&amp;b/drip.db</string>")
+    assert plist.contains("<string>4848</string>") && plist.contains("<string>--demo</string>")
+    assert plist.contains("<key>DRIP_TRUST_TAILSCALE</key>") && plist.contains("<integer>63</integer>")
+}
+
+test "daemon-only flags are refused without --daemon and bad daemon flags fail cleanly" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            for flag in ["--dry-run", "--uninstall", "--trust-tailscale"] {
+                let r = refusal(cli(["up", flag.clone(), "--json-errors"])?)?
+                assert r.exit == 2 && r.code == "usage" && r.message.contains("requires --daemon")
+            }
+            let b = refusal(cli(["up", "--bin", "/bin/true", "--json-errors"])?)?
+            assert b.exit == 2 && b.code == "usage" && b.message.contains("requires --daemon")
+        }
+    }
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-daemon-bad-")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Env.Fixed(env),
+            FakeDaemonSys(.SystemdUser, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            assert (try up_daemon(invocation(["up", "--daemon", "--port", "0"])?, false)).is_err()
+            assert (try up_daemon(invocation(["up", "--daemon", "--bin", "/bad\"bin"])?, false)).is_err()
+            assert (try up_daemon(invocation(["up", "--daemon", "--db", "a\nb"])?, false)).is_err()
+            assert (try up_daemon(invocation(["up", "--daemon", "--bin", "${dir.path()}/missing"])?, false)).is_err()
+        }
+        provide {
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.path())])?),
+            FakeDaemonSys(.Unsupported, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            let err = (try up_daemon(invocation(["up", "--daemon"])?, false)).err()
+            assert err is .Some(e) && e.code == "no_service_manager" && (e.hint ?? "").contains("drip up --db")
+        }
+    }
+}
+
+test "daemon dry-run previews unit and commands without touching disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-daemon-dry-")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Env.Fixed(env),
+            FakeDaemonSys(.SystemdUser, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            let r = up_daemon(invocation(["up", "--daemon", "--dry-run", "--bin", "/bin/true", "--trust-tailscale", "--json"])?, true)?
+            let doc = std.json.decode<DaemonDoc>(r.out)?
+            assert doc.action == "install" && doc.platform == "systemd-user" && doc.dry_run && !doc.running && !doc.founded
+            assert doc.service_path == "${dir.path()}/.config/systemd/user/drip.service"
+            assert doc.db_path == "${dir.path()}/.local/share/drip/drip.db"
+            assert doc.url == "http://127.0.0.1:4747" && doc.warnings.len() == 2
+            assert doc.unit_text is .Some(u) && u.contains("ExecStart=\"/bin/true\" up ") && u.contains("DRIP_TRUST_TAILSCALE=1")
+            assert std.sys.Fs.list(dir.path())?.is_empty()
+            assert Shared.with_mutex<Vec<str>, u64>(rec, { mut log: Vec<str> => log.len() }) == 0
+        }
+    }
+}
+
+test "daemon install founds workspace, auto-saves profile, updates with backup, and uninstalls cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-daemon-sysd-")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Env.Fixed(env),
+            FakeDaemonSys(.SystemdUser, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            let first = up_daemon(invocation(["up", "--daemon", "--bin", "/bin/true", "--port", "4749"])?, false)?
+            assert first.out.contains("founded a new workspace") && first.out.contains("saved login profile 'default'")
+            assert first.out.contains("root token (shown once") && first.out.contains("http://127.0.0.1:4749")
+
+            let db = "${dir.path()}/.local/share/drip/drip.db"
+            let unit = "${dir.path()}/.config/systemd/user/drip.service"
+            let cfg_file = "${dir.path()}/.config/drip/config.json"
+            assert std.sys.Fs.exists(db)? && std.sys.Fs.stat(db)?.mode & 63 == 0
+            assert std.sys.Fs.exists(unit)? && std.sys.Fs.read_text(unit)?.contains("--port 4749")
+            assert std.sys.Fs.exists(cfg_file)? && std.sys.Fs.stat(cfg_file)?.mode & 63 == 0
+            let cfg = load_config()?
+            assert cfg.default == .Some("default")
+            assert cfg.profiles.get_view("default") is .Some(prof) && prof.url == "http://127.0.0.1:4749" && prof.token.starts_with("drip_")
+
+            // Re-running with a different port keeps the existing DB, backs up the old unit, and leaves profiles alone.
+            let second = up_daemon(invocation(["up", "--daemon", "--bin", "/bin/true", "--port", "4750", "--json"])?, true)?
+            let doc2 = std.json.decode<DaemonDoc>(second.out)?
+            assert !doc2.founded && doc2.running && doc2.profile is .None && doc2.backup_path == .Some("${unit}.bak")
+            assert !second.out.contains("drip_")
+            assert std.sys.Fs.read_text("${unit}.bak")?.contains("--port 4749")
+            assert std.sys.Fs.read_text(unit)?.contains("--port 4750")
+
+            // Uninstall removes only the service file; database and profiles stay intact.
+            let gone = up_daemon(invocation(["up", "--daemon", "--uninstall", "--json"])?, true)?
+            let doc3 = std.json.decode<DaemonDoc>(gone.out)?
+            assert doc3.action == "uninstall" && !doc3.running
+            assert !std.sys.Fs.exists(unit)? && std.sys.Fs.exists(db)? && std.sys.Fs.exists(cfg_file)?
+        }
+        let cmds = Shared.with_mutex<Vec<str>, Vec<str>>(rec, { mut log: Vec<str> => log.clone() })
+        assert cmds.contains("systemctl --user daemon-reload")
+        assert cmds.contains("systemctl --user enable drip.service")
+        assert cmds.contains("systemctl --user restart drip.service")
+        assert cmds.contains("systemctl --user disable --now drip.service")
+    }
+}
+
+test "daemon auto-profile never clobbers an existing remote default profile" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-daemon-prof-")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Env.Fixed(env),
+            FakeDaemonSys(.SystemdUser, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            let cfg_file = need_config_path()?
+            let remote = StoredProfile { url: "https://team.example", token: STRANGER, principal: .None, display: .None, stream: .None }
+            let _ = save_login(cfg_file, "default", remote, .None, true)?
+
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            let res = up_daemon(invocation(["up", "--daemon", "--bin", "/bin/true", "--json"])?, true)?
+            let doc = std.json.decode<DaemonDoc>(res.out)?
+            assert doc.founded && doc.profile == .Some("local") && !res.out.contains("drip_")
+
+            let cfg = load_config()?
+            assert cfg.default == .Some("default")
+            assert cfg.profiles.get_view("default") is .Some(d) && d.url == "https://team.example"
+            assert cfg.profiles.get_view("local") is .Some(l) && l.url == "http://127.0.0.1:4747"
+        }
+    }
+}
+
+test "launchd install, uninstall, and service failure paths work cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-daemon-mac-")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Env.Fixed(env),
+            FakeDaemonSys(.Launchd, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            let res = up_daemon(invocation(["up", "--daemon", "--bin", "/bin/true", "--demo", "--json"])?, true)?
+            let doc = std.json.decode<DaemonDoc>(res.out)?
+            let plist = "${dir.path()}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist"
+            assert doc.platform == "launchd" && doc.service_path == plist && doc.founded && doc.running
+            let xml = std.sys.Fs.read_text(plist)?
+            assert xml.contains("<string>--demo</string>") && xml.contains("Library/Logs/drip.log")
+            assert std.sys.Fs.exists("${doc.db_path}.demo-token")?
+
+            let _ = up_daemon(invocation(["up", "--daemon", "--uninstall"])?, false)?
+            assert !std.sys.Fs.exists(plist)?
+        }
+        let cmds = Shared.with_mutex<Vec<str>, Vec<str>>(rec, { mut log: Vec<str> => log.clone() })
+        assert cmds.contains("launchctl bootstrap gui/501 ${dir.path()}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist")
+
+        let rec2 = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec2)
+        provide {
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?),
+            FakeDaemonSys(.SystemdUser, .Some("daemon-reload"), rec2),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            let err = (try up_daemon(invocation(["up", "--daemon", "--bin", "/bin/true"])?, false)).err()
+            assert err is .Some(e) && e.code == "service_failed" && e.message.contains("Failed to connect to bus")
+        }
+    }
+}

@@ -40,27 +40,32 @@ export PATH="$HOME/.local/bin:$PATH"
 drip --version    # prints the installed drip version
 ```
 
-## 2. Start the server
+## 2. Start the server (recommended: resident user service)
 
-It runs in the background and logs to a file only you can read. Add `--demo` to `drip up` if your user wants sample work to look at first.
+On Linux (`systemd --user`) and macOS (`launchd`), one command installs drip as a background user service on `~/.local/share/drip/drip.db`, pre-founds a fresh workspace without writing the root token to service logs, saves your local login profile (`0600`), starts the service, and waits until `/api/v1/health` answers. Preview first with `--dry-run` (changes nothing):
+
+```sh
+drip up --daemon --dry-run
+drip up --daemon              # add --demo for sample work
+drip whoami                   # scope *, expires never
+```
+
+A fresh workspace prints its root token once on stdout so your user can sign in at <http://127.0.0.1:4747/signin>. Stop and remove the service later with `drip up --daemon --uninstall` (keeps the database and profiles).
+
+### Fallback (containers or hosts without systemd / launchd)
+
+If no user service manager is active, run drip directly in the background and log in from the startup log:
 
 ```sh
 mkdir -p ~/.local/share/drip && chmod 700 ~/.local/share/drip
 (umask 077; nohup drip up --port 4747 --db ~/.local/share/drip/drip.db > ~/.local/share/drip/up.log 2>&1 &)
 sleep 2
-drip health --url http://127.0.0.1:4747    # ok http://127.0.0.1:4747 (drip ...)
-```
-
-## 3. Sign in
-
-This saves the root token as your default profile without printing it:
-
-```sh
+drip health --url http://127.0.0.1:4747
 grep -oE 'drip_[A-Za-z0-9_-]{8,}' ~/.local/share/drip/up.log | head -n 1 | drip login --url http://127.0.0.1:4747
-drip whoami    # scope *, expires never
+drip whoami
 ```
 
-Tell your user the token is in `~/.local/share/drip/up.log`. They need it to sign in at <http://127.0.0.1:4747/signin>. Once they have stored it somewhere safe, delete that file.
+Once your user has stored the root token from `~/.local/share/drip/up.log`, delete that log file.
 
 ## 4. Create a stream, a milestone and an issue
 
@@ -97,15 +102,15 @@ drip log --verify    # ok N events, then the head and root hashes
 
 Setup is done when all three succeed. Tell your user the address, the stream key and where the token is.
 
-## Keep it running (Linux)
+## Keep it running at boot (Linux)
 
-The server from step 2 stops at reboot. To run it as a systemd user service, preview the unit first. This changes nothing:
+`drip up --daemon` starts on login automatically. To keep it running while logged out and start it at boot on Linux:
 
 ```sh
-~/.local/share/drip/install-systemd.sh --dry-run
+loginctl enable-linger
 ```
 
-In a clone of the repository the same script is `scripts/install-systemd.sh --dry-run`. If your user approves, stop the server from step 2, run the script without `--dry-run`, then run the `systemctl` commands it prints. It uses the same database, so your sign-in keeps working.
+The standalone `scripts/install-systemd.sh --dry-run` script is still included for unit-only generation without running `systemctl`.
 
 ## How to organize work
 

@@ -31,7 +31,7 @@ drip status --json
 Branch on what you observe:
 
 - **Binary missing** (`drip` not on `PATH`): offer to install the latest release binary or build from source — do not download or install until the person agrees. Manual steps are in [SETUP.md](SETUP.md).
-- **Server unreachable and no local database** (`server.reachable: false` and all `local.databases[].exists: false`): offer to start a local loopback server (`drip up`) **or** join an existing team server (`drip login --invite CODE`). Never start a second server if one is already running. If a local DB already exists, note its path and ask before starting `drip up --db PATH`.
+- **Server unreachable and no local database** (`server.reachable: false` and all `local.databases[].exists: false`): offer to install and start a local resident loopback server (`drip up --daemon`, or preview with `drip up --daemon --dry-run`) **or** join an existing team server (`drip login --invite CODE`). Never start a second server if one is already running. If a local DB already exists, note its path and ask before starting `drip up --daemon --db PATH` or `drip up --db PATH`.
 - **Server reachable but unauthenticated** (`server.reachable: true`, `server.authenticated: false`): a server is already up — do not start another. Ask whether to redeem an invite (`drip login --invite CODE`), switch profiles (`drip profile`), or pipe an existing token into `drip login`.
 - **Server reachable and authenticated**: read `workspace.streams`, `workspace.views`, `workspace.pending_gates`, `workspace.active_agents`, and `local.skill_dirs`, then tailor next steps to what is already live.
 
@@ -59,7 +59,7 @@ Then propose one concrete, minimal plan and **wait for explicit confirmation bef
 
 1. One stream key/name matching their repo or domain, plus 1 starter milestone and 1–2 real issues drawn from their current work.
 2. Skill installation directory matching their harness (`drip skill --install .agents/skills` or `.claude/skills`).
-3. Optional: a scoped MCP profile (`drip mcp --profile NAME`) if they run isolated or shell-less workers, and optional Linux systemd persistence (`install-systemd.sh --dry-run`).
+3. Optional: a scoped MCP profile (`drip mcp --profile NAME`) if they run isolated or shell-less workers, and resident startup via `drip up --daemon --dry-run` / `drip up --daemon` (Linux `systemd --user` / macOS `launchd`).
 
 ## Recipes: match how you work to a playbook
 
