@@ -25,11 +25,11 @@ drip gives you hard primitives without forcing a rigid process. Your agent inspe
 
 ### Or try the demo yourself
 
-Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.1 release](https://github.com/escherize/drip/releases/tag/v0.7.1) with sample work preloaded:
+Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.2 release](https://github.com/escherize/drip/releases/tag/v0.7.2) with sample work preloaded:
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.1/drip-v0.7.1-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.7.1-linux-x86_64 && ./drip up --demo
+curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.2/drip-v0.7.2-linux-x86_64.tar.gz | tar -xz
+cd drip-v0.7.2-linux-x86_64 && ./drip up --demo
 ```
 
 The first start prints a root token once and the local URL to open. On macOS or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
