@@ -40,7 +40,12 @@ Between dispatches, run `drip inbox --wait 10m --after CURSOR` with the cursor o
 
 With the `drip_...` MCP tools, call `drip_create_issue`, then `drip_spawn_worker` with `under`. The token is saved as a profile and never shown; start the worker's agent with the `mcp` entry in the answer, and call `drip_revoke_worker` when it is done. See [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md).
 
-Without them, mint a leaf capability for DRIP-42 from the authorized coordinator identity:
+**Never dispatch phantom `in-progress` work without a real bot lease:**
+- Never flip an issue to `--status in-progress` under a human profile and run an untracked subagent — `/control` **Working now**, active DAG highlights, `/agents`, and independent verification (`verify=N`) all require a real scoped bot holding a live lease.
+- **Default dispatch primitive (external harnesses & commands):** wrap every worker in `drip run KEY --as-bot NAME -- CMD` (or `scripts/drip-work.sh KEY --harness claude|codex|agy|omp`), which atomically mints a `subtree:KEY` (`depth=0`) leaf cap, claims/renews the lease as that bot, injects `DRIP_TOKEN`/`DRIP_NODE`/`DRIP_FENCE` (stripping `DRIP_PROFILE`), and revokes the cap on exit.
+- **Sandboxed subagent rule:** when delegating to an IDE/CLI subagent whose sandbox blocks loopback access to `drip`, the coordinator itself must mint a scoped leaf bot (`drip spawn worker-KEY --under KEY --rights read,write,claim --depth 0 --ttl 2h --env`) and acquire/release the lease **with that bot's token** around the subagent's run (then post `proof@1` / `in-review` and revoke on finish) so `/control` **Working now**, `/agents`, and `?at=SEQ` replay always reflect real live worker leases and distinct principals.
+
+Without `drip run --as-bot` or MCP, mint a leaf capability for DRIP-42 from the authorized coordinator identity:
 
 ```sh
 drip spawn worker-42 --under DRIP-42 --rights read,write,claim,spawn_issue --depth 0 --ttl 2h --env
@@ -70,11 +75,12 @@ For work that should never be self-graded by its builder, mark the issue with `-
 
 - **Descendant ban:** Any principal who claimed or authored work on an issue — and **any bot it spawns at any depth** — is structurally refused from verifying it (`self_verification` / `descendant_verification`, exit `4`). Never let a builder spawn its own reviewer.
 - **3-model review panel pattern:** Create high-risk work with `--verifiers 3` and mint three independent sibling verifiers (e.g., `codex-rev`, `agy-rev`, `claude-rev` on `read,verify`). Once the builder submits `proof@1`, sets `in-review`, and releases, each verifier wakes on `verify`, inspects `drip verify KEY` (`subject` seq), and records `--pass` or `--fail --expected-seq N`.
+- **Deterministic CI verifier bot:** Run `scripts/drip-verify-ci.sh --profile verifier --cmd "make test" --watch` (holding only `read,verify`, `depth=0`) to automatically stamp real `verdict@1` PASS/FAIL verdicts pinned to `subject_seq`.
 - **Veto, rework, and auto-close:** Any `FAIL` vetoes auto-close, atomically bounces `in-review` → `todo` (`[READY]`), and delivers `verdict_failed` to the builder's inbox. A builder fix advances `subject_seq`, invalidating earlier passes (`0/3`) until all `N` distinct verifiers pass on the new subject and auto-close the issue to `done`. Revoking a verifier (`drip revoke cap_...`) immediately drops its standing pass on open issues.
 
 ## Leave decisions to people
 
-Put a gate before each step that a person must approve: `drip_request_approval`, `"gate": true` in a plan, or `--label kind=gate`. Put all the evidence on it first, since a later `finding@1`, `proof@1` or edit voids an approval. Tell the person the gate's key; `drip gate` and the control room at `/control` list what awaits them. Never decide a gate with a person's credential. Whoever acts on it runs `drip gate KEY --check` right before.
+Put a gate before each step that a person must approve: `drip_request_approval`, `"gate": true` in a plan, or `--label kind=gate`. Put all the evidence on it first, since a later `finding@1`, `proof@1` or edit voids an approval. Tell the person the gate's key; `drip gate` and the control room at `/control` list what awaits them. Never decide a gate with a person's credential. Whoever acts on it runs `drip gate KEY --check` or atomically consumes the single-use approval with `drip gate KEY --use --digest HEX` / `--digest-text "$SHA"` right before acting.
 
 `/control` also shows leases about to end and proven work in review that nobody holds, and lets a person approve or reject a gate in place. Its digest says what was finished in the last 1h, 6h, 24h or 7d, or since they last pressed "Mark caught up". Write the evidence on a gate so that its first lines suffice there. `/agents` shows what each worker holds and what a revocation would end. Both follow the server live.
 

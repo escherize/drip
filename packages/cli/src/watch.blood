@@ -1,0 +1,549 @@
+/// drip.cli — `drip watch`: poll/stream subscriptions on filtered issues and events.
+///
+/// Supports human lines and line-delimited JSON (`--json`, flushed line-by-line), durable cursors
+/// (`--after SEQ`), single-pass snapshots/polls (`--once`), item caps (`--count N`), timeouts
+/// (`--timeout DURATION`), and clean shutdown on Ctrl-C / SIGTERM.
+namespace drip.cli
+
+/// What `drip watch --help` says beyond its first line.
+priv const WATCH_HELP: str = """
+    With --after SEQ this emits matching events strictly newer than SEQ; with --once it exits after
+    one pass, otherwise it keeps polling every --interval (default 2s). Without --after: --once
+    snapshots currently matching open issues (or all matching statuses when --status or --view is
+    given) with the current log head cursor; without --once it starts from the current log head and
+    emits matching events as they arrive. With --json each match is one JSON object per line (NDJSON)
+    flushed immediately. In plain text, clean exit prints 'next: drip watch ... --after SEQ'.
+    """
+
+/// Default poll interval in milliseconds (2s).
+priv const DEFAULT_WATCH_INTERVAL_MS: u64 = 2000
+
+/// Shortest accepted poll interval in milliseconds (100ms).
+priv const MIN_WATCH_INTERVAL_MS: u64 = 100
+
+/// Longest accepted poll interval in milliseconds (24h).
+priv const MAX_WATCH_INTERVAL_MS: u64 = 86_400_000
+
+/// Longest accepted watch timeout in milliseconds (365d).
+priv const MAX_WATCH_TIMEOUT_MS: u64 = 31_536_000_000
+
+/// Signal-check sleep slice in milliseconds so Ctrl-C / SIGTERM stops promptly.
+priv const WATCH_SLICE_MS: u64 = 100
+
+/// One emitted watch record (NDJSON line in `--json` mode).
+@derive(std.Json)
+pub struct WatchItem {
+    pub seq: u64
+    pub at: u64
+    pub kind: str
+    pub node: str
+    pub status: str
+    pub title: str
+    pub actor: str
+    pub cursor: u64
+}
+
+/// Parsed, validated options for `drip watch`.
+priv struct WatchAsk {
+    /// Stream named directly on the command line (positional STREAM or --stream).
+    explicit_stream: Option<drip.domain.StreamKey>
+    /// Effective stream filter after applying --under or profile default.
+    stream: Option<drip.domain.StreamKey>
+    under: Option<drip.domain.NodeKey>
+    status: Option<str>
+    kind: Option<str>
+    /// Raw `--label` pairs as given (excluding `--status` and `--kind`), for `next:`.
+    raw_labels: Vec<(str, str)>
+    /// All active label filters (including `kind` and any `--label status=...`).
+    labels: Map<str, str>
+    view: Option<drip.domain.ViewSlug>
+    after: Option<u64>
+    interval_ms: u64
+    timeout_ms: Option<u64>
+    timeout_raw: str
+    once: bool
+    count: Option<u64>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing (Parse, Don't Validate)
+// ---------------------------------------------------------------------------------------------
+
+/// Parses `500ms`, `2`, `2s`, `1m`, `2h` or `7d` as positive milliseconds.
+priv fn watch_duration_ms(name: str, raw: str) -> u64 fails { CliError } {
+    let bad = CliError.usage("${name} must be a positive duration (e.g. 500ms, 2s, 1m, 2h), not '${raw}'")
+    if raw.is_empty() { fail bad }
+    if raw.ends_with("ms") {
+        let digits = raw[0..raw.len() - 2].clone()
+        let n = std.num.parse_u64(digits) catch { _ => fail bad }
+        if n == 0 || n > MAX_WATCH_TIMEOUT_MS { fail bad }
+        return n
+    }
+    let secs = seconds(name, raw) catch { _ => fail bad }
+    if secs > MAX_WATCH_TIMEOUT_MS / 1000 { fail bad }
+    secs * 1000
+}
+
+/// Validates a pipe-separated token filter like `--status todo|in-review` or `--kind gate`.
+priv fn parse_token_filter(flag: str, label_key: str, raw: str) -> str fails { CliError } {
+    if raw.trim().is_empty() { fail CliError.usage("${flag} must not be empty") }
+    let parts = std.text.split(raw, "|")
+    let clean: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p.trim() != p {
+            fail CliError.usage("${flag} must not contain empty alternatives or spaces, not '${raw}'")
+        }
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if c <= ' ' || c >= 127 || c == '=' || c == ',' || c == '!' || c == '?' {
+                fail CliError.usage("${flag} '${raw}' holds an invalid character")
+            }
+        }
+        let _ = drip.server.label(label_key, p) catch { e => fail bad_input(e) }
+        clean.push(p.clone())
+    }
+    std.text.join(clean, "|")
+}
+
+/// Parses `--label K=V` for watch filtering, checking syntax, non-empty value, and pipe segments.
+priv fn parse_watch_label(raw: str) -> (str, str) fails { CliError } {
+    let kv = std.text.splitn(raw, "=", 2)
+    if kv.len() != 2 { fail CliError.usage("--label is written KEY=VALUE, not '${raw}'") }
+    let parsed = drip.server.label(kv[0], kv[1]) catch { e => fail bad_input(e) }
+    if parsed.value.is_empty() { fail CliError.usage("--label '${raw}' must have a non-empty value") }
+    let alts = std.text.split(parsed.value, "|")
+    for a in alts {
+        if a.trim().is_empty() { fail CliError.usage("--label '${raw}' must not contain an empty alternative") }
+    }
+    (parsed.key, parsed.value)
+}
+
+/// Parses and validates all arguments of a `drip watch` invocation once at the boundary.
+priv fn watch_ask(inv: Invocation) -> WatchAsk fails { CliError } {
+    let pos_stream: Option<drip.domain.StreamKey> = match inv.operands.get_cloned(0) {
+        .Some(raw) => {
+            if (try drip.domain.StreamKey.parse(std.text.ascii_upper_str(raw))).is_err() && (try node_key(raw)) is .Ok(k) {
+                fail CliError.usage("${k.as_str()} is an issue, and a STREAM goes here; '--under ${k.as_str()}' watches that issue and all below it")
+            }
+            .Some(stream_named(raw)?)
+        },
+        .None => .None,
+    }
+    let flag_stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
+        .Some(raw) => .Some(stream_named(raw)?),
+        .None => .None,
+    }
+    if pos_stream is .Some(a) && flag_stream is .Some(b) && a != b {
+        fail CliError.usage("positional STREAM ${a.as_str()} conflicts with --stream ${b.as_str()}")
+    }
+    let explicit_stream: Option<drip.domain.StreamKey> = if pos_stream is .Some(a) { .Some(a) } else { flag_stream }
+    let under = node_option(inv, "--under")?
+    if explicit_stream is .Some(st) && under is .Some(u) && u.stream() != st {
+        fail CliError.usage("--under ${u.as_str()} is not in stream ${st.as_str()}")
+    }
+    let stream: Option<drip.domain.StreamKey> = match explicit_stream {
+        .Some(st) => .Some(st.clone()),
+        .None => match under {
+            .Some(u) => .Some(u.stream()),
+            .None => .None,
+        },
+    }
+    let status: Option<str> = match inv.value("--status") {
+        .Some(raw) => .Some(parse_token_filter("--status", "status", raw)?),
+        .None => .None,
+    }
+    let kind: Option<str> = match inv.value("--kind") {
+        .Some(raw) => .Some(parse_token_filter("--kind", KIND_LABEL, raw)?),
+        .None => .None,
+    }
+    let labels: Map<str, str> = Map.new()
+    let raw_labels: Vec<(str, str)> = []
+    for raw in inv.values("--label") {
+        let (k, v) = parse_watch_label(raw)?
+        if labels.contains(k) {
+            fail CliError.usage("label '${k}' is set twice; use --label ${k}=A|B for alternatives")
+        }
+        labels.insert(k.clone(), v.clone())
+        raw_labels.push((k, v))
+    }
+    if status is .Some(st) {
+        if labels.get_view("status") is .Some(existing) && existing != st {
+            fail CliError.usage("--status ${st} conflicts with --label status=${existing}")
+        }
+    }
+    if kind is .Some(k) {
+        if labels.get_view(KIND_LABEL) is .Some(existing) && existing != k {
+            fail CliError.usage("--kind ${k} sets label ${KIND_LABEL}=${k}, which conflicts with --label ${KIND_LABEL}=${existing}")
+        }
+        labels.insert(KIND_LABEL.clone(), k.clone())
+    }
+    let view: Option<drip.domain.ViewSlug> = match inv.value("--view") {
+        .Some(raw) => .Some(view_slug(raw)?),
+        .None => .None,
+    }
+    let after = number_option(inv, "--after")?
+    let interval_ms: u64 = match inv.value("--interval") {
+        .Some(raw) => {
+            let ms = watch_duration_ms("--interval", raw)?
+            if ms < MIN_WATCH_INTERVAL_MS {
+                fail CliError.usage("--interval must be at least ${MIN_WATCH_INTERVAL_MS}ms, not '${raw}'")
+            }
+            if ms > MAX_WATCH_INTERVAL_MS {
+                fail CliError.usage("--interval must be at most 24h, not '${raw}'")
+            }
+            ms
+        },
+        .None => DEFAULT_WATCH_INTERVAL_MS,
+    }
+    let timeout_raw = inv.value("--timeout") ?? ""
+    let timeout_ms: Option<u64> = match inv.value("--timeout") {
+        .Some(raw) => .Some(watch_duration_ms("--timeout", raw)?),
+        .None => .None,
+    }
+    let count: Option<u64> = match number_option(inv, "--count")? {
+        .Some(0) => fail CliError.usage("--count must be a positive integer"),
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+    WatchAsk {
+        explicit_stream,
+        stream,
+        under,
+        status,
+        kind,
+        raw_labels,
+        labels,
+        view,
+        after,
+        interval_ms,
+        timeout_ms,
+        timeout_raw,
+        once: inv.has("--once"),
+        count,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filtering and formatting
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `n` matches the stream, status, and label/kind filters of `ask`.
+priv fn matches_node_filters(ask: WatchAsk, n: drip.server.NodeDoc, open_only_default: bool) -> bool {
+    if ask.stream is .Some(st) {
+        let .Ok(nk) = try drip.domain.NodeKey.parse(n.key) else { return false }
+        if nk.stream() != st { return false }
+    }
+    if ask.status is .Some(want) {
+        if !takes(want, .Some(n.status.clone())) { return false }
+    } else if open_only_default && !ask.labels.contains("status") && ask.view is .None {
+        if drip.state.is_closed_status(n.status) { return false }
+    }
+    for k in ask.labels.keys() {
+        let want = ask.labels.get_cloned(k) ?? ""
+        let have: Option<str> = if k == "status" { .Some(n.status.clone()) } else { n.labels.get_cloned(k) }
+        if !takes(want, have) { return false }
+    }
+    true
+}
+
+/// Formats one emitted item for stdout (human text or NDJSON).
+priv fn format_watch_item(item: WatchItem, as_json: bool) -> str {
+    if as_json { return "${std.json.encode<WatchItem>(item)}\n" }
+    "seq=${item.seq}  ${when(item.at)}  ${item.kind}  ${item.node}  [${terminal_text(item.status)}]  ${terminal_text(item.title)}\n"
+}
+
+/// Builds the durable `next: drip watch ... --after <cursor>` continuation line.
+priv fn next_watch_line(ask: WatchAsk, cursor: u64) -> str {
+    let out = "next: drip watch"
+    if ask.explicit_stream is .Some(st) && ask.under is .None { out.push(" ${st.as_str()}") }
+    if ask.under is .Some(u) { out.push(" --under ${u.as_str()}") }
+    if ask.status is .Some(st) { out.push(" --status ${shell_word(st)}") }
+    if ask.kind is .Some(k) { out.push(" --kind ${shell_word(k)}") }
+    for pair in ask.raw_labels { out.push(" --label ${shell_word("${pair.0}=${pair.1}")}") }
+    if ask.view is .Some(v) { out.push(" --view ${v.as_str()}") }
+    out.push(" --after ${cursor}\n")
+    out
+}
+
+/// Writes `text` immediately to stdout; returns `false` if the downstream reader closed the pipe.
+priv fn write_watch_line(text: str) -> bool needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot write to stdout: ${e.kind}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server queries
+// ---------------------------------------------------------------------------------------------
+
+/// Reads all visible events strictly after `from` across pages, returning them with the newest cursor.
+priv fn poll_events(s: Server, from: Option<u64>) -> drip.server.EventsDoc needs { http.Call } fails { CliError } {
+    let after = from
+    let kept: Vec<drip.server.EventDoc> = []
+    loop {
+        let path = "/events"
+        if after is .Some(n) { path.push("?after=${n}") }
+        let page = decoded<drip.server.EventsDoc>(s.get(path)?)?
+        for e in page.events { kept.push(e.clone()) }
+        let .Some(next) = page.next_after else { break }
+        if after is .Some(n) && next <= n { break }
+        after = .Some(next)
+    }
+    drip.server.EventsDoc { events: kept, next_after: after }
+}
+
+/// Returns the current log head `seq`, or `0` if the log has no events yet.
+priv fn current_log_head(s: Server) -> u64 needs { http.Call } fails { CliError } {
+    poll_events(s, .None)?.next_after ?? 0
+}
+
+/// Evaluates `slug` via `GET /views/{slug}` and returns its unique matching nodes in view order.
+priv fn fetch_view_nodes(s: Server, slug: drip.domain.ViewSlug) -> Vec<drip.server.NodeDoc> needs { http.Call } fails { CliError } {
+    let doc = decoded<drip.server.ViewRunDoc>(s.get("/views/${slug.as_str()}")?)?
+    if doc.spec.layout == "agents" {
+        fail CliError.usage("view '${slug.as_str()}' has layout 'agents' and selects no issues")
+    }
+    let seen: Set<str> = []
+    let out: Vec<drip.server.NodeDoc> = []
+    for g in doc.groups {
+        for n in g.nodes {
+            if seen.insert(n.key.clone()) { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+/// Fetches visible nodes in the subtree rooted at `under`.
+priv fn fetch_subtree_nodes(s: Server, under: drip.domain.NodeKey) -> Vec<drip.server.NodeDoc> needs { http.Call } fails { CliError } {
+    decoded<Vec<drip.server.NodeDoc>>(s.get("/streams/${under.stream().as_str()}/nodes?under=${under.as_str()}")?)?
+}
+
+/// Fetches visible nodes in one stream.
+priv fn fetch_stream_nodes(s: Server, stream: drip.domain.StreamKey) -> Vec<drip.server.NodeDoc> needs { http.Call } fails { CliError } {
+    decoded<Vec<drip.server.NodeDoc>>(s.get("/streams/${stream.as_str()}/nodes")?)?
+}
+
+/// Indexes `nodes` by key for O(1) per-tick membership and `NodeDoc` reuse.
+priv fn index_nodes(nodes: Vec<drip.server.NodeDoc>) -> Map<str, drip.server.NodeDoc> {
+    let out: Map<str, drip.server.NodeDoc> = Map.new()
+    for n in nodes { out.insert(n.key.clone(), n.clone()) }
+    out
+}
+
+/// Validates explicitly named server targets up front so typos fail immediately instead of polling.
+priv fn validate_targets(s: Server, ask: WatchAsk) needs { http.Call } fails { CliError } {
+    if ask.view is .Some(slug) { let _ = fetch_view_nodes(s, slug)? }
+    if ask.under is .Some(u) {
+        let _ = fetch_subtree_nodes(s, u)?
+    } else if ask.explicit_stream is .Some(st) {
+        let _ = fetch_stream_nodes(s, st)?
+    }
+}
+
+/// Loads candidate nodes for snapshot mode (`--once` without `--after`).
+priv fn snapshot_candidates(s: Server, ask: WatchAsk) -> Vec<drip.server.NodeDoc> needs { http.Call } fails { CliError } {
+    if ask.view is .Some(slug) {
+        let view_list = fetch_view_nodes(s, slug)?
+        if ask.under is .Some(u) {
+            let sub = index_nodes(fetch_subtree_nodes(s, u)?)
+            return [n.clone() for n in view_list if sub.contains(n.key)]
+        }
+        return view_list
+    }
+    if ask.under is .Some(u) { return fetch_subtree_nodes(s, u)? }
+    if ask.stream is .Some(st) { return fetch_stream_nodes(s, st)? }
+    let out: Vec<drip.server.NodeDoc> = []
+    for st in stream_docs(s)? {
+        if (try drip.domain.StreamKey.parse(st.key)).ok() is .Some(sk) {
+            for n in fetch_stream_nodes(s, sk)? { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Execution loops
+// ---------------------------------------------------------------------------------------------
+
+/// Single-pass snapshot when `--once` is given without `--after`.
+priv fn watch_snapshot(s: Server, ask: WatchAsk, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+    let head = current_log_head(s)?
+    let candidates = snapshot_candidates(s, ask)?
+    let emitted: u64 = 0
+    let broken = false
+    for n in candidates {
+        if !matches_node_filters(ask, n, true) { continue }
+        let item = WatchItem {
+            seq: n.updated_seq,
+            at: n.updated_at,
+            kind: "Snapshot",
+            node: n.key.clone(),
+            status: n.status.clone(),
+            title: n.title.clone(),
+            actor: n.created_by.clone(),
+            cursor: head,
+        }
+        if !write_watch_line(format_watch_item(item, as_json))? {
+            broken = true
+            break
+        }
+        emitted += 1
+        if ask.count is .Some(limit) && emitted >= limit { break }
+    }
+    if !as_json && !broken { let _ = write_watch_line(next_watch_line(ask, head))? }
+    reply("")
+}
+
+/// Sleeps up to `wait_ms` milliseconds (bounded by `deadline`), waking promptly on any watched signal.
+/// Returns `true` if a shutdown signal arrived.
+priv fn sleep_watch(signals: std.sys.SignalWatcher, wait_ms: u64, deadline: Option<u64>) -> bool needs { std.sys.Clock, std.sys.Signals } {
+    let target = std.sys.Clock.now() + wait_ms * 1_000_000
+    let stop_at = match deadline {
+        .Some(end) => std.num.min(target, end),
+        .None => target,
+    }
+    loop {
+        if (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) { return true }
+        let now = std.sys.Clock.now()
+        if now >= stop_at { return false }
+        let left_ns = stop_at - now
+        let slice_ms = std.num.min((left_ns + 999_999) / 1_000_000, WATCH_SLICE_MS)
+        if slice_ms == 0 { return false }
+        std.sys.Clock.sleep(std.time.millis(slice_ms.to_i64()))
+    }
+}
+
+/// Processes one fetched event batch, caching `NodeDoc` lookups per tick.
+/// Returns `(emitted_delta, new_cursor, stopped_by_limit_or_pipe, broken_pipe)`.
+priv fn process_event_batch(
+    s: Server,
+    ask: WatchAsk,
+    batch: drip.server.EventsDoc,
+    cursor: u64,
+    emitted_so_far: u64,
+    as_json: bool,
+) -> (u64, u64, bool, bool) needs { http.Call, std.sys.Stdio } fails { CliError } {
+    if batch.events.is_empty() {
+        return (0, batch.next_after ?? cursor, false, false)
+    }
+    let cache: Map<str, Option<drip.server.NodeDoc>> = Map.new()
+    let has_under = ask.under is .Some(_)
+    let under_keys: Set<str> = []
+    if ask.under is .Some(u) {
+        for n in fetch_subtree_nodes(s, u)? {
+            under_keys.insert(n.key.clone())
+            cache.insert(n.key.clone(), .Some(n.clone()))
+        }
+    }
+    let has_view = ask.view is .Some(_)
+    let view_keys: Set<str> = []
+    if ask.view is .Some(slug) {
+        for n in fetch_view_nodes(s, slug)? {
+            view_keys.insert(n.key.clone())
+            if !cache.contains(n.key) { cache.insert(n.key.clone(), .Some(n.clone())) }
+        }
+    }
+    let added: u64 = 0
+    let cur = cursor
+    for e in batch.events {
+        cur = e.seq
+        let .Some(key_str) = e.node else { continue }
+        if ask.stream is .Some(want_stream) {
+            let .Ok(nk) = try drip.domain.NodeKey.parse(key_str) else { continue }
+            if nk.stream() != want_stream { continue }
+        }
+        if has_under && !under_keys.contains(key_str) { continue }
+        if has_view && !view_keys.contains(key_str) { continue }
+        let doc_opt: Option<drip.server.NodeDoc> = match cache.get_cloned(key_str) {
+            .Some(cached) => cached,
+            .None => {
+                let fetched: Option<drip.server.NodeDoc> = match try node_doc_of(s, key_str) {
+                    .Ok(d) => .Some(d),
+                    .Err(err) => {
+                        if err.exit is .NotFound | .Conflict { .None } else { fail err.clone() }
+                    },
+                }
+                cache.insert(key_str.clone(), fetched.clone())
+                fetched
+            },
+        }
+        let .Some(node) = doc_opt else { continue }
+        if !matches_node_filters(ask, node, false) { continue }
+        let item = WatchItem {
+            seq: e.seq,
+            at: e.at,
+            kind: e.kind.clone(),
+            node: node.key.clone(),
+            status: node.status.clone(),
+            title: node.title.clone(),
+            actor: e.actor.clone(),
+            cursor: e.seq,
+        }
+        if !write_watch_line(format_watch_item(item, as_json))? {
+            return (added, cur, true, true)
+        }
+        added += 1
+        if ask.count is .Some(limit) && emitted_so_far + added >= limit {
+            return (added, cur, true, false)
+        }
+    }
+    (added, batch.next_after ?? cur, false, false)
+}
+
+/// Entry point for `drip watch`.
+priv fn watch_command(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let ask = watch_ask(inv)?
+    let s = connection(inv)?
+    if ask.stream is .None && ask.view is .None {
+        ask.stream = s.stream.clone()
+    }
+    // Single-pass snapshot when --once is used without --after.
+    if ask.once && ask.after is .None {
+        return watch_snapshot(s, ask, as_json)?
+    }
+    validate_targets(s, ask)?
+    let cursor: u64 = match ask.after {
+        .Some(n) => n,
+        .None => current_log_head(s)?,
+    }
+    if ask.once {
+        let batch = poll_events(s, .Some(cursor))?
+        let (_, next_cur, _, broken) = process_event_batch(s, ask, batch, cursor, 0, as_json)?
+        if !as_json && !broken { let _ = write_watch_line(next_watch_line(ask, next_cur))? }
+        return reply("")
+    }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}"),
+    }
+    defer signals.close() ?? ()
+    let deadline: Option<u64> = match ask.timeout_ms {
+        .Some(ms) => .Some(std.sys.Clock.now() + ms * 1_000_000),
+        .None => .None,
+    }
+    let emitted: u64 = 0
+    let broken = false
+    let timed_out = false
+    loop {
+        if (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) { break }
+        let batch = poll_events(s, .Some(cursor))?
+        let (delta, next_cur, stopped, is_broken) = process_event_batch(s, ask, batch, cursor, emitted, as_json)?
+        emitted += delta
+        cursor = next_cur
+        if is_broken {
+            broken = true
+            break
+        }
+        if stopped { break }
+        if deadline is .Some(end) && std.sys.Clock.now() >= end {
+            timed_out = true
+            break
+        }
+        if sleep_watch(signals, ask.interval_ms, deadline) { break }
+    }
+    if timed_out && emitted == 0 {
+        fail CliError.of(.NothingToDo, "timeout", "no matching events within ${spoken(ask.timeout_raw)}")
+    }
+    if !as_json && !broken { let _ = write_watch_line(next_watch_line(ask, cursor))? }
+    reply("")
+}

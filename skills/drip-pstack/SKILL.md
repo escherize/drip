@@ -33,13 +33,13 @@ Return: PASS, ISSUES, or BLOCKED with evidence and tested revision
 Handoff: post blocks, label in-review when ready, release the claim
 ```
 
-For a writing lane, provision its own scoped identity before launching the host worker:
+For a writing lane, always back every active unit with a real scoped bot lease (never flip `in-progress` under a human profile without a lease):
 
 ```sh
-drip spawn worker-42 --under DRIP-42 --rights read,write,claim --depth 0 --ttl 2h --env
+drip run DRIP-42 --as-bot worker-42 -- <agent-command>
 ```
 
-Provide the credential privately and keep it out of the kickoff text. The [worker loop](../drip-worker/SKILL.md) governs the lease and handoff.
+Or provision the scoped identity directly (`drip spawn worker-42 --under DRIP-42 --rights read,write,claim --depth 0 --ttl 2h --env`) and hold/release its lease around any sandboxed subagent that cannot reach the drip server directly. Keep credentials out of kickoff text. The [worker loop](../drip-worker/SKILL.md) governs the lease and handoff.
 
 ## Review verdicts
 

@@ -45,6 +45,15 @@ pub struct GateDecidedDoc {
     pub replayed: bool
 }
 
+/// An approval that was spent on one action. `seq` is its event, the original one when `replayed`.
+@derive(std.Json)
+pub struct GateUsedDoc {
+    pub gate: str
+    pub digest: str
+    pub seq: u64
+    pub replayed: bool
+}
+
 /// `approve` and `subject_seq` are both required.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -52,6 +61,13 @@ pub struct GateDecideBody {
     pub approve: Option<bool> = .None
     pub subject_seq: Option<u64> = .None
     pub comment: str = ""
+}
+
+/// `digest` is required: 64 hex characters identifying the action spending the gate.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GateUseBody {
+    pub digest: Option<str> = .None
 }
 
 /// A person's answer to a gate, parsed.
@@ -146,6 +162,18 @@ priv fn kind_in(labels: Vec<drip.event.Label>) -> Option<str> {
     out
 }
 
+/// The 409 error code and message for a gate standing that is not `Approved`.
+priv fn standing_refusal(node: str, standing: drip.state.GateStanding) -> Option<(str, str)> {
+    match standing {
+        .Approved { .. } => .None,
+        .Pending => .Some(("gate_pending", "nobody has decided gate ${node}")),
+        .Rejected => .Some(("gate_rejected", "gate ${node} was rejected")),
+        .Changed => .Some(("gate_changed", "gate ${node} has changed since it was decided")),
+        .Used => .Some(("gate_used", "the approval of gate ${node} was already used")),
+        .ApproverRevoked => .Some(("approver_revoked", "whoever approved gate ${node} has been revoked since")),
+    }
+}
+
 /// `GET /api/v1/gates/{key}/check`: whether an approval of the gate stands at this moment. Ask right
 /// before acting; the answer is worth nothing later.
 pub fn ServerState.gate_check(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
@@ -156,18 +184,13 @@ pub fn ServerState.gate_check(s: ServerState, req: http.Request) -> http.Respons
     let k = read_node(st, c.eff.scope, node_key(segment(req, 0))?)?.key
     let node = k.as_str()
     if !st.is_gate(k) { fail ApiError.from_engine(.Gate(.NotAGate { node })) }
-    let (code, why) = match drip.engine.gate_standing(st, k, drip.engine.Clock.now()) {
-        .Approved { by, seq } => {
-            let found = s.engine.event_at(seq) catch { e => fail ApiError.from_engine(e) }
-            let .Some(e) = found else { fail ApiError.of(500, "storage_error", "the log does not hold the decision on ${node}") }
-            return json<GateCheckDoc>(200, GateCheckDoc { ok: true, by: by.as_str(), seq, at: e.at })
-        },
-        .Pending => ("gate_pending", "nobody has decided gate ${node}"),
-        .Rejected => ("gate_rejected", "gate ${node} was rejected"),
-        .Changed => ("gate_changed", "gate ${node} has changed since it was decided"),
-        .Used => ("gate_used", "the approval of gate ${node} was already used"),
-        .ApproverRevoked => ("approver_revoked", "whoever approved gate ${node} has been revoked since"),
+    let standing = drip.engine.gate_standing(st, k, drip.engine.Clock.now())
+    if standing is .Approved { by, seq } {
+        let found = s.engine.event_at(seq) catch { e => fail ApiError.from_engine(e) }
+        let .Some(e) = found else { fail ApiError.of(500, "storage_error", "the log does not hold the decision on ${node}") }
+        return json<GateCheckDoc>(200, GateCheckDoc { ok: true, by: by.as_str(), seq, at: e.at })
     }
+    let .Some((code, why)) = standing_refusal(node, standing) else { fail ApiError.of(409, "gate", "no approval of gate ${node} stands") }
     fail ApiError.of(409, code, why)
 }
 
@@ -183,6 +206,32 @@ pub fn ServerState.gate_decide(mut s: ServerState, req: http.Request) -> http.Re
     let b = body_of<GateDecideBody>(req)?
     let v = verdict(s.gate_asked(c, req)?, b.approve, b.subject_seq, b.comment)?
     json<GateDecidedDoc>(200, s.decide(c, retry_of(req)?, v)?)
+}
+
+/// `POST /api/v1/gates/{key}/use`: spends the standing approval of `key` once on `digest`.
+pub fn ServerState.gate_use(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let b = body_of<GateUseBody>(req)?
+    let k = s.gate_asked(c, req)?
+    let .Some(raw) = b.digest else { fail ApiError.bad("send a 64-character hex 'digest' of the action") }
+    let digest = merkle.Digest.from_hex(raw) catch { _ => fail ApiError.bad("digest must be 64 hex characters") }
+    let cmd: drip.engine.Command = .UseGate { gate: k.clone(), digest }
+    let done = s.apply(c, retry_of(req)?, cmd) catch { e => fail s.unused(k, e) }
+    json<GateUsedDoc>(200, GateUsedDoc { gate: k.as_str(), digest: digest.to_hex(), seq: done.seq, replayed: done.replayed })
+}
+
+/// Maps a 409 `NotApproved` refusal from `use_gate` to the specific standing code (`gate_used`,
+/// `gate_pending`, `gate_rejected`, `gate_changed`, `approver_revoked`).
+priv fn ServerState.unused(s: ServerState, gate: drip.domain.NodeKey, e: ApiError) -> ApiError needs { drip.engine.Clock } {
+    let st = s.engine.state()
+    if e.status == 409 && e.code == "gate" && st.is_gate(gate) {
+        if standing_refusal(gate.as_str(), drip.engine.gate_standing(st, gate, drip.engine.Clock.now())) is .Some((code, why)) {
+            return ApiError.of(409, code, why)
+        }
+    }
+    e.clone()
 }
 
 /// `POST /n/{key}/gate`: the form on an issue's page and in the control room. Its fields are those of

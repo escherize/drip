@@ -471,3 +471,129 @@ test "over a real socket a gate is checked, decided and checked again" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Spending an approval (`POST /api/v1/gates/{key}/use`)
+// ---------------------------------------------------------------------------------------------
+
+priv fn use_body(digest: str) -> str { "{\"digest\":\"${digest}\"}" }
+
+priv fn used(token: str, digest: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/gates/ENG-5/use", token, use_body(digest))?
+}
+
+test "a bot with write spends a person's standing approval once, and check then returns gate_used" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let (ann, _ann_id) = invited(root, "Ann", "*", DECIDER)?
+            let worker = bot(root, "deployer", "subtree:ENG-2", "\"read\",\"write\"", 0)?.token ?? ""
+            assert decided(ann, true, the_gate(ann)?.subject_seq)?.status == 200
+            assert check_code(worker)? == "ok"
+
+            let digest = drip.event.digest_of(std.bytes.of_str("deploy v1.2.3")).to_hex()
+            let r = keyed(.Post, "/gates/ENG-5/use", worker, use_body(digest), "use-1")?
+            assert r.status == 200
+            let doc = std.json.decode<GateUsedDoc>(r.text)?
+            assert doc.gate == "ENG-5" && doc.digest == digest && !doc.replayed && doc.seq > 0
+            assert check_code(worker)? == "gate_used"
+
+            // Idempotent retry with the same Idempotency-Key returns 200 replayed and writes nothing.
+            let before = log_len(root)?
+            let replay = keyed(.Post, "/gates/ENG-5/use", worker, use_body(digest), "use-1")?
+            assert replay.status == 200
+            let d2 = std.json.decode<GateUsedDoc>(replay.text)?
+            assert d2.replayed && d2.seq == doc.seq && d2.gate == "ENG-5" && d2.digest == digest
+
+            // Reusing the same Idempotency-Key with a different digest is 409 idempotency_key_reused.
+            let other = drip.event.digest_of(std.bytes.of_str("deploy v1.2.4")).to_hex()
+            let reused = keyed(.Post, "/gates/ENG-5/use", worker, use_body(other), "use-1")?
+            assert reused.status == 409 && reused.code() == "idempotency_key_reused"
+
+            // A second use with a fresh key (or no key) is refused with 409 gate_used.
+            let second = keyed(.Post, "/gates/ENG-5/use", worker, use_body(digest), "use-2")?
+            assert second.status == 409 && second.code() == "gate_used"
+            let bare = used(worker, other)?
+            assert bare.status == 409 && bare.code() == "gate_used"
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "gate use refuses missing or invalid digest with 400 and non-approved gates with 409" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            let (ann, ann_id) = invited(root, "Ann", "*", DECIDER)?
+            let digest = drip.event.digest_of(std.bytes.of_str("release-sha")).to_hex()
+            let before = log_len(root)?
+
+            // Missing or malformed digest -> 400.
+            let non_hex = std.text.repeat("g", 64)
+            for body in ["", "{}", "{\"digest\":null}", "{\"digest\":\"\"}", "{\"digest\":\"deadbeef\"}", "{\"digest\":\"${non_hex}\"}", "{\"digest\":\"${digest}\",\"extra\":1}"] {
+                assert api(.Post, "/gates/ENG-5/use", root, body)?.status == 400
+            }
+            assert log_len(root)? == before
+
+            // Non-gate node -> 409 gate; unknown node -> 404.
+            let plain = api(.Post, "/gates/ENG-4/use", root, use_body(digest))?
+            assert plain.status == 409 && plain.code() == "gate"
+            assert api(.Post, "/gates/ENG-99/use", root, use_body(digest))?.status == 404
+
+            // Pending -> 409 gate_pending.
+            let p = used(root, digest)?
+            assert p.status == 409 && p.code() == "gate_pending"
+
+            // Rejected -> 409 gate_rejected.
+            let seen = the_gate(ann)?.subject_seq
+            assert decided(ann, false, seen)?.status == 200
+            let rej = used(root, digest)?
+            assert rej.status == 409 && rej.code() == "gate_rejected"
+
+            // Approved, then evidence added -> 409 gate_changed.
+            assert decided(ann, true, seen)?.status == 200
+            assert api(.Post, "/nodes/ENG-5/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"regression\"}")?.status == 201
+            let chg = used(root, digest)?
+            assert chg.status == 409 && chg.code() == "gate_changed"
+
+            // Re-open, re-approve by Ann, then revoke Ann -> 409 approver_revoked.
+            assert api(.Patch, "/nodes/ENG-5", root, "{\"labels\":{\"status\":\"todo\"}}")?.status == 200
+            assert decided(ann, true, the_gate(ann)?.subject_seq)?.status == 200
+            assert api(.Post, "/principals/${ann_id}/revoke", root, "")?.status == 200
+            let rev = used(root, digest)?
+            assert rev.status == 409 && rev.code() == "approver_revoked"
+        }
+    }
+}
+
+test "gate use enforces write right, scope and CSRF" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_gate(root)?
+            assert decided(root, true, the_gate(root)?.subject_seq)?.status == 200
+            let digest = drip.event.digest_of(std.bytes.of_str("act")).to_hex()
+            let reader = bot(root, "reader", "*", "\"read\"", 0)?.token ?? ""
+            let outside = bot(root, "outside", "subtree:ENG-3", "\"read\",\"write\"", 0)?.token ?? ""
+            let before = log_len(root)?
+
+            let no_write = used(reader, digest)?
+            assert no_write.status == 403 && no_write.code() == "missing_right"
+            for key in ["ENG-5", "ENG-99"] {
+                let out = api(.Post, "/gates/${key}/use", outside, use_body(digest))?
+                assert out.status == 403 && out.code() == "out_of_scope"
+            }
+
+            // Cookie auth without CSRF header is refused with 403 csrf.
+            let cookie = signed_in(root)?
+            let bare = http.ClientRequest.post("http://local/api/v1/gates/ENG-5/use").with_header("Cookie", cookie)?.with_json_body(use_body(digest))
+            assert Reply.of(http.Call.execute(bare)?)?.code() == "csrf"
+            assert log_len(root)? == before && check_code(root)? == "ok"
+        }
+    }
+}

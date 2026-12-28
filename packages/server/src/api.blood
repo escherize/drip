@@ -65,6 +65,7 @@ pub struct StreamDoc {
     pub key: str
     pub title: str
     pub created_at: u64
+    pub archived: bool = false
 }
 
 @derive(std.Json)
@@ -665,10 +666,11 @@ pub fn read_node_doc(st: drip.state.WorldState, now: u64, n: drip.state.Node) ->
 
 pub fn World.node_doc(w: World, n: drip.state.Node) -> NodeDoc { read_node_doc(w.st, w.now, n) }
 
-priv fn stream_doc(s: drip.state.StreamInfo) -> StreamDoc { StreamDoc { key: s.key.as_str(), title: s.title.clone(), created_at: s.created_at } }
+priv fn stream_doc(s: drip.state.StreamInfo) -> StreamDoc { StreamDoc { key: s.key.as_str(), title: s.title.clone(), created_at: s.created_at, archived: s.archived } }
 
 priv fn about_event(e: drip.event.LogEvent) -> Option<str> {
     match e.kind {
+        .StreamArchived { stream } | .StreamUnarchived { stream } => .Some(stream.as_str()),
         .PrincipalCreated { principal, .. } | .PrincipalRevoked { principal } => .Some(principal.as_str()),
         .CapabilityMinted { cap, holder, scope, .. } => .Some("${cap.as_str()} for ${holder.as_str()} on ${scope.label()}"),
         .CapabilityRevoked { cap } => .Some(cap.as_str()),
@@ -683,6 +685,7 @@ priv fn about_event(e: drip.event.LogEvent) -> Option<str> {
         .ClaimAcquired { expires_at, .. } => .Some("fence=${e.seq} until ${drip.domain.utc(expires_at)}"),
         .ClaimRenewed { expires_at, .. } => .Some("until ${drip.domain.utc(expires_at)}"),
         .GateDecided { approved, subject_seq, .. } => .Some("${if approved { "approved" } else { "rejected" }} seq=${subject_seq}"),
+        .GateUsed { digest, .. } => .Some("digest=${digest.to_hex()}"),
         .VerdictRecorded { passed, subject_seq, .. } => .Some("${if passed { "PASS" } else { "FAIL" }} seq=${subject_seq}"),
         _ => .None,
     }
@@ -834,7 +837,7 @@ pub fn ServerState.apply(mut s: ServerState, c: Caller, retry: Option<Retry>, cm
 priv fn named(cmd: drip.engine.Command) -> str {
     if subject(cmd) is .Some(k) { return k.as_str() }
     match cmd {
-        .CreateStream { key, .. } => key.as_str(),
+        .CreateStream { key, .. } | .ArchiveStream { stream: key } | .UnarchiveStream { stream: key } => key.as_str(),
         .CreateNode { stream, parent, .. } => match parent {
             .Some(p) => p.as_str(),
             .None => stream.as_str(),
@@ -891,7 +894,7 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
         .Err(e) => {
             if e is .Auth(.OutOfScope { .. }) { fail ApiError.outside(c.eff.scope, named(cmd)) }
             let refusal = ApiError.from_engine(e)
-            if cmd is .CreateNode { stream, .. } && refusal.status == 404 && s.engine.state().stream(stream) is .None { fail s.no_stream(c, stream) }
+            if cmd is .CreateNode { stream, .. } | .ArchiveStream { stream } | .UnarchiveStream { stream } && refusal.status == 404 && s.engine.state().stream(stream) is .None { fail s.no_stream(c, stream) }
             if refusal.code == "not_claimed" && subject(cmd) is .Some(k) && s.engine.node(k) is .Some(n) && n.is_closed() {
                 refusal = ApiError.of(409, "not_claimed", "${k.as_str()} is closed already (${n.status()}), so nobody holds it").hinted("There is no lease to act on. To reopen it: drip edit ${k.as_str()} --status todo")
             }
@@ -1015,6 +1018,8 @@ pub enum ApiOp {
     Whoami
     Streams
     CreateStream
+    ArchiveStream
+    UnarchiveStream
     StreamNodes
     CreateNode
     StreamDag
@@ -1102,6 +1107,14 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
         .CreateStream => {
             let b = body_of<StreamBody>(req)?
             .CreateStream { key: stream_key(b.key)?, title: title_of(b.title)? }
+        },
+        .ArchiveStream => {
+            let NoBody {} = body_of<NoBody>(req)?
+            .ArchiveStream { stream: stream_key(segment(req, 0))? }
+        },
+        .UnarchiveStream => {
+            let NoBody {} = body_of<NoBody>(req)?
+            .UnarchiveStream { stream: stream_key(segment(req, 0))? }
         },
         .CreateNode => {
             let b = body_of<NodeBody>(req)?
@@ -1326,7 +1339,10 @@ priv fn api_read_on(
     req: http.Request,
 ) -> http.Response fails { ApiError } {
     match op {
-        .Streams => json<Vec<StreamDoc>>(200, [stream_doc(x) for x in st.streams() if read_sees_stream(st, scope, x.key)]),
+        .Streams => {
+            let all = value_of(query_of(req)?, "all") is .Some(v) && (v == "1" || v == "true")
+            json<Vec<StreamDoc>>(200, [stream_doc(x) for x in st.streams() if read_sees_stream(st, scope, x.key) && (all || !x.archived)])
+        },
         .StreamNodes => {
             let info = read_stream(st, scope, stream_key(segment(req, 0))?)?
             let q = query_of(req)?

@@ -22,7 +22,7 @@ A scope covers its level and everything below it. Work at the level you were giv
 
 If you have a shell, prefer the `drip` CLI with `--json` and `--json-errors`. It covers the full surface, including `drip edit`, `drip attach-file`, offline `drip plan preview`, `drip view`, `drip log`, and `drip backup`.
 
-Use `drip mcp --profile NAME` for clients without a shell, or to give a spawned worker a cleanly isolated scoped profile without injecting environment variables. `drip mcp` exposes up to 19 tools (including `drip_verify`) filtered by the profile's rights; check `drip_whoami` as well as `drip whoami`. The loop is `drip_claim_ready`, `drip_show`, `drip_search`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete` (or `drip_verify` for independent reviewers). No MCP tool sets a status or uploads a file: use `drip edit` and `drip attach-file`. Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md); see [docs/skill.md](https://github.com/escherize/drip/blob/main/docs/skill.md) for the concierge onboarding guide and [docs/recipes.md](https://github.com/escherize/drip/blob/main/docs/recipes.md) for all 7 live-verified playbooks.
+Use `drip mcp --profile NAME` for clients without a shell, or to give a spawned worker a cleanly isolated scoped profile without injecting environment variables. `drip mcp` exposes up to 20 tools (including `drip_verify` and `drip_use_gate`) filtered by the profile's rights; check `drip_whoami` as well as `drip whoami`. The loop is `drip_claim_ready`, `drip_show`, `drip_search`, `drip_note`, `drip_submit_proof`, then `drip_release` or `drip_complete` (or `drip_verify` for independent reviewers). No MCP tool sets a status or uploads a file: use `drip edit` and `drip attach-file`. Setup and the tool table are in [docs/MCP.md](https://github.com/escherize/drip/blob/main/docs/MCP.md); see [docs/skill.md](https://github.com/escherize/drip/blob/main/docs/skill.md) for the concierge onboarding guide and [docs/recipes.md](https://github.com/escherize/drip/blob/main/docs/recipes.md) for all 7 live-verified playbooks.
 
 ## Commands
 
@@ -47,6 +47,7 @@ drip plan preview --file plan.json               # draw a plan and its critical 
 drip new --file plan.json --dry-run              # check a whole plan of issues; writes nothing
 drip new --file plan.json --idem plan-1          # create it: parents first, then the links
 drip run DRIP-43 -- make test                    # hold the lease while a command runs
+drip run DRIP-43 --as-bot worker-43 -- CMD       # mint ephemeral subtree:DRIP-43 leaf cap, hold lease, revoke on exit
 drip claim DRIP-43 --ttl 2h                      # take the lease; prints the fence
 drip claim --ready --under DRIP-42 --wait 10m    # take the next ready issue, waiting for one
 drip claim DRIP-43 --fence 118 --ttl 2h          # renew the lease you hold
@@ -62,7 +63,10 @@ drip verify                                      # open verify=N issues awaiting
 drip verify DRIP-43 --pass --expected-seq 120 --comment "Verified." # record PASS (--fail vetoes & bounces in-review -> todo)
 drip gate                                        # gates that await a person's decision
 drip gate DRIP-9 --check                         # exits 0 only while an approval stands
+drip gate DRIP-9 --use --digest-text "$SHA"      # spend a standing approval once, bound to a commit/action digest
 drip wait DRIP-43 --after 359 --timeout 10m      # sleep until the issue changes
+drip watch --status in-review --label verify=1 --json # poll filtered updates as human lines or NDJSON
+drip stream --archive OLD                        # hide a finished stream (--unarchive to restore; --all to list)
 drip agents --all                                # people and bots, expired capabilities included
 drip backup drip-backup.db                       # verified copy of .drip/drip.db; needs no server
 ```
@@ -72,7 +76,7 @@ drip backup drip-backup.db                       # verified copy of .drip/drip.d
 A gate (`kind=gate`, shown as `[GATE]`) is an issue that only a person's decision closes. It cannot be claimed and is never `[READY]`. A bot may ask for one, read it and check it, but never decide it. Until a person approves it, no bot can claim or close what waits for it, directly or through other open issues, or an issue it is part of.
 
 - Ask before anything that cannot be undone: `drip_request_approval`, or `drip new "Deploy?" --parent KEY --label kind=gate --body EVIDENCE` and `drip link GATE ISSUE`. In a plan, use `"gate": true`.
-- Run `drip gate KEY --check && COMMAND` right before acting, even if the gate is closed. An approval stops standing when the gate changes or its approver is revoked. Only a `comment@1` leaves it as it was.
+- Run `drip gate KEY --check && COMMAND` right before acting, or `drip gate KEY --use --digest HEX` / `--digest-text "$SHA"` (MCP `drip_use_gate`) to atomically spend a single-use approval bound to a commit or action digest. An approval stops standing when the gate changes, is used, or its approver is revoked. Only a `comment@1` leaves it as it was.
 - A person decides in the browser, or with `drip gate KEY --approve` or `--reject`. After a rejection, read why, and do not go on.
 
 ## Independent verification (`verify=N`)
@@ -115,7 +119,7 @@ Only `id` and `title` are required. Optional node fields include `body`, `milest
 
 ## Run a command under a lease
 
-`drip run KEY [--ttl DURATION] [--done] [--result TEXT] -- CMD...` claims KEY, runs CMD with `DRIP_NODE` and `DRIP_FENCE` set, renews the lease while CMD runs, and releases it when CMD ends. It exits with CMD's status. `--done` marks the issue done if CMD exits 0, and `--result` records text first; both are for whoever may close the issue. With `--fence N` it uses the lease you already hold and keeps it afterwards.
+`drip run KEY [--ttl DURATION] [--as-bot NAME [--rights CSV] [--cap-ttl DURATION] [--keep-bot]] [--done] [--result TEXT] -- CMD...` claims KEY, runs CMD with `DRIP_NODE` and `DRIP_FENCE` set, renews the lease while CMD runs, and releases it when CMD ends. With `--as-bot NAME`, it mints an ephemeral `subtree:KEY` (`depth=0`) leaf capability, holds the lease as that bot, injects `DRIP_TOKEN` and `DRIP_URL` while stripping `DRIP_PROFILE`, and revokes the cap on exit (unless `--keep-bot`). It exits with CMD's status. `--done` marks the issue done if CMD exits 0, and `--result` records text first; both are for whoever may close the issue. With `--fence N` it uses the lease you already hold and keeps it afterwards.
 
 ## Look back in time
 

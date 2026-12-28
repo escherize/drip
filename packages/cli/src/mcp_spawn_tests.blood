@@ -367,7 +367,59 @@ test "the tools that hand on work are listed by right, and none approves" {
     let all = mcp_tools()
     for t in all { assert !t.name.contains("approve") && !t.name.contains("decide") }
     let names = [t.name.clone() for t in allowed_tools(all, ["spawn_issue"])]
-    assert names.contains("drip_create_issue") && !names.contains("drip_request_approval") && !names.contains("drip_spawn_worker") && !names.contains("drip_check_gate")
+    assert names.contains("drip_create_issue") && !names.contains("drip_request_approval") && !names.contains("drip_spawn_worker") && !names.contains("drip_check_gate") && !names.contains("drip_use_gate")
     assert [t.name.clone() for t in allowed_tools(all, ["spawn_issue", "write"])].contains("drip_request_approval")
+    assert [t.name.clone() for t in allowed_tools(all, ["write"])].contains("drip_use_gate")
+    assert ![t.name.clone() for t in allowed_tools(all, ["read"])].contains("drip_use_gate")
     assert [t.name.clone() for t in allowed_tools(all, ["spawn_bot"])] == ["drip_whoami", "drip_spawn_worker", "drip_revoke_worker"]
+}
+
+test "drip_use_gate is gated on Right.Write, spends an approval once with idem, and makes drip_check_gate return gate_used" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                plant_work(root)?
+                let bot = planner(root, [])?
+                let reader = applied(cli_as(root, ["spawn", "reader", "--under", "ENG-1", "--rights", "read", "--json"])?)?.token ?? ""
+
+                // Visibility gated on Right.Write.
+                let r_tools = at(mcp(reader, [modern(1, "tools/list", "")])?[0], ["result", "tools"])?
+                let w_tools = at(mcp(bot, [modern(1, "tools/list", "")])?[0], ["result", "tools"])?
+                assert !r_tools.encode().contains("\"drip_use_gate\"")
+                assert w_tools.encode().contains("\"drip_use_gate\"")
+
+                // Request approval, approve as human.
+                let asked = tool(bot, "drip_request_approval", "{\"node\":\"ENG-2\",\"title\":\"Deploy?\",\"evidence\":\"Checks green.\",\"idem\":\"req-1\"}")?
+                let gate = text_in(asked, "gate")?
+                let gates = std.json.decode<Vec<drip.server.GateDoc>>(Server.at("http://local", .Some(root.clone()))?.get("/gates")?)?
+                let _ = decided_by(root, gate, "{\"approve\":true,\"subject_seq\":${gates[0].subject_seq}}")?
+                assert tool(bot, "drip_check_gate", "{\"gate\":\"${gate}\"}")?.get("approved")?.as_bool() == .Some(true)
+
+                // Validation errors: neither, both, invalid hex.
+                assert refused_tool(bot, "drip_use_gate", "{\"gate\":\"${gate}\"}")?.code == "usage"
+                let good_hex = drip.event.digest_of(std.bytes.of_str("deploy v2")).to_hex()
+                assert refused_tool(bot, "drip_use_gate", "{\"gate\":\"${gate}\",\"digest\":\"${good_hex}\",\"digest_text\":\"deploy v2\"}")?.code == "usage"
+                assert refused_tool(bot, "drip_use_gate", "{\"gate\":\"${gate}\",\"digest\":\"nothex\"}")?.code == "usage"
+
+                // Missing Write right -> 403 missing_right.
+                assert refused_tool(reader, "drip_use_gate", "{\"gate\":\"${gate}\",\"digest_text\":\"deploy v2\"}")?.code == "missing_right"
+
+                // Spend with digest_text and idem.
+                let spent = tool(bot, "drip_use_gate", "{\"gate\":\"${gate}\",\"digest_text\":\"deploy v2\",\"idem\":\"use-1\"}")?
+                assert text_in(spent, "gate")? == gate && text_in(spent, "digest")? == good_hex
+                assert spent.get("replayed")?.as_bool() == .Some(false) && number_in(spent, "seq")? > 0
+
+                // Idempotent retry returns replayed: true with same seq.
+                let again = tool(bot, "drip_use_gate", "{\"gate\":\"${gate}\",\"digest_text\":\"deploy v2\",\"idem\":\"use-1\"}")?
+                assert again.get("replayed")?.as_bool() == .Some(true) && number_in(again, "seq")? == number_in(spent, "seq")?
+
+                // Subsequent check reports gate_used, and second use is refused with gate_used.
+                let after = tool(bot, "drip_check_gate", "{\"gate\":\"${gate}\"}")?
+                assert after.get("approved")?.as_bool() == .Some(false) && text_in(after, "standing")? == "gate_used"
+                assert refused_tool(bot, "drip_use_gate", "{\"gate\":\"${gate}\",\"digest\":\"${good_hex}\",\"idem\":\"use-2\"}")?.code == "gate_used"
+            }
+        }
+    }
 }

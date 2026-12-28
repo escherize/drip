@@ -151,7 +151,9 @@ test "decisions come before ending leases, those before reviews, and each kind t
         // Ends in 200 seconds, before the bot's own lease does.
         let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-9")?, ttl: 500 })?
         drip.engine.ClockControl.advance(300)
-        assert needs_in(room(g)?) == "Decision DRIP-8, Decision DRIP-10, LeaseEnding DRIP-9, LeaseEnding DRIP-5, Review DRIP-6, Review DRIP-4"
+        // DRIP-8 unblocks 3 vs DRIP-10 unblocks 0; DRIP-5 unblocks 2 vs DRIP-9 unblocks 0;
+        // DRIP-4 unblocks 2 vs DRIP-6 unblocks 1 -> higher blast radius leads within each urgency tier.
+        assert needs_in(room(g)?) == "Decision DRIP-8, Decision DRIP-10, LeaseEnding DRIP-5, LeaseEnding DRIP-9, Review DRIP-4, Review DRIP-6"
     }
 }
 
@@ -432,13 +434,16 @@ test "a scoped reader's control room mentions nothing outside the scope" {
         wedge(mut g.fx.eng, g.fx.root, "DRIP-10", "DRIP-9")?
         let st = g.fx.eng.state()
         let now = drip.engine.Clock.now()
-        assert needs_in(room(g)?) == "Decision DRIP-10, Decision DRIP-8, Review DRIP-4, Review DRIP-9"
+        // DRIP-8 unblocks 3 (DRIP-6, DRIP-7, DRIP-9) vs DRIP-10 unblocks 1 (DRIP-9).
+        assert needs_in(room(g)?) == "Decision DRIP-8, Decision DRIP-10, Review DRIP-4, Review DRIP-9"
         let eff = drip.ocap.resolve(st, g.fx.bot.cap, now) catch { e => fail drip.engine.EngineError.Auth(e.clone()) }
         let reach = drip.state.Reach.of(st, eff)
         let mine = st.project(g.fx.eng.blobs(), reach, eff.holder, "outside your scope")
         let events: Vec<drip.event.LogEvent> = [e.clone() for e in g.fx.eng.events()? if reach.sees_event(st, g.fx.eng.blobs(), e)]
         let c = control_of(mine, events, eff.scope, HOUR, now)
         assert all_of(c) == "Decision DRIP-10, Review DRIP-4 | DRIP-5 |  | " && c.needs[0].frees == 0
+        // Outside-scope downstream nodes (DRIP-6, DRIP-7, DRIP-9) must never leak into scoped unblocks counts.
+        assert c.needs[0].unblocks == 0 && !c.needs[0].critical && c.needs[1].unblocks == 0 && !c.needs[1].critical
         let html = render_control(mine, g.fx.eng.blobs(), events, bot_viewer(g.fx), .None, .None, now).as_str()
         assert check_page(html) && !html.contains("<form method=\"post\" action=\"/n/")
         for other in ["DRIP-1<", "DRIP-1\"", "DRIP-1#", "DRIP-2", "DRIP-6", "DRIP-7", "DRIP-8", "DRIP-9", "Board view", "Announce it", "Release gate", "outside your scope"] {
@@ -709,5 +714,125 @@ test "control review and verify cards render escaped 2-line evidence excerpts" {
         mark(mut g, vk.as_str(), status_is("in-review"), [])?
         let with_v = room_part(room_page(g, ann_viewer(g))?)
         assert with_v.contains("Build green across all targets.") && with_v.contains(">Record verdict</a>") && with_v.contains("href=\"/n/${vk.as_str()}\">Open issue</a>")
+    }
+}
+
+/// Extracts the `<li ...data-ctl-id="$id"...>...</li>` card from control room markup.
+priv fn ctl_card(html: str, id: str) -> str {
+    let marker = "data-ctl-id=\"${id}\""
+    let at: u64 = html.find(marker) ?? return ""
+    let end: u64 = html.find_from("</li>", at) ?? html.len()
+    html[at..end].clone()
+}
+
+test "blast radius sorts higher-unblocks items first, renders unblocks pill, and ignores closed downstream nodes" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        // Approve the initial gate so only our review items sit in Needs you.
+        let _ = answer(mut g, true, "")?
+        // Older review item with zero downstream dependents.
+        let older = wmk(mut g.fx.eng, g.fx.root, .None, "Older leaf review", [])?
+        wblock(mut g.fx.eng, g.fx.root, older.as_str(), "proof@1", "Leaf proof ready.")?
+        mark(mut g, older.as_str(), status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(120)
+
+        // Newer review item that transitively blocks 3 open downstream issues (chain length 4 -> unique critical path)
+        // plus 1 already-closed downstream issue that must NOT be counted.
+        let newer = wmk(mut g.fx.eng, g.fx.root, .None, "Newer high-blast review", [])?
+        let d1 = wmk(mut g.fx.eng, g.fx.root, .None, "Downstream 1", [])?
+        let d2 = wmk(mut g.fx.eng, g.fx.root, .None, "Downstream 2", [])?
+        let d3 = wmk(mut g.fx.eng, g.fx.root, .None, "Downstream 3", [])?
+        let d_closed = wmk(mut g.fx.eng, g.fx.root, .None, "Already done downstream", status_is("done"))?
+        wedge(mut g.fx.eng, g.fx.root, newer.as_str(), d1.as_str())?
+        wedge(mut g.fx.eng, g.fx.root, d1.as_str(), d2.as_str())?
+        wedge(mut g.fx.eng, g.fx.root, d2.as_str(), d3.as_str())?
+        wedge(mut g.fx.eng, g.fx.root, newer.as_str(), d_closed.as_str())?
+        wblock(mut g.fx.eng, g.fx.root, newer.as_str(), "proof@1", "Core proof ready.")?
+        mark(mut g, newer.as_str(), status_is("in-review"), [])?
+
+        let c = room(g)?
+        assert needs_in(c) == "Review ${newer.as_str()}, Review ${older.as_str()}"
+        assert c.needs[0].unblocks == 3 && c.needs[0].critical
+        assert c.needs[1].unblocks == 0 && !c.needs[1].critical
+
+        let full = room_page(g, ann_viewer(g))?
+        assert check_page(full) && check_no_xss(full)
+        let part = room_part(full)
+        let newer_card = ctl_card(part, "review:${newer.as_str()}")
+        let older_card = ctl_card(part, "review:${older.as_str()}")
+        assert newer_card.contains("ctl-blast ctl-blast--crit") && newer_card.contains("unblocks 3")
+        assert !older_card.contains("ctl-blast") && !older_card.contains("unblocks")
+
+        // Closing d1 breaks the open chain from `newer` to d2 and d3: `newer` now unblocks 0,
+        // so the older leaf review returns to the top and the unblocks pill disappears.
+        mark(mut g, d1.as_str(), status_is("done"), [])?
+        let after = room(g)?
+        assert needs_in(after) == "Review ${older.as_str()}, Review ${newer.as_str()}"
+        assert after.needs[0].unblocks == 0 && after.needs[1].unblocks == 0
+        let after_card = ctl_card(room_part(room_page(g, ann_viewer(g))?), "review:${newer.as_str()}")
+        assert !after_card.contains("ctl-blast") && !after_card.contains("unblocks")
+    }
+}
+
+test "blast radius breaks equal-unblocks ties by critical path, then oldest time, and spans streams" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let _ = answer(mut g, true, "")?
+        // Two reviews with unblocks == 0 and critical == false: older first.
+        let r_old = wmk(mut g.fx.eng, g.fx.root, .None, "Old zero-blast", [])?
+        wblock(mut g.fx.eng, g.fx.root, r_old.as_str(), "proof@1", "Old proof.")?
+        mark(mut g, r_old.as_str(), status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(60)
+        let r_new = wmk(mut g.fx.eng, g.fx.root, .None, "New zero-blast", [])?
+        wblock(mut g.fx.eng, g.fx.root, r_new.as_str(), "proof@1", "New proof.")?
+        mark(mut g, r_new.as_str(), status_is("in-review"), [])?
+        assert needs_in(room(g)?) == "Review ${r_old.as_str()}, Review ${r_new.as_str()}"
+
+        // Two reviews both with unblocks == 3: older fan (depth 2, not critical) vs newer chain (depth 4, critical).
+        // Critical path breaks the equal-unblocks tie ahead of timestamp.
+        drip.engine.ClockControl.advance(60)
+        let r_fan = wmk(mut g.fx.eng, g.fx.root, .None, "Older fan review", [])?
+        for i in 1..=3 {
+            let leaf = wmk(mut g.fx.eng, g.fx.root, .None, "Fan leaf $i", [])?
+            wedge(mut g.fx.eng, g.fx.root, r_fan.as_str(), leaf.as_str())?
+        }
+        wblock(mut g.fx.eng, g.fx.root, r_fan.as_str(), "proof@1", "Fan proof.")?
+        mark(mut g, r_fan.as_str(), status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(60)
+        let r_chain = wmk(mut g.fx.eng, g.fx.root, .None, "Newer critical chain review", [])?
+        let c1 = wmk(mut g.fx.eng, g.fx.root, .None, "Chain 1", [])?
+        let c2 = wmk(mut g.fx.eng, g.fx.root, .None, "Chain 2", [])?
+        let c3 = wmk(mut g.fx.eng, g.fx.root, .None, "Chain 3", [])?
+        wedge(mut g.fx.eng, g.fx.root, r_chain.as_str(), c1.as_str())?
+        wedge(mut g.fx.eng, g.fx.root, c1.as_str(), c2.as_str())?
+        wedge(mut g.fx.eng, g.fx.root, c2.as_str(), c3.as_str())?
+        wblock(mut g.fx.eng, g.fx.root, r_chain.as_str(), "proof@1", "Chain proof.")?
+        mark(mut g, r_chain.as_str(), status_is("in-review"), [])?
+        let tied = room(g)?
+        assert needs_in(tied) == "Review ${r_chain.as_str()}, Review ${r_fan.as_str()}, Review ${r_old.as_str()}, Review ${r_new.as_str()}"
+        assert tied.needs[0].unblocks == 3 && tied.needs[0].critical
+        assert tied.needs[1].unblocks == 3 && !tied.needs[1].critical
+        // Non-critical unblocks pill uses badge--cyan without ctl-blast--crit; critical uses badge--amber ctl-blast--crit.
+        let tied_part = room_part(room_page(g, founder_viewer(g.fx))?)
+        let chain_card = ctl_card(tied_part, "review:${r_chain.as_str()}")
+        let fan_card = ctl_card(tied_part, "review:${r_fan.as_str()}")
+        assert chain_card.contains("badge--amber ctl-blast ctl-blast--crit") && chain_card.contains("unblocks 3")
+        assert fan_card.contains("badge--cyan ctl-blast") && fan_card.contains("unblocks 3") && !fan_card.contains("ctl-blast--crit")
+
+        // Cross-stream blocking: an OPS gate blocking a DRIP chain counts its DRIP dependents in `unblocks`.
+        let ops = drip.domain.StreamKey.parse("OPS") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+        let _ = g.fx.eng.run(g.fx.root, .CreateStream { key: ops.clone(), title: wtitle("Operations")? })?
+        let ops_gate = match g.fx.eng.run(g.fx.root, .CreateNode { stream: ops.clone(), parent: .None, title: wtitle("Deploy across streams?")?, labels: gate_label() })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected node" },
+        }
+        // OPS-1 -> DRIP-6 -> DRIP-7 gives OPS-1 unblocks == 2 across streams.
+        wedge(mut g.fx.eng, g.fx.root, ops_gate.as_str(), "DRIP-6")?
+        let c = room(g)?
+        assert c.needs[0].key == ops_gate && c.needs[0].unblocks == 2
+        let ops_only = c.only(ops)
+        assert ops_only.needs.len() == 1 && ops_only.needs[0].unblocks == 2
+        let html = render_control(g.fx.eng.state(), g.fx.eng.blobs(), g.fx.eng.events()?, founder_viewer(g.fx), .Some(ops), .Some(HOUR), drip.engine.Clock.now()).as_str()
+        assert check_page(html) && check_no_xss(html) && html.contains("unblocks 2")
     }
 }

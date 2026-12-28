@@ -1,0 +1,130 @@
+/// HTTP API and HTML form tests for stream archiving and unarchiving (`DRIP-166`).
+namespace drip.server
+
+test "stream archive API filters default listing, supports ?all=1, idempotency, and keeps reads open" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"ENG\",\"title\":\"Engineering\"}")?.status == 201
+            assert api(.Post, "/streams", root, "{\"key\":\"OLD\",\"title\":\"Legacy\"}")?.status == 201
+            assert api(.Post, "/streams/OLD/nodes", root, "{\"title\":\"Keep readable\"}")?.status == 201
+
+            // Before archiving: both streams appear in default listing with archived=false.
+            let initial = std.json.decode<Vec<StreamDoc>>(api(.Get, "/streams", root, "")?.text)?
+            assert initial.len() == 2 && !initial[0].archived && !initial[1].archived
+
+            // Archive OLD with an Idempotency-Key.
+            let arch = api_with(.Post, "/streams/OLD/archive", root, "", "Idempotency-Key", "arch-1")?
+            assert arch.status == 200
+            let arch_doc = arch.applied()?
+            assert !arch_doc.replayed && !arch_doc.unchanged
+            let seq_after = log_len(root)?
+
+            // Retry with same Idempotency-Key replays without appending.
+            let retry = api_with(.Post, "/streams/OLD/archive", root, "", "Idempotency-Key", "arch-1")?
+            assert retry.status == 200
+            let retry_doc = retry.applied()?
+            assert retry_doc.replayed && retry_doc.seq == arch_doc.seq && log_len(root)? == seq_after
+
+            // Archiving again with a new Idempotency-Key is a no-op (unchanged=true) and its retry also succeeds!
+            let noop = api_with(.Post, "/streams/OLD/archive", root, "", "Idempotency-Key", "arch-noop")?
+            assert noop.status == 200
+            let noop_doc = noop.applied()?
+            assert noop_doc.unchanged && !noop_doc.replayed && noop_doc.seq == arch_doc.seq && log_len(root)? == seq_after
+            let noop_retry = api_with(.Post, "/streams/OLD/archive", root, "", "Idempotency-Key", "arch-noop")?
+            assert noop_retry.status == 200 && noop_retry.applied()?.replayed && noop_retry.applied()?.seq == arch_doc.seq
+
+            // Default GET /api/v1/streams hides OLD; ?all=1 and ?all=true include it with archived=true.
+            let active_only = std.json.decode<Vec<StreamDoc>>(api(.Get, "/streams", root, "")?.text)?
+            assert active_only.len() == 1 && active_only[0].key == "ENG" && !active_only[0].archived
+            for q in ["?all=1", "?all=true"] {
+                let every = std.json.decode<Vec<StreamDoc>>(api(.Get, "/streams${q}", root, "")?.text)?
+                assert every.len() == 2 && every[0].key == "ENG" && !every[0].archived && every[1].key == "OLD" && every[1].archived
+            }
+
+            // Archived stream remains fully readable across API, HTML pages, and ?at=SEQ replay.
+            assert api(.Get, "/streams/OLD/dag", root, "")?.status == 200
+            assert api(.Get, "/streams/OLD/nodes", root, "")?.status == 200
+            assert api(.Get, "/nodes/OLD-1", root, "")?.status == 200
+            let cookie = signed_in(root)?
+            for p in ["/s/OLD/board", "/s/OLD/list", "/s/OLD/dag", "/s/OLD/docs", "/n/OLD-1", "/s/OLD/dag?at=${arch_doc.seq}"] {
+                let res = page(p, cookie)?
+                assert res.status == 200
+            }
+            let rdoc = api(.Get, "/replay?at=${arch_doc.seq}&stream=OLD", root, "")?
+            assert rdoc.status == 200
+            let marks = std.json.decode<MarksDoc>(api(.Get, "/replay/marks?stream=OLD", root, "")?.text)?
+            assert marks.marks.any({ m => m.kind == "StreamArchived" && m.seq == arch_doc.seq })
+
+            // Unarchive OLD.
+            let unarch = api(.Post, "/streams/OLD/unarchive", root, "")?
+            assert unarch.status == 200
+            let unarch_doc = unarch.applied()?
+            assert !unarch_doc.replayed && !unarch_doc.unchanged
+            let restored = std.json.decode<Vec<StreamDoc>>(api(.Get, "/streams", root, "")?.text)?
+            assert restored.len() == 2 && !restored[1].archived
+
+            // Unarchiving again is unchanged.
+            let unarch_noop = api(.Post, "/streams/OLD/unarchive", root, "")?
+            assert unarch_noop.status == 200 && unarch_noop.applied()?.unchanged
+        }
+    }
+}
+
+test "stream archive enforces OCap scopes, CSRF, and HTML form actions" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Ops\"}")?.status == 201
+
+            // Subtree bot with write cannot archive ENG.
+            let sub_tok = bot(root, "sub-worker", "subtree:ENG-2", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let sub_refused = api(.Post, "/streams/ENG/archive", sub_tok, "")?
+            assert sub_refused.status == 403 && sub_refused.code() == "out_of_scope"
+
+            // Stream-scoped writer can archive/unarchive ENG, not OPS.
+            let eng_tok = bot(root, "eng-lead", "stream:ENG", "\"read\",\"write\"", 0)?.token ?? ""
+            assert api(.Post, "/streams/OPS/archive", eng_tok, "")?.status == 403
+            assert api(.Post, "/streams/ENG/archive", eng_tok, "")?.status == 200
+            assert api(.Post, "/streams/ENG/unarchive", eng_tok, "")?.status == 200
+
+            // Read-only bot gets 403 missing_right.
+            let ro_tok = bot(root, "ro", "*", "\"read\"", 0)?.token ?? ""
+            let ro_refused = api(.Post, "/streams/ENG/archive", ro_tok, "")?
+            assert ro_refused.status == 403 && ro_refused.code() == "missing_right"
+
+            // HTML form POST /s/OPS/archive and /s/OPS/unarchive enforce CSRF and same-origin, then redirect to /s.
+            let cookie = signed_in(root)?
+            let index = page("/s", cookie)?
+            assert index.status == 200
+            let csrf = csrf_in(index)
+            assert !csrf.is_empty()
+
+            // Missing CSRF refused.
+            assert form("/s/OPS/archive", cookie, "")?.status == 403
+            // Cross-origin refused even with valid CSRF.
+            let bad_origin_req = http.ClientRequest.post("http://local/s/OPS/archive")
+                .with_text_body("_csrf=${csrf}")
+                .with_header("Content-Type", "application/x-www-form-urlencoded")?
+                .with_header("Cookie", cookie)?
+                .with_header("Origin", "https://evil.example")?
+            assert http.Call.execute(bad_origin_req)?.status == 403
+
+            // Valid HTML form archive redirects to /s, and /s now shows OPS under Archived streams (1).
+            let arch_form = form("/s/OPS/archive", cookie, "_csrf=${csrf}")?
+            assert arch_form.status == 303 && arch_form.location == "/s"
+            let after_arch = page("/s", cookie)?
+            assert after_arch.status == 200 && after_arch.text.contains("Archived streams (1)")
+            assert after_arch.text.contains("action=\"/s/OPS/unarchive\"")
+
+            // Valid HTML form unarchive restores OPS.
+            let unarch_form = form("/s/OPS/unarchive", cookie, "_csrf=${csrf}")?
+            assert unarch_form.status == 303 && unarch_form.location == "/s"
+            let after_unarch = page("/s", cookie)?
+            assert after_unarch.status == 200 && !after_unarch.text.contains("Archived streams")
+        }
+    }
+}

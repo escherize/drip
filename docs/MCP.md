@@ -70,7 +70,7 @@ The web UI draws notes as cards that put the verdict first. `drip_submit_proof` 
 
 ## Tools
 
-A client is shown only the tools its rights allow. A bot with `read,write,claim` sees 14 of these 19; a verifier with `read,verify` sees 8.
+A client is shown only the tools its rights allow. A bot with `read,write,claim` sees 15 of these 20; a verifier with `read,verify` sees 8.
 
 | Tool | What it does | Right |
 | --- | --- | --- |
@@ -88,6 +88,7 @@ A client is shown only the tools its rights allow. A bot with `read,write,claim`
 | `drip_release` | Give an issue back; a `handoff` also takes `write` | `claim` |
 | `drip_note` | Add a note such as `comment@1` or `finding@1` | `write` |
 | `drip_submit_proof` | Record what you checked, as `proof@1` | `write` |
+| `drip_use_gate` | Spend a standing gate approval once for a 64-hex `digest` or `digest_text` | `write` |
 | `drip_create_issue` | Create an issue (optional `verify` sets `verify=N`); links also take `write` | `spawn_issue` |
 | `drip_request_approval` | Make an issue wait for a person's decision | `spawn_issue`, `write` |
 | `drip_spawn_worker` | Create a bot that may do part of your work | `spawn_bot` |
@@ -132,7 +133,7 @@ To require independent review before an issue closes, pass `verify: N` (`1` to `
 
 Before something that cannot be undone, call `drip_request_approval` with the issue as `node`, the question as `title` and the `evidence`. It creates a gate and returns its `url`. A person decides there, in the control room at `/control`, or with `drip gate KEY --approve`. No tool approves anything.
 
-Right before acting, call `drip_check_gate`. Go on only if `approved` is true. An approval stops standing when the gate changes or the approver is revoked.
+Right before acting, call `drip_check_gate` (or call `drip_use_gate` with a 64-hex `digest` or `digest_text` to atomically spend the approval once). Go on only if `approved` is true. An approval stops standing when the gate changes, is used, or the approver is revoked.
 
 ## Look back in time
 

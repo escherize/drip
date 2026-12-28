@@ -1545,3 +1545,109 @@ test "standalone docs and findings are never ready, excluded from board, and que
         assert after_clear.items.any({ it => it.node == wiki.as_str() && it.reasons.contains(drip.inbox.READY) })
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Stream archiving and unarchiving
+// ---------------------------------------------------------------------------------------------
+
+test "archiving and unarchiving streams folds, replays, verifies Merkle root, and is idempotent" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ops = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: title("Operations")? })?
+        assert fx.eng.state().stream(ops) is .Some(s) && !s.archived
+
+        // Archive OPS.
+        let before = fx.eng.seq()
+        let out = fx.eng.run(fx.root, .ArchiveStream { stream: ops.clone() })?
+        assert out is .Done && fx.eng.seq() == before + 1
+        assert fx.eng.state().stream(ops) is .Some(s) && s.archived
+        let archived_seq = before
+        let archived_event = fx.eng.event_at(archived_seq)?
+        assert archived_event is .Some(e) && e.kind.name() == "StreamArchived" && e.kind.node() is .None
+
+        // Idempotent no-op: archiving again appends nothing, and run_idempotent recalls archived_seq.
+        let seq_after_archive = fx.eng.seq()
+        assert fx.eng.run(fx.root, .ArchiveStream { stream: ops.clone() })? is .Unchanged
+        assert fx.eng.seq() == seq_after_archive
+        let idem_noop = fx.eng.run_idempotent(fx.root, .Some("arch-noop"), .ArchiveStream { stream: ops.clone() })?
+        assert idem_noop.outcome is .Some(.Unchanged) && idem_noop.seq == archived_seq && fx.eng.seq() == seq_after_archive
+        let idem_retry = fx.eng.run_idempotent(fx.root, .Some("arch-noop"), .ArchiveStream { stream: ops.clone() })?
+        assert idem_retry.outcome is .None && idem_retry.seq == archived_seq
+
+        // Unarchive OPS.
+        let unarch_before = fx.eng.seq()
+        let unarch_out = fx.eng.run(fx.root, .UnarchiveStream { stream: ops.clone() })?
+        assert unarch_out is .Done && fx.eng.seq() == unarch_before + 1
+        assert fx.eng.state().stream(ops) is .Some(s) && !s.archived
+        let unarch_event = fx.eng.event_at(unarch_before)?
+        assert unarch_event is .Some(e) && e.kind.name() == "StreamUnarchived" && e.kind.node() is .None
+
+        // Idempotent no-op on already-active stream.
+        let seq_after_unarch = fx.eng.seq()
+        assert fx.eng.run(fx.root, .UnarchiveStream { stream: ops.clone() })? is .Unchanged
+        assert fx.eng.seq() == seq_after_unarch
+
+        // Full Merkle verification and replay agree with live state.
+        let rep = fx.eng.verify_log()?
+        assert rep.len == fx.eng.seq() && rep.root == fx.eng.root()
+        let events = fx.eng.events()?
+        let replayed = drip.state.replay_all(events, fx.eng.blobs())?
+        assert replayed == fx.eng.state()
+
+        // Timeline replay at archived_seq sees archived == true; before it sees false; after unarchive sees false.
+        let tl = drip.state.Timeline.new()
+        assert tl.at(events, fx.eng.blobs(), archived_seq - 1)?.state.stream(ops) is .Some(s) && !s.archived
+        assert tl.at(events, fx.eng.blobs(), archived_seq)?.state.stream(ops) is .Some(s) && s.archived
+        assert tl.at(events, fx.eng.blobs(), unarch_before)?.state.stream(ops) is .Some(s) && !s.archived
+
+        // PageScope.Stream includes StreamArchived and StreamUnarchived for OPS, not DRIP.
+        let all_reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(fx.root)?)
+        let ops_steps = [x.seq for x in drip.state.page_steps(events, fx.eng.state(), fx.eng.blobs(), all_reach, .Stream(ops.clone()))]
+        let drip_steps = [x.seq for x in drip.state.page_steps(events, fx.eng.state(), fx.eng.blobs(), all_reach, .Stream(fx.stream.clone()))]
+        assert ops_steps.contains(archived_seq) && ops_steps.contains(unarch_before)
+        assert !drip_steps.contains(archived_seq) && !drip_steps.contains(unarch_before)
+    }
+}
+
+test "stream archive enforces stream-level Write capability and refuses subtree bots" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let ops = sk("OPS")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: title("Operations")? })?
+        let root_node = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Epic")?
+
+        let stream_writer = spawn(mut fx.eng, fx.root, "stream-w", drip.ocap.CapScope.stream_only(fx.stream), worker_rights(), 0)?
+        let subtree_bot = spawn(mut fx.eng, fx.root, "sub-bot", drip.ocap.CapScope.subtree_of(root_node), worker_rights(), 0)?
+        let reader = spawn(mut fx.eng, fx.root, "ro", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true }, 0)?
+
+        // Subtree bot cannot archive or unarchive its own stream.
+        assert (try fx.eng.run(subtree_bot.token, .ArchiveStream { stream: fx.stream.clone() })) is .Err(.Auth(.OutOfScope { .. }))
+        assert (try fx.eng.run(subtree_bot.token, .UnarchiveStream { stream: fx.stream.clone() })) is .Err(.Auth(.OutOfScope { .. }))
+
+        // Read-only principal cannot archive.
+        assert (try fx.eng.run(reader.token, .ArchiveStream { stream: fx.stream.clone() })) is .Err(.Auth(.MissingRight { .. }))
+
+        // Stream-scoped writer can archive and unarchive its own stream, but NOT OPS.
+        assert (try fx.eng.run(stream_writer.token, .ArchiveStream { stream: ops.clone() })) is .Err(.Auth(.OutOfScope { .. }))
+        assert fx.eng.run(stream_writer.token, .ArchiveStream { stream: fx.stream.clone() })? is .Done
+        assert fx.eng.state().stream(fx.stream) is .Some(s) && s.archived
+        assert fx.eng.run(stream_writer.token, .UnarchiveStream { stream: fx.stream.clone() })? is .Done
+        assert fx.eng.state().stream(fx.stream) is .Some(s) && !s.archived
+
+        // Unknown stream: NotFound for root, OutOfScope for scoped caller.
+        let missing = sk("MISS")?
+        assert (try fx.eng.run(fx.root, .ArchiveStream { stream: missing.clone() })) is .Err(.NotFound { .. })
+        assert (try fx.eng.run(stream_writer.token, .ArchiveStream { stream: missing })) is .Err(.Auth(.OutOfScope { .. }))
+
+        // Scoped projection: stream-scoped reader sees own StreamArchived, never out-of-scope StreamArchived.
+        let _ = fx.eng.run(fx.root, .ArchiveStream { stream: ops.clone() })?
+        let ops_arch_seq = fx.eng.seq() - 1
+        let _ = fx.eng.run(fx.root, .ArchiveStream { stream: fx.stream.clone() })?
+        let drip_arch_seq = fx.eng.seq() - 1
+        let reach = drip.state.Reach.of(fx.eng.state(), fx.eng.whoami(stream_writer.token)?)
+        let events = fx.eng.events()?
+        assert reach.sees_event(fx.eng.state(), fx.eng.blobs(), events[drip_arch_seq])
+        assert !reach.sees_event(fx.eng.state(), fx.eng.blobs(), events[ops_arch_seq])
+    }
+}

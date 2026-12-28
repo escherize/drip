@@ -21,7 +21,7 @@ test "everything after -- belongs to the command, flags and all" {
         (["run", "ENG-1", "--", ""], "missing CMD..."), (["run", "ENG-1", "make"], "put '--' before the command"), (["run", "ENG-1", "-v", "--", "make"], "unknown option '-v'"),
     ]
     for b in bad { assert (try parse(b.0)) is .Err(e) && e.exit == Exit.Usage && e.message.contains(b.1) }
-    assert help_text("run").contains("Usage: drip run KEY [--ttl DURATION] [--fence N] [--done] [--result TEXT] -- CMD...\n")
+    assert help_text("run").contains("Usage: drip run KEY [--ttl DURATION] [--fence N] [--as-bot NAME] [--rights CSV] [--cap-ttl DURATION] [--keep-bot] [--done] [--result TEXT] -- CMD...\n")
 }
 
 test "a command runs under a lease that ends with it, and its exit status is drip's" {
@@ -133,6 +133,123 @@ test "a command that exits 0 without its issue being marked done is a failure" {
                 let e = refusal(cli_as(bot, ["run", "ENG-1", "--done", "--json-errors", "--", "/bin/true"])?)?
                 assert e.exit == 4 && e.message.contains("ENG-1 is not marked done")
                 assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.claim is .None
+            }
+        }
+    }
+}
+
+test "--as-bot mints a subtree-scoped leaf bot, strips DRIP_PROFILE, holds the lease as the bot, and revokes on exit" {
+    provide { std.sys.Host } {
+        let env = std.sys.EnvMap.from([("DRIP_PROFILE", "root-profile"), ("DRIP_TOKEN", "drip_stale_parent_token"), ("DRIP_URL", "http://stale-host")])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Target issue"])?.status == 0
+                assert cli_as(root, ["new", "Sibling issue"])?.status == 0
+                let root_who = std.json.decode<drip.server.WhoamiDoc>(cli_as(root, ["whoami", "--json"])?.out)?
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-run-bot")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let seen = std.path.join(std.r#test.TempDir.path(dir), "seen")
+
+                // 1. Default --as-bot: injects DRIP_TOKEN, DRIP_URL, DRIP_NODE, DRIP_FENCE, strips DRIP_PROFILE,
+                //    claims as worker-1, never prints token, and revokes capability on exit.
+                let dump_cmd = "printf '%s\\n%s\\n%s\\n%s\\n%s\\n' \"$$DRIP_NODE\" \"$$DRIP_FENCE\" \"$$DRIP_URL\" \"$$DRIP_TOKEN\" \"$${DRIP_PROFILE:-UNSET}\" > \"$$0\""
+                let r = cli_as(root, ["run", "ENG-1", "--as-bot", "worker-1", "--", "/bin/sh", "-c", dump_cmd.clone(), seen.clone()])?
+                assert r.status == 0 && r.out == "" && r.err == ""
+                let lines = std.text.lines(std.sys.Fs.read_text(seen)?)
+                assert lines.len() == 5
+                assert lines[0] == "ENG-1" && std.num.parse_u64(lines[1])? > 0
+                assert lines[2] == "http://local"
+                let bot_token = lines[3].clone()
+                assert bot_token.starts_with("drip_") && bot_token != root && bot_token != "drip_stale_parent_token"
+                assert lines[4] == "UNSET"
+                assert !r.out.contains(bot_token) && !r.err.contains(bot_token)
+
+                // The ephemeral bot is revoked automatically once CMD exits.
+                assert refusal(cli_as(bot_token, ["whoami", "--json-errors"])?)?.exit == 6
+
+                // Lease was acquired and released by worker-1 (NOT by the caller's root principal).
+                let agents = std.json.decode<Vec<drip.server.AgentDoc>>(cli_as(root, ["agents", "--all", "--json"])?.out)?
+                let worker_principal = ""
+                let worker_revoked = false
+                for a in agents {
+                    if a.display == "worker-1" {
+                        worker_principal = a.principal.clone()
+                        assert a.is_bot && a.caps.len() == 1
+                        assert a.caps[0].scope == "subtree:ENG-1" && a.caps[0].max_bot_depth == 0
+                        assert a.caps[0].revoked && !a.caps[0].live
+                        worker_revoked = true
+                    }
+                }
+                assert worker_revoked && !worker_principal.is_empty() && worker_principal != root_who.principal
+                let events = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--node", "ENG-1", "--json"])?.out)?.events
+                let claim_actors = [e.actor.clone() for e in events if e.kind == "ClaimAcquired"]
+                assert claim_actors == [worker_principal.clone()]
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.claim is .None
+
+                // 2. --keep-bot preserves the capability after exit, letting us inspect live whoami & scope enforcement.
+                let r_keep = cli_as(root, ["run", "ENG-1", "--as-bot", "worker-keep", "--cap-ttl", "30m", "--keep-bot", "--", "/bin/sh", "-c", dump_cmd.clone(), seen.clone()])?
+                assert r_keep.status == 0 && r_keep.out == "" && r_keep.err == ""
+                let keep_lines = std.text.lines(std.sys.Fs.read_text(seen)?)
+                let keep_token = keep_lines[3].clone()
+                assert keep_lines[4] == "UNSET"
+                let who = std.json.decode<drip.server.WhoamiDoc>(cli_as(keep_token, ["whoami", "--json"])?.out)?
+                assert who.display == "worker-keep" && who.is_bot && who.max_bot_depth == 0 && who.scope == "subtree:ENG-1"
+                assert who.rights == ["read", "write", "claim"]
+                assert cli_as(keep_token, ["show", "ENG-1", "--json"])?.status == 0
+                assert refusal(cli_as(keep_token, ["show", "ENG-2", "--json-errors"])?)?.exit == 4
+
+                // 3. --as-bot with --done marks ENG-1 done under the ephemeral bot and still revokes the bot on exit.
+                let r_done = cli_as(root, ["run", "ENG-1", "--as-bot", "worker-done", "--done", "--result", "verified", "--", "/bin/sh", "-c", dump_cmd.clone(), seen.clone()])?
+                assert r_done.status == 0 && r_done.err == ""
+                let done_token = std.text.lines(std.sys.Fs.read_text(seen)?)[3].clone()
+                assert refusal(cli_as(done_token, ["whoami", "--json-errors"])?)?.exit == 6
+                let done_doc = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                assert done_doc.node.status == "done" && done_doc.node.claim is .None
+
+                // 4. If taking the lease fails (issue already claimed), the minted bot is still revoked cleanly.
+                let .Some(held) = applied(cli_as(root, ["claim", "ENG-2", "--json"])?)?.claim else { fail std.NotFound {} }
+                assert cli_as(root, ["run", "ENG-2", "--as-bot", "worker-blocked", "--", "/bin/true"])?.status == 4
+                let agents_after = std.json.decode<Vec<drip.server.AgentDoc>>(cli_as(root, ["agents", "--all", "--json"])?.out)?
+                let blocked_revoked = false
+                for a in agents_after {
+                    if a.display == "worker-blocked" {
+                        assert a.caps.len() == 1 && a.caps[0].revoked && !a.caps[0].live
+                        blocked_revoked = true
+                    }
+                }
+                assert blocked_revoked
+                assert cli_as(root, ["release", "ENG-2", "--fence", "${held.fence}"])?.status == 0
+            }
+        }
+    }
+}
+
+test "--as-bot rejects invalid flag combinations before making server changes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "One"])?.status == 0
+                let count = event_count(root)?
+                let bad: Vec<(Vec<str>, str)> = [
+                    (["run", "ENG-1", "--rights", "read,claim", "--json-errors", "--", "/bin/true"], "--rights requires --as-bot"),
+                    (["run", "ENG-1", "--cap-ttl", "1h", "--json-errors", "--", "/bin/true"], "--cap-ttl requires --as-bot"),
+                    (["run", "ENG-1", "--keep-bot", "--json-errors", "--", "/bin/true"], "--keep-bot requires --as-bot"),
+                    (["run", "ENG-1", "--as-bot", "w1", "--fence", "1", "--json-errors", "--", "/bin/true"], "--as-bot cannot be combined with --fence"),
+                    (["run", "ENG-1", "--as-bot", "w1", "--rights", "read", "--json-errors", "--", "/bin/true"], "--as-bot requires the 'claim' right (default: read,write,claim)"),
+                    (["run", "ENG-1", "--as-bot", "w1", "--ttl", "30m", "--cap-ttl", "10m", "--json-errors", "--", "/bin/true"], "--cap-ttl"),
+                    (["run", "ENG-1", "--as-bot", "   ", "--json-errors", "--", "/bin/true"], "title"),
+                ]
+                for b in bad {
+                    let e = refusal(cli_as(root, b.0)?)?
+                    assert e.exit == 2 && e.message.contains(b.1)
+                }
+                assert event_count(root)? == count
             }
         }
     }

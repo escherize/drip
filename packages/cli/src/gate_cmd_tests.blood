@@ -29,11 +29,23 @@ test "a gate command says one thing, about one gate" {
         (["gate", "ENG-1", "--comment", "x"], "--comment goes with"), (["gate", "ENG-1", "--expected-seq", "1"], "--expected-seq goes with"),
         (["gate", "ENG-1", "--check", "--comment", "x"], "does not take --comment"), (["gate", "ENG-1", "--approve", "--expected-seq", "x"], "--expected-seq must be"),
         (["gate", "ENG-1", "--idem", "k"], "'gate' does not take --idem"),
+        (["gate", "--use", "--digest-text", "x"], "missing KEY; usage: drip gate KEY --use"),
+        (["gate", "ENG", "--use", "--digest-text", "x"], "ENG is a stream"),
+        (["gate", "ENG-1", "--use"], "pass --digest (64 hex characters) or --digest-text"),
+        (["gate", "ENG-1", "--use", "--digest", "deadbeef"], "--digest must be 64 hex characters"),
+        (["gate", "ENG-1", "--use", "--digest", std.text.repeat("a", 64), "--digest-text", "deploy"], "exclude each other"),
+        (["gate", "ENG-1", "--use", "--digest-text", "   "], "--digest-text must not be empty"),
+        (["gate", "ENG-1", "--use", "--check", "--digest-text", "x"], "'gate --check' does not take --use"),
+        (["gate", "ENG-1", "--approve", "--use", "--digest-text", "x"], "'gate --approve' does not take --use"),
+        (["gate", "ENG-1", "--digest", std.text.repeat("a", 64)], "--digest goes with --use"),
+        (["gate", "ENG-1", "--digest-text", "deploy"], "--digest-text goes with --use"),
     ]
     for b in bad { assert gate_refusal(b.0).contains(b.1) }
     for ok in ["ENG", "ENG-1", "eng-1"] { assert gate_refusal(["gate", ok.clone()]) == "accepted" }
+    assert gate_refusal(["gate", "ENG-1", "--use", "--digest", std.text.repeat("a", 64)]) == "accepted"
+    assert gate_refusal(["gate", "ENG-1", "--use", "--digest-text", "deploy v1"]) == "accepted"
     let help = help_text("gate")
-    assert help.contains("drip gate DRIP-9 --check && ./deploy.sh\n") && help.contains("--json")
+    assert help.contains("drip gate DRIP-9 --check && ./deploy.sh\n") && help.contains("drip gate DRIP-9 --use --digest") && help.contains("--json")
     assert parse_refusal(["approve"]).contains("'drip gate KEY --approve'") && parse_refusal(["reject"]).contains("'drip gate KEY --reject'")
 }
 
@@ -200,6 +212,46 @@ test "ls and dag mark gates, and only gates" {
                 assert cli_as(root, ["dag"])?.out == "ENG-1 Deploy [backlog] (blocked by: ENG-2)\nENG-2 Ship it? [backlog] [GATE]\nReady Frontier (0)\n"
                 let nodes = std.json.decode<Vec<drip.server.NodeDoc>>(cli_as(root, ["ls", "--json"])?.out)?
                 assert [is_gate(n) for n in nodes] == [false, true]
+            }
+        }
+    }
+}
+
+test "drip gate --use spends a standing approval with --digest or --digest-text and supports --idem" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let _ = plant_gate(root)?
+                let bot = bot_token(root, "deployer")?
+                let reader = applied(cli_as(root, ["spawn", "reader", "--stream", "ENG", "--rights", "read", "--json"])?)?.token ?? ""
+
+                // Pending gate cannot be spent yet.
+                assert refusal(cli_as(bot, ["gate", "ENG-2", "--use", "--digest-text", "deploy v1", "--json-errors"])?)?.code == "gate_pending"
+
+                // Human approves; reader without write right is refused.
+                assert cli_as(root, ["gate", "ENG-2", "--approve"])?.status == 0
+                assert refusal(cli_as(reader, ["gate", "ENG-2", "--use", "--digest-text", "deploy v1", "--json-errors"])?)?.code == "missing_right"
+
+                // Bot with write spends using --digest-text.
+                let expected = drip.event.digest_of(std.bytes.of_str("deploy v1")).to_hex()
+                let spent = cli_as(bot, ["gate", "ENG-2", "--use", "--digest-text", "deploy v1", "--idem", "u1"])?
+                assert spent.status == 0 && spent.out.starts_with("used gate ENG-2 digest=${expected} seq=")
+                let replayed = cli_as(bot, ["gate", "ENG-2", "--use", "--digest-text", "deploy v1", "--idem", "u1"])?
+                assert replayed.status == 0 && replayed.out.starts_with("already used gate ENG-2 digest=${expected} seq=") && replayed.out.ends_with(" (replayed)\n")
+
+                // Subsequent check and second use both report gate_used (exit 4).
+                assert refusal(cli_as(bot, ["gate", "ENG-2", "--check", "--json-errors"])?)?.code == "gate_used"
+                assert refusal(cli_as(bot, ["gate", "ENG-2", "--use", "--digest", expected.clone(), "--idem", "u2", "--json-errors"])?)?.code == "gate_used"
+
+                // Second gate spent with explicit 64-hex --digest and --json output.
+                assert cli_as(root, ["new", "Second gate?", "--label", "kind=gate"])?.status == 0
+                assert cli_as(root, ["gate", "ENG-3", "--approve"])?.status == 0
+                let hex = drip.event.digest_of(std.bytes.of_str("commit abc123")).to_hex()
+                let doc = std.json.decode<drip.server.GateUsedDoc>(cli_as(bot, ["gate", "ENG-3", "--use", "--digest", hex.clone(), "--json"])?.out)?
+                assert doc.gate == "ENG-3" && doc.digest == hex && !doc.replayed && doc.seq > 0
+                assert refusal(cli_as(bot, ["gate", "ENG-3", "--check", "--json-errors"])?)?.code == "gate_used"
             }
         }
     }
