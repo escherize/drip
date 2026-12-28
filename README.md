@@ -25,14 +25,21 @@ drip gives you hard primitives without forcing a rigid process. Your agent inspe
 
 ### Or try the demo yourself
 
-Linux x86_64 with **glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) — grab the [v0.7.3 release](https://github.com/escherize/drip/releases/tag/v0.7.3) with sample work preloaded:
+Prebuilt binaries are published on the [GitHub releases page](https://github.com/escherize/drip/releases/latest) for **Linux x86_64** (**glibc ≥ 2.38**: Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) and **macOS Apple Silicon (`darwin-arm64`)**:
 
 ```sh
-curl -fsSL https://github.com/escherize/drip/releases/download/v0.7.3/drip-v0.7.3-linux-x86_64.tar.gz | tar -xz
-cd drip-v0.7.3-linux-x86_64 && ./drip up --demo
+# Linux x86_64 (glibc >= 2.38)
+ver=v0.8.0   # or the latest tag from https://github.com/escherize/drip/releases/latest
+curl -fsSL "https://github.com/escherize/drip/releases/download/$ver/drip-$ver-linux-x86_64.tar.gz" | tar -xz
+cd "drip-$ver-linux-x86_64" && ./drip up --demo
+
+# macOS Apple Silicon (darwin-arm64)
+ver=v0.8.0   # or the latest tag from https://github.com/escherize/drip/releases/latest
+curl -fsSL "https://github.com/escherize/drip/releases/download/$ver/drip-$ver-darwin-arm64.tar.gz" | tar -xz
+cd "drip-$ver-darwin-arm64" && ./drip up --demo
 ```
 
-To install drip as a resident background user service (`systemd --user` on Linux, `launchd` on macOS) and auto-save your local login profile in one step, run `drip up --daemon` (or `drip up --daemon --dry-run` to preview first). The first start prints a root token once and the local URL to open. On macOS or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
+To install drip as a resident background user service on either Linux (`systemd --user`) or macOS (`launchd`) and auto-save your local login profile in one step, run `drip up --daemon` (or `drip up --daemon --dry-run` to preview first). The first start prints a root token once and the local URL to open. On Intel macOS, Linux arm64, or older Linux distributions such as Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source.
 
 ### Build from source
 
@@ -104,7 +111,7 @@ No hidden limitations, no vapourware — here is what drip deliberately does not
 
 - **No sprints, story points, velocity charts, or time estimates.** Critical path counts open dependency hops, not fake hours. If you want Jira or Linear sprint rituals, use Jira or Linear.
 - **No hosted SaaS or cloud accounts.** One native binary (~14 MB) and one SQLite file you own (`drip backup`, `systemd`, Tailscale Serve, optional GitHub OAuth). You run it.
-- **Linux x86_64 release binary requires glibc ≥ 2.38** (Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch). On macOS or older Linux (Ubuntu 22.04 / Debian 12), build from source in two commands with Blood `v0.0.25` + Clang 16+.
+- **Prebuilt binaries cover Linux x86_64 (glibc ≥ 2.38) and macOS Apple Silicon (`darwin-arm64`).** Linux binaries target Fedora 39+, Ubuntu 24.04+, Debian 13+, and Arch. On Intel macOS, Linux arm64, or older Linux (Ubuntu 22.04 / Debian 12), build from source in two commands with Blood `v0.0.25` + Clang 16+.
 - **Built in pre-alpha Blood (`v0.0.25`).** Only required if you build from source — chosen deliberately so `packages/core` and `packages/web` declare `caps: []` (zero ambient I/O) and all six linear proofs are enforced by the compiler, not runtime discipline.
 - **Zero workflow state machines in the kernel.** drip enforces authority, leases, separation of duty, and human gates, and leaves queues, labels, and playbooks to declarative `ViewSpec` views (`drip view`) and skills.
 

@@ -1468,3 +1468,80 @@ priv fn v04_push(mut st: drip.state.WorldState, mut hasher: merkle.RootHasher, m
     let e = drip.event.seal(seq, move draft, st.head(), mut sealer)
     drip.state.apply_event(mut st, mut hasher, e, blobs)?
 }
+
+// ---------------------------------------------------------------------------------------------
+// Standalone docs and findings
+// ---------------------------------------------------------------------------------------------
+
+test "standalone docs and findings are never ready, excluded from board, and queryable in list and inbox" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let issue = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Ship feature")?
+        let .Node(wiki) = fx.eng.run(fx.root, .CreateNode {
+            stream: fx.stream.clone(),
+            parent: .None,
+            title: title("Orchestrator guide")?,
+            labels: [
+                drip.event.Label.of("kind", "doc"),
+                drip.event.Label.of("slug", "orchestrator"),
+                drip.event.Label.of("doc_kind", "wiki"),
+            ],
+        })? else { fail drip.engine.EngineError.Invalid { why: "expected node" } }
+        let .Node(finding) = fx.eng.run(fx.root, .CreateNode {
+            stream: fx.stream.clone(),
+            parent: .None,
+            title: title("Enemy spawn race")?,
+            labels: [
+                drip.event.Label.of("kind", "finding"),
+                drip.event.Label.of("slug", "enemy-spawn-race"),
+                drip.event.Label.of("doc_kind", "finding"),
+                drip.event.Label.of("paths", "src/enemy.gleam,src/rooms.gleam"),
+                drip.event.Label.of("confidence", "confirmed"),
+            ],
+        })? else { fail drip.engine.EngineError.Invalid { why: "expected node" } }
+        let .Node(gate) = fx.eng.run(fx.root, .CreateNode {
+            stream: fx.stream.clone(),
+            parent: .None,
+            title: title("Release gate")?,
+            labels: [drip.event.Label.of("kind", "gate")],
+        })? else { fail drip.engine.EngineError.Invalid { why: "expected node" } }
+
+        let st = fx.eng.state()
+        let now = drip.engine.Clock.now()
+        assert st.node(wiki) is .Some(n) && n.is_doc()
+        assert st.node(finding) is .Some(n) && n.is_doc()
+        assert st.node(issue) is .Some(n) && !n.is_doc()
+        assert st.node(gate) is .Some(n) && !n.is_doc()
+
+        // Ready Frontier and claim_ready exclude kind=doc and kind=finding.
+        assert !st.is_ready(wiki, now) && !st.is_ready(finding, now) && st.is_ready(issue, now)
+        assert fx.eng.ready_frontier() == [issue.clone()]
+        let .Claimed(c) = fx.eng.run(fx.root, .ClaimReady { stream: .Some(fx.stream.clone()), under: .None, labels: [], ttl: 60 })? else {
+            fail drip.engine.EngineError.Invalid { why: "expected claim" }
+        }
+        assert c.node == issue
+        assert (try fx.eng.run(fx.root, .ClaimReady { stream: .Some(fx.stream.clone()), under: .None, labels: [], ttl: 60 })) is .Err(.NotFound { .. })
+
+        // Built-in board view excludes docs/findings, while list view still shows all nodes.
+        let board = fx.eng.find_view(drip.domain.ViewSlug.parse("board")?)?
+        let board_res = fx.eng.run_view(board)?
+        assert board_res.row_count() == 2
+        assert group_rows(board_res, "backlog") == [issue.as_str(), gate.as_str()]
+        let list = fx.eng.find_view(drip.domain.ViewSlug.parse("list")?)?
+        let list_res = fx.eng.run_view(list)?
+        assert list_res.row_count() == 4
+        let docs_only = list.clone()
+        docs_only.filter = [drip.views.LabelFilter.parse("kind=doc|finding")?]
+        assert group_rows(fx.eng.run_view(docs_only)?, "all") == [wiki.as_str(), finding.as_str()]
+
+        // Inbox never marks docs/findings ready, and notices when a doc is turned back into a normal issue.
+        let eff = fx.eng.whoami(fx.root)?
+        let before_clear = drip.inbox.eval_inbox(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, eff, now, 0, .None, .Some(fx.stream.clone()), .None)
+        assert !before_clear.items.any({ it => it.node == wiki.as_str() || it.node == finding.as_str() })
+        let cursor = before_clear.cursor
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: wiki.clone(), title: .None, set: [], clear: ["kind"], expected_seq: .None, fence: .None })?
+        assert fx.eng.state().is_ready(wiki, now)
+        let after_clear = drip.inbox.eval_inbox(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, eff, now, cursor, .None, .Some(fx.stream.clone()), .None)
+        assert after_clear.items.any({ it => it.node == wiki.as_str() && it.reasons.contains(drip.inbox.READY) })
+    }
+}

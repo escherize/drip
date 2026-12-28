@@ -1,0 +1,174 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.7.4)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: 0.0.25
+  # From the release's SHA256SUMS.txt; change them together with the version.
+  BLOOD_SHA256_LINUX_X86_64: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+  BLOOD_SHA256_MACOS_ARM64: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            target: linux-x86_64
+            cc: clang-21
+            expected_platform: systemd-user
+            include_systemd: true
+          - os: macos-15
+            target: darwin-arm64
+            cc: clang
+            expected_platform: launchd
+            include_systemd: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    env:
+      BLOOD_CC: ${{ matrix.cc }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+          else
+            echo "A tag input is required when dispatching from a non-tag ref." >&2
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/setup-blood
+        id: blood
+
+      - name: Check and build
+        run: |
+          blood check
+          blood build drip.cli.main -o drip
+
+      - name: Smoke test binary outside checkout
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.expected_platform }}
+        run: |
+          bin="$PWD/drip"
+          (cd /tmp && "$bin" --version)
+          out="$(cd /tmp && "$bin" up --daemon --dry-run --json)"
+          echo "$out"
+          python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["platform"] == sys.argv[2] and d["dry_run"] is True, d' "$out" "$EXPECTED_PLATFORM"
+
+      - name: Package release archive
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          INCLUDE_SYSTEMD: ${{ matrix.include_systemd }}
+        run: |
+          pkg="drip-${RELEASE_TAG}-${TARGET}"
+          stage="$RUNNER_TEMP/stage/$pkg"
+          mkdir -p "$stage/docs" "$RUNNER_TEMP/dist"
+          install -m 755 drip "$stage/drip"
+          if [[ "$INCLUDE_SYSTEMD" == "true" ]]; then
+            install -m 755 scripts/install-systemd.sh "$stage/install-systemd.sh"
+          fi
+          cp README.md LICENSE "$stage/"
+          cp docs/SETUP.md "$stage/docs/SETUP.md"
+          tar -C "$RUNNER_TEMP/stage" -czf "$RUNNER_TEMP/dist/${pkg}.tar.gz" "$pkg"
+          tar -tzf "$RUNNER_TEMP/dist/${pkg}.tar.gz"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/drip-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          cd dist
+          expected=(
+            "drip-${RELEASE_TAG}-darwin-arm64.tar.gz"
+            "drip-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          )
+          for f in "${expected[@]}"; do
+            if [[ ! -f "$f" ]]; then
+              echo "Missing expected release archive: $f" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          assets=(
+            "dist/drip-${RELEASE_TAG}-linux-x86_64.tar.gz"
+            "dist/drip-${RELEASE_TAG}-darwin-arm64.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --generate-notes \
+              --latest
+          fi

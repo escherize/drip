@@ -1,0 +1,315 @@
+/// drip.cli — Repo-local `drip.toml` stream binding and `drip attach`.
+///
+/// `drip.toml` is designed to be committed to git: it binds a repository (or subdirectory) to a
+/// default stream and optional server URL, and strictly refuses capability tokens.
+namespace drip.cli
+
+/// Name of the repo-local configuration file.
+pub const REPO_CONFIG_FILE: str = "drip.toml"
+
+/// Mode `0644`: safe to commit and share; never holds credentials.
+priv const REPO_CONFIG_MODE: u32 = 420
+
+/// Environment variable that disables `drip.toml` discovery when set to `1`.
+priv const NO_REPO_CONFIG_ENV: str = "DRIP_NO_REPO_CONFIG"
+
+priv const REPO_CONFIG_HEADER: str = "# Written by 'drip attach'; safe to commit to git (never store tokens here)."
+
+priv const ATTACH_REPO_HELP: str = "Without STREAM, prints the active drip.toml found by walking up from the current directory.\nWith STREAM, writes drip.toml atomically (mode 0644) in --path DIR, else the nearest git root\n(.git file or directory), else the current directory. Never store tokens in drip.toml; tokens\nlive in ~/.config/drip/config.json (0600). Set DRIP_NO_REPO_CONFIG=1 to ignore drip.toml."
+
+/// A parsed `drip.toml` file.
+@derive(Eq, Show)
+pub struct RepoConfig {
+    /// Path where this `drip.toml` was loaded from (or the source label passed to `parse_repo_config`).
+    pub path: str
+    /// Validated default stream key.
+    pub stream: drip.domain.StreamKey
+    /// Optional server address, normalized by `Server.at(url, .None)`.
+    pub url: Option<str>
+}
+
+/// JSON document returned by `drip attach [--json]`.
+@derive(std.Json, Eq)
+pub struct AttachDoc {
+    pub found: bool
+    pub path: Option<str>
+    pub stream: Option<str>
+    pub url: Option<str>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing (Parse, Don't Validate + zero-credential invariant)
+// ---------------------------------------------------------------------------------------------
+
+priv fn token_refusal(source: str) -> CliError {
+    CliError.of(
+        .Failed,
+        "bad_config",
+        "${source}: refuses credentials — never store tokens in ${REPO_CONFIG_FILE} (it is meant to be committed to git); store tokens in ~/.config/drip/config.json (0600) via 'drip login' or DRIP_TOKEN",
+    )
+}
+
+/// Whether `text` contains a `drip_` capability token literal (prefix followed by at least one
+/// ASCII letter or digit). Checked across the whole file, including comments, so a commented-out
+/// token is never silently ignored.
+priv fn has_token_literal(text: str) -> bool {
+    let from: u64 = 0
+    while (try text.find_from(TOKEN_START, from)).ok() is .Some(at) {
+        let after = at + TOKEN_START.len()
+        if after < text.len() && std.text.is_ascii_alnum(text.byte(after)) {
+            return true
+        }
+        from = after
+    }
+    false
+}
+
+/// Parses a single- or double-quoted TOML string value, allowing an optional trailing `#` comment.
+priv fn parse_toml_string(rhs: str, source: str, line_no: u64, key: str) -> str fails { CliError } {
+    if rhs.is_empty() {
+        fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: missing value for '${key}'")
+    }
+    let quote = rhs.byte(0)
+    if quote == '\'' {
+        let end = rhs.find_from("'", 1) catch {
+            _ => fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unterminated single-quoted string for '${key}'"),
+        }
+        let rest = rhs[end + 1..].trim()
+        if !rest.is_empty() && !rest.starts_with("#") {
+            fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unexpected characters after string value for '${key}'")
+        }
+        return rhs[1..end].clone()
+    }
+    if quote == '"' {
+        let out = ""
+        let seg_start: u64 = 1
+        let i: u64 = 1
+        while i < rhs.len() {
+            let c = rhs.byte(i)
+            if c == '"' {
+                out.push(rhs[seg_start..i])
+                let rest = rhs[i + 1..].trim()
+                if !rest.is_empty() && !rest.starts_with("#") {
+                    fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unexpected characters after string value for '${key}'")
+                }
+                return out
+            }
+            if c == '\\' {
+                out.push(rhs[seg_start..i])
+                if i + 1 >= rhs.len() {
+                    fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unterminated escape sequence in '${key}'")
+                }
+                let esc = rhs.byte(i + 1)
+                match esc {
+                    '"' => out.push("\""),
+                    '\\' => out.push("\\"),
+                    'n' => out.push("\n"),
+                    't' => out.push("\t"),
+                    'r' => out.push("\r"),
+                    _ => fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unsupported escape sequence in '${key}'"),
+                }
+                i += 2
+                seg_start = i
+                continue
+            }
+            i += 1
+        }
+        fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unterminated double-quoted string for '${key}'")
+    }
+    fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: value for '${key}' must be a quoted string")
+}
+
+/// Parses `text` as a `drip.toml` document from `source`.
+pub fn parse_repo_config(text: str, source: str) -> RepoConfig fails { CliError } {
+    if has_token_literal(text) {
+        fail token_refusal(source)
+    }
+    let stream: Option<drip.domain.StreamKey> = .None
+    let url: Option<str> = .None
+    let line_no: u64 = 0
+    for raw_line in std.text.split(text, "\n") {
+        line_no += 1
+        let stripped = std.text.strip_suffix(raw_line, "\r") ?? raw_line
+        let line = stripped.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: sections are not supported in ${REPO_CONFIG_FILE}")
+        }
+        let parts = std.text.splitn(line, "=", 2)
+        if parts.len() != 2 {
+            fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: expected 'key = \"value\"'")
+        }
+        let key = parts[0].trim()
+        let rhs = parts[1].trim()
+        if key.is_empty() {
+            fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: missing key before '='")
+        }
+        if std.text.lower(key) == "token" {
+            fail token_refusal(source)
+        }
+        if key != "stream" && key != "url" {
+            fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: unknown key '${terminal_text(key)}' in ${REPO_CONFIG_FILE} (allowed: stream, url)")
+        }
+        let val = parse_toml_string(rhs, source, line_no, key)?
+        if key == "stream" {
+            if stream is .Some(_) {
+                fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: duplicate key 'stream'")
+            }
+            stream = .Some(drip.domain.StreamKey.parse(val) catch {
+                e => fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: invalid stream '${terminal_text(val)}': ${e.why}"),
+            })
+        } else {
+            if url is .Some(_) {
+                fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: duplicate key 'url'")
+            }
+            let parsed = Server.at(val, .None) catch {
+                e => fail CliError.of(.Failed, "bad_config", "${source}:${line_no}: invalid url: ${e.message}"),
+            }
+            url = .Some(parsed.url)
+        }
+    }
+    let .Some(valid_stream) = stream else {
+        fail CliError.of(.Failed, "bad_config", "${source}: missing required 'stream' key")
+    }
+    RepoConfig { path: source.clone(), stream: valid_stream, url }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Discovery & I/O
+// ---------------------------------------------------------------------------------------------
+
+priv fn repo_config_disabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(NO_REPO_CONFIG_ENV) == .Some("1")
+}
+
+/// Walks up from `start_dir` to the filesystem root looking for a regular `drip.toml` file.
+pub fn find_repo_config_from(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.normalize(start_dir)
+    loop {
+        let candidate = std.path.join(dir, REPO_CONFIG_FILE)
+        if (std.sys.Fs.exists(candidate) ?? false) && !(try std.sys.Fs.list(candidate)).is_ok() {
+            return .Some(candidate)
+        }
+        let .Ok(parent) = try std.path.parent(dir) else { return .None }
+        if parent.is_empty() || parent == dir { return .None }
+        dir = parent
+    }
+}
+
+/// Finds the active `drip.toml` by walking up from the current working directory.
+/// Returns `.None` when `DRIP_NO_REPO_CONFIG=1` or when no `drip.toml` exists above cwd.
+pub fn find_repo_config() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if repo_config_disabled() { return .None }
+    let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return .None }
+    find_repo_config_from(cwd)
+}
+
+/// Reads and parses the `drip.toml` file at `path`.
+pub fn read_repo_config(path: str) -> RepoConfig needs { std.sys.Fs } fails { CliError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "io_error", "cannot read ${path}: ${kind}"),
+        std.Malformed { .. } => fail CliError.of(.Failed, "bad_config", "${path} is not UTF-8"),
+    }
+    parse_repo_config(text, path)?
+}
+
+/// Finds and parses the active `drip.toml`, if any.
+pub fn load_repo_config() -> Option<RepoConfig> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let .Some(path) = find_repo_config() else { return .None }
+    .Some(read_repo_config(path)?)
+}
+
+/// Walks up from `start_dir` looking for `.git` (either a directory or a worktree `.git` file).
+pub fn find_git_root_from(start_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.normalize(start_dir)
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false {
+            return .Some(dir)
+        }
+        let .Ok(parent) = try std.path.parent(dir) else { return .None }
+        if parent.is_empty() || parent == dir { return .None }
+        dir = parent
+    }
+}
+
+priv fn format_repo_config(stream: drip.domain.StreamKey, url: Option<str>) -> str {
+    let out = "${REPO_CONFIG_HEADER}\nstream = \"${stream.as_str()}\"\n"
+    if url is .Some(u) { out.push("url = \"${u}\"\n") }
+    out
+}
+
+/// Writes `drip.toml` atomically with mode `0644`.
+priv fn write_repo_config(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let f = std.sys.AtomicFile.create(path, REPO_CONFIG_MODE) catch { e => fail cannot_save(path, e) }
+    match try std.sys.AtomicFile.write_all(f, std.bytes.of_str(content)) {
+        .Ok(_) => std.sys.AtomicFile.commit(move f) catch { e => fail cannot_save(path, e) },
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail cannot_save(path, e)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command: `drip attach [STREAM] [--url URL] [--path DIR]`
+// ---------------------------------------------------------------------------------------------
+
+priv fn resolve_dir(raw: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { fail CliError.usage("--path must not be empty") }
+    let resolved = std.sys.Fs.resolve(trimmed) catch {
+        e => fail CliError.of(.NotFound, "not_found", "cannot resolve directory '${terminal_text(trimmed)}': ${e.kind}"),
+    }
+    if !(try std.sys.Fs.list(resolved)).is_ok() {
+        fail CliError.usage("'${terminal_text(trimmed)}' is not an existing directory")
+    }
+    resolved
+}
+
+priv fn attach_repo(inv: Invocation, as_json: bool) -> Reply needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if inv.operands.is_empty() {
+        if inv.has("--url") {
+            fail CliError.usage("--url requires STREAM; usage: drip attach STREAM [--url URL] [--path DIR]")
+        }
+        let found_path: Option<str> = match inv.value("--path") {
+            .Some(dir) => find_repo_config_from(resolve_dir(dir)?),
+            .None => find_repo_config(),
+        }
+        let .Some(path) = found_path else {
+            let empty = AttachDoc { found: false, path: .None, stream: .None, url: .None }
+            return either<AttachDoc>(as_json, empty, "no ${REPO_CONFIG_FILE} found; run 'drip attach STREAM' to bind this repository\n")
+        }
+        let rc = read_repo_config(path)?
+        let doc = AttachDoc { found: true, path: .Some(rc.path.clone()), stream: .Some(rc.stream.as_str()), url: rc.url.clone() }
+        let text = "path    ${terminal_text(rc.path)}\nstream  ${rc.stream.as_str()}\n"
+        if rc.url is .Some(u) { text.push("url     ${terminal_text(u)}\n") }
+        return either<AttachDoc>(as_json, doc, text)
+    }
+
+    let stream = stream_key(inv.operands[0])?
+    let url: Option<str> = match inv.value("--url") {
+        .Some(raw) => {
+            if has_token_literal(raw) { fail token_refusal("--url") }
+            .Some(Server.at(raw, .None)?.url)
+        },
+        .None => .None,
+    }
+    let target_dir = match inv.value("--path") {
+        .Some(dir) => resolve_dir(dir)?,
+        .None => {
+            let cwd = std.sys.Fs.resolve(".") catch {
+                e => fail CliError.of(.Failed, "io_error", "cannot determine current directory: ${e.kind}"),
+            }
+            find_git_root_from(cwd) ?? cwd
+        },
+    }
+    let dest = std.path.join(target_dir, REPO_CONFIG_FILE)
+    let content = format_repo_config(stream, url)
+    write_repo_config(dest, content)?
+    let doc = AttachDoc { found: true, path: .Some(dest.clone()), stream: .Some(stream.as_str()), url: url.clone() }
+    let suffix = match url {
+        .Some(u) => " (${terminal_text(u)})",
+        .None => "",
+    }
+    either<AttachDoc>(as_json, doc, "attached ${terminal_text(dest)} to stream ${stream.as_str()}${suffix}\n")
+}

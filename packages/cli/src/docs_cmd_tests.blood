@@ -1,0 +1,151 @@
+/// CLI tests for `drip doc` (standalone docs and path-indexed findings), `--near` path prefix
+/// matching, upsert without duplicates, `--body -` stdin, help budget, Ready Frontier exclusion,
+/// BM25F searchability, and `/s/{stream}/docs` web route.
+namespace drip.cli
+
+test "drip --help stays within 40 lines and 88 columns and drip doc --help prints full flags" {
+    let overview = help_text("")
+    let lines = std.text.lines(overview)
+    assert lines.len() <= 40
+    for l in lines { assert l.len() <= 88 }
+    assert overview.contains("'drip doc'")
+    let doc_help = help_text("doc")
+    for flag in ["--stream", "--title", "--kind", "--area", "--paths", "--confidence", "--near", "--body", "--idem"] {
+        assert doc_help.contains(flag)
+    }
+}
+
+test "doc slug validation and bidirectional --near path prefix matching enforce boundaries" {
+    for good in ["a", "0", "orchestrator", "enemy-spawn-race", "auth_v2", "a".repeat(80)] {
+        assert is_valid_doc_slug(good)
+    }
+    for bad in ["", "Upper", "-lead-dash", "_lead_under", "a/b", "a.b", "with space", "a".repeat(81)] {
+        assert !is_valid_doc_slug(bad)
+    }
+
+    assert normalize_doc_path("./src/enemy.gleam") == "src/enemy.gleam"
+    assert normalize_doc_path("././src/rooms/") == "src/rooms"
+    assert normalize_doc_path(".") == "" && normalize_doc_path("./") == ""
+
+    // Exact match and normalization.
+    assert path_matches_near("src/enemy.gleam,src/rooms.gleam", "./src/rooms.gleam")
+    assert path_matches_near("./src/rooms/", "src/rooms")
+    // Bidirectional `/` boundary prefix match.
+    assert path_matches_near("src/rooms/boss.gleam", "src/rooms")
+    assert path_matches_near("src/rooms/boss.gleam", "./src/rooms/")
+    assert path_matches_near("src/rooms", "src/rooms/boss.gleam")
+    assert path_matches_near("src/rooms/", "./src/rooms/boss.gleam")
+    // Non-boundary prefix must NOT match.
+    assert !path_matches_near("src/rooms.gleam", "src/room")
+    assert !path_matches_near("src/room", "src/rooms.gleam")
+    assert !path_matches_near("", "src/rooms.gleam")
+    assert !path_matches_near("src/rooms.gleam", "./")
+}
+
+test "drip doc creates, lists, filters, views, upserts, reads stdin, and integrates with search and web" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+
+                // Validation errors exit 2.
+                assert cli_as(root, ["doc", "BadSlug", "--title", "No"])?.status == 2
+                assert cli_as(root, ["doc", "-bad", "--title", "No"])?.status == 2
+                assert cli_as(root, ["doc", "valid-slug", "--title", "No", "--kind", "bogus"])?.status == 2
+                assert cli_as(root, ["doc", "valid-slug", "--title", "No", "--confidence", "maybe"])?.status == 2
+                assert cli_as(root, ["doc", "missing-title", "--kind", "wiki"])?.status == 2
+                assert cli_as(root, ["doc", "--title", "No slug"])?.status == 2
+                assert cli_as(root, ["doc", "valid-slug", "--near", "src/a.blood"])?.status == 2
+
+                // Create wiki doc via stdin `--body -`.
+                std.sys.Stdio.Capture.feed_text("# Orchestrator\n\nCoordinates swarm workers via leases.\n")
+                let created_wiki = cli_as(root, ["doc", "orchestrator", "--title", "Orchestrator guide", "--area", "core", "--body", "-"])?
+                assert created_wiki.status == 0 && created_wiki.out.contains("created doc orchestrator (ENG-1)")
+
+                // Create a decision doc and a path-indexed finding.
+                let created_dec = cli_as(root, [
+                    "doc", "merkle-log", "--title", "Append-only Merkle log", "--kind", "decision", "--area", "storage",
+                    "--body", "All state folds deterministically from BLAKE3 events.",
+                ])?
+                assert created_dec.status == 0 && created_dec.out.contains("created doc merkle-log (ENG-2)")
+
+                let created_find = cli_as(root, [
+                    "doc", "enemy-spawn-race", "--title", "Enemy spawn race", "--kind", "finding", "--area", "game",
+                    "--paths", "./src/enemy.gleam, src/rooms/", "--confidence", "suspected",
+                    "--body", "Spawning enemies before room init drops collision masks.",
+                ])?
+                assert created_find.status == 0 && created_find.out.contains("created doc enemy-spawn-race (ENG-3)")
+
+                // Create an ordinary issue too (ENG-4).
+                assert cli_as(root, ["new", "Fix spawn ordering", "--stream", "ENG"])?.status == 0
+
+                // Docs and findings are excluded from Ready Frontier and board view.
+                let claimed = applied(cli_as(root, ["claim", "--ready", "ENG", "--json"])?)?
+                assert claimed.claim is .Some(c) && c.node == "ENG-4"
+                assert cli_as(root, ["claim", "--ready", "ENG"])?.status == 5
+                let board = cli_as(root, ["view", "board"])?
+                assert board.status == 0 && board.out.contains("ENG-4")
+                assert !board.out.contains("ENG-1") && !board.out.contains("ENG-2") && !board.out.contains("ENG-3")
+
+                // BM25F search indexes body@1 of docs and findings.
+                let found = cli_as(root, ["search", "collision masks"])?
+                assert found.status == 0 && found.out.contains("ENG-3")
+
+                // List and filter: all, --kind, --area, --near.
+                let all_docs = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--json"])?.out)?
+                assert all_docs.len() == 3
+                let findings = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--kind", "finding", "--json"])?.out)?
+                assert findings.len() == 1 && findings[0].slug == "enemy-spawn-race"
+                let storage = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--area", "storage", "--json"])?.out)?
+                assert storage.len() == 1 && storage[0].slug == "merkle-log"
+                let near_file = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--near", "src/rooms/boss.gleam", "--json"])?.out)?
+                assert near_file.len() == 1 && near_file[0].slug == "enemy-spawn-race"
+                let near_dir = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--near", "./src/", "--json"])?.out)?
+                assert near_dir.len() == 1 && near_dir[0].slug == "enemy-spawn-race"
+                let near_miss = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--near", "src/room", "--json"])?.out)?
+                assert near_miss.is_empty()
+
+                // View by slug and by NodeKey (both plain and --json).
+                let view_slug = cli_as(root, ["doc", "orchestrator"])?
+                assert view_slug.status == 0 && view_slug.out.contains("orchestrator  (ENG-1)  Orchestrator guide")
+                assert view_slug.out.contains("Coordinates swarm workers via leases.")
+                let view_key = std.json.decode<DocDetailDoc>(cli_as(root, ["doc", "ENG-3", "--json"])?.out)?
+                assert view_key.slug == "enemy-spawn-race" && view_key.confidence == .Some("suspected")
+                assert view_key.paths == ["src/enemy.gleam", "src/rooms"]
+                assert view_key.body == .Some("Spawning enemies before room init drops collision masks.")
+                assert cli_as(root, ["doc", "no-such-doc"])?.status == 3
+
+                // Upsert existing doc without creating a duplicate, and without repeating --title!
+                let upd1 = cli_as(root, [
+                    "doc", "enemy-spawn-race", "--confidence", "confirmed",
+                    "--body", "Confirmed via deterministic replay seed 42.",
+                ])?
+                assert upd1.status == 0 && upd1.out.contains("updated doc enemy-spawn-race (ENG-3)")
+                let upd2 = cli_as(root, ["doc", "enemy-spawn-race", "--title", "Enemy spawn race (confirmed)"])?
+                assert upd2.status == 0 && upd2.out.contains("updated doc enemy-spawn-race (ENG-3)")
+
+                let after_list = std.json.decode<Vec<DocListItem>>(cli_as(root, ["doc", "--json"])?.out)?
+                assert after_list.len() == 3
+                let after_detail = std.json.decode<DocDetailDoc>(cli_as(root, ["doc", "enemy-spawn-race", "--json"])?.out)?
+                assert after_detail.key == "ENG-3"
+                assert after_detail.title == "Enemy spawn race (confirmed)"
+                assert after_detail.confidence == .Some("confirmed")
+                assert after_detail.body == .Some("Confirmed via deterministic replay seed 42.")
+
+                // Web route GET /s/ENG/docs and ?kind=finding render cleanly over HTTP.
+                let page_req = http.ClientRequest.get("http://local/s/ENG/docs").with_header("Authorization", "Bearer ${root}")?
+                let page = http.Call.execute(page_req)?
+                assert page.status == 200
+                let html = page.text()?
+                assert html.contains("orchestrator") && html.contains("enemy-spawn-race") && html.contains("merkle-log")
+                let filt_req = http.ClientRequest.get("http://local/s/ENG/docs?kind=finding").with_header("Authorization", "Bearer ${root}")?
+                let filt = http.Call.execute(filt_req)?
+                assert filt.status == 200
+                let filt_html = filt.text()?
+                assert filt_html.contains("enemy-spawn-race") && !filt_html.contains("merkle-log")
+            }
+        }
+    }
+}

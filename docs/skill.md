@@ -116,6 +116,9 @@ drip spawn bot-1 --under KEY --rights read,write,claim --depth 0 --ttl 2h --save
 drip revoke ID                                             # revoke cap_... or p_... and every descendant immediately
 drip log --verify                                          # verify hash chain, payloads, and Merkle root
 drip backup drip-backup.db                                 # verified online copy of local SQLite DB (no server needed)
+drip attach CORE                                           # bind repo (and git worktrees) to stream via drip.toml (no tokens)
+drip doc orchestrator --title "Orchestrator" --kind wiki --body -  # upsert slug-addressed doc/decision/prd/finding
+drip doc --near src/auth                                   # find recorded traps/findings matching a file or directory path
 ```
 
 In a browser, `/control` shows pending gates, expiring leases, and active workers live; `/s/STREAM/dag?at=SEQ`, `/n/KEY?at=SEQ` and `GET /api/v1/replay?at=SEQ` rewind the workspace to any event.

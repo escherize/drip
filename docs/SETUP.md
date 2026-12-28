@@ -12,7 +12,9 @@ drip is an issue tracker that people and coding agents share: one binary, one SQ
 
 ## 1. Install the binary
 
-Linux x86_64 with glibc 2.38 or later (`ldd --version` prints yours) — check the latest tag on the [GitHub releases page](https://github.com/escherize/drip/releases/latest), set `ver` to that tag, and verify checksums before extracting:
+Prebuilt release tarballs are published on the [GitHub releases page](https://github.com/escherize/drip/releases/latest) for **Linux x86_64** (glibc 2.38 or later; `ldd --version` prints yours) and **macOS Apple Silicon (`darwin-arm64`)**. Set `ver` to the latest release tag and verify checksums before extracting:
+
+**Linux x86_64 (glibc ≥ 2.38):**
 
 ```sh
 cd "$(mktemp -d)"
@@ -20,12 +22,24 @@ ver=vX.Y.Z   # replace with the latest release tag from https://github.com/esche
 base="https://github.com/escherize/drip/releases/download/$ver"
 curl -fsSLO "$base/drip-$ver-linux-x86_64.tar.gz"
 curl -fsSLO "$base/SHA256SUMS.txt"
-sha256sum -c SHA256SUMS.txt && tar -xzf "drip-$ver-linux-x86_64.tar.gz"
+grep -F "drip-$ver-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c - && tar -xzf "drip-$ver-linux-x86_64.tar.gz"
 install -D -m 755 "drip-$ver-linux-x86_64/drip" ~/.local/bin/drip
 install -D -m 755 "drip-$ver-linux-x86_64/install-systemd.sh" ~/.local/share/drip/install-systemd.sh
 ```
 
-Anywhere else, including Ubuntu 22.04 (glibc 2.35) and Debian 12 (glibc 2.36), build from source with [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or later:
+**macOS Apple Silicon (`darwin-arm64`):**
+
+```sh
+cd "$(mktemp -d)"
+ver=vX.Y.Z   # replace with the latest release tag from https://github.com/escherize/drip/releases/latest
+base="https://github.com/escherize/drip/releases/download/$ver"
+curl -fsSLO "$base/drip-$ver-darwin-arm64.tar.gz"
+curl -fsSLO "$base/SHA256SUMS.txt"
+grep -F "drip-$ver-darwin-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - && tar -xzf "drip-$ver-darwin-arm64.tar.gz"
+install -d ~/.local/bin && install -m 755 "drip-$ver-darwin-arm64/drip" ~/.local/bin/drip
+```
+
+Anywhere else — including Intel macOS, Linux arm64, Ubuntu 22.04 (glibc 2.35), and Debian 12 (glibc 2.36) — build from source with [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or later:
 
 ```sh
 git clone https://github.com/escherize/drip && cd drip

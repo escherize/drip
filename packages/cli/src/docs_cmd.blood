@@ -1,0 +1,411 @@
+/// drip.cli — `drip doc`: standalone slug-addressable docs and path-indexed findings.
+///
+/// Standalone docs (`wiki`, `decision`, `prd`) and codebase `finding`s are ordinary nodes with
+/// labels `kind=doc` (or `kind=finding`), `slug=<slug>`, `doc_kind=<k>`, optional `area`, `paths`
+/// and `confidence`, and their Markdown content in `body@1`. They stay off the Ready Frontier and
+/// Kanban board while remaining full-text searchable and replayable.
+namespace drip.cli
+
+/// What `drip doc --help` says beyond its first line.
+priv const DOC_HELP: str = """
+    Standalone docs (wiki, decision, prd) and path-indexed codebase findings live as nodes
+    labelled kind=doc or kind=finding with body@1 Markdown, kept off the Ready Frontier and board.
+    Without SLUG this lists docs in a stream; with SLUG and no write flags it prints that doc
+    (by slug or issue key such as DRIP-42); with --title, --body, --kind, --area, --paths or
+    --confidence it creates or updates the doc in place:
+      drip doc --near src/rooms.gleam
+      drip doc orchestrator
+      drip doc orchestrator --title "Orchestrator guide" --kind wiki --body -
+      drip doc enemy-spawn-race --title "Enemy spawn race" --kind finding --paths src/enemy.gleam --confidence suspected --body "..."
+      drip doc enemy-spawn-race --confidence confirmed --body "Verified on replay"
+    """
+
+/// Maximum length of a doc slug, in ASCII bytes.
+priv const MAX_DOC_SLUG: u64 = 80
+
+/// One doc entry in `drip doc --json`.
+@derive(std.Json)
+priv struct DocListItem {
+    key: str
+    slug: str
+    doc_kind: str
+    title: str
+    area: Option<str> = .None
+    paths: Vec<str> = []
+    confidence: Option<str> = .None
+    updated_at: u64
+    updated_seq: u64
+}
+
+/// Full doc view in `drip doc SLUG --json`.
+@derive(std.Json)
+priv struct DocDetailDoc {
+    key: str
+    slug: str
+    doc_kind: str
+    title: str
+    area: Option<str> = .None
+    paths: Vec<str> = []
+    confidence: Option<str> = .None
+    body: Option<str> = .None
+    node: drip.server.NodeDoc
+    blocks: Vec<drip.server.BlockDoc>
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation and path matching
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_doc_slug_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+priv fn is_doc_slug_char(c: u8) -> bool { is_doc_slug_start(c) || c == '-' || c == '_' }
+
+/// Whether `s` is a valid doc slug: lowercase ASCII `a-z 0-9 - _`, 1..=80 bytes, starting with alnum.
+pub fn is_valid_doc_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_DOC_SLUG || !is_doc_slug_start(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        if !is_doc_slug_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn validate_doc_slug(raw: str) -> str fails { CliError } {
+    if !is_valid_doc_slug(raw) {
+        fail CliError.usage("doc slug ${echoed(raw)} must be 1 to ${MAX_DOC_SLUG} lowercase ASCII characters (a-z, 0-9, '-', '_'), starting with a letter or digit")
+    }
+    raw.clone()
+}
+
+priv fn validate_doc_kind(raw: str) -> str fails { CliError } {
+    let t = raw.trim()
+    match t {
+        "wiki" | "decision" | "prd" | "finding" => t,
+        _ => fail CliError.usage("--kind must be wiki, decision, prd or finding, not ${echoed(raw)}"),
+    }
+}
+
+priv fn validate_confidence(raw: str) -> str fails { CliError } {
+    let t = raw.trim()
+    match t {
+        "suspected" | "confirmed" => t,
+        _ => fail CliError.usage("--confidence must be suspected or confirmed, not ${echoed(raw)}"),
+    }
+}
+
+/// Normalizes a repo path for prefix matching: trims whitespace, strips leading `./` and trailing `/`.
+pub fn normalize_doc_path(raw: str) -> str {
+    let t = raw.trim()
+    while t.starts_with("./") { t = t[2..].clone() }
+    if t == "." { return "" }
+    while t.len() > 1 && t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    if t == "/" { return "" }
+    t
+}
+
+/// Bidirectional path prefix match on `/` boundaries against a comma-separated `paths` label.
+pub fn path_matches_near(recorded_csv: str, query_raw: str) -> bool {
+    let q = normalize_doc_path(query_raw)
+    if q.is_empty() { return false }
+    for part in std.text.split(recorded_csv, ",") {
+        let r = normalize_doc_path(part)
+        if r.is_empty() { continue }
+        if r == q { return true }
+        if r.len() > q.len() && r.starts_with(q) && r.byte(q.len()) == '/' { return true }
+        if q.len() > r.len() && q.starts_with(r) && q.byte(r.len()) == '/' { return true }
+    }
+    false
+}
+
+priv fn validate_paths(raw: str) -> str fails { CliError } {
+    let out: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        let norm = normalize_doc_path(part)
+        if !norm.is_empty() { out.push(norm) }
+    }
+    if out.is_empty() { fail CliError.usage("--paths must contain at least one file path") }
+    let joined = std.text.join(out, ",")
+    let _ = drip.server.label("paths", joined) catch { e => fail bad_input(e) }
+    joined
+}
+
+priv fn validate_area(raw: str) -> str fails { CliError } {
+    let t = raw.trim()
+    if t.is_empty() { fail CliError.usage("--area must not be empty") }
+    let _ = drip.server.label("area", t) catch { e => fail bad_input(e) }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_doc_node(n: drip.server.NodeDoc) -> bool {
+    n.labels.get_view("kind") is .Some(k) && drip.state.is_doc_kind(k)
+}
+
+priv fn node_doc_kind(n: drip.server.NodeDoc) -> str {
+    if n.labels.get_cloned("doc_kind") is .Some(dk) && !dk.is_empty() { return dk }
+    if n.labels.get_view("kind") == .Some(drip.state.FINDING_KIND) { return "finding" }
+    "wiki"
+}
+
+priv fn node_doc_paths(n: drip.server.NodeDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(raw) = n.labels.get_cloned("paths") else { return out }
+    for p in std.text.split(raw, ",") {
+        let t = p.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn doc_list_item(n: drip.server.NodeDoc) -> DocListItem {
+    DocListItem {
+        key: n.key.clone(),
+        slug: n.labels.get_cloned("slug") ?? n.key.clone(),
+        doc_kind: node_doc_kind(n),
+        title: n.title.clone(),
+        area: n.labels.get_cloned("area"),
+        paths: node_doc_paths(n),
+        confidence: n.labels.get_cloned("confidence"),
+        updated_at: n.updated_at,
+        updated_seq: n.updated_seq,
+    }
+}
+
+/// The newest `body@1` block's text, or `.None` if absent or redacted.
+priv fn latest_doc_body(blocks: Vec<drip.server.BlockDoc>) -> Option<str> {
+    let out: Option<str> = .None
+    for b in blocks {
+        if b.schema == BODY || b.schema.starts_with("body@") {
+            out = if b.redacted { .None } else { b.body.clone() }
+        }
+    }
+    out
+}
+
+priv fn doc_line(it: DocListItem) -> str {
+    let out = "${terminal_text(it.slug)}  [${terminal_text(it.doc_kind)}]  ${it.key}"
+    if it.area is .Some(a) { out.push("  [area=${terminal_text(a)}]") }
+    if it.confidence is .Some(c) { out.push("  [${terminal_text(c)}]") }
+    out.push("  ${terminal_text(it.title)}")
+    if !it.paths.is_empty() { out.push("  (${terminal_text(std.text.join(it.paths, ", "))})") }
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command execution
+// ---------------------------------------------------------------------------------------------
+
+priv fn doc_command(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Stdio } fails { CliError } {
+    if inv.operands.is_empty() {
+        only(inv, "doc", 0, ["--stream", "--kind", "--area", "--near"])?
+        return doc_list(s, inv, as_json)?
+    }
+    let has_write = inv.has("--title")
+        || inv.has("--kind")
+        || inv.has("--area")
+        || inv.has("--paths")
+        || inv.has("--confidence")
+        || inv.has("--body")
+    if !has_write {
+        only(inv, "doc SLUG", 1, ["--stream"])?
+        return doc_show(s, inv, as_json)?
+    }
+    only(inv, "doc SLUG", 1, ["--stream", "--title", "--kind", "--area", "--paths", "--confidence", "--body", "--idem"])?
+    doc_upsert(s, inv, idem, as_json)?
+}
+
+priv fn stream_nodes_of(s: Server, stream: drip.domain.StreamKey) -> Vec<drip.server.NodeDoc>
+    needs { http.Call } fails { CliError } {
+    decoded<Vec<drip.server.NodeDoc>>(s.get("/streams/${stream.as_str()}/nodes")?)?
+}
+
+priv fn doc_list(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let named = named_stream(inv.value("--stream"), "--stream", .None)?
+    let kind_filter: Option<str> = match inv.value("--kind") {
+        .Some(raw) => .Some(validate_doc_kind(raw)?),
+        .None => .None,
+    }
+    let area_filter: Option<str> = match inv.value("--area") {
+        .Some(raw) => .Some(validate_area(raw)?),
+        .None => .None,
+    }
+    let near_filter: Option<str> = match inv.value("--near") {
+        .Some(raw) => {
+            if normalize_doc_path(raw).is_empty() { fail CliError.usage("--near must be a non-empty path") }
+            .Some(raw.clone())
+        },
+        .None => .None,
+    }
+    let stream = stream_or_default(s, named)?
+    let items: Vec<DocListItem> = []
+    let text = ""
+    for n in stream_nodes_of(s, stream)? {
+        if !is_doc_node(n) { continue }
+        if kind_filter is .Some(want) && node_doc_kind(n) != want { continue }
+        if area_filter is .Some(want) && n.labels.get_view("area") != .Some(want) { continue }
+        if near_filter is .Some(q) && !path_matches_near(n.labels.get_cloned("paths") ?? "", q) { continue }
+        let it = doc_list_item(n)
+        text.push(doc_line(it))
+        items.push(it)
+    }
+    either<Vec<DocListItem>>(as_json, items, text)
+}
+
+priv fn doc_show(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let raw = inv.operands[0].clone()
+    let named = named_stream(inv.value("--stream"), "--stream", .None)?
+    let found: Option<drip.server.NodeDoc> = .None
+    if is_valid_doc_slug(raw) {
+        let stream = stream_or_default(s, named)?
+        for n in stream_nodes_of(s, stream)? {
+            if is_doc_node(n) && n.labels.get_view("slug") == .Some(raw) {
+                found = .Some(n.clone())
+                break
+            }
+        }
+        if found is .None && (try node_key(raw)) is .Ok(k) && k.stream() == stream {
+            found = (try node_doc_of(s, k.as_str())).ok()
+        }
+        if found is .None {
+            fail CliError.of(.NotFound, "not_found", "doc '${raw}' not found in stream ${stream.as_str()}")
+        }
+    } else if (try node_key(raw)) is .Ok(k) {
+        if named is .Some(st) && k.stream() != st {
+            fail CliError.usage("${k.as_str()} is not in stream ${st.as_str()}")
+        }
+        found = .Some(node_doc_of(s, k.as_str())?)
+    } else {
+        let _ = validate_doc_slug(raw)?
+    }
+    let .Some(n) = found else { fail CliError.of(.NotFound, "not_found", "doc '${raw}' not found") }
+    let blocks = decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${n.key}/blocks")?)?
+    let body = latest_doc_body(blocks)
+    let detail = DocDetailDoc {
+        key: n.key.clone(),
+        slug: n.labels.get_cloned("slug") ?? n.key.clone(),
+        doc_kind: node_doc_kind(n),
+        title: n.title.clone(),
+        area: n.labels.get_cloned("area"),
+        paths: node_doc_paths(n),
+        confidence: n.labels.get_cloned("confidence"),
+        body: body.clone(),
+        node: n.clone(),
+        blocks,
+    }
+    if as_json { return json_reply<DocDetailDoc>(detail) }
+    let text = "${terminal_text(detail.slug)}  (${detail.key})  ${terminal_text(detail.title)}\n"
+    text.push("kind        ${terminal_text(detail.doc_kind)}\n")
+    if detail.area is .Some(a) { text.push("area        ${terminal_text(a)}\n") }
+    if !detail.paths.is_empty() { text.push("paths       ${terminal_text(std.text.join(detail.paths, ", "))}\n") }
+    if detail.confidence is .Some(c) { text.push("confidence  ${terminal_text(c)}\n") }
+    text.push("updated     ${when(n.updated_at)}  seq=${n.updated_seq}\n")
+    if body is .Some(md) {
+        text.push("\n${md}")
+        if !md.ends_with("\n") { text.push("\n") }
+    }
+    reply(text)
+}
+
+priv fn doc_body_option(inv: Invocation) -> Option<str> needs { std.sys.Stdio } fails { CliError } {
+    let .Some(given) = inv.value("--body") else { return .None }
+    let text = if given == "-" {
+        let from_in = body_from_stdin()?
+        if from_in.trim().is_empty() { fail CliError.usage("--body - reads the body from stdin, which held none") }
+        from_in
+    } else {
+        if given.trim().is_empty() { fail CliError.usage("--body must not be empty") }
+        given.clone()
+    }
+    check_block(text)?
+    .Some(text)
+}
+
+priv fn doc_upsert(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Stdio } fails { CliError } {
+    let slug = validate_doc_slug(inv.operands[0])?
+    let named = named_stream(inv.value("--stream"), "--stream", .None)?
+    let title: Option<str> = match inv.value("--title") {
+        .Some(t) => .Some(title_of(t)?.as_str()),
+        .None => .None,
+    }
+    let kind: Option<str> = match inv.value("--kind") {
+        .Some(k) => .Some(validate_doc_kind(k)?),
+        .None => .None,
+    }
+    let area: Option<str> = match inv.value("--area") {
+        .Some(a) => .Some(validate_area(a)?),
+        .None => .None,
+    }
+    let paths: Option<str> = match inv.value("--paths") {
+        .Some(p) => .Some(validate_paths(p)?),
+        .None => .None,
+    }
+    let confidence: Option<str> = match inv.value("--confidence") {
+        .Some(c) => .Some(validate_confidence(c)?),
+        .None => .None,
+    }
+    let body = doc_body_option(inv)?
+    let stream = stream_or_default(s, named)?
+    let existing: Option<drip.server.NodeDoc> = .None
+    for n in stream_nodes_of(s, stream)? {
+        if is_doc_node(n) && n.labels.get_view("slug") == .Some(slug) {
+            existing = .Some(n.clone())
+            break
+        }
+    }
+    match existing {
+        .None => {
+            let .Some(t) = title else {
+                fail CliError.usage("doc '${slug}' does not exist in stream ${stream.as_str()}; pass --title T to create it")
+            }
+            let dk = kind ?? "wiki"
+            let node_kind: str = if dk == "finding" { drip.state.FINDING_KIND } else { drip.state.DOC_KIND }
+            let labels: Map<str, str> = Map.new()
+            labels.insert("kind", node_kind)
+            labels.insert("slug", slug.clone())
+            labels.insert("doc_kind", dk)
+            if area is .Some(a) { labels.insert("area", a) }
+            if paths is .Some(p) { labels.insert("paths", p) }
+            if confidence is .Some(c) { labels.insert("confidence", c) }
+            let node = drip.server.NodeBody { title: t, parent: .None, labels: .Some(labels), body }
+            let doc = create_node(s, stream, node, idem)?
+            either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", "doc ${slug} (${doc.node ?? ""})"))
+        },
+        .Some(cur) => {
+            let labels: Map<str, str> = Map.new()
+            if kind is .Some(dk) {
+                labels.insert("doc_kind", dk.clone())
+                let nk: str = if dk == "finding" { drip.state.FINDING_KIND.clone() } else { drip.state.DOC_KIND.clone() }
+                labels.insert("kind", nk)
+            }
+            if area is .Some(a) { labels.insert("area", a) }
+            if paths is .Some(p) { labels.insert("paths", p) }
+            if confidence is .Some(c) { labels.insert("confidence", c) }
+            let last: Option<drip.server.AppliedDoc> = .None
+            if title is .Some(_) || labels.len() > 0 {
+                let upd = drip.server.UpdateBody {
+                    title,
+                    labels: if labels.len() > 0 { .Some(labels) } else { .None },
+                    clear: .None,
+                    expected_node_seq: .None,
+                    fence: .None,
+                }
+                let d = s.write(.Patch, "/nodes/${cur.key}", std.json.encode<drip.server.UpdateBody>(upd), idem)?
+                last = .Some(d)
+            }
+            if body is .Some(text) {
+                let blk_idem = if last is .Some(_) { second_key(idem) } else { idem.clone() }
+                let bdoc = s.write(.Post, "/nodes/${cur.key}/blocks", block_body(BODY, text, .None, .None), blk_idem)?
+                last = .Some(bdoc)
+            }
+            let .Some(final_doc) = last else {
+                fail CliError.of(.NothingToDo, "nothing_to_do", "nothing to update on doc '${slug}'")
+            }
+            either<drip.server.AppliedDoc>(as_json, final_doc, outcome(final_doc, "updated", "doc ${slug} (${cur.key})"))
+        },
+    }
+}
