@@ -40,22 +40,31 @@ test "systemd and launchd templates escape special characters and honor flags" {
     let plain_unit = render_systemd_unit("/opt/drip", fake_cfg("/data/drip.db", "127.0.0.1", 4747, false), false)
     assert !plain_unit.contains("DRIP_TRUST_TAILSCALE") && !plain_unit.contains("--demo")
 
-    let plist = render_launchd_plist("/opt/drip", fake_cfg("/Users/a&b/drip.db", "127.0.0.1", 4848, true), "/Users/a&b/drip.log", true)
+    let plist = render_launchd_plist("/opt/drip", fake_cfg("/Users/a&b/drip.db", "127.0.0.1", 4848, true), "/Users/a&b/drip.log", true, .Resident)
     assert plist.contains("<string>com.escherize.drip</string>")
     assert plist.contains("<string>/Users/a&amp;b/drip.db</string>")
     assert plist.contains("<string>4848</string>") && plist.contains("<string>--demo</string>")
     assert plist.contains("<key>DRIP_TRUST_TAILSCALE</key>") && plist.contains("<integer>63</integer>")
+    assert plist.contains("<key>RunAtLoad</key>\n  <true/>")
+
+    let idle_cfg = drip.server.ServerConfig { idle_timeout_secs: 1800, ..fake_cfg("/data/drip.db", "127.0.0.1", 4747, false) }
+    let idle_unit = render_systemd_unit("/opt/drip", idle_cfg, false)
+    assert idle_unit.contains("--idle-timeout 1800\n")
+    let idle_plist = render_launchd_plist("/opt/drip", idle_cfg, "/Users/a/drip.log", false, .OnDemand)
+    assert idle_plist.contains("<string>--idle-timeout</string>\n    <string>1800</string>")
+    assert idle_plist.contains("<key>RunAtLoad</key>\n  <false/>")
 }
 
 test "daemon-only flags are refused without --daemon and bad daemon flags fail cleanly" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
-            for flag in ["--dry-run", "--uninstall", "--trust-tailscale"] {
+            for flag in ["--dry-run", "--uninstall", "--trust-tailscale", "--on-demand"] {
                 let r = refusal(cli(["up", flag.clone(), "--json-errors"])?)?
                 assert r.exit == 2 && r.code == "usage" && r.message.contains("requires --daemon")
             }
             let b = refusal(cli(["up", "--bin", "/bin/true", "--json-errors"])?)?
             assert b.exit == 2 && b.code == "usage" && b.message.contains("requires --daemon")
+            assert server_config(invocation(["up", "--idle-timeout", "30m"])?)?.idle_timeout_secs == 1800
         }
     }
 
@@ -256,5 +265,222 @@ test "DaemonSys.Live uid captures stdout and daemon dry-run accepts symlinked bi
             let doc = std.json.decode<DaemonDoc>(r.out)?
             assert doc.warnings.is_empty() && doc.unit_text is .Some(u) && u.contains("ExecStart=\"${link}\" up ")
         }
+    }
+}
+
+/// Test `DaemonSys` that also flips `awake` when a start/kickstart command is invoked.
+priv layer WakeDaemonSys(
+    platform: ServicePlatform,
+    awake: Shared<std.sync.Mutex<bool>>,
+    recorded: Shared<std.sync.Mutex<Vec<str>>>,
+): DaemonSys {
+    fn detect() -> ServicePlatform { platform }
+
+    fn run_cmd(argv: Vec<str>) -> ServiceCmdOut fails { CliError } {
+        let joined = std.text.join(argv, " ")
+        Shared.with_mutex<Vec<str>, ()>(recorded, { mut log: Vec<str> => log.push(joined.clone()) })
+        if joined.contains("start drip.service") || joined.contains("kickstart ") {
+            Shared.with_mutex<bool, ()>(awake, { mut up: bool => up = true })
+        }
+        ServiceCmdOut { ok: true, stdout: "", stderr: "" }
+    }
+
+    fn uid() -> str fails { CliError } { "501" }
+}
+
+/// Test `http.Call` wrapper that simulates a sleeping daemon (connection refused) until `awake` is true.
+priv layer SleepingCall(awake: Shared<std.sync.Mutex<bool>>): http.Call needs { http.Call } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let up = Shared.with_mutex<bool, bool>(awake, { mut x: bool => x })
+        if !up {
+            fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "connection refused" } }
+        }
+        http.Call.open(req)?
+    }
+    ..
+}
+
+test "on-demand install pre-founds DB, saves profile, and leaves service sleeping on systemd and launchd" {
+    provide { std.sys.Host } {
+        // Linux systemd --user
+        let dir = std.r#test.TempDir.with_prefix("drip-ondemand-sysd-")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("HOME", dir.path()), ("USER", "ada")])?
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Env.Fixed(env),
+            FakeDaemonSys(.SystemdUser, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            let first = up_daemon(invocation(["up", "--daemon", "--on-demand", "--idle-timeout", "30m", "--bin", "/bin/true", "--port", "4751"])?, false)?
+            assert first.out.contains("on-demand") && first.out.contains("sleeping (0 MB RAM)")
+            assert first.out.contains("auto-sleeps after 1800s")
+            assert first.out.contains("founded a new workspace") && first.out.contains("saved login profile 'default'")
+            assert first.out.contains("root token (shown once")
+
+            let db = "${dir.path()}/.local/share/drip/drip.db"
+            let unit = "${dir.path()}/.config/systemd/user/drip.service"
+            assert std.sys.Fs.exists(db)? && std.sys.Fs.stat(db)?.mode & 63 == 0
+            let unit_text = std.sys.Fs.read_text(unit)?
+            assert unit_text.contains("--port 4751") && unit_text.contains("--idle-timeout 1800")
+            let cfg = load_config()?
+            assert cfg.default == .Some("default")
+            assert cfg.profiles.get_view("default") is .Some(prof) && prof.url == "http://127.0.0.1:4751"
+
+            let second = up_daemon(invocation(["up", "--daemon", "--on-demand", "--idle-timeout", "30m", "--bin", "/bin/true", "--port", "4751", "--json"])?, true)?
+            let doc = std.json.decode<DaemonDoc>(second.out)?
+            assert doc.action == "install" && !doc.running && doc.on_demand && !doc.founded
+        }
+        let cmds = Shared.with_mutex<Vec<str>, Vec<str>>(rec, { mut log: Vec<str> => log.clone() })
+        assert cmds.contains("systemctl --user daemon-reload")
+        assert cmds.contains("systemctl --user disable drip.service")
+        assert !cmds.any({ c => c.contains(" enable ") || c.contains(" restart ") })
+
+        // macOS launchd
+        let mac_dir = std.r#test.TempDir.with_prefix("drip-ondemand-mac-")?
+        defer mac_dir.close() ?? ()
+        let mac_rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move mac_rec)
+        provide {
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", mac_dir.path()), ("USER", "ada")])?),
+            FakeDaemonSys(.Launchd, .None, mac_rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            let res = up_daemon(invocation(["up", "--daemon", "--on-demand", "--idle-timeout", "30m", "--bin", "/bin/true", "--port", "4752", "--json"])?, true)?
+            let doc = std.json.decode<DaemonDoc>(res.out)?
+            assert doc.platform == "launchd" && doc.action == "install" && !doc.running && doc.on_demand && doc.founded && doc.profile == .Some("default")
+            let plist = "${mac_dir.path()}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist"
+            let xml = std.sys.Fs.read_text(plist)?
+            assert xml.contains("<key>RunAtLoad</key>\n  <false/>")
+            assert xml.contains("<string>--idle-timeout</string>\n    <string>1800</string>")
+            assert xml.contains("<string>4752</string>")
+        }
+        let mac_cmds = Shared.with_mutex<Vec<str>, Vec<str>>(mac_rec, { mut log: Vec<str> => log.clone() })
+        assert mac_cmds.contains("launchctl bootout gui/501 ${mac_dir.path()}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist")
+        assert !mac_cmds.any({ c => c.contains("bootstrap") || c.contains("kickstart") })
+    }
+}
+
+test "try_auto_wake enforces guardrails and wakes matching systemd and launchd services" {
+    provide { std.sys.Host } {
+        // Excluded commands must never auto-wake; normal workspace commands may.
+        for blocked in [Op.Status, Op.Health, Op.Up, Op.Login, Op.Attach, Op.Skill, Op.Backup, Op.Profile] {
+            assert !auto_wake_allowed_op(blocked)
+        }
+        for allowed in [Op.List, Op.New, Op.Show, Op.Edit, Op.Claim, Op.Done, Op.Whoami, Op.Dag, Op.Wait, Op.Inbox] {
+            assert auto_wake_allowed_op(allowed)
+        }
+
+        // SystemdUser guardrails + wake
+        let dir = std.r#test.TempDir.with_prefix("drip-wake-sysd-")?
+        defer dir.close() ?? ()
+        let unit_path = "${dir.path()}/.config/systemd/user/drip.service"
+        let _ = write_service_file(unit_path, render_systemd_unit("/bin/true", fake_cfg("${dir.path()}/drip.db", "127.0.0.1", 4747, false), false))?
+
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Stdio.Capture,
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.path())])?),
+            FakeDaemonSys(.SystemdUser, .None, rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            // Remote, LAN, HTTPS, and mismatched ports must all be refused with zero commands run.
+            assert !try_auto_wake("https://team.example")
+            assert !try_auto_wake("http://10.0.0.2:4747")
+            assert !try_auto_wake("https://127.0.0.1:4747")
+            assert !try_auto_wake("http://127.0.0.1:4888")
+            assert !try_auto_wake("http://127.0.0.1:474")
+            assert Shared.with_mutex<Vec<str>, u64>(rec, { mut log: Vec<str> => log.len() }) == 0
+
+            // Matching loopback URL wakes the service and returns true.
+            assert try_auto_wake("http://127.0.0.1:4747")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("drip: waking local daemon...")
+            assert try_auto_wake("http://localhost:4747")
+        }
+        let cmds = Shared.with_mutex<Vec<str>, Vec<str>>(rec, { mut log: Vec<str> => log.clone() })
+        assert cmds == ["systemctl --user start drip.service", "systemctl --user start drip.service"]
+
+        // DRIP_NO_AUTO_WAKE=1 disables auto-wake completely.
+        let rec_off = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec_off)
+        provide {
+            std.sys.Stdio.Capture,
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.path()), ("DRIP_NO_AUTO_WAKE", "1")])?),
+            FakeDaemonSys(.SystemdUser, .None, rec_off),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            assert !try_auto_wake("http://127.0.0.1:4747")
+            assert Shared.with_mutex<Vec<str>, u64>(rec_off, { mut log: Vec<str> => log.len() }) == 0
+        }
+
+        // Launchd guardrails + wake
+        let mac_dir = std.r#test.TempDir.with_prefix("drip-wake-mac-")?
+        defer mac_dir.close() ?? ()
+        let plist_path = "${mac_dir.path()}/Library/LaunchAgents/${LAUNCHD_LABEL}.plist"
+        let _ = write_service_file(plist_path, render_launchd_plist("/bin/true", fake_cfg("${mac_dir.path()}/drip.db", "127.0.0.1", 4753, false), "${mac_dir.path()}/drip.log", false, .OnDemand))?
+        let mac_rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move mac_rec)
+        provide {
+            std.sys.Stdio.Capture,
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", mac_dir.path())])?),
+            FakeDaemonSys(.Launchd, .None, mac_rec),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+        } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            assert !try_auto_wake("http://127.0.0.1:4754")
+            assert try_auto_wake("http://127.0.0.1:4753")
+        }
+        let mac_cmds = Shared.with_mutex<Vec<str>, Vec<str>>(mac_rec, { mut log: Vec<str> => log.clone() })
+        assert mac_cmds == [
+            "launchctl bootstrap gui/501 ${plist_path}",
+            "launchctl kickstart gui/501/${LAUNCHD_LABEL}",
+        ]
+    }
+}
+
+test "AutoWakeCall transparently retries an authenticated Server.get after initial connect failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-autowake-retry-")?
+        defer dir.close() ?? ()
+        let unit_path = "${dir.path()}/.config/systemd/user/drip.service"
+        let _ = write_service_file(unit_path, render_systemd_unit("/bin/true", fake_cfg("${dir.path()}/drip.db", "127.0.0.1", 4747, false), false))?
+
+        let awake = Shared.new_mutex<bool>(false)
+        defer Shared.release_mutex(move awake)
+        let rec = Shared.new_mutex<Vec<str>>([])
+        defer Shared.release_mutex(move rec)
+        provide {
+            std.sys.Stdio.Capture,
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.path())])?),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+            http.Call.FromClient,
+            SleepingCall(awake),
+            WakeDaemonSys(.SystemdUser, awake, rec),
+            AutoWakeCall,
+        } {
+            http.ClientStubCtrl.on_get("/api/v1/health", 200, health_ok_json())
+            http.ClientStubCtrl.on_get("/api/v1/streams", 200, "[{\"key\":\"ENG\",\"title\":\"Engineering\"}]")
+
+            // Unauthenticated health probe never triggers auto-wake.
+            assert (try Server.at("http://127.0.0.1:4747", .None)?.health()).is_err()
+            assert !Shared.with_mutex<bool, bool>(awake, { mut x: bool => x })
+
+            // Authenticated workspace GET fails to connect, wakes daemon, polls health, and retries cleanly.
+            let body = Server.at("http://127.0.0.1:4747", .Some(STRANGER))?.get("/streams")?
+            assert body == "[{\"key\":\"ENG\",\"title\":\"Engineering\"}]"
+            assert Shared.with_mutex<bool, bool>(awake, { mut x: bool => x })
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("drip: waking local daemon...")
+        }
+        let cmds = Shared.with_mutex<Vec<str>, Vec<str>>(rec, { mut log: Vec<str> => log.clone() })
+        assert cmds == ["systemctl --user start drip.service"]
     }
 }

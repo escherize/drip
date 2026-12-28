@@ -89,6 +89,7 @@ pub struct DaemonDoc {
     pub founded: bool
     pub profile: Option<str>
     pub running: bool
+    pub on_demand: bool = false
     pub commands: Vec<str>
     pub warnings: Vec<str>
     pub unit_text: Option<str>
@@ -104,6 +105,7 @@ priv struct DaemonPlan {
     log_path: Option<str>
     connect_url: str
     trust_tailscale: bool
+    on_demand: bool
     dry_run: bool
     uninstall: bool
     warnings: Vec<str>
@@ -174,6 +176,7 @@ pub fn xml_escape(raw: str) -> str {
 pub fn render_systemd_unit(bin: str, cfg: drip.server.ServerConfig, trust_tailscale: bool) -> str {
     let exec = "${systemd_word(bin)} up --host ${systemd_word(cfg.host)} --port ${cfg.port} --db ${systemd_word(cfg.db_path)}"
     if cfg.demo { exec.push(" --demo") }
+    if cfg.idle_timeout_secs > 0 { exec.push(" --idle-timeout ${cfg.idle_timeout_secs}") }
     let env_line = if trust_tailscale { "Environment=DRIP_TRUST_TAILSCALE=1\n" } else { "" }
     let out = "# Written by 'drip up --daemon'; run it again to change this file.\n"
     out.push("[Unit]\nDescription=drip work graph server\n\n[Service]\nType=simple\n")
@@ -184,8 +187,15 @@ pub fn render_systemd_unit(bin: str, cfg: drip.server.ServerConfig, trust_tailsc
     out
 }
 
+/// Whether the user service starts at login/boot (`Resident`) or stays sleeping until woken (`OnDemand`).
+@derive(Copy, Eq, Show)
+pub enum StartMode {
+    Resident
+    OnDemand
+}
+
 /// The macOS `launchd` LaunchAgent plist for `plan`.
-pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: str, trust_tailscale: bool) -> str {
+pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: str, trust_tailscale: bool, mode: StartMode) -> str {
     let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
     out.push("<plist version=\"1.0\">\n<dict>\n")
@@ -200,11 +210,18 @@ pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: s
     out.push("    <string>--db</string>\n")
     out.push("    <string>${xml_escape(cfg.db_path)}</string>\n")
     if cfg.demo { out.push("    <string>--demo</string>\n") }
+    if cfg.idle_timeout_secs > 0 {
+        out.push("    <string>--idle-timeout</string>\n")
+        out.push("    <string>${cfg.idle_timeout_secs}</string>\n")
+    }
     out.push("  </array>\n")
     if trust_tailscale {
         out.push("  <key>EnvironmentVariables</key>\n  <dict>\n    <key>DRIP_TRUST_TAILSCALE</key>\n    <string>1</string>\n  </dict>\n")
     }
-    out.push("  <key>RunAtLoad</key>\n  <true/>\n")
+    match mode {
+        .OnDemand => out.push("  <key>RunAtLoad</key>\n  <false/>\n"),
+        .Resident => out.push("  <key>RunAtLoad</key>\n  <true/>\n"),
+    }
     out.push("  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n")
     out.push("  <key>Umask</key>\n  <integer>63</integer>\n")
     out.push("  <key>StandardOutPath</key>\n  <string>${xml_escape(log_path)}</string>\n")
@@ -267,6 +284,7 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
     }
     let dry_run = inv.has("--dry-run")
     let uninstall = inv.has("--uninstall")
+    let on_demand = inv.has("--on-demand")
     let service_path = match platform {
         .SystemdUser => std.path.join(home, ".config/systemd/user/drip.service"),
         .Launchd => std.path.join(home, "Library/LaunchAgents/${LAUNCHD_LABEL}.plist"),
@@ -284,6 +302,7 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
     if raw_db.is_empty() { fail CliError.usage("--db must not be empty") }
     check_no_ctrl("--db", raw_db)?
     let db = absolute_path(raw_db)?
+    let idle_timeout_secs = duration_option(inv, "--idle-timeout")? ?? 0
     let cfg = drip.server.ServerConfig {
         db_path: db.clone(),
         host: host.clone(),
@@ -291,6 +310,7 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
         demo: inv.has("--demo"),
         founder_handle: inv.value("--founder-handle") ?? (std.sys.Env.var_non_empty("USER") ?? "founder"),
         founder_name: inv.value("--founder-name") ?? "",
+        idle_timeout_secs,
     }
     let warnings: Vec<str> = []
     let trust_tailscale = inv.has("--trust-tailscale")
@@ -325,6 +345,7 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
         log_path,
         connect_url: daemon_connect_url(host, port.to_u16()),
         trust_tailscale,
+        on_demand,
         dry_run,
         uninstall,
         warnings,
@@ -334,7 +355,7 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
 priv fn unit_content(p: DaemonPlan) -> str {
     match p.platform {
         .SystemdUser => render_systemd_unit(p.bin, p.cfg, p.trust_tailscale),
-        .Launchd => render_launchd_plist(p.bin, p.cfg, p.log_path ?? "", p.trust_tailscale),
+        .Launchd => render_launchd_plist(p.bin, p.cfg, p.log_path ?? "", p.trust_tailscale, if p.on_demand { .OnDemand } else { .Resident }),
         .Unsupported => "",
     }
 }
@@ -347,6 +368,11 @@ priv fn planned_commands(p: DaemonPlan, uid: str) -> Vec<str> {
                 "rm -f ${p.service_path}",
                 "systemctl --user daemon-reload",
             ]
+        } else if p.on_demand {
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user disable drip.service",
+            ]
         } else {
             [
                 "systemctl --user daemon-reload",
@@ -358,6 +384,10 @@ priv fn planned_commands(p: DaemonPlan, uid: str) -> Vec<str> {
             [
                 "launchctl bootout gui/${uid} ${p.service_path}",
                 "rm -f ${p.service_path}",
+            ]
+        } else if p.on_demand {
+            [
+                "launchctl bootout gui/${uid} ${p.service_path}",
             ]
         } else {
             [
@@ -493,6 +523,7 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
             founded: false,
             profile: .None,
             running: false,
+            on_demand: p.on_demand && !p.uninstall,
             commands: cmds.clone(),
             warnings: p.warnings.clone(),
             unit_text: if p.uninstall { .None } else { .Some(unit.clone()) },
@@ -568,12 +599,17 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
     let backup = write_service_file(p.service_path, unit)?
 
     match p.platform {
-        .SystemdUser => {
+        .SystemdUser => if p.on_demand {
+            must_run_service(["systemctl", "--user", "daemon-reload"], p.cfg.db_path)?
+            let _ = DaemonSys.run_cmd(["systemctl", "--user", "disable", "drip.service"])?
+        } else {
             must_run_service(["systemctl", "--user", "daemon-reload"], p.cfg.db_path)?
             must_run_service(["systemctl", "--user", "enable", "drip.service"], p.cfg.db_path)?
             must_run_service(["systemctl", "--user", "restart", "drip.service"], p.cfg.db_path)?
         },
-        .Launchd => {
+        .Launchd => if p.on_demand {
+            let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
+        } else {
             let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
             must_run_service(["launchctl", "bootstrap", "gui/${uid}", p.service_path.clone()], p.cfg.db_path)?
             let _ = DaemonSys.run_cmd(["launchctl", "kickstart", "-k", "gui/${uid}/${LAUNCHD_LABEL}"])?
@@ -581,7 +617,7 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
         .Unsupported => {},
     }
 
-    wait_daemon_healthy(p)?
+    if !p.on_demand { wait_daemon_healthy(p)? }
 
     let doc = DaemonDoc {
         action: "install",
@@ -593,7 +629,8 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
         url: p.connect_url.clone(),
         founded,
         profile: saved_profile.clone(),
-        running: true,
+        running: !p.on_demand,
+        on_demand: p.on_demand,
         commands: cmds,
         warnings: p.warnings.clone(),
         unit_text: .None,
@@ -602,6 +639,94 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
     let out = either<DaemonDoc>(as_json, doc, text)
     out.notes = r.notes
     out
+}
+
+/// Returns the port if `url` is a plain-HTTP loopback URL (`http://127.0.0.1:<port>` or
+/// `http://localhost:<port>`). Remote, LAN, Tailscale, and HTTPS URLs return `.None`.
+priv fn loopback_port(url: str) -> Option<u16> {
+    let .Ok(u) = try http.parse_url(url) else { return .None }
+    if !(u.scheme is .Http) { return .None }
+    let host = std.text.ascii_lower_str(u.host)
+    if host != "127.0.0.1" && host != "localhost" { return .None }
+    .Some(u.port)
+}
+
+/// Whether a systemd unit's `ExecStart=` specifies `--port <port>` as an exact token.
+priv fn systemd_unit_matches_port(text: str, port: u16) -> bool {
+    let needle = "--port ${port}"
+    for line in std.text.lines(text) {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("ExecStart=") { continue }
+        if (try trimmed.find(needle)).ok() is .Some(idx) {
+            let after = idx + needle.len()
+            if after == trimmed.len() || trimmed.byte(after) == ' ' || trimmed.byte(after) == '\t' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether a launchd plist's `ProgramArguments` pairs `<string>--port</string>` with `<string><port></string>`.
+priv fn launchd_plist_matches_port(text: str, port: u16) -> bool {
+    let want = "<string>${port}</string>"
+    let lines = std.text.lines(text)
+    for i in 0..lines.len() {
+        if lines[i].trim() == "<string>--port</string>" && i + 1 < lines.len() && lines[i + 1].trim() == want {
+            return true
+        }
+    }
+    text.contains("<string>--port</string>${want}")
+}
+
+/// Attempts to wake a sleeping local user daemon matching `url`, polling `/api/v1/health` up to 5s.
+/// Strictly refuses unless `DRIP_NO_AUTO_WAKE` is unset, `url` is plain-HTTP loopback, and an
+/// installed user service file exists for that exact port.
+pub fn try_auto_wake(url: str) -> bool
+    needs { http.Call, DaemonSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.sys.Env.var_non_empty("DRIP_NO_AUTO_WAKE") is .Some(_) { return false }
+    let .Some(port) = loopback_port(url) else { return false }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return false }
+    let platform = DaemonSys.detect()
+    let service_path = match platform {
+        .SystemdUser => std.path.join(home, ".config/systemd/user/drip.service"),
+        .Launchd => std.path.join(home, "Library/LaunchAgents/${LAUNCHD_LABEL}.plist"),
+        .Unsupported => return false,
+    }
+    let raw: Option<str> = try std.sys.Fs.read_text(service_path)
+    let .Some(text) = raw else { return false }
+    let port_ok = match platform {
+        .SystemdUser => systemd_unit_matches_port(text, port),
+        .Launchd => launchd_plist_matches_port(text, port),
+        .Unsupported => false,
+    }
+    if !port_ok { return false }
+
+    std.sys.Stdio.eprintln("drip: waking local daemon...")
+    let started = match platform {
+        .SystemdUser => match try DaemonSys.run_cmd(["systemctl", "--user", "start", "drip.service"]) {
+            .Ok(out) => out.ok,
+            .Err(_) => false,
+        },
+        .Launchd => match try {
+            let uid = DaemonSys.uid()?
+            // If already loaded (e.g. after idle sleep), bootstrap exits non-zero and kickstart starts it.
+            let _ = DaemonSys.run_cmd(["launchctl", "bootstrap", "gui/${uid}", service_path.clone()])?
+            DaemonSys.run_cmd(["launchctl", "kickstart", "gui/${uid}/${LAUNCHD_LABEL}"])?
+        } {
+            .Ok(out) => out.ok,
+            .Err(_) => false,
+        },
+        .Unsupported => false,
+    }
+    if !started { return false }
+
+    let .Ok(srv) = try Server.at(url, .None) else { return false }
+    for i in 0..DAEMON_HEALTH_TRIES {
+        if (try srv.health()).is_ok() { return true }
+        if i + 1 < DAEMON_HEALTH_TRIES { std.sys.Clock.sleep(std.time.millis(DAEMON_HEALTH_SLEEP_MS)) }
+    }
+    false
 }
 
 priv fn format_daemon_dry_run(p: DaemonPlan, cmds: Vec<str>, unit: str) -> str {
@@ -627,7 +752,8 @@ priv fn format_daemon_installed(
 ) -> str {
     let out = ""
     if backup is .Some(b) { out.push("kept previous service file as ${b}\n") }
-    out.push("installed ${p.service_path} (${p.platform.name()})\n")
+    let mode_tag = if p.on_demand { ", on-demand" } else { "" }
+    out.push("installed ${p.service_path} (${p.platform.name()}${mode_tag})\n")
     if founded {
         out.push("founded a new workspace in ${p.cfg.db_path}\n")
         if profile is .Some(name) {
@@ -641,11 +767,26 @@ priv fn format_daemon_installed(
     } else {
         out.push("using existing workspace ${p.cfg.db_path}\n")
     }
-    out.push("listening on ${p.connect_url}\n")
-    match p.platform {
-        .SystemdUser => out.push("manage: systemctl --user status drip | journalctl --user -u drip -f | drip up --daemon --uninstall\n"),
-        .Launchd => out.push("manage: launchctl print gui/${uid}/${LAUNCHD_LABEL} | tail -f ${p.log_path ?? "~/Library/Logs/drip.log"} | drip up --daemon --uninstall\n"),
-        .Unsupported => {},
+    if p.on_demand {
+        out.push("sleeping (0 MB RAM) until your first 'drip' command wakes it for ${p.connect_url}\n")
+        if p.cfg.idle_timeout_secs > 0 {
+            out.push("auto-sleeps after ${p.cfg.idle_timeout_secs}s idle with no open streams or live leases\n")
+        }
+        match p.platform {
+            .SystemdUser => out.push("manage: systemctl --user start drip | systemctl --user status drip | journalctl --user -u drip -f | drip up --daemon --uninstall\n"),
+            .Launchd => out.push("manage: launchctl bootstrap gui/${uid} ${p.service_path} | tail -f ${p.log_path ?? "~/Library/Logs/drip.log"} | drip up --daemon --uninstall\n"),
+            .Unsupported => {},
+        }
+    } else {
+        out.push("listening on ${p.connect_url}\n")
+        if p.cfg.idle_timeout_secs > 0 {
+            out.push("auto-sleeps after ${p.cfg.idle_timeout_secs}s idle with no open streams or live leases\n")
+        }
+        match p.platform {
+            .SystemdUser => out.push("manage: systemctl --user status drip | journalctl --user -u drip -f | drip up --daemon --uninstall\n"),
+            .Launchd => out.push("manage: launchctl print gui/${uid}/${LAUNCHD_LABEL} | tail -f ${p.log_path ?? "~/Library/Logs/drip.log"} | drip up --daemon --uninstall\n"),
+            .Unsupported => {},
+        }
     }
     out
 }

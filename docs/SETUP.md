@@ -64,6 +64,14 @@ drip up --daemon              # add --demo for sample work
 drip whoami                   # scope *, expires never
 ```
 
+Want zero idle RAM until your first `drip` CLI call? Install on-demand with an idle sleep timeout:
+
+```sh
+drip up --daemon --on-demand --idle-timeout 30m
+```
+
+The service stays stopped at boot (`0 MB` RAM), wakes transparently on your first local `drip` command, and goes back to sleep after `30m` with no HTTP requests, open SSE streams, or live leases.
+
 A fresh workspace prints its root token once on stdout so your user can sign in at <http://127.0.0.1:4747/signin>. Stop and remove the service later with `drip up --daemon --uninstall` (keeps the database and profiles).
 
 ### Fallback (containers or hosts without systemd / launchd)

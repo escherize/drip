@@ -256,3 +256,46 @@ test "one database is served once, from files only their owner can read" {
         }
     }
 }
+
+test "idle sleep waits for timeout, zero open streams, and zero live leases" {
+    // Disabled when timeout is 0.
+    assert !should_idle_sleep(0, 100, 1000, 0, 0)
+    // Never sleeps before the idle window elapses or under backwards clock skew.
+    assert !should_idle_sleep(60, 100, 159, 0, 0)
+    assert !should_idle_sleep(60, 100, 90, 0, 0)
+    // Never sleeps while any SSE stream is open or any lease is live.
+    assert !should_idle_sleep(60, 100, 200, 1, 0)
+    assert !should_idle_sleep(60, 100, 200, 0, 1)
+    assert !should_idle_sleep(60, 100, 200, 2, 3)
+    // Sleeps once elapsed >= timeout with zero streams and zero live leases.
+    assert should_idle_sleep(60, 100, 160, 0, 0)
+    assert should_idle_sleep(60, 100, 250, 0, 0)
+
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        let start = drip.engine.Clock.now()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/nodes/ENG-1/claim", root, "{\"ttl\":60}")?.status == 200
+        }
+        // Past a 20s idle timeout, but ENG-1 still has a live lease.
+        drip.engine.ClockControl.advance(30)
+        assert !h.idle_sleep_ready(0, start)
+        assert !h.idle_sleep_ready(20, start)
+        // Once the lease expires, idle sleep becomes ready.
+        drip.engine.ClockControl.advance(31)
+        assert h.idle_sleep_ready(20, start)
+        // An open pulse or wait SSE stream prevents idle sleep until closed.
+        provide { DripApp(h), StaysOpen(h), http.Call.Loopback } {
+            assert opened("/pulse/stream", root, "")?.status == 200
+            assert !h.idle_sleep_ready(20, start)
+            assert opened("/api/v1/wait?mode=ready", root, "")?.status == 200
+            assert !h.idle_sleep_ready(20, start)
+            h.close_pulse(http.RequestMeta { request_id: 1 })
+            assert !h.idle_sleep_ready(20, start)
+            Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.end_wait(2) })
+            assert h.idle_sleep_ready(20, start)
+        }
+    }
+}

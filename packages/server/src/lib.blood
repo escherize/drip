@@ -17,6 +17,9 @@ pub struct ServerConfig {
     /// Who founds a new workspace. Ignored once the workspace exists.
     pub founder_handle: str
     pub founder_name: str
+    /// Exit cleanly after this many seconds with no HTTP traffic, open SSE streams, or live leases.
+    /// `0` disables idle auto-sleep.
+    pub idle_timeout_secs: u64 = 0
 }
 
 /// Why the server did not start, or stopped.
@@ -268,10 +271,13 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
     defer handle.release()
     // What an upload cut short left behind only takes up room, so failing to drop it is no reason to stop.
     if (try drip.store.Media.sweep_media()) is .Err(e) { std.sys.Stdio.eprintln("drip: cleaning up unfinished uploads failed: ${e.why}") }
+    let activity = Activity.new(drip.engine.Clock.now())
+    defer activity.release()
     // GitHub is the only host this server ever calls: over HTTPS, at public addresses.
     provide {
         std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        DripApp(handle), DripApp.Github(handle), DripApp.Blobs(handle), DripExchange(handle, running), Upkeep(handle),
+        DripApp(handle), DripApp.Github(handle), DripApp.Blobs(handle), DripExchange(handle, running), ActivityTrack(activity),
+        Upkeep(handle, cfg.idle_timeout_secs, activity),
         http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
     } {
         bound.run_on_signals(signals) catch {
@@ -284,15 +290,70 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
     std.sys.Stdio.eprintln("drip: stopped")
 }
 
-/// What the server does between requests, once a second: checkpoints a log that has grown, and
-/// `ServerState.tend`.
-priv layer Upkeep(h: view ServerHandle): http.Ticker
+/// Tracks the wall-clock second of the last HTTP request or stream close for idle auto-sleep.
+priv linear struct Activity {
+    priv at: Shared<Mutex<u64>>
+}
+
+priv fn Activity.new(now: u64) -> Activity { Activity { at: Shared.new_mutex<u64>(now) } }
+
+priv fn Activity.release(move a: Activity) {
+    let Activity { at } = a
+    Shared.release_mutex(move at)
+}
+
+priv fn Activity.touch(a: view Activity, now: u64) {
+    Shared.with_mutex<u64, ()>(a.at, { mut last: u64 => last = now })
+}
+
+priv fn Activity.last(a: view Activity) -> u64 {
+    Shared.with_mutex<u64, u64>(a.at, { mut last: u64 => last })
+}
+
+/// Records HTTP activity for every matched or unmatched request and stream close.
+priv layer ActivityTrack(activity: view Activity): http.Exchange needs { http.Exchange, drip.engine.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        activity.touch(drip.engine.Clock.now())
+        http.Exchange.handle(meta, mut req, body)
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        activity.touch(drip.engine.Clock.now())
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}
+
+/// Pure decision for idle auto-sleep: sleeps only when configured (`idle_timeout_secs > 0`),
+/// past the timeout since `last_activity_at`, with zero open SSE streams and zero live leases.
+pub fn should_idle_sleep(idle_timeout_secs: u64, last_activity_at: u64, now: u64, open_streams: u64, live_leases: u64) -> bool {
+    if idle_timeout_secs == 0 || open_streams > 0 || live_leases > 0 { return false }
+    now >= last_activity_at && now - last_activity_at >= idle_timeout_secs
+}
+
+/// Checks whether the server state is idle and safe to sleep right now.
+pub fn ServerHandle.idle_sleep_ready(h: view ServerHandle, idle_timeout_secs: u64, last_activity_at: u64) -> bool needs { drip.engine.Clock } {
+    if idle_timeout_secs == 0 { return false }
+    let now = drip.engine.Clock.now()
+    Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState =>
+        let open_streams = s.pulse.flights.len() + s.waits.len()
+        let live_leases = s.engine.state().live_claims(now).len()
+        should_idle_sleep(idle_timeout_secs, last_activity_at, now, open_streams, live_leases)
+    })
+}
+
+/// What the server does between requests, once a second: checkpoints a log that has grown, runs
+/// `ServerState.tend`, and stops cleanly once idle past `idle_timeout_secs`.
+priv layer Upkeep(h: view ServerHandle, idle_timeout_secs: u64, activity: view Activity): http.Ticker
     needs { sql.sqlite.Sqlite, drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, std.sys.Stdio } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         if h.checkpoint() && (try drip.store.checkpoint_wal(false)) is .Ok(st) && st.log >= 100 && st.busy == 0 {
             if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal truncate failed: ${e.why}") }
         }
         h.tend()
+        if idle_timeout_secs > 0 && h.idle_sleep_ready(idle_timeout_secs, activity.last()) {
+            std.sys.Stdio.eprintln("drip: idle for ${idle_timeout_secs}s; going to sleep")
+            return .Stop
+        }
         .Continue
     }
 }
