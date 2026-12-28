@@ -29,12 +29,12 @@ Prebuilt binaries are published on the [GitHub releases page](https://github.com
 
 ```sh
 # Linux x86_64 (glibc >= 2.38)
-ver=v0.9.0   # or the latest tag from https://github.com/escherize/drip/releases/latest
+ver=v0.9.1   # or the latest tag from https://github.com/escherize/drip/releases/latest
 curl -fsSL "https://github.com/escherize/drip/releases/download/$ver/drip-$ver-linux-x86_64.tar.gz" | tar -xz
 cd "drip-$ver-linux-x86_64" && ./drip up --demo
 
 # macOS Apple Silicon (darwin-arm64)
-ver=v0.9.0   # or the latest tag from https://github.com/escherize/drip/releases/latest
+ver=v0.9.1   # or the latest tag from https://github.com/escherize/drip/releases/latest
 curl -fsSL "https://github.com/escherize/drip/releases/download/$ver/drip-$ver-darwin-arm64.tar.gz" | tar -xz
 cd "drip-$ver-darwin-arm64" && ./drip up --demo
 ```
