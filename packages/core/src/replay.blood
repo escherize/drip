@@ -223,12 +223,17 @@ pub fn page_steps(events: [drip.event.LogEvent], st: WorldState, blobs: drip.eve
         .Subtree(root) => ever_under(events, root),
         _ => [],
     }
+    let track: NodeTrack = match page {
+        .Node(root) => NodeTrack.new(move .Some(root.clone())),
+        _ => NodeTrack.new(move .None),
+    }
     let leases = Leases { held: Map.new(), caps: Map.new(), people: Map.new() }
     let born = page is .Everything
     let before: Option<u64> = .None
     let out: Vec<Step> = []
     for e in events {
         let ended = leases.follow(e)
+        track.step(e)
         if !whole && !reach.sees_event(st, blobs, e) { continue }
         if !born {
             if !page.begins_with(e.kind) {
@@ -239,7 +244,7 @@ pub fn page_steps(events: [drip.event.LogEvent], st: WorldState, blobs: drip.eve
             if before is .Some(seq) { out.push(Step { seq, targets: [] }) }
         }
         let touched = touched_by(e.kind, st, move ended)
-        if !page.shows(e, st, drawn, touched) { continue }
+        if !page.shows(e, st, drawn, track, touched) { continue }
         if !whole { touched.retain { k => reach.nodes.contains(k) } }
         out.push(Step { seq: e.seq, targets: touched })
     }
@@ -253,6 +258,61 @@ pub fn last_step(events: [drip.event.LogEvent], st: WorldState, blobs: drip.even
     if steps.is_empty() { .None } else { .Some(steps[steps.len() - 1].seq) }
 }
 
+/// Live membership for `PageScope.Node(root)`: tracks `root`, every descendant currently under it,
+/// and active `blocks` edges as events unfold. That lets `/n/KEY` step over every change in its
+/// embedded subtree (and blocker updates that flip readiness) without leaking unrelated chatter
+/// from before a child joined, after it left, or on external nodes.
+priv struct NodeTrack {
+    root: Option<drip.domain.NodeKey>
+    dag: Dag
+    inside: Set<drip.domain.NodeKey>
+}
+
+priv fn NodeTrack.new(move root: Option<drip.domain.NodeKey>) -> NodeTrack {
+    NodeTrack { root, dag: Dag.new(), inside: [] }
+}
+
+priv fn NodeTrack.step(mut tr: NodeTrack, e: drip.event.LogEvent) {
+    let .Some(root) = tr.root else { return }
+    match e.kind {
+        .NodeCreated { node, parent, .. } => {
+            tr.dag.insert_node(node)
+            if parent is .Some(up) { join(mut tr.dag, up, node, .ParentOf) }
+            if node == root || (parent is .Some(up) && tr.inside.contains(up)) {
+                let _ = tr.inside.insert(node.clone())
+            }
+        },
+        .EdgeAdded { from, to, kind } => {
+            join(mut tr.dag, from, to, kind)
+            if kind is .ParentOf && tr.inside.contains(from) {
+                for k in tr.dag.subtree(to) { let _ = tr.inside.insert(k.clone()) }
+            }
+        },
+        .EdgeRemoved { from, to, kind } => {
+            if kind is .ParentOf && tr.inside.contains(from) {
+                for k in tr.dag.subtree(to) { let _ = tr.inside.remove(k) }
+            }
+            let _ = tr.dag.try_unlink(from, to, kind)
+        },
+        _ => {},
+    }
+}
+
+priv fn NodeTrack.shows(tr: NodeTrack, e: drip.event.LogEvent, touched: [drip.domain.NodeKey]) -> bool {
+    for k in touched {
+        if tr.inside.contains(k) { return true }
+    }
+    // Status, gate, or verdict changes on an external blocker flip `blocked by` and `READY` on the page.
+    if e.kind is .NodeUpdated { .. } || e.kind is .GateDecided { .. } || e.kind is .VerdictRecorded { .. } {
+        for k in touched {
+            for blocked in tr.dag.blocking(k) {
+                if tr.inside.contains(blocked) { return true }
+            }
+        }
+    }
+    false
+}
+
 /// Whether `k` is the event that made what the page is about.
 priv fn PageScope.begins_with(p: PageScope, k: drip.event.EventKind) -> bool {
     match p {
@@ -264,7 +324,7 @@ priv fn PageScope.begins_with(p: PageScope, k: drip.event.EventKind) -> bool {
 }
 
 /// Whether the page changes with `e`, which touched `touched`. `drawn` is `ever_under` of a subtree.
-priv fn PageScope.shows(p: PageScope, e: drip.event.LogEvent, st: WorldState, drawn: Set<drip.domain.NodeKey>, touched: Vec<drip.domain.NodeKey>) -> bool {
+priv fn PageScope.shows(p: PageScope, e: drip.event.LogEvent, st: WorldState, drawn: Set<drip.domain.NodeKey>, track: NodeTrack, touched: Vec<drip.domain.NodeKey>) -> bool {
     match p {
         .Everything => return true,
         .Stream(key) => {
@@ -272,9 +332,7 @@ priv fn PageScope.shows(p: PageScope, e: drip.event.LogEvent, st: WorldState, dr
             // The title of the stream is on its pages too.
             if e.kind is .PayloadRedacted { payload } && st.streams.get_view(key) is .Some(s) && s.title_payload == payload { return true }
         },
-        .Node(key) => {
-            if e.kind is .NodeCreated { parent: .Some(up), .. } && up == key { return true }
-        },
+        .Node(_) => return track.shows(e, touched),
         .Subtree(_) => {},
     }
     for k in touched {
@@ -282,7 +340,7 @@ priv fn PageScope.shows(p: PageScope, e: drip.event.LogEvent, st: WorldState, dr
             .Everything => true,
             .Stream(key) => k.stream() == key,
             .Subtree(_) => drawn.contains(k),
-            .Node(key) => k == key,
+            .Node(_) => false,
         }
         if on { return true }
     }
