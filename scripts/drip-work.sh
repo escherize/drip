@@ -2,9 +2,9 @@
 #
 # Thin git-worktree + multi-harness launcher for drip.
 #
-# Creates or reuses an isolated git worktree on branch `drip/<KEY>` and invokes the chosen coding
-# harness wrapped in `drip run <KEY> --as-bot "<harness>-<KEY>"` so the harness runs under an
-# ephemeral subtree-scoped leaf capability (depth=0) with automatic lease renewal and cleanup.
+# Delegates isolated git worktree creation/reuse (`--worktree`), ephemeral subtree-scoped leaf
+# capability minting (`--as-bot "<harness>-<KEY>"`), lease renewal, and cleanup directly to
+# `drip run`.
 
 set -euo pipefail
 
@@ -12,7 +12,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/drip-work.sh KEY --harness claude|codex|agy|omp|cmd [OPTIONS]
 
-Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot`.
+Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot --worktree`.
 
 Arguments:
   KEY                   Drip issue key (e.g. ENG-42)
@@ -23,7 +23,9 @@ Required:
 Options:
   --cmd CMD             Shell command to execute when --harness cmd is selected
   --base REF            Git ref to branch from when creating drip/<KEY> (default: HEAD)
-  --worktree DIR        Worktree directory (default: <repo>/.worktrees/<KEY>)
+  --worktree-dir DIR    Parent directory for worktrees (default: <repo-root>/.worktrees)
+  --worktree DIR        Alias: worktree path (uses dirname if ending in /KEY, else DIR as parent)
+  --cleanup             Remove the worktree on clean exit 0 (keeps branch drip/<KEY>)
   --no-worktree         Run in the current directory without creating/switching a worktree
   --ttl DURATION        Lease TTL passed to `drip run` (default: drip's 15m)
   --cap-ttl DURATION    Bot capability TTL passed to `drip run --as-bot` (default: 2h)
@@ -33,7 +35,7 @@ Options:
   --bin PATH            Path to drip binary (default: $DRIP_BIN or `drip`)
   --profile NAME        Drip profile for the parent `drip run` caller
   --url URL             Drip server URL override
-  --dry-run             Print the worktree and `drip run --as-bot` commands without running them
+  --dry-run             Print the `drip run` command without executing it
   -h, --help            Show this help
 USAGE
 }
@@ -54,8 +56,10 @@ quote_cmd() {
 key=
 harness=
 custom_cmd=
-base_ref=HEAD
-worktree=
+base_ref=
+worktree_dir=
+worktree_alias=
+cleanup=0
 no_worktree=0
 ttl=
 cap_ttl=
@@ -81,10 +85,15 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || die "--base needs a value"
       base_ref=$2; shift 2 ;;
     --base=?*) base_ref=${1#*=}; shift ;;
+    --worktree-dir)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--worktree-dir needs a value"
+      worktree_dir=$2; shift 2 ;;
+    --worktree-dir=?*) worktree_dir=${1#*=}; shift ;;
     --worktree)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--worktree needs a value"
-      worktree=$2; shift 2 ;;
-    --worktree=?*) worktree=${1#*=}; shift ;;
+      worktree_alias=$2; shift 2 ;;
+    --worktree=?*) worktree_alias=${1#*=}; shift ;;
+    --cleanup) cleanup=1; shift ;;
     --no-worktree) no_worktree=1; shift ;;
     --ttl)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--ttl needs a value"
@@ -141,24 +150,38 @@ case "$harness" in
     ;;
 esac
 
-# Resolve relative drip binary paths before potentially changing into the worktree.
+if [ "$no_worktree" -eq 1 ]; then
+  if [ -n "$base_ref" ]; then die "--base cannot be combined with --no-worktree"; fi
+  if [ -n "$worktree_dir" ] || [ -n "$worktree_alias" ]; then die "--worktree/--worktree-dir cannot be combined with --no-worktree"; fi
+  if [ "$cleanup" -eq 1 ]; then die "--cleanup cannot be combined with --no-worktree"; fi
+fi
+
+if [ -n "$worktree_alias" ] && [ -n "$worktree_dir" ]; then
+  die "pass either --worktree-dir or --worktree, not both"
+fi
+
+if [ -n "$worktree_alias" ]; then
+  trimmed=${worktree_alias%/}
+  if [ "$(basename "$trimmed")" = "$key" ]; then
+    worktree_dir=$(dirname "$trimmed")
+  else
+    worktree_dir=$trimmed
+  fi
+fi
+
+# Resolve relative drip binary paths before exec.
 if [[ "$drip_bin" == */* ]] && [[ "$drip_bin" != /* ]]; then
   drip_bin="$(pwd)/${drip_bin}"
 fi
 
-branch="drip/${key}"
-repo_root=""
 if [ "$no_worktree" -eq 0 ]; then
-  repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository (pass --no-worktree to run without git)"
-  if [ -z "$worktree" ]; then
-    worktree="${repo_root}/.worktrees/${key}"
-  elif [[ "$worktree" != /* ]]; then
-    worktree="$(pwd)/${worktree}"
-  fi
+  env_line="Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, DRIP_WORKTREE, DRIP_BRANCH=drip/${key}, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0)."
+else
+  env_line="Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0)."
 fi
 
 task_prompt="You are working on drip issue ${key}.
-Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0).
+${env_line}
 Steps:
 1. Run \`drip show \"\$DRIP_NODE\"\` to inspect the issue, context, and any existing blocks.
 2. Implement the requested change in this workspace and run the relevant checks/tests.
@@ -186,48 +209,23 @@ run_argv=("$drip_bin")
 if [ -n "$url" ]; then run_argv+=(--url "$url"); fi
 if [ -n "$profile" ]; then run_argv+=(--profile "$profile"); fi
 run_argv+=(run "$key" --as-bot "$bot_name")
+if [ "$no_worktree" -eq 0 ]; then
+  run_argv+=(--worktree)
+  if [ -n "$base_ref" ]; then run_argv+=(--base "$base_ref"); fi
+  if [ -n "$worktree_dir" ]; then run_argv+=(--worktree-dir "$worktree_dir"); fi
+  if [ "$cleanup" -eq 1 ]; then run_argv+=(--cleanup); fi
+fi
 if [ -n "$ttl" ]; then run_argv+=(--ttl "$ttl"); fi
 if [ -n "$cap_ttl" ]; then run_argv+=(--cap-ttl "$cap_ttl"); fi
 if [ -n "$rights" ]; then run_argv+=(--rights "$rights"); fi
 if [ "$keep_bot" -eq 1 ]; then run_argv+=(--keep-bot); fi
 run_argv+=(-- "${harness_argv[@]}")
 
-worktree_action="none (--no-worktree)"
-worktree_cmd=()
-if [ "$no_worktree" -eq 0 ]; then
-  if [ -d "$worktree" ]; then
-    worktree_action="reuse existing worktree ${worktree}"
-  elif git -C "$repo_root" show-ref --verify --quiet "refs/heads/${branch}"; then
-    worktree_action="attach existing branch ${branch} at ${worktree}"
-    worktree_cmd=(git -C "$repo_root" worktree add "$worktree" "$branch")
-  else
-    worktree_action="create branch ${branch} from ${base_ref} at ${worktree}"
-    worktree_cmd=(git -C "$repo_root" worktree add -b "$branch" "$worktree" "$base_ref")
-  fi
-fi
-
 if [ "$dry_run" -eq 1 ]; then
-  printf 'worktree: %s\n' "$worktree_action"
-  if [ "${#worktree_cmd[@]}" -gt 0 ]; then
-    printf 'git cmd:  %s\n' "$(quote_cmd "${worktree_cmd[@]}")"
-  fi
-  if [ "$no_worktree" -eq 0 ]; then
-    printf 'cwd:      %s\n' "$worktree"
-  else
-    printf 'cwd:      %s\n' "$(pwd)"
-  fi
-  printf 'run cmd:  %s\n' "$(quote_cmd "${run_argv[@]}")"
+  printf 'run cmd: %s\n' "$(quote_cmd "${run_argv[@]}")"
   exit 0
 fi
 
 type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
-
-if [ "$no_worktree" -eq 0 ]; then
-  mkdir -p "$(dirname "$worktree")"
-  if [ "${#worktree_cmd[@]}" -gt 0 ]; then
-    "${worktree_cmd[@]}"
-  fi
-  cd "$worktree"
-fi
 
 exec "${run_argv[@]}"

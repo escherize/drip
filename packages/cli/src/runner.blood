@@ -10,6 +10,9 @@ priv const RUN_HELP: str = """
     gives it back when CMD ends. With --as-bot NAME it mints an ephemeral leaf bot scoped to
     subtree:KEY (depth 0), runs CMD with DRIP_TOKEN and DRIP_URL set (and DRIP_PROFILE stripped),
     holds the lease as that bot, and revokes the bot capability on exit unless --keep-bot is given.
+    With --worktree it creates or reuses a git worktree at <worktree-dir>/KEY on branch drip/KEY,
+    runs CMD inside it with DRIP_WORKTREE and DRIP_BRANCH set, and prints a summary on exit (removing
+    a clean worktree when --cleanup is given and CMD exits 0, while keeping the branch).
     All after '--' belongs to CMD, flags too. Stdin, stdout and stderr are CMD's. The exit status is
     that of CMD, or 128 plus the number of the signal that ended it; the ones below are drip's own,
     when CMD did not start or --done was refused.
@@ -42,6 +45,43 @@ priv struct EphemeralBot {
     token: drip.domain.RawToken
     cap: str
     keep: bool
+}
+
+/// Validated `--worktree` request, parsed before any network or git call.
+priv struct WorktreeAsk {
+    base: str
+    parent_dir: Option<str>
+    cleanup: bool
+}
+
+/// Read-only git worktree plan resolved before taking a lease.
+priv struct WorktreePlan {
+    repo_root: str
+    parent_dir: str
+    path: str
+    branch: str
+    base_label: str
+    base_oid: str
+    reused: bool
+    branch_exists: bool
+    cleanup: bool
+}
+
+/// Active git worktree directory in which `CMD` executes.
+priv struct ActiveWorktree {
+    repo_root: str
+    path: str
+    branch: str
+    base_label: str
+    base_oid: str
+    cleanup: bool
+}
+
+/// Captured result of one `git` subprocess.
+priv struct GitOut {
+    ok: bool
+    stdout: str
+    stderr: str
 }
 
 /// The lease a command runs under.
@@ -156,15 +196,214 @@ priv fn revoke_bot(s: Server, bot: Option<EphemeralBot>) -> Option<Note> needs {
     revoke_cap(s, b.cap, b.keep)
 }
 
-/// The environment of the command: this process's, and which lease (and ephemeral bot credential,
-/// when `--as-bot` is active) it runs under.
-priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = match bot {
-        .Some(_) => [
-            "${v.0}=${v.1}" for v in std.sys.Env.vars()
-            if v.0 != "DRIP_NODE" && v.0 != "DRIP_FENCE" && v.0 != "DRIP_TOKEN" && v.0 != "DRIP_URL" && v.0 != "DRIP_PROFILE"
-        ],
-        .None => ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "DRIP_NODE" && v.0 != "DRIP_FENCE"],
+/// Validates `--worktree` and its dependent options before any network or git call.
+priv fn worktree_ask(inv: Invocation) -> Option<WorktreeAsk> fails { CliError } {
+    if !inv.has("--worktree") {
+        for f in ["--base", "--worktree-dir", "--cleanup"] {
+            if inv.has(f) { fail CliError.usage("${f} requires --worktree") }
+        }
+        return .None
+    }
+    let base = match inv.value("--base") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.starts_with("-") {
+                fail CliError.usage("invalid --base ref '${raw}'")
+            }
+            check_no_ctrl("--base", trimmed)?
+            trimmed
+        },
+        .None => "HEAD",
+    }
+    let parent_dir: Option<str> = match inv.value("--worktree-dir") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { fail CliError.usage("--worktree-dir must not be empty") }
+            check_no_ctrl("--worktree-dir", trimmed)?
+            .Some(trimmed)
+        },
+        .None => .None,
+    }
+    .Some(WorktreeAsk { base, parent_dir, cleanup: inv.has("--cleanup") })
+}
+
+priv fn run_git(cwd: str, args: Vec<str>) -> GitOut needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => return GitOut { ok: false, stdout: output.stdout, stderr: output.stderr },
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail CliError.of(.NotFound, "git_not_found", "cannot run 'git': no such command (required by --worktree)")
+            }
+            fail CliError.of(.Failed, "git_failed", "cannot run 'git': ${kind}")
+        },
+    }
+    GitOut { ok: true, stdout: out.stdout, stderr: out.stderr }
+}
+
+priv fn git_detail(out: GitOut) -> str {
+    let s = out.stderr.trim()
+    if !s.is_empty() { return s }
+    out.stdout.trim()
+}
+
+/// Resolves the git repository root and validates worktree paths and refs without mutating disk.
+priv fn plan_worktree(key: str, ask: WorktreeAsk) -> WorktreePlan needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let start_dir = std.sys.Fs.resolve(".") catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot resolve current directory: ${e.kind}"),
+    }
+    let top = run_git(start_dir, ["rev-parse", "--show-toplevel"])?
+    let top_raw = top.stdout.trim()
+    if !top.ok || top_raw.is_empty() {
+        fail CliError.of(.Usage, "not_a_git_repo", "--worktree requires running inside a git repository")
+            .hinted(.Some("run from a git working tree, or omit --worktree"))
+    }
+    let repo_root = (try std.sys.Fs.resolve(top_raw)).ok() ?? top_raw
+    let parent_dir = match ask.parent_dir {
+        .Some(raw) => if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(start_dir, raw)) },
+        .None => std.path.join(repo_root, ".worktrees"),
+    }
+    let path = std.path.join(parent_dir, key)
+    let branch = "drip/${key}"
+
+    // Resolve the base commit SHA from the repo root so `rev-list --count <base>..HEAD`
+    // stays accurate inside the worktree even when `--base HEAD` is used.
+    let base_check = run_git(repo_root, ["rev-parse", "--verify", "--quiet", "${ask.base}^{commit}"])?
+    let base_oid = if base_check.ok { base_check.stdout.trim() } else { "" }
+
+    let reused = false
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) {
+        if !(st.kind is .Dir) {
+            fail CliError.of(.Conflict, "worktree_conflict", "worktree path ${path} exists and is not a directory")
+        }
+        let real_path = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+        let wt_top = run_git(real_path, ["rev-parse", "--show-toplevel"])?
+        let wt_top_raw = wt_top.stdout.trim()
+        let wt_top_real = if wt_top_raw.is_empty() { "" } else { (try std.sys.Fs.resolve(wt_top_raw)).ok() ?? wt_top_raw }
+        let has_git = std.sys.Fs.exists(std.path.join(real_path, ".git")) ?? false
+        if !wt_top.ok || !has_git || wt_top_real != real_path {
+            fail CliError.of(.Conflict, "worktree_conflict", "directory ${path} exists but is not a git worktree")
+                .hinted(.Some("remove or move ${path}, or choose another parent with --worktree-dir DIR"))
+        }
+        path = real_path
+        reused = true
+    }
+
+    let branch_exists = run_git(repo_root, ["show-ref", "--verify", "--quiet", "refs/heads/${branch}"])?.ok
+    if !reused && !branch_exists && base_oid.is_empty() {
+        fail CliError.usage("git ref '${ask.base}' does not resolve to a commit in ${repo_root}")
+    }
+
+    WorktreePlan {
+        repo_root,
+        parent_dir,
+        path,
+        branch,
+        base_label: ask.base.clone(),
+        base_oid,
+        reused,
+        branch_exists,
+        cleanup: ask.cleanup,
+    }
+}
+
+/// Creates or reuses the planned git worktree and returns its resolved active path.
+priv fn materialize_worktree(p: WorktreePlan) -> ActiveWorktree needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let final_path = p.path.clone()
+    if !p.reused {
+        std.sys.Fs.make_dir_all(p.parent_dir) catch {
+            e => fail CliError.of(.Failed, "io_error", "cannot create worktree parent directory ${p.parent_dir}: ${e.kind}"),
+        }
+        let args: Vec<str> = if p.branch_exists {
+            ["worktree", "add", p.path.clone(), p.branch.clone()]
+        } else {
+            ["worktree", "add", "-b", p.branch.clone(), p.path.clone(), p.base_label.clone()]
+        }
+        let out = run_git(p.repo_root, args)?
+        if !out.ok {
+            let detail = git_detail(out)
+            let msg = if detail.is_empty() { "git worktree add failed for ${p.path}" } else { "git worktree add failed: ${detail}" }
+            fail CliError.of(.Failed, "worktree_failed", msg)
+        }
+        final_path = (try std.sys.Fs.resolve(p.path)).ok() ?? p.path.clone()
+    }
+    ActiveWorktree {
+        repo_root: p.repo_root.clone(),
+        path: final_path,
+        branch: p.branch.clone(),
+        base_label: p.base_label.clone(),
+        base_oid: p.base_oid.clone(),
+        cleanup: p.cleanup,
+    }
+}
+
+/// Summarizes worktree state on exit and optionally removes it when `--cleanup` is active and clean.
+priv fn finish_worktree(wt: ActiveWorktree, cmd_status: u8) -> Note needs { std.sys.Process } {
+    let branch = wt.branch.clone()
+    if (try run_git(wt.path, ["rev-parse", "--abbrev-ref", "HEAD"])).ok() is .Some(br) && br.ok {
+        let name = br.stdout.trim()
+        if !name.is_empty() && name != "HEAD" { branch = name }
+    }
+    let ahead: u64 = 0
+    if !wt.base_oid.is_empty() {
+        if (try run_git(wt.path, ["rev-list", "--count", "${wt.base_oid}..HEAD"])).ok() is .Some(rev) && rev.ok {
+            ahead = (try std.num.parse_u64(rev.stdout.trim())).ok() ?? 0
+        }
+    }
+    let dirty: u64 = 0
+    let status_known = false
+    if (try run_git(wt.path, ["status", "--porcelain"])).ok() is .Some(st) && st.ok {
+        status_known = true
+        for line in std.text.lines(st.stdout) {
+            if !line.trim().is_empty() { dirty += 1 }
+        }
+    }
+
+    let commits_word = if ahead == 1 { "commit" } else { "commits" }
+    let dirty_text = if !status_known {
+        "dirty status unknown"
+    } else if dirty == 1 {
+        "1 dirty file"
+    } else {
+        "${dirty} dirty files"
+    }
+    let summary = "worktree ${branch}: ${ahead} ${commits_word} ahead of ${wt.base_label}, ${dirty_text}"
+
+    if wt.cleanup {
+        if cmd_status != 0 {
+            return Note.of("worktree_kept", "${summary}; --cleanup skipped (exit ${cmd_status}), kept at ${wt.path}")
+        }
+        if !status_known {
+            return Note.of("worktree_kept", "${summary}; --cleanup skipped (could not check git status), kept at ${wt.path}")
+        }
+        if dirty > 0 {
+            return Note.of("worktree_dirty", "${summary}; --cleanup skipped (dirty working tree kept at ${wt.path})")
+        }
+        match try run_git(wt.repo_root, ["worktree", "remove", wt.path.clone()]) {
+            .Ok(rm) if rm.ok => return Note.of("worktree_cleaned", "${summary}; removed ${wt.path} (branch ${branch} kept)"),
+            .Ok(rm) => {
+                let detail = git_detail(rm)
+                return Note.of("worktree_cleanup_failed", "${summary}; failed to remove ${wt.path}: ${detail}")
+            },
+            .Err(e) => return Note.of("worktree_cleanup_failed", "${summary}; failed to remove ${wt.path}: ${e.message}"),
+        }
+    }
+    Note.of("worktree_summary", "${summary} at ${wt.path}")
+}
+
+/// The environment of the command: this process's, and which lease, ephemeral bot credential,
+/// and git worktree it runs under.
+priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>) -> Vec<str> needs { std.sys.Env } {
+    let strip_bot = bot is .Some(_)
+    let strip_wt = wt is .Some(_)
+    let out: Vec<str> = []
+    for v in std.sys.Env.vars() {
+        if v.0 == "DRIP_NODE" || v.0 == "DRIP_FENCE" { continue }
+        if strip_bot && (v.0 == "DRIP_TOKEN" || v.0 == "DRIP_URL" || v.0 == "DRIP_PROFILE") { continue }
+        if strip_wt && (v.0 == "DRIP_WORKTREE" || v.0 == "DRIP_BRANCH") { continue }
+        out.push("${v.0}=${v.1}")
     }
     out.push("DRIP_NODE=${l.key}")
     out.push("DRIP_FENCE=${l.fence}")
@@ -172,15 +411,20 @@ priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>) -> Vec<str> needs { s
         out.push("DRIP_URL=${b.server.url}")
         out.push("DRIP_TOKEN=${b.token.reveal()}")
     }
+    if wt is .Some(w) {
+        out.push("DRIP_WORKTREE=${w.path}")
+        out.push("DRIP_BRANCH=${w.branch}")
+    }
     out
 }
 
 /// Starts `argv` with this process's streams. It shares the process group too, so that a terminal
 /// treats both as one job.
-priv fn start(argv: Vec<str>, l: HeldLease, bot: Option<EphemeralBot>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CliError } {
+priv fn start(argv: Vec<str>, l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CliError } {
     let cmd = std.sys.command(argv[0])
     cmd.args = argv.slice(1, argv.len())
-    cmd.env = .Some(child_env(l, bot))
+    if wt is .Some(w) { cmd.cwd = w.path.clone() }
+    cmd.env = .Some(child_env(l, bot, wt))
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     std.sys.spawn_io(cmd, options) catch {
         e => {
@@ -217,13 +461,13 @@ priv fn attend(s: Server, l: HeldLease, mut child: std.sys.IoChild, signals: std
 }
 
 /// Runs `argv` under `l` and returns how it ended.
-priv fn supervise(s: Server, l: HeldLease, bot: Option<EphemeralBot>, argv: Vec<str>, json_errors: bool) -> std.sys.Exit
+priv fn supervise(s: Server, l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>, argv: Vec<str>, json_errors: bool) -> std.sys.Exit
     needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
     // Caught from before the command starts until it has ended, so none can end this process and
     // leave the lease behind.
     let signals = std.sys.Signals.open([.Int, .Quit, .Term, .Hup]) catch { e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}") }
     defer signals.close() ?? ()
-    let child = start(argv, l, bot)?
+    let child = start(argv, l, bot, wt)?
     match try attend(s, l, mut child, signals, json_errors) {
         .Ok(_) => child.close_exit() catch { e => fail CliError.of(.Failed, "io_error", "lost track of the command: ${e.kind}") },
         .Err(e) => {
@@ -260,6 +504,11 @@ priv fn run_leased(inv: Invocation) -> Reply
     let fence = number_option(inv, "--fence")?
     if inv.has("--result") && !inv.has("--done") { fail CliError.usage("--result goes with --done") }
     let ask = bot_ask(inv, ttl, fence)?
+    let wt_ask = worktree_ask(inv)?
+    let wt_plan: Option<WorktreePlan> = match wt_ask {
+        .Some(wa) => .Some(plan_worktree(key, wa)?),
+        .None => .None,
+    }
     let s = connection(inv)?
     // Before the command starts, which has stdin from then on.
     let result = result_of(inv)?
@@ -278,12 +527,23 @@ priv fn run_leased(inv: Invocation) -> Reply
             fail e.clone()
         },
     }
+    let wt: Option<ActiveWorktree> = match wt_plan {
+        .Some(wp) => .Some(materialize_worktree(wp) catch {
+            e => {
+                if give_back(act, l) is .Some(why) { warn(why, json_errors) }
+                if revoke_bot(s, bot) is .Some(why) { warn(why, json_errors) }
+                fail e.clone()
+            },
+        }),
+        .None => .None,
+    }
     let r = reply("")
-    match try supervise(act, l, bot, inv.tail, json_errors) {
+    match try supervise(act, l, bot, wt, inv.tail, json_errors) {
         .Ok(exit) => r.status = status_of(exit),
         .Err(e) => {
             if give_back(act, l) is .Some(why) { warn(why, json_errors) }
             if revoke_bot(s, bot) is .Some(why) { warn(why, json_errors) }
+            if wt is .Some(w) { warn(finish_worktree(w, 1), json_errors) }
             fail e.clone()
         },
     }
@@ -291,11 +551,13 @@ priv fn run_leased(inv: Invocation) -> Reply
         match try finish(act, key, l.fence, result, .None) {
             .Ok(_) => {
                 if revoke_bot(s, bot) is .Some(why) { r.notes.push(why.clone()) }
+                if wt is .Some(w) { r.notes.push(finish_worktree(w, r.status)) }
                 return r
             },
             .Err(e) => {
                 if give_back(act, l) is .Some(why) { warn(why, json_errors) }
                 if revoke_bot(s, bot) is .Some(why) { warn(why, json_errors) }
+                if wt is .Some(w) { warn(finish_worktree(w, 1), json_errors) }
                 // The command's own 0 would read as an issue that is done.
                 fail e.retold("the command exited 0, but ${key} is not marked done: ${e.message}")
             },
@@ -303,5 +565,6 @@ priv fn run_leased(inv: Invocation) -> Reply
     }
     if give_back(act, l) is .Some(why) { r.notes.push(why.clone()) }
     if revoke_bot(s, bot) is .Some(why) { r.notes.push(why.clone()) }
+    if wt is .Some(w) { r.notes.push(finish_worktree(w, r.status)) }
     r
 }

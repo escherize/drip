@@ -21,7 +21,7 @@ test "everything after -- belongs to the command, flags and all" {
         (["run", "ENG-1", "--", ""], "missing CMD..."), (["run", "ENG-1", "make"], "put '--' before the command"), (["run", "ENG-1", "-v", "--", "make"], "unknown option '-v'"),
     ]
     for b in bad { assert (try parse(b.0)) is .Err(e) && e.exit == Exit.Usage && e.message.contains(b.1) }
-    assert help_text("run").contains("Usage: drip run KEY [--ttl DURATION] [--fence N] [--as-bot NAME] [--rights CSV] [--cap-ttl DURATION] [--keep-bot] [--done] [--result TEXT] -- CMD...\n")
+    assert help_text("run").contains("Usage: drip run KEY [--ttl DURATION] [--fence N] [--as-bot NAME] [--rights CSV] [--cap-ttl DURATION] [--keep-bot] [--worktree] [--base REF] [--worktree-dir DIR] [--cleanup] [--done] [--result TEXT] -- CMD...\n")
 }
 
 test "a command runs under a lease that ends with it, and its exit status is drip's" {
@@ -244,6 +244,155 @@ test "--as-bot rejects invalid flag combinations before making server changes" {
                     (["run", "ENG-1", "--as-bot", "w1", "--rights", "read", "--json-errors", "--", "/bin/true"], "--as-bot requires the 'claim' right (default: read,write,claim)"),
                     (["run", "ENG-1", "--as-bot", "w1", "--ttl", "30m", "--cap-ttl", "10m", "--json-errors", "--", "/bin/true"], "--cap-ttl"),
                     (["run", "ENG-1", "--as-bot", "   ", "--json-errors", "--", "/bin/true"], "title"),
+                ]
+                for b in bad {
+                    let e = refusal(cli_as(root, b.0)?)?
+                    assert e.exit == 2 && e.message.contains(b.1)
+                }
+                assert event_count(root)? == count
+            }
+        }
+    }
+}
+
+/// Initializes a real temporary git repository with one initial commit on `main`.
+priv fn init_test_git_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { CliError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo)?
+    assert run_git(repo, ["init", "-b", "main"])?.ok
+    assert run_git(repo, ["config", "user.email", "test@example.com"])?.ok
+    assert run_git(repo, ["config", "user.name", "Drip Test"])?.ok
+    assert run_git(repo, ["config", "commit.gpgsign", "false"])?.ok
+    std.sys.write_text(std.path.join(repo, "README.md"), "hello\n")?
+    assert run_git(repo, ["add", "README.md"])?.ok
+    assert run_git(repo, ["commit", "-m", "initial"])?.ok
+}
+
+test "--worktree creates and reuses a git worktree on drip/KEY, exports env, and combines with --as-bot" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-wt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let repo = std.path.join(base, "repo")
+        init_test_git_repo(repo)?
+        let seen = std.path.join(base, "seen")
+
+        let env = std.sys.EnvMap.from([("PATH", host_path), ("DRIP_PROFILE", "stale-profile"), ("DRIP_TOKEN", "drip_stale_parent_token")])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback, CwdInDir(repo) } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Worktree task"])?.status == 0
+                assert cli_as(root, ["new", "Bot worktree task"])?.status == 0
+
+                // 1. First run creates <repo>/.worktrees/ENG-1 on branch drip/ENG-1 and runs CMD inside it.
+                let expected_wt = std.path.join(std.path.join(repo, ".worktrees"), "ENG-1")
+                let dump_cmd = "printf '%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$DRIP_WORKTREE\" \"$$DRIP_BRANCH\" > \"$$0\""
+                let r1 = cli_as(root, ["run", "eng-1", "--worktree", "--", "/bin/sh", "-c", dump_cmd, seen.clone()])?
+                assert r1.status == 0 && r1.out == ""
+                assert r1.err.contains("worktree drip/ENG-1: 0 commits ahead of HEAD, 0 dirty files at ${expected_wt}")
+                let lines1 = std.text.lines(std.sys.Fs.read_text(seen)?)
+                assert lines1 == [expected_wt.clone(), expected_wt.clone(), "drip/ENG-1"]
+                assert std.sys.Fs.exists(std.path.join(expected_wt, ".git"))?
+                let br1 = run_git(expected_wt, ["rev-parse", "--abbrev-ref", "HEAD"])?
+                assert br1.ok && br1.stdout.trim() == "drip/ENG-1"
+
+                // 2. Second run reuses the existing worktree and reports commits made inside it.
+                let commit_cmd = "echo work > work.txt && git add work.txt && git commit -q -m 'add work' && pwd > \"$$0\""
+                let r2 = cli_as(root, ["run", "ENG-1", "--worktree", "--", "/bin/sh", "-c", commit_cmd, seen.clone()])?
+                assert r2.status == 0 && r2.out == ""
+                assert r2.err.contains("worktree drip/ENG-1: 1 commit ahead of HEAD, 0 dirty files at ${expected_wt}")
+                assert std.sys.Fs.read_text(seen)?.trim() == expected_wt
+
+                // 3. Combining --worktree with --as-bot worker-1 + --worktree-dir works cleanly and auto-revokes the bot.
+                let custom_parent = std.path.join(base, "custom-wts")
+                let expected_wt2 = std.path.join(custom_parent, "ENG-2")
+                let bot_dump = "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$DRIP_WORKTREE\" \"$$DRIP_BRANCH\" \"$$DRIP_TOKEN\" \"$$DRIP_URL\" \"$${DRIP_PROFILE:-UNSET}\" > \"$$0\""
+                let r3 = cli_as(root, [
+                    "run", "ENG-2", "--as-bot", "worker-1", "--worktree", "--worktree-dir", custom_parent.clone(), "--json-errors",
+                    "--", "/bin/sh", "-c", bot_dump, seen.clone(),
+                ])?
+                assert r3.status == 0 && r3.out == ""
+                let note_doc = std.json.decode<NoteLine>(r3.err.trim())?
+                assert note_doc.warning.code == "worktree_summary" && note_doc.warning.message.contains("drip/ENG-2")
+                let lines3 = std.text.lines(std.sys.Fs.read_text(seen)?)
+                assert lines3.len() == 6
+                assert lines3[0] == expected_wt2 && lines3[1] == expected_wt2 && lines3[2] == "drip/ENG-2"
+                assert lines3[3].starts_with("drip_") && lines3[3] != root
+                assert lines3[4] == "http://local" && lines3[5] == "UNSET"
+                // Ephemeral bot capability was automatically revoked on exit.
+                assert refusal(cli_as(lines3[3].clone(), ["whoami", "--json-errors"])?)?.exit == 6
+            }
+        }
+    }
+}
+
+test "--worktree --cleanup removes clean worktree keeping branch, and preserves dirty worktree" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-wt-clean")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let repo = std.path.join(base, "repo")
+        init_test_git_repo(repo)?
+
+        let env = std.sys.EnvMap.from([("PATH", host_path)])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback, CwdInDir(repo) } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Clean task"])?.status == 0
+                assert cli_as(root, ["new", "Dirty task"])?.status == 0
+
+                // 1. Clean commit + exit 0 + --cleanup: removes worktree directory while keeping branch drip/ENG-1.
+                let wt1 = std.path.join(std.path.join(repo, ".worktrees"), "ENG-1")
+                let r_clean = cli_as(root, [
+                    "run", "ENG-1", "--worktree", "--base", "main", "--cleanup",
+                    "--", "/bin/sh", "-c", "echo done > clean.txt && git add clean.txt && git commit -q -m 'clean commit'",
+                ])?
+                assert r_clean.status == 0
+                assert r_clean.err.contains("worktree drip/ENG-1: 1 commit ahead of main, 0 dirty files; removed ${wt1} (branch drip/ENG-1 kept)")
+                assert !(std.sys.Fs.exists(wt1)?)
+                // Branch drip/ENG-1 still exists with the committed work!
+                assert run_git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/drip/ENG-1"])?.ok
+                let count = run_git(repo, ["rev-list", "--count", "main..drip/ENG-1"])?
+                assert count.ok && count.stdout.trim() == "1"
+
+                // 2. Dirty working tree + exit 0 + --cleanup: refuses to delete and warns on stderr.
+                let wt2 = std.path.join(std.path.join(repo, ".worktrees"), "ENG-2")
+                let r_dirty = cli_as(root, [
+                    "run", "ENG-2", "--worktree", "--cleanup",
+                    "--", "/bin/sh", "-c", "echo uncommitted > dirty.txt",
+                ])?
+                assert r_dirty.status == 0
+                assert r_dirty.err.contains("1 dirty file; --cleanup skipped (dirty working tree kept at ${wt2})")
+                assert std.sys.Fs.exists(std.path.join(wt2, "dirty.txt"))?
+            }
+        }
+    }
+}
+
+test "--worktree rejects dependent flags without --worktree and non-git directories before mutating server" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-wt-nogit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let not_a_repo = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback, CwdInDir(not_a_repo) } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "One"])?.status == 0
+                let count = event_count(root)?
+                let bad: Vec<(Vec<str>, str)> = [
+                    (["run", "ENG-1", "--base", "main", "--json-errors", "--", "/bin/true"], "--base requires --worktree"),
+                    (["run", "ENG-1", "--worktree-dir", "/tmp/w", "--json-errors", "--", "/bin/true"], "--worktree-dir requires --worktree"),
+                    (["run", "ENG-1", "--cleanup", "--json-errors", "--", "/bin/true"], "--cleanup requires --worktree"),
+                    (["run", "ENG-1", "--worktree", "--base", "-bad", "--json-errors", "--", "/bin/true"], "invalid --base ref"),
+                    (["run", "ENG-1", "--worktree", "--json-errors", "--", "/bin/true"], "--worktree requires running inside a git repository"),
                 ]
                 for b in bad {
                     let e = refusal(cli_as(root, b.0)?)?
