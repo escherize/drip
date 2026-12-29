@@ -1,0 +1,228 @@
+namespace drip.web
+
+test "layout puts every edge downward with dummies on long edges" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let scope = stream_scope(st, fx.stream)
+        assert scope.keys.len() == 7
+        let lay = layout_dag(st.dag(), scope.keys)
+        let real: u64 = 0
+        let dummies: u64 = 0
+        for v in lay.vertices {
+            if v.key is .Some(_) { real += 1 } else { dummies += 1 }
+        }
+        assert real == 7
+        // DRIP-2 (layer 1) blocks DRIP-7 (layer 4): two dummies carry it.
+        assert dummies >= 2
+        assert lay.routes.len() == 8
+        assert layered_ok(lay)
+        assert no_overlap(lay)
+        assert lay.layers == 5
+        assert lay.width > 0 && lay.height > 0
+        for v in lay.vertices {
+            if v.key is .Some(k) && k == wk("DRIP-1")? { assert v.layer == 0 }
+            if v.key is .Some(k) && k == wk("DRIP-7")? { assert v.layer == 4 }
+        }
+    }
+}
+
+test "layout is deterministic" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let a = layout_dag(st.dag(), stream_scope(st, fx.stream).keys)
+        let b = layout_dag(st.dag(), stream_scope(st, fx.stream).keys)
+        assert a == b
+        let s1 = dag_svg(st, stream_scope(st, fx.stream), drip.engine.Clock.now())
+        let s2 = dag_svg(st, stream_scope(st, fx.stream), drip.engine.Clock.now())
+        assert s1.as_str() == s2.as_str()
+    }
+}
+
+test "crossing reduction untangles a crossed bipartite pair" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        // Creation order puts DRIP-8, DRIP-9 above DRIP-10, DRIP-11; wiring 8->11 and 9->10
+        // crosses until the sweep swaps one layer.
+        let _ = wmk(mut fx.eng, fx.root, .None, "a", [])?
+        let _ = wmk(mut fx.eng, fx.root, .None, "b", [])?
+        let _ = wmk(mut fx.eng, fx.root, .None, "c", [])?
+        let _ = wmk(mut fx.eng, fx.root, .None, "d", [])?
+        wedge(mut fx.eng, fx.root, "DRIP-8", "DRIP-11")?
+        wedge(mut fx.eng, fx.root, "DRIP-9", "DRIP-10")?
+        let st = fx.eng.state()
+        let keys: Vec<drip.domain.NodeKey> = [wk("DRIP-8")?, wk("DRIP-9")?, wk("DRIP-10")?, wk("DRIP-11")?]
+        let lay = layout_dag(st.dag(), keys)
+        assert lay.crossings == 0
+        assert lay.layers == 2
+    }
+}
+
+test "empty layouts and empty drawings" {
+    let lay = layout_dag(drip.state.Dag.new(), [])
+    assert lay.vertices.is_empty() && lay.routes.is_empty() && lay.layers == 0
+    let st = drip.state.WorldState.new()
+    let svg = dag_svg(st, DagScope { keys: [], context: [], focus: .None }, 0)
+    assert svg.contains("No issues to draw yet.")
+    assert !svg.contains("<svg")
+}
+
+test "route paths round their corners for containment and curve for dependencies" {
+    let k1 = wk("DRIP-1")?
+    let k2 = wk("DRIP-2")?
+    let pts: Vec<DagPoint> = [DagPoint { x: 100, y: 96 }, DagPoint { x: 300, y: 176 }]
+    // Without a lane the turn is halfway.
+    let contain = route_path(DagRoute { from: k1.clone(), to: k2.clone(), kind: .ParentOf, points: pts.clone() })
+    assert contain == "M100 96 V126 Q100 136 110 136 H290 Q300 136 300 146 V176"
+    let laned = route_path(DagRoute { from: k1.clone(), to: k2.clone(), kind: .ParentOf, points: pts.clone(), lanes: [120] })
+    assert laned == "M100 96 V110 Q100 120 110 120 H290 Q300 120 300 130 V176"
+    let dep = route_path(DagRoute { from: k1.clone(), to: k2.clone(), kind: .Blocks, points: pts, lanes: [150] })
+    assert dep == "M100 96 C100 150 300 150 300 176"
+    let straight = route_path(DagRoute { from: k1, to: k2, kind: .ParentOf, points: [DagPoint { x: 5, y: 0 }, DagPoint { x: 5, y: 40 }] })
+    assert straight == "M5 0 V40"
+}
+
+test "no two edges share a line, however many cross one gap" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        // Two parents with twelve children each, every one of them blocking a gate.
+        let a = wmk(mut fx.eng, fx.root, .None, "a", [])?
+        let b = wmk(mut fx.eng, fx.root, .None, "b", [])?
+        let gate = wmk(mut fx.eng, fx.root, .None, "gate", [])?
+        for i in 0..24 {
+            let k = wmk(mut fx.eng, fx.root, .Some(if i % 2 == 0 { a.as_str() } else { b.as_str() }), "child", [])?
+            wedge(mut fx.eng, fx.root, k.as_str(), gate.as_str())?
+        }
+        let st = fx.eng.state()
+        let lay = layout_dag(st.dag(), stream_scope(st, fx.stream).keys)
+        assert layered_ok(lay) && no_overlap(lay)
+        for r in lay.routes {
+            assert r.lanes.len() + 1 == r.points.len()
+            // Every turn stays between the rows, clear of the cards.
+            for i in 0..r.lanes.len() { assert r.lanes[i] > r.points[i].y && r.lanes[i] < r.points[i + 1].y }
+        }
+        assert !lanes_clash(lay)
+        // The check can fail: one shared bus per gap, as before.
+        let bus: Vec<DagRoute> = [DagRoute { lanes: [(r.points[i].y + r.points[i + 1].y) / 2 for i in 0..r.lanes.len()], ..r.clone() } for r in lay.routes]
+        assert lanes_clash(DagLayout { routes: bus, ..lay.clone() })
+    }
+}
+
+test "a long edge runs down one straight channel, whatever it passes" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        // A chain of six that all block one gate, the shape of a release, with edges that cross it.
+        let gate = wmk(mut fx.eng, fx.root, .None, "gate", [])?
+        let far = wmk(mut fx.eng, fx.root, .None, "far", [])?
+        let last: Option<drip.domain.NodeKey> = .None
+        for i in 0..6 {
+            let k = wmk(mut fx.eng, fx.root, .Some(if i % 2 == 0 { "DRIP-1" } else { "DRIP-3" }), "step ${i}", [])?
+            if last is .Some(p) { wedge(mut fx.eng, fx.root, p.as_str(), k.as_str())? }
+            wedge(mut fx.eng, fx.root, k.as_str(), gate.as_str())?
+            if i % 2 == 0 { wedge(mut fx.eng, fx.root, k.as_str(), far.as_str())? }
+            last = .Some(k)
+        }
+        wedge(mut fx.eng, fx.root, gate.as_str(), far.as_str())?
+        let st = fx.eng.state()
+        let lay = layout_dag(st.dag(), stream_scope(st, fx.stream).keys)
+        let long: u64 = 0
+        for r in lay.routes { if r.points.len() > 4 { long += 1 } }
+        assert long >= 6 && swaying(lay) == 0
+        assert layered_ok(lay) && no_overlap(lay) && !lanes_clash(lay)
+        // The check can fail.
+        let bent = lay.clone()
+        for i in 0..bent.routes.len() { if bent.routes[i].points.len() > 4 { bent.routes[i].points[3].x += 5 } }
+        assert swaying(bent) == long
+        // The script puts its own channels in the order of these.
+        let svg: str = dag_svg(st, stream_scope(st, fx.stream), drip.engine.Clock.now()).as_str()
+        let past: u64 = 0
+        for r in lay.routes { if r.points.len() > 2 { past += 1 } }
+        assert hits(svg, " data-edge-kind=\"blocks\" data-via=\"") + hits(svg, " data-edge-kind=\"parent_of\" data-via=\"") == past
+    }
+}
+
+test "the dependencies of DRIP-60 do not cross" {
+    let blocks: Vec<(u64, u64)> = [(100, 101), (85, 86), (85, 87), (85, 99)]
+    // With every issue a child of the milestone, as it was, and with only the two that head a chain.
+    let all_under: Vec<(u64, u64)> = [(60, 85), (60, 86), (60, 87), (60, 99), (60, 100), (60, 101)]
+    let heads_under: Vec<(u64, u64)> = [(60, 85), (60, 100)]
+    // The order of creation must not matter. Barycentres alone crossed dependencies in the last.
+    let orders: Vec<Vec<u64>> = [[60, 85, 86, 87, 99, 100, 101], [60, 100, 85, 86, 87, 99, 101], [101, 86, 100, 87, 85, 60, 99]]
+    for parents in [all_under, heads_under] {
+        for keys in orders {
+            let dag = wgraph(keys, parents, blocks)?
+            assert dag.edges().len() == parents.len() + 4
+            let lay = layout_dag(dag, dag.nodes())
+            assert lay.layers == 3 && no_overlap(lay) && swaying(lay) == 0
+            let (deps, all) = drawn_crossings(lay)
+            assert deps == 0
+            // DRIP-85 has three dependents that are also children of the milestone: the edge to the
+            // middle one must cross one of its own.
+            assert all == if parents.len() == 2 { 0 } else { 1 } && lay.crossings == all
+        }
+    }
+    // The check can fail: the drawing as it was reported, each layer in order of creation.
+    let ends: Vec<(u64, u64)> = [(1, 4), (2, 1), (2, 2), (2, 3)]
+    let routes: Vec<DagRoute> = []
+    for i in 0..4 {
+        let points: Vec<DagPoint> = [DagPoint { x: ends[i].0, y: 0 }, DagPoint { x: ends[i].1, y: 90 }]
+        routes.push(DagRoute { from: wk("DRIP-${blocks[i].0}")?, to: wk("DRIP-${blocks[i].1}")?, kind: .Blocks, points })
+    }
+    let bad = DagLayout { vertices: [], routes, layers: 2, crossings: 0, width: 0, height: 0 }
+    assert drawn_crossings(bad) == (3, 3)
+}
+
+test "the script puts what is left after a filter in order as the server does" {
+    let js: str = dag_script()
+    assert in_order(js, ["function untangle(items){", "function relayout(){", "  untangle(items);\n  settle(rows);"])
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let svg: str = dag_svg(fx.eng.state(), stream_scope(fx.eng.state(), fx.stream), drip.engine.Clock.now()).as_str()
+        for name in ["sweeps", "rounds", "work", "search", "kicks", "dep-pull", "cross-contain", "cross-mixed", "cross-deps"] {
+            assert js.contains("num(stage,'${name}')") && hits(svg, " data-${name}=\"") == 1
+        }
+    }
+}
+
+test "made-up graphs keep their few crossings" {
+    let deps: u64 = 0
+    let all: u64 = 0
+    for g in 0..40 {
+        let seed: u64 = 1000 + g
+        let dag = made_up(mut seed, 8 + g, 6 + g)?
+        let lay = layout_dag(dag, dag.nodes())
+        assert layered_ok(lay) && no_overlap(lay) && swaying(lay) == 0 && !lanes_clash(lay)
+        let (d, a) = drawn_crossings(lay)
+        assert a == lay.crossings
+        deps += d
+        all += a
+    }
+    // Barycentres alone, with every edge of the same weight, left 1044 and 3492.
+    assert deps <= 201 && all <= 2926
+}
+
+test "adding a node or edge preserves unrelated sibling X-column order across replay steps" {
+    // Siblings DRIP-2, DRIP-3, DRIP-4 under DRIP-1, plus a downstream gate DRIP-5.
+    let base_parents: Vec<(u64, u64)> = [(1, 2), (1, 3), (1, 4)]
+    let base_blocks: Vec<(u64, u64)> = [(2, 5)]
+    let d1 = wgraph([1, 2, 3, 4, 5], base_parents.clone(), base_blocks.clone())?
+    let lay1 = layout_dag(d1, d1.nodes())
+    let k2 = wk("DRIP-2")?
+    let k3 = wk("DRIP-3")?
+    let k4 = wk("DRIP-4")?
+    assert x_of(lay1, k2.clone()) < x_of(lay1, k3.clone()) && x_of(lay1, k3.clone()) < x_of(lay1, k4.clone())
+
+    // Step 2: add an unrelated sibling DRIP-6 and a cross-dependency that triggers crossing reduction.
+    let p2: Vec<(u64, u64)> = [(1, 2), (1, 3), (1, 4), (1, 6)]
+    let b2: Vec<(u64, u64)> = [(2, 5), (6, 5)]
+    let d2 = wgraph([1, 2, 3, 4, 5, 6], p2, b2)?
+    let lay2 = layout_dag(d2, d2.nodes())
+    // Unrelated siblings DRIP-3 and DRIP-4 must stay in creation-number X order.
+    assert x_of(lay2, k3.clone()) < x_of(lay2, k4.clone())
+
+    // Even when nodes are inserted out of creation-number order, siblings keep canonical order.
+    let d_rev = wgraph([4, 3, 2, 1, 5], base_parents, base_blocks)?
+    let lay_rev = layout_dag(d_rev, d_rev.nodes())
+    assert lay_rev == lay1
+}
