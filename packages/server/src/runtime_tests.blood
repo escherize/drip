@@ -1,0 +1,78 @@
+/// Integration tests for workspace founding, SQLite persistence, demo mode, live IDs and bind addresses.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Founding, persistence and demo mode
+// ---------------------------------------------------------------------------------------------
+
+test "an empty workspace is founded once and reopened from SQLite" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let first = open_workspace(test_config(false), .None)?
+        let .Some(root) = first.root_token else { fail ApiError.not_found("no root token") }
+        assert first.state.engine.seq() == 2 && first.state.demo is .None
+        assert drip.store.latest_checkpoint()? is .Some(p) && p.seq == 2 && p.root == first.state.engine.root()
+        let again = open_workspace(test_config(false), .None)?
+        assert again.root_token is .None && again.state.engine.head() == first.state.engine.head()
+        let h = ServerHandle.new(move again.state)
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", root.reveal(), "")?.text)?
+            assert me.display == "Ada Lovelace (@ada)" && me.scope == "*" && !me.is_bot
+            assert me.rights.len() == drip.ocap.all_rights().len()
+        }
+    }
+}
+
+test "a log that contradicts its checkpoint is refused" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let zero = drip.event.payload_digest(0, "elsewhere")
+        drip.store.Checkpoints.save(drip.store.Checkpoint { version: drip.store.PROJECTION_VERSION, seq: 9, head: zero, root: zero })?
+        assert (try open_workspace(test_config(false), .None)) is .Err(e) && "${e}".contains("does not match its checkpoint")
+    }
+}
+
+test "demo mode seeds a DAG with bots and opens it read-only" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let first = open_workspace(test_config(true), .None)?
+        let .Some(public) = first.state.demo.clone() else { fail ApiError.not_found("no demo token") }
+        let .Some(root) = first.root_token else { fail ApiError.not_found("no root token") }
+        // A saved token is only honoured if it is the read-only one.
+        assert open_workspace(test_config(true), .Some(root.reveal()))?.state.demo is .None
+        let again = open_workspace(test_config(true), .Some("${public.reveal()}\n"))?
+        let h = ServerHandle.new(move again.state)
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let enter = page("/demo", "")?
+            assert enter.status == 303 && enter.location == "/s/DEMO/board"
+            let cookie = cookie_of(enter)
+            let board = page("/s/DEMO/board", cookie)?
+            assert board.status == 200 && board.text.contains("Nightly invoice roll-up")
+            assert page("/s/DEMO/dag", cookie)?.text.contains("<svg")
+            assert page("/agents", cookie)?.text.contains("invoice-coder")
+            assert page("/v/ready-now", cookie)?.status == 200
+            let denied = form("/s/DEMO/nodes", cookie, "_csrf=${csrf_in(board)}&title=Graffiti")?
+            assert denied.status == 403
+            // Visitors share a session; one leaving does not end the others'.
+            assert cookie_of(page("/w/demo", "")?) == cookie
+            assert form("/session/end", cookie, "_csrf=${csrf_in(board)}")?.status == 303
+            assert page("/s/DEMO/board", cookie)?.status == 200
+            // Someone signed in as themselves stays themselves.
+            assert page("/demo", signed_in(root.reveal())?)?.set_cookie.is_empty()
+        }
+    }
+}
+
+test "live identifiers are unguessable and distinct" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, Clock.Live, IdGen.Live } {
+        let (a, b) = (drip.engine.IdGen.token()?, drip.engine.IdGen.token()?)
+        assert a.reveal().len() == 69 && a.reveal() != b.reveal()
+        assert drip.engine.IdGen.cap_id()? != drip.engine.IdGen.cap_id()?
+        assert drip.engine.IdGen.principal_id()? != drip.engine.IdGen.principal_id()?
+        assert drip.engine.Clock.now() > 1_700_000_000
+    }
+}
+
+test "only IPv4 hosts are accepted" {
+    assert bind_addr("127.0.0.1")? == http.LOOPBACK && bind_addr("localhost")? == http.LOOPBACK && bind_addr("0.0.0.0")? == http.ANY_ADDR
+    assert (try bind_addr("::1")) is .Err(_) && (try bind_addr("example.com")) is .Err(_)
+}

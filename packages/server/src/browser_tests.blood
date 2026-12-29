@@ -1,0 +1,263 @@
+/// Integration tests for the browser surface: sessions, CSRF, HTML forms, issue subtrees, DAG pages and custom views.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// The browser: sessions, forms, views
+// ---------------------------------------------------------------------------------------------
+
+test "browser writes need the session's anti-forgery token" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert form("/session", "", "token=drip_000000000000000000000000")?.status == 401
+            let signed = form("/session", "", "token=${root}")?
+            assert signed.status == 303 && signed.location == "/s"
+            assert signed.set_cookie.contains("HttpOnly") && signed.set_cookie.contains("SameSite=Lax") && !signed.set_cookie.contains(root)
+            let cookie = cookie_of(signed)
+            let csrf = csrf_in(page("/s/ENG/board", cookie)?)
+            assert csrf.starts_with("c_")
+            assert form("/s/ENG/nodes", cookie, "title=Forged")?.status == 403
+            assert form("/s/ENG/nodes", cookie, "title=Forged&_csrf=c_wrong")?.status == 403
+            // A second session's token does not work for the first.
+            let elsewhere = csrf_in(page("/s/ENG/board", signed_in(root)?)?)
+            assert form("/s/ENG/nodes", cookie, "title=Forged&_csrf=${elsewhere}")?.status == 403
+            assert !api(.Get, "/streams/ENG/nodes", root, "")?.text.contains("Forged")
+            let made = form("/s/ENG/nodes", cookie, "title=From+the+browser&status=todo&priority=2&labels=area%3Dweb&_csrf=${csrf}")?
+            assert made.status == 303 && made.location == "/n/ENG-5"
+            assert page("/n/ENG-5", cookie)?.text.contains("From the browser")
+            // The API holds cookie callers to the same rule.
+            let bare = http.ClientRequest.post("http://local/api/v1/nodes/ENG-5/claim").with_header("Cookie", cookie)?
+            assert http.Call.execute(bare)?.status == 403
+            let echoed = http.ClientRequest.post("http://local/api/v1/nodes/ENG-5/claim").with_header("Cookie", cookie)?.with_header("X-CSRF-Token", csrf)?
+            assert http.Call.execute(echoed)?.status == 200
+            // Signing out ends the session itself, not only the cookie.
+            assert form("/session/end", cookie, "")?.status == 403
+            assert form("/session/end", cookie, "_csrf=${csrf}")?.status == 303
+            assert page("/s", cookie)?.location == "/signin?next=%2Fs"
+        }
+    }
+}
+
+test "a session expires" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            drip.engine.ClockControl.advance(SESSION_TTL - 1)
+            assert page("/s", cookie)?.status == 200
+            drip.engine.ClockControl.advance(1)
+            assert page("/s", cookie)?.location == "/signin?next=%2Fs"
+        }
+    }
+}
+
+test "every page and node form works for a signed-in founder" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            let csrf = "_csrf=${csrf_in(page("/s", cookie)?)}"
+            assert form("/s", cookie, "key=ENG&title=Engineering&${csrf}")?.location == "/s/ENG/board"
+            assert form("/s/ENG/nodes", cookie, "title=One&${csrf}")?.location == "/n/ENG-1"
+            assert form("/n/ENG-1/children", cookie, "title=Two&${csrf}")?.location == "/n/ENG-2"
+            assert form("/s/ENG/nodes", cookie, "title=Three&parent=ENG-1&${csrf}")?.location == "/n/ENG-3"
+            assert form("/s/ENG/edges", cookie, "from=ENG-2&to=ENG-3&kind=blocks&${csrf}")?.location == "/s/ENG/dag"
+            for step in ["status?status=in_progress", "blocks?schema=note@1&body=hello", "claim?ttl=60", "renew?ttl=90", "status?status=in_review", "blocks?schema=note@1&body=mine", "release?", "claim?ttl=60", "complete?"] {
+                let parts = std.text.splitn(step, "?", 2)
+                let r = form("/n/ENG-2/${parts[0]}", cookie, "${parts[1]}&${csrf}${fence_in(page("/n/ENG-2", cookie)?)}")?
+                assert r.status == 303 && r.location == "/n/ENG-2"
+            }
+            let node = page("/n/ENG-2", cookie)?.text
+            assert node.contains("hello") && node.contains("done")
+            for path in ["/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/list?f=status%3Ddone&ready=1", "/s/ENG/dag", "/s/ENG/dag/ENG-2", "/n/ENG-1", "/agents", "/views", "/v/board", "/v/list", "/v/dag", "/v/agents", "/v/log", "/log"] {
+                let r = page(path, cookie)?
+                assert r.status == 200 && r.kind.starts_with("text/html")
+            }
+            let spawned = form("/n/ENG-1/bots", cookie, "display=helper&rights=read&rights=write&max_bot_depth=0&ttl_hours=1&${csrf}")?
+            let token = "drip_${between(spawned.text, "drip_", "<")}"
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", token, "")?.text)?
+            assert spawned.status == 200 && me.scope == "subtree:ENG-1" && me.rights == ["read", "write"] && me.expires_at is .Some(_)
+            let agents = page("/agents", cookie)?
+            assert agents.text.contains("helper") && !agents.text.contains(token)
+            let invited = form("/agents/invite", cookie, "display=Grace&scope=stream%3AENG&rights=read&max_bot_depth=0&ttl_hours=1&${csrf}")?
+            assert invited.status == 200 && invited.text.contains("http://local/invite/inv_")
+            assert form("/agents/bots", cookie, "display=other&scope=stream%3AENG&rights=read&max_bot_depth=0&ttl_hours=1&${csrf}")?.status == 200
+            assert form("/agents/revoke-cap", cookie, "cap=${me.cap}&${csrf}")?.location == "/agents"
+            assert form("/agents/revoke-principal", cookie, "principal=${me.principal}&${csrf}")?.location == "/agents"
+            assert api(.Get, "/whoami", token, "")?.status == 401
+        }
+    }
+}
+
+test "an issue page shows the subtree of an issue with children, and none for a leaf" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let cookie = signed_in(root)?
+            let parent = page("/n/ENG-1", cookie)?
+            assert parent.status == 200
+            let part = between(parent.text, "<section class=\"subtree\"", "</section>")
+            for key in ["ENG-2", "ENG-3", "ENG-4"] {
+                assert part.contains("data-key=\"${key}\"") && part.contains("data-subtree-key=\"${key}\"")
+            }
+            assert part.contains("data-from=\"ENG-1\" data-to=\"ENG-2\" data-edge-kind=\"parent_of\"")
+            assert part.contains("data-from=\"ENG-3\" data-to=\"ENG-4\" data-edge-kind=\"blocks\"")
+            assert part.contains("href=\"/s/ENG/dag/ENG-1\"") && page("/s/ENG/dag/ENG-1", cookie)?.status == 200
+            let leaf = page("/n/ENG-4", cookie)?
+            assert leaf.status == 200 && !leaf.text.contains("class=\"subtree\"") && !leaf.text.contains("data-dag=")
+            // A caller scoped to ENG-2 sees the part of the tree it holds, and nothing of its siblings.
+            let scoped = page("/n/ENG-2", signed_in(bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? "")?)?
+            assert scoped.status == 200 && scoped.text.contains("data-subtree-key=\"ENG-4\"")
+            assert !scoped.text.contains("Secret branch") && !scoped.text.contains("Root epic")
+        }
+    }
+}
+
+test "the graph pages open on unfinished work and carry what their filters read" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            for path in ["/s/ENG/dag", "/v/dag"] {
+                let open = page(path, cookie)?
+                assert open.status == 200 && open.text.contains("data-dag-state=\"active\" aria-pressed=\"true\"")
+                assert open.text.contains("data-dag-state=\"all\" aria-pressed=\"false\"") && open.text.contains("data-dag-since=\"0\" aria-pressed=\"true\"")
+                assert open.text.contains("placeholder=\"Search key or title…\"") && open.text.contains("data-now=\"")
+                for key in ["ENG-1", "ENG-2", "ENG-3", "ENG-4"] {
+                    let card = between(open.text, "data-key=\"${key}\"", "</a>")
+                    assert (std.num.parse_u64(between(card, "data-updated=\"", "\"")) ?? 0) > 0
+                }
+            }
+            for i in 1..5 { assert api(.Patch, "/nodes/ENG-${i}", root, "{\"labels\":{\"status\":\"done\"}}")?.status == 200 }
+            for path in ["/s/ENG/dag", "/v/dag"] {
+                let shut = page(path, cookie)?
+                assert shut.text.contains("data-dag-state=\"all\" aria-pressed=\"true\"") && shut.text.contains("data-dag-state=\"active\" aria-pressed=\"false\"")
+            }
+        }
+    }
+}
+
+test "a custom view is saved, listed, rendered and deleted" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/views", cookie)?)
+            let saved = form("/views", cookie, "slug=codenames&title=Code+names&layout=list&stream=ENG&group_by=&columns=key%2Ctitle&filter=codename%3Dnightjar%0D%0A&sort=&_csrf=${csrf}")?
+            assert saved.status == 303 && saved.location == "/v/codenames"
+            let shown = page("/v/codenames", cookie)?
+            assert shown.status == 200 && shown.text.contains("Code names") && shown.text.contains("Secret branch") && !shown.text.contains("Open leaf")
+            assert page("/views", cookie)?.text.contains("/v/codenames")
+            let run = std.json.decode<ViewRunDoc>(api(.Get, "/views/codenames", root, "")?.text)?
+            assert run.groups.len() == 1 && run.groups[0].nodes.len() == 1 && run.groups[0].nodes[0].key == "ENG-3"
+            assert form("/views", cookie, "slug=bad&title=Bad&layout=spiral&_csrf=${csrf}")?.status == 400
+            assert api(.Delete, "/views/codenames", root, "")?.status == 200
+            assert page("/v/codenames", cookie)?.status == 404
+        }
+    }
+}
+
+test "a saved view switches layout by query without changing what is saved" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/views", cookie)?)
+            assert form("/views", cookie, "slug=branch&title=Branch&layout=list&stream=ENG&group_by=&columns=&under_node=ENG-2&filter=&sort=&_csrf=${csrf}")?.status == 303
+            let before = log_len(root)?
+            let saved = api(.Get, "/views/branch", root, "")?.text
+            for (query, on, mark) in [
+                ("", "list", "class=\"issue-row issue-row--list"), ("?layout=list", "list", "class=\"issue-row issue-row--list"), ("?layout=board", "board", "<article class=\"card"),
+                ("?layout=dag", "dag", "data-from=\"ENG-2\" data-to=\"ENG-4\""), ("?layout=spiral", "list", "class=\"issue-row issue-row--list"), ("?layout=log", "list", "class=\"issue-row issue-row--list"),
+            ] {
+                let r = page("/v/branch${query}", cookie)?
+                assert r.status == 200 && r.text.contains(mark)
+                assert r.text.contains("href=\"/v/branch?layout=${on}\" aria-current=\"true\"")
+                assert r.text.contains("Open leaf") && !r.text.contains("Secret branch")
+                assert r.text.contains("<option value=\"list\" selected>")
+            }
+            assert log_len(root)? == before && api(.Get, "/views/branch", root, "")?.text == saved
+            assert page("/v/board?layout=dag", cookie)?.text.contains("<svg class=\"dag dag-wires\"")
+            for slug in ["agents", "log"] {
+                let r = page("/v/${slug}?layout=board", cookie)?
+                assert r.status == 200 && !r.text.contains("?layout=") && !r.text.contains("class=\"board\"")
+            }
+        }
+    }
+}
+
+/// The keys on a page's list rows or board cards, in the order they are drawn.
+priv fn keys_shown(r: Reply) -> str {
+    let mark: str = if r.text.contains("class=\"board\"") { "<article class=\"card" } else { "<a class=\"issue-row" }
+    let parts = std.text.split(r.text, mark)
+    std.text.join(["ENG-${between(parts[i], "/n/ENG-", "\"")}" for i in 1..parts.len()], " ")
+}
+
+test "board and list pages sort and filter by query, and layouts keep both" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            // ENG-2 changed ten hours ago, ENG-4 half an hour ago and ENG-3 five minutes ago.
+            for (wait, key, priority) in [(200_000u64, "ENG-2", 3u64), (34_200, "ENG-4", 1), (1_500, "ENG-3", 2)] {
+                drip.engine.ClockControl.advance(wait)
+                assert api(.Patch, "/nodes/${key}", root, "{\"labels\":{\"priority\":\"${priority}\"}}")?.status == 200
+            }
+            drip.engine.ClockControl.advance(300)
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/views", cookie)?)
+            assert form("/views", cookie, "slug=all&title=All&layout=list&stream=ENG&group_by=&columns=&filter=&sort=-title&_csrf=${csrf}")?.status == 303
+            // All four issues share the backlog column, so a board draws them in the order of a list.
+            for path in ["/s/ENG/board?", "/s/ENG/list?", "/v/all?layout=board&", "/v/all?layout=list&"] {
+                for (query, keys) in [
+                    ("sort=priority", "ENG-4 ENG-3 ENG-2 ENG-1"), ("sort=updated", "ENG-3 ENG-4 ENG-2 ENG-1"),
+                    ("sort=created", "ENG-4 ENG-3 ENG-2 ENG-1"), ("sort=key", "ENG-1 ENG-2 ENG-3 ENG-4"),
+                    ("sort=key&updated=15m", "ENG-3"), ("sort=key&updated=1h", "ENG-3 ENG-4"), ("sort=updated&updated=24h", "ENG-3 ENG-4 ENG-2"),
+                    ("sort=key&updated=6m", "ENG-3"), ("sort=key&updated=2h", "ENG-3 ENG-4"), ("sort=key&updated=1d", "ENG-2 ENG-3 ENG-4"), ("sort=key&updated=0m", "ENG-1 ENG-2 ENG-3 ENG-4"),
+                    ("sort=key&updated=any", "ENG-1 ENG-2 ENG-3 ENG-4"),
+                ] {
+                    let r = page("${path}${query}", cookie)?
+                    assert r.status == 200 && keys_shown(r) == keys
+                    let n = std.text.split(keys, " ").len()
+                    if path.contains("board") { assert between(r.text, "aria-label=\"backlog\"", "</section>").contains("<span class=\"count\">${n}</span>") }
+                    if path.starts_with("/v/") { assert r.text.contains(if n == 1 { "1 row." } else { "${n} rows." }) }
+                }
+            }
+            // Without a query, or with one it does not know, each page keeps its own order.
+            for query in ["", "?sort=spiral&updated=soon"] {
+                assert keys_shown(page("/s/ENG/list${query}", cookie)?) == "ENG-1 ENG-2 ENG-3 ENG-4"
+                assert keys_shown(page("/v/all${query}", cookie)?) == "ENG-3 ENG-1 ENG-4 ENG-2"
+            }
+            for layout in ["list", "board", "dag"] {
+                let r = page("/v/all?layout=${layout}&sort=updated&updated=1h", cookie)?
+                for to in ["list", "board", "dag"] { assert r.text.contains("href=\"/v/all?layout=${to}&amp;sort=updated&amp;updated=1h\"") }
+            }
+            for path in ["/s/ENG/dag", "/s/ENG/dag/ENG-2", "/v/dag"] {
+                assert page("${path}?updated=1h", cookie)?.text.contains("data-dag-since=\"3600\" aria-pressed=\"true\"")
+                assert page("${path}?updated=30m", cookie)?.text.contains("data-dag-since=\"1800\" aria-pressed=\"true\"")
+            }
+            // A caller scoped to ENG-2 gets the same controls, on the stream's own address.
+            let scoped = signed_in(bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? "")?
+            for view in ["board", "list"] {
+                let r = page("/s/ENG/${view}?sort=priority&updated=24h", scoped)?
+                assert r.status == 200 && keys_shown(r) == "ENG-4 ENG-2"
+                assert r.text.contains("href=\"/s/ENG/${view}?sort=key&amp;updated=24h\"") && !r.text.contains("Secret branch")
+            }
+            assert page("/s/ENG/list?ready=1&sort=key", scoped)?.text.contains("href=\"/s/ENG/list?ready=1&amp;sort=priority\"")
+        }
+    }
+}
