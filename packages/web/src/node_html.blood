@@ -1,0 +1,940 @@
+namespace drip.web
+
+// The issue page: description, claim, verdict, relations, notes, attachments and history.
+
+/// The newest `body@1` block of a node's `blocks`: its description. Older ones are superseded.
+priv fn current_body(blocks: [drip.state.Block]) -> Option<drip.state.Block> {
+    let out: Option<drip.state.Block> = .None
+    for bl in blocks {
+        if bl.schema.name() == "body" { out = .Some(bl.clone()) }
+    }
+    out
+}
+
+/// The newest `body@1` block's text: the node's description.
+pub fn node_body(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey) -> Option<str> {
+    let blocks = st.blocks_of(k)
+    let .Some(bl) = current_body(blocks) else { return .None }
+    blobs.text(bl.payload)
+}
+
+/// The blocks to list under a description: all but the one it shows. A description that is
+/// redacted or missing its payload stays listed, since only its card says so.
+priv fn listed_blocks(st: drip.state.WorldState, blobs: drip.event.BlobStore, blocks: [drip.state.Block]) -> Vec<drip.state.Block> {
+    let shown: Option<u64> = .None
+    if current_body(blocks) is .Some(c) && !st.is_redacted(c.payload) && blobs.text(c.payload) is .Some(_) { shown = .Some(c.seq) }
+    let out: Vec<drip.state.Block> = []
+    for bl in blocks {
+        if shown != .Some(bl.seq) { out.push(bl.clone()) }
+    }
+    out
+}
+
+priv fn block_class(name: str) -> str {
+    let known: [str; 7] = ["comment", "finding", "decision", "proof", "handoff", "attachment", "verdict"]
+    for x in known {
+        if x == name { return "block block--${name}" }
+    }
+    "block"
+}
+
+/// The badge that names a block's schema carries its colour, so every card keeps the same border.
+priv fn schema_badge_class(name: str) -> str {
+    let tones: [(str, str); 5] = [("finding", "amber"), ("decision", "violet"), ("proof", "green"), ("handoff", "cyan"), ("verdict", "cyan")]
+    for (x, tone) in tones {
+        if x == name { return "badge badge--${tone}" }
+    }
+    "badge"
+}
+
+priv fn schema_block(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, bl: drip.state.Block, superseded: bool, linked: Vec<str>, now: u64) {
+    let name: str = bl.schema.name()
+    b.open("article")
+    b.attr("class", if superseded { "${block_class(name)} is-old" } else { block_class(name) })
+    b.attr("id", "block-${bl.seq}")
+    b.open("div")
+    b.attr("class", "block-head")
+    b.elem("span", schema_badge_class(name), bl.schema.as_str())
+    if superseded { b.elem("span", "muted", "superseded") }
+    principal_pill(mut b, st, bl.author)
+    b.open("span")
+    b.attr("title", fmt_time(bl.at))
+    b.text(fmt_rel(bl.at, now))
+    b.close("span")
+    b.elem("span", "topbar-spacer", "")
+    b.elem("span", "hash", "seq ${bl.seq}")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "block-body prose")
+    match blobs.text(bl.payload) {
+        .Some(t) => {
+            if st.is_redacted(bl.payload) {
+                b.elem("span", "badge badge--red", "redacted")
+            } else if name == "verdict" {
+                verdict_card_html(mut b, st, bl, t, linked)
+            } else {
+                schema_text_html(mut b, name, t, linked)
+            }
+        },
+        .None => b.elem("span", "muted", "Payload missing from the blob store."),
+    }
+    b.close("div")
+    b.close("article")
+}
+
+/// Bytes of rendered blocks one issue page holds, give or take the last block. The server answers
+/// one request at a time, so without a limit whoever may write notes could hold up everyone.
+priv const MAX_BLOCKS_HTML: u64 = 2_097_152
+
+/// The newest blocks that fit on a page, oldest first, below a line about any left out.
+/// Descriptions other than `current`, the newest one's `seq`, are marked superseded.
+priv fn block_list(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, blocks: [drip.state.Block], current: Option<u64>, linked: Vec<str>, now: u64) {
+    let shown: Vec<SafeHtml> = []
+    let size: u64 = 0
+    while shown.len() < blocks.len() && size < MAX_BLOCKS_HTML {
+        let one: HtmlBuf = HtmlBuf.new()
+        let at: u64 = blocks.len() - 1 - shown.len()
+        let superseded: bool = blocks[at].schema.name() == "body" && current != .Some(blocks[at].seq)
+        schema_block(mut one, st, blobs, blocks[at], superseded, linked, now)
+        let html = one.finish()
+        size += html.as_str().len()
+        shown.push(html)
+    }
+    let left: u64 = blocks.len() - shown.len()
+    if left > 0 { b.elem("p", "hint", "The ${left} oldest are not on this page. To read them all: drip show ${k.as_str()}") }
+    for i in 0..shown.len() { b.html(shown[shown.len() - 1 - i]) }
+}
+
+/// The live claim on `n`, or the form to take it. Its holder sees the fence and the lease
+/// actions; anyone else sees who holds it and until when.
+priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, may_claim: bool, now: u64) {
+    let k = n.key
+    b.open("section")
+    b.attr("class", "panel panel-pad claim-panel")
+    b.attr("id", "claim")
+    b.attr("aria-label", "Claim")
+    b.elem("div", "panel-head", "Claim")
+    match st.live_claim(k, now) {
+        .Some(c) => {
+            let mine: bool = c.holder == v.principal
+            b.elem("p", "", if mine { "You hold this issue. Only you can change it until the lease ends." } else { "Someone else is working on this issue. You can read it; only the holder can change it until the lease ends." })
+            b.open("dl")
+            b.attr("class", "kv")
+            b.elem("dt", "", "Holder")
+            b.open("dd")
+            principal_pill(mut b, st, c.holder)
+            b.close("dd")
+            if mine {
+                b.elem("dt", "", "Fence")
+                b.elem("dd", "fence-now", "${c.fence}")
+            }
+            b.elem("dt", "", "Lease")
+            b.open("dd")
+            b.elem("span", "fence", "#${c.lease}")
+            b.close("dd")
+            b.elem("dt", "", "Capability")
+            b.elem("dd", "hash", c.cap.as_str())
+            b.elem("dt", "", "Acquired")
+            b.elem("dd", "", fmt_time(c.acquired_at))
+            b.elem("dt", "", "Expires")
+            b.elem("dd", "", "${fmt_rel(c.expires_at, now)} (${fmt_time(c.expires_at)})")
+            b.close("dl")
+            if mine && v.replay is .None {
+                b.elem("p", "hint", "The forms on this page send the fence for you. On the command line, pass --fence ${c.fence}.")
+                form_open(mut b, node_action(k, "renew"), v, "form-inline")
+                fence_field(mut b, c)
+                select_field(mut b, "renew-ttl", "ttl", "New lease, from now", lease_options(), "3600")
+                submit_button(mut b, "Renew", "")
+                b.close("form")
+                b.open("div")
+                b.attr("class", "btn-row")
+                form_open(mut b, node_action(k, "complete"), v, "")
+                fence_field(mut b, c)
+                submit_button(mut b, "Complete", "btn--primary")
+                b.close("form")
+                form_open(mut b, node_action(k, "release"), v, "")
+                fence_field(mut b, c)
+                submit_button(mut b, "Release", "btn--danger")
+                b.close("form")
+                b.close("div")
+            }
+        },
+        .None => {
+            if st.claim(k) is .Some(old) {
+                let why: str = if old.unexpired(now) { "ended when its holder's access was revoked" } else { "expired ${fmt_rel(old.expires_at, now)}" }
+                b.elem("p", "hint", "Lease #${old.lease} ${why}.")
+            }
+            if n.is_closed() {
+                b.elem("p", "muted", "Closed issues cannot be claimed.")
+            } else if v.replay is .Some(_) {
+                b.elem("p", "muted", "Nobody held this issue at this moment.")
+            } else if !may_claim {
+                b.elem("p", "muted", "Nobody holds this issue. Your capability lacks the claim right.")
+            } else {
+                b.elem("p", "muted", "Nobody holds this issue. Claiming it keeps everyone else from changing it until you release it or the lease ends.")
+                form_open(mut b, node_action(k, "claim"), v, "form-inline")
+                select_field(mut b, "claim-ttl", "ttl", "Lease", lease_options(), "3600")
+                submit_button(mut b, "Claim", "btn--primary")
+                b.close("form")
+            }
+        },
+    }
+    b.close("section")
+}
+
+/// The verification standing panel on `/n/KEY` for non-gate `verify=N` nodes, plus a Pass/Fail
+/// verdict form when the live viewer holds `Right.Verify` and has no separation-of-duty conflict.
+/// Strictly renders no form in replay (`v.replay is .Some(_)`).
+priv fn verdict_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, now: u64) {
+    if n.is_gate() || n.verify_required() == 0 { return }
+    let vs = st.verdict_standing(n.key, now)
+    let authors = st.work_authors(n.key)
+    let grant = grant_of(st, v)
+    let failed: bool = !vs.failed.is_empty()
+    let (tone, badge) = if failed {
+        ("badge--red", "VERIFY FAIL")
+    } else if vs.satisfied {
+        ("badge--green", "VERIFY ${vs.passed.len()}/${vs.required}")
+    } else {
+        ("badge--amber", "VERIFY ${vs.passed.len()}/${vs.required}")
+    }
+    b.open("section")
+    b.attr("class", "panel panel-pad verify-panel")
+    b.attr("id", "verify")
+    b.attr("aria-labelledby", "verify-head")
+    b.open("div")
+    b.attr("class", "panel-head")
+    b.open("h2")
+    b.attr("class", "gate-head")
+    b.attr("id", "verify-head")
+    b.text("Verification")
+    b.close("h2")
+    b.elem("span", "badge ${tone}", badge)
+    b.close("div")
+    let line: str = if vs.satisfied {
+        "Quorum satisfied (${vs.passed.len()}/${vs.required} passed on subject seq ${vs.subject_seq})."
+    } else if failed {
+        "Blocked by ${vs.failed.len()} standing FAIL verdict(s) (${vs.passed.len()}/${vs.required} passed on subject seq ${vs.subject_seq})."
+    } else {
+        "${vs.passed.len()} of ${vs.required} independent verifiers passed on subject seq ${vs.subject_seq}."
+    }
+    b.elem("p", "gate-line", line)
+    b.open("dl")
+    b.attr("class", "kv")
+    b.elem("dt", "", "Subject")
+    b.elem("dd", "mono", "seq ${vs.subject_seq}")
+    b.elem("dt", "", "Builders")
+    b.open("dd")
+    b.attr("class", "gate-who")
+    if authors.is_empty() {
+        b.elem("span", "muted", "None yet")
+    } else {
+        for who in authors { principal_pill(mut b, st, who) }
+    }
+    b.close("dd")
+    b.elem("dt", "", "Passed (${vs.passed.len()}/${vs.required})")
+    b.open("dd")
+    b.attr("class", "gate-who")
+    if vs.passed.is_empty() {
+        b.elem("span", "muted", "None")
+    } else {
+        for r in vs.passed { principal_pill(mut b, st, r.verifier) }
+    }
+    b.close("dd")
+    if !vs.failed.is_empty() {
+        b.elem("dt", "", "Failed (${vs.failed.len()})")
+        b.open("dd")
+        b.attr("class", "gate-who")
+        for r in vs.failed { principal_pill(mut b, st, r.verifier) }
+        b.close("dd")
+    }
+    b.close("dl")
+    if v.replay is .Some(_) {
+        b.elem("p", "callout gate-refusal", "This page shows a past moment. Record verdicts on the live page.")
+    } else if n.is_closed() {
+        b.elem("p", "hint", "This issue is closed.")
+    } else if !allows(grant, .Verify) {
+        b.elem("p", "callout gate-refusal", "You cannot verify this issue: your capability lacks the verify right.")
+    } else if st.verify_conflict(n.key, v.principal) is .Some(who) {
+        let why: str = if who == v.principal {
+            "You cannot verify this issue after claiming or authoring work on it."
+        } else {
+            "You cannot verify this issue: spawned by work author ${principal_name(st, who)}."
+        }
+        b.elem("p", "callout gate-refusal", why)
+    } else {
+        form_open(mut b, verdict_action(n.key), v, "form gate-form verdict-form")
+        hidden_field(mut b, "expected_seq", "${vs.subject_seq}")
+        area_field(mut b, fld("verdict-comment", "comment", "Comment (required for Fail)"), "", "What did you verify, or what failed?", true)
+        b.open("div")
+        b.attr("class", "gate-actions")
+        b.open("button")
+        b.attr("class", "btn gate-yes")
+        b.attr("type", "submit")
+        b.attr("name", "pass")
+        b.attr("value", "true")
+        b.flag("formnovalidate")
+        b.text("Pass")
+        b.close("button")
+        b.open("button")
+        b.attr("class", "btn gate-no")
+        b.attr("type", "submit")
+        b.attr("name", "pass")
+        b.attr("value", "false")
+        b.text("Fail")
+        b.close("button")
+        b.close("div")
+        b.close("form")
+    }
+    b.close("section")
+}
+
+/// The nearest milestone over `key`, unless that is its parent, which the page names anyway.
+priv fn milestone_above(st: drip.state.WorldState, key: drip.domain.NodeKey) -> Option<drip.domain.NodeKey> {
+    let up = st.dag().ancestors(key)
+    for i in 0..up.len() {
+        if st.node(up[i]) is .Some(n) && is_milestone(n.labels) { return if i == 0 { .None } else { .Some(up[i].clone()) } }
+    }
+    .None
+}
+
+/// One quiet line under the parent: which milestone the issue counts toward.
+priv fn milestone_line(mut b: HtmlBuf, st: drip.state.WorldState, m: drip.domain.NodeKey) {
+    b.open("p")
+    b.attr("class", "hint milestone-line")
+    b.text("Milestone: ")
+    b.open("a")
+    b.attr("href", node_path(m))
+    if st.node(m) is .Some(n) { b.attr("title", n.title) }
+    b.text(m.as_str())
+    b.close("a")
+    b.close("p")
+}
+
+priv fn relation_list(mut b: HtmlBuf, st: drip.state.WorldState, title: str, keys: Vec<drip.domain.NodeKey>, empty: str) {
+    b.elem("h3", "panel-head", "${title} (${keys.len()})")
+    if keys.is_empty() {
+        b.elem("p", "hint", empty)
+        return
+    }
+    b.open("ul")
+    b.attr("class", "nav-list")
+    for k in keys {
+        b.open("li")
+        node_link(mut b, st, k)
+        b.close("li")
+    }
+    b.close("ul")
+}
+
+priv fn event_matches(e: drip.event.LogEvent, k: drip.domain.NodeKey) -> bool {
+    if e.kind.node() is .Some(x) && x == k { return true }
+    match e.kind {
+        .EdgeAdded { from, .. } => from == k,
+        .EdgeRemoved { from, .. } => from == k,
+        _ => false,
+    }
+}
+
+priv fn event_detail(e: drip.event.LogEvent) -> str {
+    match e.kind {
+        .NodeCreated { parent, labels, .. } => {
+            let parts: Vec<str> = []
+            if parent is .Some(p) { parts.push("under ${p.as_str()}") }
+            for l in labels { parts.push("${l.key}=${l.value}") }
+            std.text.join(parts, ", ")
+        },
+        .NodeUpdated { set, clear, retitled, .. } => {
+            let parts: Vec<str> = []
+            for l in set { parts.push("${l.key}=${l.value}") }
+            for c in clear { parts.push("!${c}") }
+            if retitled { parts.push("retitled") }
+            std.text.join(parts, ", ")
+        },
+        .EdgeAdded { from, to, kind } => "${from.as_str()} ${kind.name()} ${to.as_str()}",
+        .EdgeRemoved { from, to, kind } => "removed ${from.as_str()} ${kind.name()} ${to.as_str()}",
+        .BlockAppended { schema, .. } => schema.as_str(),
+        .ClaimAcquired { lease, expires_at, .. } => "lease #${lease} until ${fmt_time(expires_at)}",
+        .ClaimRenewed { lease, expires_at, .. } => "lease #${lease} until ${fmt_time(expires_at)}",
+        .ClaimReleased { lease, .. } => "lease #${lease}",
+        .GateDecided { approved, subject_seq, .. } => "${if approved { "approved" } else { "rejected" }} (subject seq ${subject_seq})",
+        .VerdictRecorded { passed, subject_seq, .. } => "${if passed { "PASS" } else { "FAIL" }} (subject seq ${subject_seq})",
+        _ => "",
+    }
+}
+
+priv fn node_event_count(events: [drip.event.LogEvent], k: drip.domain.NodeKey) -> u64 {
+    let n: u64 = 0
+    for e in events { if event_matches(e, k) { n += 1 } }
+    n
+}
+
+priv fn history_table(mut b: HtmlBuf, st: drip.state.WorldState, events: [drip.event.LogEvent], k: drip.domain.NodeKey) {
+    let rows: u64 = 0
+    b.open("div")
+    b.attr("class", "table-wrap")
+    // It scrolls sideways on a phone; a keyboard can only scroll what it can reach.
+    b.attr("tabindex", "0")
+    b.attr("role", "group")
+    b.attr("aria-label", "Causal history table")
+    b.open("table")
+    b.attr("class", "table")
+    b.open("thead")
+    b.open("tr")
+    for h in ["Seq", "When", "Actor", "Event", "Detail", "Event hash"] { b.elem("th", "", h) }
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody")
+    for e in events {
+        if !event_matches(e, k) { continue }
+        rows += 1
+        b.open("tr")
+        b.elem("td", "mono", "${e.seq}")
+        b.elem("td", "mono", fmt_time(e.at))
+        b.elem("td", "who", principal_name(st, e.actor))
+        b.elem("td", "kind", e.kind.name())
+        b.elem("td", "detail", event_detail(e))
+        b.open("td")
+        b.attr("class", "hash")
+        b.attr("title", e.hash.to_hex())
+        b.text(short_hash(e.hash.to_hex()))
+        b.close("td")
+        b.close("tr")
+    }
+    if rows == 0 {
+        b.open("tr")
+        b.open("td")
+        b.attr("colspan", "6")
+        b.text("No events for this issue.")
+        b.close("td")
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    b.close("div")
+}
+
+/// Why the viewer cannot write to an issue now, if they cannot.
+priv fn write_refusal(st: drip.state.WorldState, v: Viewer, claim: Option<drip.state.Claim>, may_write: bool, now: u64) -> Option<str> {
+    if !may_write { return .Some("Your capability lacks the write right.") }
+    if claim is .Some(c) && c.holder != v.principal { return .Some(held_by(st, c, now)) }
+    .None
+}
+
+/// The add-note form: one radio pill per kind of note in `kinds`, posted as `schema`, and the text.
+priv fn note_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, claim: Option<drip.state.Claim>, kinds: Vec<(str, str)>) {
+    form_open(mut b, node_action(k, "blocks"), v, "form panel panel-pad")
+    if claim is .Some(c) { fence_field(mut b, c) }
+    b.open("fieldset")
+    b.attr("class", "field")
+    b.elem("legend", "label", "Kind of note")
+    b.open("div")
+    b.attr("class", "seg")
+    let first: bool = true
+    for x in kinds {
+        let (schema, label) = x
+        b.open("label")
+        b.attr("class", "seg-item")
+        b.void_elem("input")
+        b.attr("type", "radio")
+        b.attr("name", "schema")
+        b.attr("value", schema)
+        if first { b.flag("checked") }
+        first = false
+        b.elem("span", "", label)
+        b.close("label")
+    }
+    b.close("div")
+    b.close("fieldset")
+    area_field(mut b, fld("block-body", "body", "Note"), "", "Markdown or JSON", true)
+    submit_button(mut b, "Post", "btn--primary")
+    b.close("form")
+}
+
+/// The largest file the server takes, in bytes: `drip.server.MAX_ATTACHMENT`, which this package
+/// cannot see. The server has the last word.
+priv const ATTACH_MAX: u64 = 5_242_880
+
+/// The files the server takes, for the file chooser.
+priv const ATTACH_TYPES: str = "image/png,image/jpeg,image/webp,image/gif,.txt,.md,.json"
+
+/// The form that attaches a file, folded away under the note form. It works without a script;
+/// `attach_script` turns its file field into a drop target and lets the whole page take a drop.
+priv fn attach_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, claim: Option<drip.state.Claim>) {
+    b.open("details")
+    b.attr("class", "attach panel")
+    b.attr("data-attach", "${ATTACH_MAX}")
+    b.open("summary")
+    b.elem("span", "attach-title", "Attach a file")
+    b.elem("span", "attach-sub", "or drop one anywhere on this page")
+    b.close("summary")
+    b.open("form")
+    b.attr("class", "form")
+    b.attr("method", "post")
+    b.attr("action", node_action(k, "attachments"))
+    b.attr("enctype", "multipart/form-data")
+    hidden_field(mut b, "_csrf", v.csrf)
+    if claim is .Some(c) { fence_field(mut b, c) }
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, "attach-file", "File")
+    b.open("div")
+    b.attr("class", "attach-drop")
+    b.void_elem("input")
+    b.attr("type", "file")
+    b.attr("id", "attach-file")
+    b.attr("name", "file")
+    b.attr("accept", ATTACH_TYPES)
+    b.attr("aria-describedby", "attach-note")
+    b.flag("required")
+    b.open("span")
+    b.attr("class", "attach-cue")
+    b.attr("aria-hidden", "true")
+    b.flag("hidden")
+    b.text("Drop a file here, or click to choose one")
+    b.close("span")
+    b.close("div")
+    b.open("p")
+    b.attr("class", "hint")
+    b.attr("id", "attach-note")
+    b.attr("role", "status")
+    b.text("PNG, JPEG, WebP, GIF, text, Markdown or JSON, up to 5 MB.")
+    b.close("p")
+    b.close("div")
+    input_field(mut b, fld("attach-alt", "alt", "Description (optional)"), "", "What does it show?", false)
+    submit_button(mut b, "Upload", "")
+    b.close("form")
+    b.close("details")
+    b.open("script")
+    b.raw_trusted(attach_script())
+    b.close("script")
+}
+
+/// Drag and drop for `attach_form`. A file dropped anywhere on the page goes into the form, which
+/// the reader still has to send; what the server would refuse is refused here, before the upload.
+/// The browser's guess at a file's type is replaced by what its name says, since the server goes by
+/// that type and some systems have none for `.md`. Static, authored here, and it writes only through
+/// `textContent` and `classList`, so a file name can never become markup.
+pub fn attach_script() -> str {
+    r##"(function(){
+var box=document.querySelector('[data-attach]');
+if(!box||!window.DataTransfer)return;
+var form=box.querySelector('form'),input=form.querySelector('input[type="file"]'),cue=box.querySelector('.attach-cue');
+var note=document.getElementById('attach-note'),send=form.querySelector('button[type="submit"]');
+var max=Number(box.getAttribute('data-attach')),hint=note.textContent,idle=cue.textContent,label=send.textContent,own=false;
+var types=new Map([['png','image/png'],['jpg','image/jpeg'],['jpeg','image/jpeg'],['webp','image/webp'],['gif','image/gif'],['txt','text/plain'],['md','text/markdown'],['json','application/json']]);
+function size(n){return n<1024?n+' B':n<1048576?Math.round(n/1024)+' KB':(n/1048576).toFixed(1)+' MB';}
+function say(text,bad){note.textContent=text;box.classList.toggle('is-bad',bad);}
+function fault(files){
+  var f=files[0];
+  if(files.length>1)return 'One file at a time, please.';
+  if(!types.has(ending(f)))return f.name+' cannot be attached. '+hint;
+  if(!f.size)return f.name+' is empty.';
+  return f.size>max?f.name+' is '+size(f.size)+'. A file may be at most '+size(max)+'.':'';
+}
+function ending(f){return f.name.split('.').pop().toLowerCase();}
+function take(files){
+  var why=files.length?fault(files):'',f=why?null:files[0];
+  if(f){
+    var kept=new DataTransfer(),type=types.get(ending(f));
+    kept.items.add(f.type===type?f:new File([f],f.name,{type:type,lastModified:f.lastModified}));
+    input.files=kept.files;
+  }else{input.value='';}
+  cue.textContent=f?f.name+' ('+size(f.size)+')':idle;
+  box.classList.toggle('has-file',!!f);
+  say(why||hint,!!why);
+}
+function over(on){box.classList.toggle('is-over',on);}
+function carries(e){return !own&&!!e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>=0&&!document.querySelector('dialog[open]');}
+input.addEventListener('change',function(){take(input.files);});
+
+// An image dragged off this very page is no upload.
+document.addEventListener('dragstart',function(){own=true;});
+document.addEventListener('dragend',function(){own=false;});
+document.addEventListener('dragover',function(e){
+  if(!carries(e))return;
+  e.preventDefault();e.dataTransfer.dropEffect='copy';box.open=true;over(true);
+});
+document.addEventListener('dragleave',function(e){if(!e.relatedTarget){over(false);}});
+document.addEventListener('drop',function(e){
+  over(false);
+  if(!carries(e)||!e.dataTransfer.files.length)return;
+  e.preventDefault();take(e.dataTransfer.files);
+  box.scrollIntoView({block:'nearest'});
+  (box.classList.contains('has-file')?document.getElementById('attach-alt'):input).focus({preventScroll:true});
+});
+form.addEventListener('submit',function(){send.disabled=true;send.textContent='Uploading';});
+window.addEventListener('pageshow',function(){send.disabled=false;send.textContent=label;if(input.files.length){take(input.files);}});
+cue.hidden=false;box.classList.add('is-live');
+})();
+"##
+}
+
+/// Compact top attention banner on live `/n/KEY` explaining why an issue is waiting on a person
+/// and offering the direct clearing action. Never renders POST forms in replay, for read-only
+/// viewers, or when held by another principal.
+priv fn action_banner(
+    mut b: HtmlBuf,
+    st: drip.state.WorldState,
+    v: Viewer,
+    n: drip.state.Node,
+    grant: Option<drip.ocap.Effective>,
+    claim: Option<drip.state.Claim>,
+    now: u64,
+) {
+    if v.replay is .Some(_) || n.is_closed() { return }
+    let key = n.key
+    if n.is_gate() {
+        let waits = gate_waits(st, key).len()
+        let copy: str = if waits > 0 {
+            "Approval gate waiting on ${counted(waits, "blocker", "blockers")} before decision."
+        } else {
+            "Approval gate awaiting decision."
+        }
+        let btn_cls: str = if waits == 0 { "btn btn--sm btn--primary" } else { "btn btn--sm" }
+        b.tpl(html"""
+            <div class="action-banner action-banner--gate" role="region" aria-label="Action needed"><div class="action-banner-copy"><span class="badge badge--amber">Decision</span><span>$copy</span></div><div class="action-banner-acts"><a class="$btn_cls" href="#gate">Review decision</a></div></div>
+            """)
+        return
+    }
+    if n.verify_required() > 0 {
+        let vs = st.verdict_standing(key, now)
+        if vs.satisfied { return }
+        let failed: bool = !vs.failed.is_empty()
+        let can_verify: bool = allows(grant, .Verify) && st.verify_conflict(key, v.principal) is .None
+        let (banner_cls, badge_cls, badge_text, copy): (str, str, str, str) = if failed {
+            (
+                "action-banner action-banner--fail",
+                "badge badge--red",
+                "VERIFY FAIL",
+                "Vetoed: FAIL recorded (${vs.passed.len()}/${vs.required} passed, ${vs.failed.len()} failed).",
+            )
+        } else {
+            (
+                "action-banner action-banner--verify",
+                "badge badge--amber",
+                "VERIFY ${vs.passed.len()}/${vs.required}",
+                "Verification needed: ${vs.passed.len()}/${vs.required} passed.",
+            )
+        }
+        let (btn_cls, btn_label): (str, str) = if can_verify {
+            ("btn btn--sm btn--primary", "Record verdict")
+        } else if failed {
+            ("btn btn--sm", "Inspect failure")
+        } else {
+            ("btn btn--sm", "Inspect verdicts")
+        }
+        b.tpl(html"""
+            <div class="$banner_cls" role="region" aria-label="Action needed"><div class="action-banner-copy"><span class="$badge_cls">$badge_text</span><span>$copy</span></div><div class="action-banner-acts"><a class="$btn_cls" href="#verify">$btn_label</a></div></div>
+            """)
+        return
+    }
+    if n.status() == "in-review" {
+        let copy: str = match newest_proof(st, key) {
+            .Some(p) => "In review · proof posted ${fmt_rel(p.at, now)} by ${clip_text(principal_name(st, p.author), 24)}.",
+            .None => "In review · awaiting sign-off.",
+        }
+        let held_by_other: bool = claim is .Some(c) && c.holder != v.principal
+        let acts: Option<html.Html> = if allows(grant, .Write) && !held_by_other {
+            let action = node_action(key, "status")
+            let csrf = v.csrf
+            let fence_input: Option<html.Html> = match claim {
+                .Some(c) => .Some(html"""
+                    <input type="hidden" name="fence" value="${c.fence}">
+                    """),
+                .None => .None,
+            }
+            .Some(html"""
+                <form class="action-banner-form" method="post" action="$action"><input type="hidden" name="_csrf" value="$csrf">$fence_input<button class="btn btn--sm btn--primary" type="submit" name="status" value="done">Mark done</button><button class="btn btn--sm btn--ghost" type="submit" name="status" value="todo">Send back to todo</button></form>
+                """)
+        } else {
+            .None
+        }
+        b.tpl(html"""
+            <div class="action-banner action-banner--review" role="region" aria-label="Action needed"><div class="action-banner-copy"><span class="badge badge--violet">Review</span><span>$copy</span></div>$acts</div>
+            """)
+    }
+}
+
+/// Compact causal neighborhood pill for `k` inside `causal_strip`.
+priv fn causal_node_pill(st: drip.state.WorldState, k: drip.domain.NodeKey, cls: str, prefix: str) -> html.Html {
+    let href = node_path(k)
+    let key_str = k.as_str()
+    let (title, done): (str, bool) = match st.node(k) {
+        .Some(m) => (m.title, m.is_closed()),
+        .None => (key_str.clone(), false),
+    }
+    let full_cls: str = if done { "${cls} is-done" } else { cls.clone() }
+    let pre: Option<html.Html> = if prefix.is_empty() {
+        .None
+    } else {
+        .Some(html"""
+            <span class="causal-tag">$prefix</span>
+            """)
+    }
+    let mark: Option<html.Html> = if done {
+        .Some(html"""
+            <span class="causal-check" aria-label="closed">✓</span>
+            """)
+    } else {
+        .None
+    }
+    html"""
+        <a class="$full_cls" href="$href" title="$title">$pre<span>$key_str</span>$mark</a>
+        """
+}
+
+/// Compact horizontal causal neighborhood strip (`Parent › Blocked by → THIS → Unblocks · Open graph`)
+/// rendered above Description whenever an issue has a parent, blockers, or dependents.
+priv fn causal_strip(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node) {
+    let dag = st.dag()
+    let key = n.key
+    let parent = dag.parent_of(key)
+    let blockers = dag.blockers(key)
+    let blocking = dag.blocking(key)
+    if parent is .None && blockers.is_empty() && blocking.is_empty() { return }
+    let parts: Vec<html.Html> = []
+    if parent is .Some(p) {
+        parts.push(causal_node_pill(st, p, "causal-pill causal-pill--parent", "Parent"))
+        parts.push(html"""
+            <span class="causal-sep" aria-hidden="true">›</span>
+            """)
+    }
+    if !blockers.is_empty() {
+        parts.push(html"""
+            <span class="causal-label">Blocked by</span>
+            """)
+        let limit = std.num.min(blockers.len(), 4)
+        for i in 0..limit { parts.push(causal_node_pill(st, blockers[i], "causal-pill", "")) }
+        if blockers.len() > limit {
+            let extra = blockers.len() - limit
+            parts.push(html"""
+                <span class="causal-more">+$extra</span>
+                """)
+        }
+        parts.push(html"""
+            <span class="causal-sep" aria-hidden="true">→</span>
+            """)
+    }
+    let self_key = key.as_str()
+    let self_status = n.status()
+    parts.push(html"""
+        <span class="causal-pill causal-pill--self" aria-current="page"><span>$self_key</span><span class="causal-dot" aria-hidden="true">·</span><span class="causal-st">$self_status</span></span>
+        """)
+    if !blocking.is_empty() {
+        parts.push(html"""
+            <span class="causal-sep" aria-hidden="true">→</span><span class="causal-label">Unblocks</span>
+            """)
+        let limit = std.num.min(blocking.len(), 4)
+        for i in 0..limit { parts.push(causal_node_pill(st, blocking[i], "causal-pill", "")) }
+        if blocking.len() > limit {
+            let extra = blocking.len() - limit
+            parts.push(html"""
+                <span class="causal-more">+$extra</span>
+                """)
+        }
+    }
+    let graph_target: str = if dag.children(key).is_empty() && blockers.is_empty() && blocking.is_empty() {
+        match parent {
+            .Some(p) => dag_focus_path(p),
+            .None => dag_focus_path(key),
+        }
+    } else {
+        dag_focus_path(key)
+    }
+    let graph_href: str = match v.replay {
+        .Some(r) => moment_href(graph_target, r.seq),
+        .None => graph_target,
+    }
+    b.tpl(html"""
+        <nav class="causal-strip" aria-label="Causal neighborhood">$parts<a class="causal-graph" href="$graph_href">Open graph</a></nav>
+        """)
+}
+
+/// Opens a collapsed 1-line `<details class="panel fold-panel">` disclosure around a secondary form.
+priv fn fold_open(mut b: HtmlBuf, summary: str) {
+    b.open("details")
+    b.attr("class", "panel fold-panel")
+    b.elem("summary", "fold-head", summary)
+}
+
+/// The form that gives an issue without a description one: a `body@1` block.
+priv fn description_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, claim: Option<drip.state.Claim>) {
+    form_open(mut b, node_action(k, "blocks"), v, "form panel panel-pad")
+    if claim is .Some(c) { fence_field(mut b, c) }
+    hidden_field(mut b, "schema", "body@1")
+    area_field(mut b, fld("description-body", "body", "Add a description"), "", "What is this issue about, and when is it done?", true)
+    submit_button(mut b, "Save description", "")
+    b.close("form")
+}
+
+/// One issue: title, description, labels, relations, the live claim with its fencing token and
+/// actions, typed schema blocks with an add-block form, child-issue and subtree-bot forms, and
+/// the raw causal event history for this node.
+pub fn render_node_detail(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    v: Viewer,
+    key: drip.domain.NodeKey,
+    now: u64,
+) -> SafeHtml {
+    let .Some(n) = st.node(key) else { return render_not_found(st, v, "Issue ${key.as_str()} does not exist.") }
+    let stream = key.stream()
+    let dag = st.dag()
+    let grant = grant_of(st, v)
+    let claim = st.live_claim(key, now)
+    let refused = write_refusal(st, v, claim, allows(grant, .Write), now)
+    let linked: Vec<str> = [s.key.as_str() for s in reachable_streams(st, grant)]
+    let b: HtmlBuf = HtmlBuf.new()
+    // The past cannot be changed, so there the page has no form and nothing about one.
+    let live: bool = v.replay is .None
+    if live { key_datalist(mut b, "stream-keys", suggested_keys(st, v, stream)) } else { scrubber_bar(mut b, v) }
+    if live && v.notice is .Some(told) {
+        b.open("p")
+        b.attr("class", "callout")
+        b.attr("role", "status")
+        b.text(told.text())
+        b.close("p")
+    }
+    b.open("div")
+    b.attr("class", "split")
+    // Main column.
+    b.open("div")
+    b.elem("p", "detail-key", key.as_str())
+    b.elem("h1", "detail-title", n.title)
+    b.open("div")
+    b.attr("class", "chips")
+    status_header_control(mut b, st, v, key, n.status(), live, allows(grant, .Write), claim, now)
+    priority_glyph(mut b, priority_of(n.labels))
+    node_signals(mut b, st, key, now)
+    label_chips(mut b, st, key, n.labels, 0)
+    b.close("div")
+    action_banner(mut b, st, v, n, grant, claim, now)
+    b.open("p")
+    b.attr("class", "hint")
+    b.text("Created ${fmt_time(n.created_at)} by ${principal_name(st, n.created_by)}. Updated ${fmt_rel(n.updated_at, now)}.")
+    b.close("p")
+    causal_strip(mut b, st, v, n)
+    b.elem("h2", "section-title", "Description")
+    match node_body(st, blobs, key) {
+        .Some(t) => {
+            b.open("div")
+            b.attr("class", "prose panel panel-pad")
+            block_text_html(mut b, t, linked)
+            b.close("div")
+        },
+        .None => {
+            if refused is .Some(_) {
+                b.elem("p", "muted", "No description yet.")
+            } else {
+                fold_open(mut b, "Add description")
+                description_form(mut b, v, key, claim)
+                b.close("details")
+            }
+        },
+    }
+    subtree_section(mut b, st, key, now)
+    let every = st.blocks_of(key)
+    let blocks = listed_blocks(st, blobs, every)
+    let current: Option<u64> = match current_body(every) {
+        .Some(c) => .Some(c.seq),
+        .None => .None,
+    }
+    b.elem("h2", "section-title", "Blocks (${blocks.len()})")
+    b.open("div")
+    b.attr("class", "blocks")
+    if blocks.is_empty() { b.elem("p", "muted", "No notes yet.") }
+    block_list(mut b, st, blobs, key, blocks, current, linked, now)
+    b.close("div")
+    if live {
+        b.elem("h2", "section-title", "Add note")
+        match refused {
+            .Some(why) => {
+                if allows(grant, .Write) && claim is .Some(_) {
+                    b.elem("p", "hint", "${why} You can still leave a comment or decision.")
+                    note_form(mut b, v, key, .None, unfenced_note_kinds())
+                } else {
+                    b.elem("p", "callout", why)
+                }
+            },
+            .None => {
+                note_form(mut b, v, key, claim, note_kinds())
+                attach_form(mut b, v, key, claim)
+            },
+        }
+    }
+    fold_open(mut b, "Causal history (${node_event_count(events, key)})")
+    history_table(mut b, st, events, key)
+    b.close("details")
+    b.close("div")
+    // Side column.
+    b.open("aside")
+    b.attr("class", "side")
+    claim_panel(mut b, st, v, n, allows(grant, .Claim), now)
+    gate_panel(mut b, st, blobs, events, v, n, now)
+    verdict_panel(mut b, st, v, n, now)
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.attr("id", "status")
+    b.elem("div", "panel-head", "Status: ${n.status()}")
+    if allows(grant, .Write) {
+        status_buttons(mut b, st, v, key, n.status(), drip.views.board_columns(), now)
+    } else if live {
+        b.elem("p", "hint", "Your capability lacks the write right.")
+    }
+    b.close("section")
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.attr("aria-label", "Relations")
+    let parents: Vec<drip.domain.NodeKey> = []
+    if dag.parent_of(key) is .Some(p) { parents.push(p.clone()) }
+    relation_list(mut b, st, "Parent", parents, "Top-level issue.")
+    if milestone_above(st, key) is .Some(m) { milestone_line(mut b, st, m) }
+    relation_list(mut b, st, "Children", dag.children(key), "No children.")
+    relation_list(mut b, st, "Blocked by", dag.blockers(key), "Nothing blocks this issue.")
+    relation_list(mut b, st, "Blocks", dag.blocking(key), "This issue blocks nothing.")
+    b.open("div")
+    b.attr("class", "btn-row rel-acts")
+    b.open("a")
+    b.attr("class", "btn btn--sm")
+    b.attr("href", if v.replay is .Some(r) { moment_href(dag_focus_path(key), r.seq) } else { dag_focus_path(key) })
+    b.text("Open subtree graph")
+    b.close("a")
+    if live && drip.state.last_step(events, st, blobs, .Node(key.clone())) is .Some(seq) {
+        b.open("a")
+        b.attr("class", "btn btn--sm")
+        b.attr("href", moment_href(node_path(key), seq))
+        b.attr("title", "Go back through the events of this issue, on this page")
+        b.text("Replay")
+        b.close("a")
+    }
+    b.close("div")
+    b.close("section")
+    if allows(grant, .Write) {
+        fold_open(mut b, "Add relation")
+        add_edge_form(mut b, st, v, stream, .Some(key.clone()), node_path(key), "node-edge")
+        b.close("details")
+    }
+    if allows(grant, .SpawnIssue) {
+        fold_open(mut b, "New child issue")
+        create_node_form(mut b, v, stream, .Some(key.clone()), "child", "New child issue")
+        b.close("details")
+    }
+    if grant is .Some(e) && e.rights.has(.SpawnBot) && e.max_bot_depth > 0 {
+        fold_open(mut b, "Spawn subtree bot")
+        form_open(mut b, node_action(key, "bots"), v, "form panel panel-pad")
+        b.elem("div", "panel-head", "Spawn subtree bot")
+        hidden_field(mut b, "scope", "subtree:${key.as_str()}")
+        b.elem("p", "hint", "The bot can only touch ${key.as_str()} and what is under it, with no more rights than you have.")
+        input_field(mut b, fld("bot-name", "display", "Bot name"), "", "worker-1", true)
+        rights_checks(mut b, "bot-rights", e.rights)
+        bot_limits(mut b, "bot", e)
+        submit_button(mut b, "Spawn bot", "btn--primary")
+        b.close("form")
+        b.close("details")
+    }
+    b.close("aside")
+    b.close("div")
+    app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "", crumbs: stream_crumbs(st, stream, key.as_str()) }, "${key.as_str()} ${n.title}", b.finish())
+}
