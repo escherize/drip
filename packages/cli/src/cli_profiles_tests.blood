@@ -1,0 +1,389 @@
+namespace drip.cli
+
+test "profile names are parsed" {
+    for ok in ["a", "9", "work", "a.b_c-D", "a23456789012345678901234567890123456789012345678"] { assert ProfileName.parse(ok)?.as_str() == ok }
+    for bad in ["", "-a", ".a", "_a", "a b", "a/b", "é", "a\n", "a234567890123456789012345678901234567890123456789"] {
+        assert (try ProfileName.parse(bad)) is .Err(e) && e.exit == Exit.Usage
+    }
+}
+
+test "the config path is DRIP_CONFIG, then XDG_CONFIG_HOME, then HOME" {
+    let all: Vec<(str, str)> = [("DRIP_CONFIG", "/c.json"), ("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(all)?) } { assert config_path() == .Some("/c.json") }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_CONFIG", ""), ("XDG_CONFIG_HOME", "/x"), ("HOME", "/h")])?) } {
+        assert config_path() == .Some("/x/drip/config.json")
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", ""), ("HOME", "/h")])?) } { assert config_path() == .Some("/h/.config/drip/config.json") }
+    provide { std.sys.Env.Empty } { assert config_path() is .None }
+}
+
+test "login checks the token before saving it, and the saved default signs later commands in" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-login")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "a/b/config.json")
+                let env: Vec<(str, str)> = [("DRIP_CONFIG", path.clone())]
+                // Refused tokens leave no file behind.
+                assert refusal(cli_env(env, ["login", "--url", "http://local", "--token", STRANGER, "--json-errors"])?)?.exit == 6
+                assert cli_env(env, ["login", "--url", "http://local", "--token", "nope"])?.status == 6
+                assert cli_env(env, ["login", "--url", "nonsense", "--token", root.clone()])?.status == 2
+                assert cli_env(env, ["login", "--url", "http://local", "--token", " "])?.status == 2
+                assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone(), "--invite", "x"])?.status == 2
+                assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "a b"])?.status == 2
+                assert !std.sys.Fs.exists(path)?
+                assert cli_env(env, ["whoami", "--url", "http://local"])?.status == 6
+
+                let made = cli_env(env, ["login", "--url", "http://local/", "--token", root.clone(), "--json"])?
+                let doc = std.json.decode<ProfileDoc>(made.out)?
+                assert made.status == 0 && doc.name == "default" && doc.url == "http://local" && doc.display == .Some("Ada (@ada)") && doc.is_default
+                assert !made.out.contains(root) && !made.err.contains(root)
+                assert std.sys.Fs.lstat(path)?.mode & 511 == CONFIG_MODE.to_u16()
+
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "Ada (@ada)"
+                assert cli_env(env, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_env(env, ["stream"])?.out == "ENG  Engineering\n"
+
+                // Without --url, a token spawned here is checked and kept here, and not sent to the usual port.
+                let bot = applied(cli_env(env, ["spawn", "helper", "--json"])?)?.token ?? ""
+                let kept = std.json.decode<ProfileDoc>(cli_env(env, ["login", "--profile", "helper", "--token", bot.clone(), "--json"])?.out)?
+                assert kept.url == "http://local" && !kept.is_default && cli_env(env, ["whoami", "--profile", "helper"])?.status == 0
+                // DRIP_URL still says otherwise.
+                let said = cli_env([("DRIP_CONFIG", path.clone()), ("DRIP_URL", "http://elsewhere")], ["login", "--profile", "third", "--token", bot, "--json"])?
+                assert std.json.decode<ProfileDoc>(said.out)?.url == "http://elsewhere"
+                let gone = refusal(cli_env(env, ["whoami", "--profile", "gone", "--json-errors"])?)?
+                assert gone.exit == 3 && gone.message.contains("no profile gone") && gone.message.contains("when its bot was revoked")
+
+                // A refused sign-in keeps what the profile already held.
+                assert cli_env(env, ["login", "--url", "http://local", "--token", STRANGER])?.status == 6
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "Ada (@ada)"
+            }
+        }
+    }
+}
+
+test "login reads one token line from stdin" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-stdin")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let env: Vec<(str, str)> = [("DRIP_CONFIG", std.path.join(std.r#test.TempDir.path(dir), "config.json")), ("DRIP_URL", "http://local")]
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                assert refusal(cli_env(env, ["login", "--json-errors"])?)?.exit == 2
+                std.sys.Stdio.Capture.feed_text("  ${root} \r\nignored\n")
+                let made = cli_env(env, ["login"])?
+                assert made.status == 0 && made.out == "signed in to http://local as Ada (@ada); saved profile default (default)\n" && made.err == ""
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "Ada (@ada)"
+            }
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                std.sys.Stdio.Capture.feed_text("\n")
+                assert cli_env(env, ["login"])?.status == 2
+            }
+        }
+    }
+}
+
+test "login redeems an invite into a profile, once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-invite")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                let env: Vec<(str, str)> = [("DRIP_CONFIG", path.clone()), ("DRIP_URL", "http://local")]
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let code = applied(cli_as(root, ["invite", "bob", "--name", "Bob", "--stream", "ENG", "--json"])?)?.invite ?? ""
+                let login: Vec<str> = ["login", "--invite", code, "--profile", "bob", "--json"]
+                // A config that cannot be used is found out before the invite is spent.
+                std.sys.write_text(path, "not json")?
+                assert refusal(cli_env(env, plus(login, ["--json-errors"]))?)?.code == "bad_config"
+                std.sys.write_text(path, "{\"default\":null,\"profiles\":{}}")?
+                let made = cli_env(env, login)?
+                assert made.status == 0 && std.json.decode<ProfileDoc>(made.out)?.display == .Some("Bob (@bob)")
+                assert !made.out.contains("drip_") && std.sys.Fs.lstat(path)?.mode & 511 == CONFIG_MODE.to_u16()
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "Bob (@bob)"
+                assert cli_env(env, login)?.status == 3
+                assert cli_env(env, ["login", "--invite", ""])?.status == 2
+            }
+        }
+    }
+}
+
+test "an invite link is redeemed at its own server, never at DRIP_URL" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let me = provide { drip.server.DripApp(h), http.Call.Loopback } { Server.at("http://local", .Some(root.clone()))?.get("/whoami")? }
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-link")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let env: Vec<(str, str)> = [("DRIP_CONFIG", std.path.join(std.r#test.TempDir.path(dir), "config.json")), ("DRIP_URL", "http://wrong.example:4747")]
+            let link = "https://other.example/invite/inv_secret"
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                // These answer whichever host is asked, so only the recorded requests tell where the code went.
+                http.ClientStubCtrl.on_post("/api/v1/invites/redeem", 200, std.json.encode<drip.server.RedeemedDoc>(drip.server.RedeemedDoc { token: root.clone() }))
+                http.ClientStubCtrl.on_get("/api/v1/whoami", 200, me)
+
+                // Refused before anything is sent, and without repeating the code.
+                let refused: Vec<Vec<str>> = [
+                    [link.clone(), "--url", "http://wrong.example:4747"], [link.clone(), "--url", "http://other.example"], [link.clone(), "--url", "https://other.example:8443"],
+                    ["other.example/invite/inv_secret"], ["/invite/inv_secret"], ["https://other.example/invite?code=inv_secret"],
+                    ["https://other.example/invite/inv_secret?x=1"], ["https://other.example/invite/"],
+                ]
+                for more in refused {
+                    let r = cli_env(env, plus(["login", "--json-errors", "--invite"], more))?
+                    assert refusal(r)?.exit == 2 && !r.err.contains("inv_secret")
+                }
+                assert http.ClientStubCtrl.request_count() == 0
+
+                // The same server named twice is no conflict, however its port is spelled.
+                let agreed: Vec<Vec<str>> = [[], ["--url", "https://other.example/"], ["--url", "https://other.example:443"]]
+                for more in agreed {
+                    http.ClientStubCtrl.clear_requests()
+                    let made = cli_env(env, plus(["login", "--json", "--invite", link.clone()], more))?
+                    assert made.status == 0 && std.json.decode<ProfileDoc>(made.out)?.url.starts_with("https://other.example")
+                    let sent = http.ClientStubCtrl.requests()
+                    assert sent.len() == 2 && sent[0].method is .Post && sent[0].url.ends_with("/api/v1/invites/redeem")
+                    for q in sent { assert q.url.starts_with("https://other.example") && !q.url.contains("wrong.example") }
+                }
+                let saved = cli_env(env, ["login", "--invite", link.clone()])?
+                assert saved.out.starts_with("signed in to https://other.example as ")
+
+                // A bare code says nothing of a server, so DRIP_URL still does.
+                http.ClientStubCtrl.clear_requests()
+                assert cli_env(env, ["login", "--invite", "inv_secret"])?.status == 0
+                assert http.ClientStubCtrl.requests()[0].url == "http://wrong.example:4747/api/v1/invites/redeem"
+            }
+        }
+    }
+}
+
+test "profiles are listed, switched, shown and removed without showing a token" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-profiles")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                let env: Vec<(str, str)> = [("DRIP_CONFIG", path.clone())]
+                let worker = bot_token(root, "worker")?
+                assert cli_env(env, ["profile"])?.out == "no saved profiles; run 'drip login'\n" && cli_env(env, ["profile", "--json"])?.out == "[]\n"
+                assert cli_env(env, ["profile", "--show"])?.status == 3 && cli_env(env, ["profile", "--rm", "ada"])?.status == 3
+                assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "ada"])?.status == 0
+                // A second profile does not take over unless asked to.
+                assert cli_env(env, ["login", "--url", "http://local", "--token", worker.clone(), "--profile", "bot"])?.out == "signed in to http://local as worker; saved profile bot\n"
+                assert cli_env(env, ["profile"])?.out == "* ada  http://local  Ada (@ada)\n  bot  http://local  worker\n"
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "Ada (@ada)"
+                assert identity(cli_env(env, ["whoami", "--profile", "bot", "--json"])?)? == "worker"
+                assert identity(cli_env([("DRIP_CONFIG", path.clone()), ("DRIP_PROFILE", "bot")], ["whoami", "--json"])?)? == "worker"
+                assert identity(cli_env([("DRIP_CONFIG", path.clone()), ("DRIP_PROFILE", "bot")], ["whoami", "--profile", "ada", "--json"])?)? == "Ada (@ada)"
+                let missing = refusal(cli_env(env, ["whoami", "--profile", "nope", "--json-errors"])?)?
+                assert missing.exit == 3 && missing.message == "there is no profile nope: it was never saved here, or it was removed when its bot was revoked"
+
+                assert cli_env(env, ["profile", "nope"])?.status == 3
+                assert std.json.decode<ProfileDoc>(cli_env(env, ["profile", "bot", "--json"])?.out)?.is_default
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "worker"
+                assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone(), "--profile", "ada", "--default"])?.out.ends_with("(default)\n")
+                assert identity(cli_env(env, ["whoami", "--json"])?)? == "Ada (@ada)"
+
+                let shown = std.json.decode<ProfileShowDoc>(cli_env(env, ["profile", "--show", "--json"])?.out)?
+                assert shown.name == "ada" && shown.is_default && shown.config == path
+                assert !std.json.decode<ProfileShowDoc>(cli_env(env, ["profile", "--show", "bot", "--json"])?.out)?.is_default
+                assert cli_env(env, ["profile", "--show", "nope"])?.status == 3
+                let looks: Vec<Vec<str>> = [["profile"], ["profile", "--show"], ["profile", "--show", "bot"], ["profile", "ada"]]
+                for args in looks {
+                    for tail in ["--json-errors", "--json"] {
+                        let r = cli_env(env, plus(args, [tail.clone()]))?
+                        assert r.status == 0 && !r.out.contains("drip_") && !r.err.contains("drip_")
+                    }
+                }
+
+                // Removing another profile keeps the default; removing the default clears it.
+                assert std.json.decode<ProfileRemovedDoc>(cli_env(env, ["profile", "--rm", "bot", "--json"])?.out)?.default == .Some("ada")
+                assert cli_env(env, ["profile", "--rm", "bot"])?.status == 3
+                assert cli_env(env, ["profile", "--rm", "ada"])?.out == "removed profile ada\n"
+                assert cli_env(env, ["whoami", "--url", "http://local"])?.status == 6
+                assert !std.sys.Fs.read_text(path)?.contains("drip_")
+            }
+        }
+    }
+}
+
+test "options win over profiles, and DRIP_TOKEN is never replaced by the default profile" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-order")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                let file = ("DRIP_CONFIG", path.clone())
+                let worker = bot_token(root, "worker")?
+                assert cli_env([file.clone()], ["login", "--url", "http://local", "--token", root.clone(), "--profile", "ada"])?.status == 0
+
+                // The bot is itself, a dead bot is nobody, and neither learns the person's server.
+                assert identity(cli_env([file.clone(), ("DRIP_URL", "http://local"), ("DRIP_TOKEN", worker.clone())], ["whoami", "--json"])?)? == "worker"
+                for dead in [STRANGER, ""] {
+                    assert identity(cli_env([file.clone(), ("DRIP_URL", "http://local"), ("DRIP_TOKEN", dead.clone())], ["whoami", "--json"])?)? == "exit 6"
+                }
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from([file.clone(), ("DRIP_TOKEN", worker.clone())])?) } {
+                    assert connection(invocation(["whoami"])?)?.url == DEFAULT_URL
+                }
+
+                let elsewhere: Vec<(str, str)> = [file.clone(), ("DRIP_URL", "http://other")]
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from(elsewhere)?) } {
+                    // A leftover DRIP_URL picks the server, but the saved token does not go there.
+                    let s = connection(invocation(["whoami"])?)?
+                    assert s.url == "http://other" && s.token is .None
+                    // A profile asked for by name brings its own server.
+                    assert connection(invocation(["whoami", "--profile", "ada"])?)?.url == "http://local"
+                }
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from([file.clone()])?) } {
+                    let ways: Vec<Vec<str>> = [["whoami"], ["whoami", "--profile", "ada"]]
+                    for args in ways {
+                        let s = connection(invocation(plus(args, ["--url", "http://flag"]))?)?
+                        assert s.url == "http://flag" && s.token is .None && s.stream is .None
+                        // The profile's own address, however it is spelled, still gets the token.
+                        let home = connection(invocation(plus(args, ["--url", "http://local/"]))?)?
+                        assert home.token is .Some(t) && t.reveal() == root
+                        let both = connection(invocation(plus(args, ["--url", "http://flag", "--token", worker.clone()]))?)?
+                        assert both.url == "http://flag" && both.token is .Some(t) && t.reveal() == worker
+                        let own = connection(invocation(plus(args, ["--token", worker.clone()]))?)?
+                        assert own.url == "http://local" && own.token is .Some(t) && t.reveal() == worker
+                    }
+                }
+
+                // A bot started from a shell with DRIP_PROFILE set does not become that person, nor
+                // does a dead one, and it cannot change the profile. Only --profile overrides DRIP_TOKEN.
+                let inherited: Vec<(str, str)> = [file.clone(), ("DRIP_URL", "http://local"), ("DRIP_PROFILE", "ada")]
+                for held in [(worker.clone(), "worker"), (STRANGER.clone(), "exit 6"), ("", "exit 6")] {
+                    let env = inherited.clone()
+                    env.push(("DRIP_TOKEN", held.0.clone()))
+                    assert identity(cli_env(env, ["whoami", "--json"])?)? == held.1
+                    assert cli_env(env, ["stream", "--default", "ENG"])?.status == 2
+                    assert identity(cli_env(env, ["whoami", "--profile", "ada", "--json"])?)? == "Ada (@ada)"
+                    assert identity(cli_env(env, ["whoami", "--token", root.clone(), "--json"])?)? == "Ada (@ada)"
+                }
+                assert identity(cli_env(inherited, ["whoami", "--json"])?)? == "Ada (@ada)"
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from([file.clone(), ("DRIP_PROFILE", "ada")])?) } {
+                    let s = connection(invocation(["whoami", "--url", "http://flag"])?)?
+                    assert s.url == "http://flag" && s.token is .None
+                }
+
+                // Nothing that brings its own server and token depends on the config being readable.
+                std.sys.write_text(path, "{")?
+                assert cli_env([file.clone(), ("DRIP_URL", "http://local")], ["whoami", "--token", worker.clone()])?.status == 0
+                assert cli_env([file.clone(), ("DRIP_URL", "http://local"), ("DRIP_TOKEN", worker.clone())], ["whoami"])?.status == 0
+                assert refusal(cli_env([file.clone()], ["whoami", "--json-errors"])?)?.code == "bad_config"
+            }
+        }
+    }
+}
+
+test "without DRIP_CONFIG, XDG_CONFIG_HOME or HOME there are no profiles" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            assert cli(["profile", "--json"])?.out == "[]\n"
+            assert cli(["login", "--url", "http://local", "--token", STRANGER])?.status == 2
+            assert cli(["profile", "a"])?.status == 3
+        }
+    }
+}
+
+test "a profile's default stream is used by that profile, on its server, and by nobody else" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-stream")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let path = std.path.join(std.r#test.TempDir.path(dir), "config.json")
+                let file = ("DRIP_CONFIG", path.clone())
+                let env: Vec<(str, str)> = [file.clone()]
+                for k in ["ENG", "OPS"] { assert cli_as(root, ["stream", k.clone(), "Stream"])?.status == 0 }
+                let worker = bot_token(root, "worker")?
+
+                assert cli_env(env, ["stream", "--default", "OPS"])?.status == 3
+                // A config written before profiles had a stream still loads.
+                std.sys.write_text(path, "{\"default\":\"ada\",\"profiles\":{\"ada\":{\"url\":\"http://local\",\"token\":\"${root}\",\"principal\":null,\"display\":null}}}")?
+                assert cli_env(env, ["ls"])?.status == 2
+                assert cli_env(env, ["stream", "--default", "NOPE"])?.err.contains("stream NOPE not found, so it was not saved") && cli_env(env, ["ls"])?.status == 2
+                let set = cli_env(env, ["stream", "--default", "OPS", "--json"])?
+                assert std.json.decode<ProfileDoc>(set.out)?.stream == .Some("OPS") && !set.out.contains(root)
+                assert cli_env(env, ["new", "Deploy"])?.out == "created OPS-1\n"
+                assert cli_env(env, ["ls"])?.out.starts_with("OPS-1") && cli_env(env, ["dag"])?.out.starts_with("OPS-1 Deploy")
+                assert cli_env(env, ["profile", "--show"])?.out.contains("stream     OPS\n")
+                // What the command line names wins.
+                assert cli_env(env, ["new", "One", "--stream", "ENG"])?.out == "created ENG-1\n"
+                assert cli_env(env, ["new", "Two", "--parent", "ENG-1"])?.out == "created ENG-2\n"
+                assert cli_env(env, ["ls", "ENG"])?.out.starts_with("ENG-1") && cli_env(env, ["dag", "--under", "ENG-2"])?.out.starts_with("ENG-2")
+
+                // Another identity does not inherit it, and a bot cannot change it.
+                let bot: Vec<(str, str)> = [file.clone(), ("DRIP_URL", "http://local"), ("DRIP_TOKEN", worker.clone())]
+                assert cli_env(bot, ["ls"])?.status == 2 && cli_env(env, ["ls", "--token", worker.clone()])?.status == 2
+                assert cli_env(bot, ["stream", "--default", "ENG"])?.status == 2
+                assert cli_env(bot, ["ls", "--profile", "ada"])?.out.starts_with("OPS-1")
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from(env)?) } {
+                    assert connection(invocation(["ls"])?)?.stream is .Some(k) && k.as_str() == "OPS"
+                    assert connection(invocation(["ls", "--url", "http://other"])?)?.stream is .None
+                }
+
+                // Signing in again keeps the stream unless a new one is given.
+                let login: Vec<str> = ["login", "--url", "http://local", "--token", root.clone(), "--profile", "ada", "--json"]
+                assert std.json.decode<ProfileDoc>(cli_env(env, login)?.out)?.stream == .Some("OPS")
+                assert std.json.decode<ProfileDoc>(cli_env(env, plus(login, ["--stream", "ENG"]))?.out)?.stream == .Some("ENG")
+                assert cli_env(env, plus(login, ["--stream", "bad key"]))?.status == 2
+                assert cli_env(env, ["ls"])?.out.starts_with("ENG-1")
+                assert cli_env(env, ["stream", "--default", "OPS", "--profile", "nope"])?.status == 3
+
+                // A stream someone broke by hand is reported, and can be replaced.
+                std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("\"stream\":\"ENG\"", "\"stream\":\"!\""))?
+                assert refusal(cli_env(env, ["ls", "--json-errors"])?)?.code == "bad_config"
+                assert cli_env(env, ["stream", "--default", "ENG"])?.out == "default stream of profile ada is now ENG\n" && cli_env(env, ["ls"])?.status == 0
+            }
+        }
+    }
+}
+
+test "spawn --save-profile keeps the token from view, and a retry says it is gone" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-spawn")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let env: Vec<(str, str)> = [("DRIP_CONFIG", std.path.join(std.r#test.TempDir.path(dir), "config.json"))]
+                assert cli_env(env, ["login", "--url", "http://local", "--token", root.clone()])?.status == 0
+                assert cli_env(env, ["stream", "ENG", "Engineering"])?.status == 0 && cli_env(env, ["new", "One"])?.status == 0
+                let spawn: Vec<str> = ["spawn", "w1", "--under", "ENG-1", "--save-profile", "w1", "--idem", "s1"]
+                let made = cli_env(env, spawn)?
+                assert made.status == 0 && made.out.contains("\nsaved profile w1 (w1); act as this bot with --profile w1\n")
+                assert !made.out.contains("drip_") && !made.err.contains("drip_")
+                assert identity(cli_env(env, ["whoami", "--profile", "w1", "--json"])?)? == "w1" && identity(cli_env(env, ["whoami", "--json"])?)? == "Ada (@ada)"
+                // A name in use is refused before there is a bot.
+                let bots = cli_env(env, ["agents"])?.out
+                let taken = refusal(cli_env(env, ["spawn", "w2", "--save-profile", "w1", "--json-errors"])?)?
+                assert taken.exit == 4 && taken.message == "profile w1 already exists" && cli_env(env, ["agents"])?.out == bots
+                assert cli_env(env, ["spawn", "w2", "--save-profile", "w2", "--env"])?.status == 2
+                // Nothing can show the token again, and each way of asking says so.
+                let shown: Vec<str> = ["spawn", "w3", "--idem", "s3", "--json"]
+                assert cli_env(env, shown)?.err == ""
+                let again = cli_env(env, shown)?
+                assert again.status == 0 && again.err.contains("shown once") && again.err.contains("drip revoke")
+                assert cli_env(env, ["spawn", "w3", "--idem", "s3", "--save-profile", "w3"])?.status == 4
+            }
+        }
+    }
+}
