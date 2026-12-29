@@ -1,0 +1,103 @@
+/// Integration tests for actionable API error hints and route-table documentation coverage.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Hints
+// ---------------------------------------------------------------------------------------------
+
+test "an unknown stream is met with the closest one, for those who may read them all" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for key in ["DRIP", "OPERATIONS"] { assert api(.Post, "/streams", root, "{\"key\":\"${key}\",\"title\":\"x\"}")?.status == 201 }
+            let near = "Did you mean stream 'DRIP'? List streams with 'drip stream'"
+            for path in ["/streams/DRP/nodes", "/streams/DRP/dag", "/inbox?stream=DRP"] {
+                let r = api(.Get, path, root, "")?
+                assert r.status == 404 && r.code() == "not_found" && hint_of(r)? == near
+            }
+            let write = api(.Post, "/streams/DRP/nodes", root, "{\"title\":\"x\"}")?
+            assert write.status == 404 && hint_of(write)? == near
+            assert hint_of(api(.Get, "/streams/ZZZZZZ/nodes", root, "")?)? == "List streams with 'drip stream'"
+            // Whoever cannot list the streams is not told of one.
+            let mute = bot(root, "mute", "*", "\"spawn_issue\"", 0)?.token ?? ""
+            let blind = api(.Post, "/streams/DRP/nodes", mute, "{\"title\":\"x\"}")?
+            assert blind.status == 404 && hint_of(blind)? == "List streams with 'drip stream'"
+            let scoped = bot(root, "scoped", "stream:OPERATIONS", "\"read\",\"spawn_issue\"", 0)?.token ?? ""
+            for r in [api(.Get, "/streams/DRP/nodes", scoped, "")?, api(.Get, "/inbox?stream=DRP", scoped, "")?, api(.Post, "/streams/DRP/nodes", scoped, "{\"title\":\"x\"}")?] {
+                assert r.status == 403 && r.code() == "out_of_scope" && !r.text.contains("DRIP")
+                assert hint_of(r)? == "Inspect your allowed scope with: drip whoami"
+            }
+        }
+    }
+}
+
+test "the served reference lists every API route, and an unknown API path names it" {
+    let .Some(reference) = drip.web.agent_doc("llms-full.txt") else { assert false; return }
+    // What the hint below promises. A test of `drip.cli` compares the text with `docs/llms-full.txt`.
+    for r in routes_table() {
+        if !r.path.starts_with("/api/") { continue }
+        let method = match r.method {
+            .Get => "GET",
+            .Post => "POST",
+            .Patch => "PATCH",
+            .Delete => "DELETE",
+            _ => "?",
+        }
+        assert reference.content.contains("| `${method} ${r.path}` |")
+    }
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let lost = api(.Get, "/issues/ENG-1", root, "")?
+            assert lost.status == 404 && lost.code() == "not_found" && hint_of(lost)?.contains("/llms-full.txt") && hint_of(lost)?.contains("/api/v1/nodes/KEY")
+        }
+    }
+}
+
+test "refused rights, claims and cycles say what to run next" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let viewer = bot(root, "viewer", "*", "\"read\"", 0)?.token ?? ""
+            let lacking = api(.Post, "/nodes/ENG-4/claim", viewer, "{}")?
+            assert lacking.code() == "missing_right" && hint_of(lacking)? == "Check your grant with: drip whoami"
+            let a = bot(root, "a", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let .Some(lease) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            let held = "See who holds it, and until when, with: drip show ENG-4 (a comment@1 or decision@1 needs no fence)"
+            let stale = api(.Post, "/nodes/ENG-4/release", a, "{\"fence\":${lease.fence - 1}}")?
+            assert stale.code() == "stale_fence" && stale.text.contains("the live fence is ${lease.fence}")
+            assert hint_of(stale)? == "If you took ENG-4 again, retry with the fence of that claim. If not, the lease is no longer yours. See who holds it with: drip show ENG-4"
+            let free = api(.Post, "/nodes/ENG-3/release", a, "{\"fence\":${lease.fence}}")?
+            assert free.code() == "not_claimed" && hint_of(free)? == "The lease ran out, was given back, or ended when ENG-3 was closed. If it is still open, take it again with: drip claim ENG-3"
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"labels\":{\"status\":\"done\"}}")?.status == 200
+            let closed = api(.Post, "/nodes/ENG-3/release", a, "{\"fence\":${lease.fence}}")?
+            assert closed.code() == "not_claimed" && closed.text.contains("ENG-3 is closed already (done)")
+            for blank in ["", " \n"] {
+                let doc = "{\"schema\":\"comment@1\",\"body\":${std.json.encode<str>(blank)}}"
+                assert api(.Post, "/nodes/ENG-3/blocks", root, doc)?.status == 400
+            }
+            assert api(.Get, "/nodes/eng-3", root, "")?.status == 200
+            assert api(.Get, "/nodes/ENG3", root, "")?.text.contains("'ENG3' is not an issue key; one is STREAM-NUMBER")
+            for r in [
+                api(.Post, "/nodes/ENG-4/claim", root, "{}")?,
+                api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"x\"}")?,
+                api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"finding@1\",\"body\":\"x\"}")?,
+            ] {
+                assert r.status == 409 && r.code() == "conflict" && hint_of(r)? == held
+            }
+            // Whoever holds it is told so, and not to go and look.
+            let mine = api(.Post, "/nodes/ENG-4/claim", a, "{}")?
+            assert mine.status == 409 && hint_of(mine)? == "The lease is yours, with fence ${lease.fence}. Work on, or renew it with: drip claim ENG-4 --fence ${lease.fence}"
+            assert hint_of(api(.Patch, "/nodes/ENG-4", a, "{\"title\":\"x\"}")?)? == "The lease is yours: send its fence too, with --fence ${lease.fence}"
+            // A conflict over the version is not about the claim.
+            let version = api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"x\",\"expected_node_seq\":1}")?
+            assert version.status == 409 && hint_of(version)?.is_empty()
+            let cycle = api(.Post, "/nodes/ENG-1/edges", root, "{\"from\":\"ENG-4\",\"kind\":\"blocks\"}")?
+            assert cycle.code() == "dag_cycle" && hint_of(cycle)?.starts_with("ENG-4 already waits for ENG-1, or is part of it.") && hint_of(cycle)?.ends_with("with: drip dag")
+        }
+    }
+}

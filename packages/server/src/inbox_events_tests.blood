@@ -1,0 +1,93 @@
+/// Integration tests for the SSE event stream and `/api/v1/inbox`.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------------------------
+
+test "the event stream frames events and resumes after Last-Event-ID" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let all = tail("/log/stream", cookie, "")?
+            assert all.status == 200 && all.kind == "text/event-stream" && all.text.starts_with("retry: 1000\n\n")
+            let ids = frame_ids(all.text)
+            let last = log_len(root)? - 1
+            assert ids.len() == last + 1 && ids[0] == "0"
+            let rest = tail("/log/stream", cookie, "${last - 2}")?
+            assert frame_ids(rest.text) == ["${last - 1}", "${last}"]
+            // The header wins over the query: a reconnecting browser repeats its original URL.
+            assert frame_ids(tail("/log/stream?after=0", cookie, "${last - 1}")?.text) == ["${last}"]
+            assert frame_ids(tail("/log/stream?after=${last - 1}", cookie, "")?.text) == ["${last}"]
+            assert frame_ids(tail("/log/stream", cookie, "${last}")?.text).is_empty()
+            assert tail("/log/stream", cookie, "soon")?.status == 400
+            assert rest.text.contains("event: drip-event\n")
+            let data = std.json.decode<EventDoc>(between(rest.text, "data: ", "\n"))?
+            assert data.seq == last - 1 && data.kind.len() > 0 && data.hash.len() == 64
+            // A new event shows up on the next resume, and the JSON feed agrees.
+            assert api(.Post, "/nodes/ENG-1/blocks", root, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 201
+            assert frame_ids(api_with(.Get, "/events/stream", root, "", "Last-Event-ID", "${last}")?.text) == ["${last + 1}"]
+            let feed = std.json.decode<EventsDoc>(api(.Get, "/events?after=${last}", root, "")?.text)?
+            assert feed.events.len() == 1 && feed.events[0].kind == "BlockAppended" && feed.next_after == .Some(last + 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The inbox
+// ---------------------------------------------------------------------------------------------
+
+priv fn inbox(token: str, query: str) -> InboxDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/inbox${query}", token, "")?
+    assert r.status == 200
+    let doc = std.json.decode<InboxDoc>(r.text)?
+    assert doc.total == doc.items.len()
+    doc
+}
+
+/// `KEY:reason+reason` for each item, in order.
+priv fn gist(d: InboxDoc) -> Vec<str> { ["${x.node}:${std.text.join(x.reasons, "+")}" for x in d.items] }
+
+test "the inbox reports mentions, notes on held work and new ready work since the cursor" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let me = bot(root, "coder (@coder)", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let first = inbox(me, "")?
+            assert gist(first).contains("ENG-4:ready") && gist(first).contains("ENG-3:ready")
+            assert inbox(me, "?after=${first.cursor}")?.items.is_empty()
+            assert api(.Post, "/nodes/ENG-4/claim", me, "{}")?.status == 200
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"use the other API\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"ask @coder about this\"}")?.status == 201
+            assert api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Fresh\"}")?.status == 201
+            let next = inbox(me, "?after=${first.cursor}")?
+            assert gist(next) == ["ENG-3:mention", "ENG-4:steering_note", "ENG-5:ready"]
+            assert next.items[1].snippet == "use the other API" && next.cursor > first.cursor && next.cursor == log_len(root)? - 1
+            assert inbox(me, "?after=${next.cursor}")?.items.is_empty()
+            // A place narrows ready work, never messages.
+            assert gist(inbox(me, "?after=${first.cursor}&under=ENG-2")?) == ["ENG-3:mention", "ENG-4:steering_note"]
+            assert gist(inbox(me, "?after=${first.cursor}&stream=ENG")?) == gist(next)
+            assert api(.Get, "/inbox?after=soon", me, "")?.status == 400 && api(.Get, "/inbox?stream=e%20g", me, "")?.status == 400
+        }
+    }
+}
+
+test "the inbox of a scoped caller says no when asked outside its scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder (@coder)", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for query in ["under=ENG-3", "under=ENG-1", "under=ENG-99", "stream=OPS"] {
+                let no = api(.Get, "/inbox?${query}", child, "")?
+                assert no.status == 403 && no.code() == "out_of_scope"
+            }
+        }
+    }
+}

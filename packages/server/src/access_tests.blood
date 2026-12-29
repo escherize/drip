@@ -1,0 +1,340 @@
+/// Integration tests for people, invites, bots, OCap scoping, revocation, the agents list and `whoami ?check=`.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// People, bots and scope
+// ---------------------------------------------------------------------------------------------
+
+test "an invite code is single use and never reveals the token" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let made = api(.Post, "/invites", root, "{\"display\":\"Grace\",\"rights\":[\"read\",\"write\"],\"ttl\":3600}")?
+            assert made.status == 201
+            let doc = made.applied()?
+            assert doc.token is .None
+            let code = doc.invite ?? ""
+            assert code.starts_with("inv_") && doc.invite_url == .Some("http://local/invite/${code}")
+            let seen = page("/invite/${code}", "")?
+            assert seen.status == 200 && seen.text.contains("Grace") && seen.text.contains("value=\"${code}\"")
+            assert !seen.text.contains("drip_")
+            let joined = form("/invite", "", "token=${code}")?
+            assert joined.status == 303 && joined.location == "/s" && joined.set_cookie.contains("HttpOnly")
+            assert page("/s", cookie_of(joined))?.status == 200
+            assert form("/invite", "", "token=${code}")?.status == 404
+            assert page("/invite/${code}", "")?.status == 404
+            assert api(.Post, "/invites/redeem", "", "{\"code\":\"${code}\"}")?.status == 404
+            // The same flow over the API.
+            let other = api(.Post, "/invites", root, "{\"display\":\"Alan\",\"rights\":[\"read\"]}")?.applied()?
+            let got = std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", "{\"code\":\"${other.invite ?? ""}\"}")?.text)?
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", got.token, "")?.text)?
+            assert me.display == "Alan" && me.rights == ["read"]
+        }
+    }
+}
+
+test "a refused invite leaves nobody behind" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let sent = api(.Post, "/invites", root, "{\"display\":\"Grace\",\"rights\":[\"read\",\"grant\"]}")?.applied()?
+            let grace = std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", "{\"code\":\"${sent.invite ?? ""}\"}")?.text)?.token
+            let wide = api(.Post, "/invites", grace, "{\"display\":\"Mallory\",\"rights\":[\"redact\"]}")?
+            assert wide.status == 403 && wide.code() == "escalation"
+            assert !api(.Get, "/agents", root, "")?.text.contains("Mallory")
+        }
+    }
+}
+
+test "a read-only viewer reads everything and writes nothing" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let viewer = bot(root, "viewer", "*", "\"read\"", 0)?.token ?? ""
+            assert api(.Get, "/streams/ENG/nodes", viewer, "")?.text.contains("Secret branch")
+            let before = log_len(root)?
+            let writes: Vec<(str, str)> = [
+                ("/streams", "{\"key\":\"OPS\",\"title\":\"Ops\"}"),
+                ("/streams/ENG/nodes", "{\"title\":\"x\"}"),
+                ("/nodes/ENG-1", "{\"title\":\"x\"}"),
+                ("/nodes/ENG-1/blocks", "{\"schema\":\"note@1\",\"body\":\"x\"}"),
+                ("/nodes/ENG-4/edges", "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}"),
+                ("/nodes/ENG-1/claim", "{}"),
+                ("/bots", "{\"display\":\"b\",\"rights\":[\"read\"]}"),
+                ("/invites", "{\"display\":\"b\",\"rights\":[\"read\"]}"),
+                ("/views", "{\"slug\":\"x\",\"title\":\"x\",\"layout\":\"list\",\"stream\":null,\"group_by\":null,\"columns\":[],\"filter\":[],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"),
+            ]
+            for w in writes {
+                let (path, body) = w
+                assert api(.Post, path, viewer, body)?.status == 403
+            }
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "a write-only bot cannot read" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let writer = bot(root, "writer", "*", "\"write\"", 0)?.token ?? ""
+            let cookie = signed_in(writer)?
+            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-1", "/nodes/ENG-1/blocks", "/nodes/ENG-1/edges", "/agents", "/views", "/views/board", "/events", "/events/stream", "/inbox", "/wait?mode=inbox", "/verify-log"] {
+                let r = api(.Get, path, writer, "")?
+                assert r.status == 403 && r.code() == "missing_right"
+            }
+            for path in ["/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/dag", "/n/ENG-1", "/agents", "/views", "/v/board", "/log"] {
+                assert page(path, cookie)?.status == 403
+            }
+        }
+    }
+}
+
+test "a subtree-scoped child bot works inside its subtree and is refused outside" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let parent = bot(root, "planner", "stream:ENG", "\"read\",\"write\",\"claim\",\"spawn_issue\",\"spawn_bot\"", 2)?.token ?? ""
+            let child = bot(parent, "coder", "subtree:ENG-2", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", child, "")?.text)?
+            assert me.depth == 2 && me.is_bot && me.scope == "subtree:ENG-2"
+            // Inside.
+            assert api(.Post, "/nodes/ENG-4/claim", child, "{\"ttl\":60}")?.status == 200
+            assert api(.Post, "/nodes/ENG-2/blocks", child, "{\"schema\":\"note@1\",\"body\":\"hi\"}")?.status == 201
+            assert api(.Get, "/nodes/ENG-4", child, "")?.status == 200
+            // Outside, whether or not the node exists.
+            for key in ["ENG-1", "ENG-3", "ENG-99", "OPS-1"] {
+                let read = api(.Get, "/nodes/${key}", child, "")?
+                assert read.status == 403 && read.code() == "out_of_scope"
+                assert api(.Post, "/nodes/${key}/claim", child, "{}")?.status == 403
+                assert api(.Patch, "/nodes/${key}", child, "{\"title\":\"x\"}")?.status == 403
+                assert api(.Post, "/nodes/${key}/blocks", child, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 403
+            }
+            assert api(.Post, "/nodes/ENG-4/edges", child, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 403
+            // It cannot hand on more than it holds.
+            let up = api(.Post, "/bots", parent, "{\"display\":\"x\",\"scope\":\"*\",\"rights\":[\"read\"]}")?
+            assert up.status == 403 && up.code() == "out_of_scope"
+            assert api(.Post, "/bots", child, "{\"display\":\"x\",\"rights\":[\"read\"]}")?.status == 403
+        }
+    }
+}
+
+test "nothing a scoped caller can read mentions what is outside its scope" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"HR\",\"title\":\"Layoff plan\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"passphrase swordfish\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let rival = bot(root, "rival-bot", "stream:HR", "\"read\"", 0)?
+            let spec = "{\"slug\":\"hr-plan\",\"title\":\"Severance list\",\"layout\":\"list\",\"stream\":\"HR\",\"group_by\":null,\"columns\":[],\"filter\":[],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"
+            assert api(.Post, "/views", root, spec)?.status == 201
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            let secrets = ["Secret branch", "nightjar", "Layoff", "swordfish", "rival-bot", rival.cap ?? "missing", "Severance", "hr-plan", "Root epic"]
+            let cookie = signed_in(child)?
+            for path in ["/streams", "/streams/ENG/nodes", "/streams/ENG/dag", "/nodes/ENG-2", "/nodes/ENG-4", "/nodes/ENG-4/edges", "/nodes/ENG-4/blocks", "/agents", "/views", "/views/board", "/views/agents", "/views/log", "/events", "/events/stream", "/inbox", "/wait?mode=inbox", "/wait?mode=ready", "/agents?all=1"] {
+                let r = api(.Get, path, child, "")?
+                assert r.status == 200
+                for x in secrets { assert !r.text.contains(x) }
+            }
+            for path in ["/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/dag", "/s/ENG/dag/ENG-4", "/n/ENG-4", "/agents", "/views", "/v/board", "/v/log", "/log"] {
+                let r = page(path, cookie)?
+                assert r.status == 200
+                for x in secrets { assert !r.text.contains(x) }
+            }
+            for path in ["/s/HR/board", "/s/HR/dag", "/s/ENG/dag/ENG-3", "/n/ENG-1", "/n/ENG-3"] { assert page(path, cookie)?.status == 403 }
+            assert api(.Get, "/views/hr-plan", child, "")?.status == 404
+            // Its event feeds hold only entries about its subtree, though the log has others.
+            assert std.json.decode<EventsDoc>(api(.Get, "/events", root, "")?.text)?.events.any({ e => e.node == .Some("ENG-3") })
+            let feed = std.json.decode<EventsDoc>(api(.Get, "/events", child, "")?.text)?.events
+            let streamed = [std.json.decode<EventDoc>(l[6..])? for l in std.text.split(tail("/log/stream", cookie, "")?.text, "\n") if l.starts_with("data: ")]
+            assert feed.len() > 4 && streamed.len() == feed.len()
+            for e in feed {
+                if e.node is .Some(k) { assert k == "ENG-2" || k == "ENG-4" }
+                if e.kind == "StreamCreated" { assert e.seq == 2 }
+            }
+            // What it may see is still there, and agrees with the full view.
+            assert page("/n/ENG-4", cookie)?.text.contains("Open leaf")
+            let mine = std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", child, "")?.text)?
+            let full = std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", root, "")?.text)?
+            assert mine.updated_seq == full.updated_seq && mine.blocked_by == ["ENG-3"] && !mine.ready && !full.ready
+        }
+    }
+}
+
+test "revoking a parent bot kills its child bot at once" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let parent = bot(root, "planner", "stream:ENG", "\"read\",\"write\",\"spawn_bot\"", 2)?
+            let child = bot(parent.token ?? "", "coder", "subtree:ENG-2", "\"read\",\"write\"", 0)?.token ?? ""
+            let cookie = signed_in(child)?
+            assert api(.Get, "/nodes/ENG-4", child, "")?.status == 200 && page("/n/ENG-4", cookie)?.status == 200
+            assert api(.Post, "/principals/${parent.principal ?? ""}/revoke", root, "")?.status == 200
+            assert api(.Get, "/whoami", parent.token ?? "", "")?.status == 401
+            assert api(.Get, "/nodes/ENG-4", child, "")?.status == 401
+            assert api(.Post, "/nodes/ENG-4/blocks", child, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 401
+            // The browser session opened before the revocation is dead too.
+            assert page("/n/ENG-4", cookie)?.location == "/signin?next=%2Fn%2FENG-4"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The agents list
+// ---------------------------------------------------------------------------------------------
+
+test "the agents list leaves out capabilities that ran out, unless asked for all" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let spawn = "{\"display\":\"b\",\"rights\":[\"read\"],\"ttl\":60}"
+            let expired = api(.Post, "/bots", root, spawn)?.applied()?.cap ?? ""
+            let revoked = api(.Post, "/bots", root, spawn)?.applied()?.cap ?? ""
+            let lasting = bot(root, "lasting", "*", "\"read\"", 0)?.cap ?? ""
+            assert api(.Post, "/caps/${revoked}/revoke", root, "")?.status == 200
+            drip.engine.ClockControl.advance(59)
+            assert api(.Get, "/agents", root, "")?.text.contains(expired)
+            drip.engine.ClockControl.advance(1)
+            for query in ["", "?all=0"] {
+                let shown = api(.Get, "/agents${query}", root, "")?.text
+                assert !shown.contains(expired) && shown.contains(revoked) && shown.contains(lasting)
+            }
+            for query in ["?all=1", "?all=true"] {
+                let shown = api(.Get, "/agents${query}", root, "")?.text
+                assert shown.contains(expired) && shown.contains(revoked) && shown.contains(lasting)
+            }
+        }
+    }
+}
+
+test "the people pages hide revoked bots until asked, and never offer to revoke them again" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let keeper = bot(root, "keeper", "*", "\"read\"", 0)?.principal ?? ""
+            let goner = bot(root, "goner", "*", "\"read\"", 0)?.principal ?? ""
+            let cookie = signed_in(root)?
+            for path in ["/v/agents", "/agents"] { assert !page(path, cookie)?.text.contains("revoked=1") }
+            assert api(.Post, "/principals/${goner}/revoke", root, "")?.status == 200
+            for path in ["/v/agents", "/agents"] {
+                for query in ["", "?show_revoked=0"] {
+                    let r = page("${path}${query}", cookie)?
+                    assert r.status == 200 && r.text.contains("data-principal=\"${keeper}\"") && !r.text.contains(goner)
+                    assert r.text.contains("2 live · 1 revoked hidden") && r.text.contains("href=\"${path}?show_revoked=1\">Show revoked (1)<")
+                }
+                let all = page("${path}?show_revoked=1", cookie)?
+                assert all.status == 200 && all.text.contains("data-principal=\"${keeper}\"") && all.text.contains("data-principal=\"${goner}\"")
+                assert all.text.contains("href=\"${path}\">Hide revoked<")
+            }
+            let options = between(page("/agents?show_revoked=1", cookie)?.text, "id=\"revoke-principal\"", "</select>")
+            assert options.contains("value=\"${keeper}\"") && !options.contains(goner)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Explaining access
+// ---------------------------------------------------------------------------------------------
+
+/// The `check` of `GET /whoami{query}`.
+priv fn checked(token: str, query: str) -> drip.ocap.AccessReport needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad, ApiError } {
+    let r = api(.Get, "/whoami${query}", token, "")?
+    assert r.status == 200
+    let .Some(report) = std.json.decode<WhoamiDoc>(r.text)?.check else { fail ApiError.not_found("access report") }
+    report
+}
+
+test "whoami explains what the caller may do to a node or a stream" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let a = bot(root, "a", "subtree:ENG-2", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let viewer = bot(root, "viewer", "stream:ENG", "\"read\"", 0)?.token ?? ""
+            assert std.json.decode<WhoamiDoc>(api(.Get, "/whoami", a, "")?.text)?.check is .None
+            let .Some(lease) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            let mine = checked(a, "?check=ENG-4")?
+            assert mine.in_scope && mine.summary == "allowed: read, write, claim (scope subtree:ENG-2 covers ENG-4)"
+            assert mine.claim_note == .Some("held by you (fence=${lease.fence})")
+            let theirs = checked(viewer, "?check=ENG-4")?
+            assert theirs.allowed_rights == ["read"] && theirs.denied_rights.contains("write") && theirs.denied_rights.contains("claim")
+            assert (theirs.claim_note ?? "").starts_with("held by another principal")
+            let stream = checked(viewer, "?check=ENG")?
+            assert stream.in_scope && stream.target == "ENG" && stream.claim_note is .None
+            for query in ["?check=", "?check=eng", "?check=ENG-x", "?check=ENG&cap=nope", "?cap=cap_x"] {
+                let r = api(.Get, "/whoami${query}", root, "")?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+        }
+    }
+}
+
+test "whoami answers alike for what exists outside the scope and what does not" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+            assert api(.Post, "/nodes/ENG-3/claim", root, "{\"ttl\":60}")?.status == 200
+            let a = bot(root, "a", "subtree:ENG-2", "\"read\",\"write\"", 0)?.token ?? ""
+            for pair in [("ENG-3", "ENG-9"), ("OPS", "NIL")] {
+                let (real, ghost) = pair
+                let seen = api(.Get, "/whoami?check=${real}", a, "")?
+                let unseen = api(.Get, "/whoami?check=${ghost}", a, "")?
+                assert seen.status == 200 && unseen.status == 200
+                assert std.text.replace(seen.text, real, "?") == std.text.replace(unseen.text, ghost, "?")
+                assert checked(a, "?check=${real}")?.summary == "denied: target ${real} is outside scope subtree:ENG-2"
+            }
+        }
+    }
+}
+
+test "whoami explains a named capability only to those it was granted from" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let lead = bot(root, "lead", "stream:ENG", "\"read\",\"write\",\"spawn_bot\"", 2)?.token ?? ""
+            let rival = bot(root, "rival", "stream:ENG", "\"read\",\"spawn_bot\"", 2)?.token ?? ""
+            let plain = bot(root, "plain", "stream:ENG", "\"read\"", 0)?
+            let child = bot(lead, "child", "subtree:ENG-2", "\"read\"", 0)?.cap ?? ""
+            for asker in [root.clone(), lead.clone()] {
+                let r = checked(asker, "?check=ENG-4&cap=${child}")?
+                assert r.cap == child && r.scope == "subtree:ENG-2" && r.allowed_rights == ["read"]
+                assert !checked(asker, "?check=ENG-3&cap=${child}")?.in_scope
+            }
+            // Someone else's capability and one that never existed get the same refusal.
+            let theirs = api(.Get, "/whoami?check=ENG-4&cap=${child}", rival, "")?
+            let ghost = api(.Get, "/whoami?check=ENG-4&cap=cap_ghost", rival, "")?
+            assert theirs.status == 403 && ghost.status == 403
+            assert std.text.replace(theirs.text, child, "?") == std.text.replace(ghost.text, "cap_ghost", "?")
+            // Nor may a capability that can hand out none ask about any, or a child about its parent.
+            let weak = api(.Get, "/whoami?check=ENG-4&cap=${plain.cap ?? ""}", plain.token ?? "", "")?
+            assert weak.status == 403 && weak.code() == "missing_right"
+            let up = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", root, "")?.text)?.cap
+            assert api(.Get, "/whoami?check=ENG-4&cap=${up}", lead, "")?.status == 403
+            // A dead capability is refused as such, without telling the caller to sign in again.
+            assert api(.Post, "/caps/${child}/revoke", lead, "")?.status == 200
+            let dead = api(.Get, "/whoami?check=ENG-4&cap=${child}", lead, "")?
+            assert dead.status == 403 && dead.code() == "capability_revoked"
+        }
+    }
+}

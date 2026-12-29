@@ -1,0 +1,107 @@
+/// Integration tests for `POST /api/v1/claim-ready`.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Claiming the next ready issue
+// ---------------------------------------------------------------------------------------------
+
+/// The node that `/claim-ready` with `body` took, after checking that the answer hangs together.
+priv fn took(token: str, body: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/claim-ready", token, body)?
+    assert r.status == 200
+    let doc = r.applied()?
+    assert !doc.replayed && doc.claim is .Some(l) && doc.node == .Some(l.node.clone()) && l.fence == doc.seq
+    doc.node ?? ""
+}
+
+test "claim-ready takes the most urgent, then the oldest, until nothing is left" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            let a = bot(root, "worker-a", "stream:ENG", "\"read\",\"claim\"", 0)?.token ?? ""
+            let b = bot(root, "worker-b", "stream:ENG", "\"read\",\"claim\"", 0)?.token ?? ""
+            let taken: Set<str> = []
+            let order: Vec<str> = []
+            // Two callers taking turns never get the same one.
+            for i in 0..6 {
+                let k = took(if i % 2 == 0 { a } else { b }, "{}")?
+                assert taken.insert(k.clone())
+                order.push(k)
+            }
+            assert order == ["ENG-6", "ENG-7", "ENG-5", "ENG-8", "ENG-3", "ENG-4"]
+            let none = api(.Post, "/claim-ready", a, "{}")?
+            assert none.status == 404 && none.code() == "not_found"
+            // The default lease is an hour, after which the first one is up for grabs again.
+            drip.engine.ClockControl.advance(3601)
+            assert took(b, "{\"ttl\":60}")? == "ENG-6"
+        }
+    }
+}
+
+test "claim-ready keeps to the stream, subtree and labels asked for" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Ops\"}")?.status == 201
+            assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"Pager\"}")?.status == 201
+            assert took(root, "{\"stream\":\"OPS\"}")? == "OPS-1"
+            assert took(root, "{\"under\":\"ENG-2\"}")? == "ENG-4"
+            assert took(root, "{\"labels\":[\"status=todo|in-progress\"]}")? == "ENG-7"
+            assert took(root, "{\"labels\":[\"area=cli|docs\",\"priority=3\"]}")? == "ENG-8"
+            assert api(.Post, "/claim-ready", root, "{\"labels\":[\"area=cli|docs\"]}")?.status == 404
+            for bad in ["{\"labels\":[\"area\"]}", "{\"labels\":[\"area!=web\"]}", "{\"stream\":\"e g\"}", "{\"under\":\"ENG\"}", "{\"ttl\":0}", "{\"ttl\":${drip.engine.MAX_CLAIM_TTL + 1}}"] {
+                let r = api(.Post, "/claim-ready", root, bad)?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+            for missing in ["{\"stream\":\"NOPE\"}", "{\"under\":\"ENG-99\"}"] { assert api(.Post, "/claim-ready", root, missing)?.status == 404 }
+        }
+    }
+}
+
+test "retrying claim-ready repeats the node and claim, and takes nothing more" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            let first = api_with(.Post, "/claim-ready", root, "{\"ttl\":60}", "Idempotency-Key", "next-1")?.applied()?
+            let .Some(was) = first.claim else { fail ApiError.not_found("no claim") }
+            // What happened since does not leak into the answer.
+            assert api(.Post, "/nodes/ENG-6/renew", root, "{\"ttl\":600,\"fence\":${was.fence}}")?.status == 200
+            let before = log_len(root)?
+            let r = api_with(.Post, "/claim-ready", root, "{\"ttl\":60}", "Idempotency-Key", "next-1")?
+            let again = r.applied()?
+            let .Some(now) = again.claim else { fail ApiError.not_found("no claim on the retry") }
+            assert r.status == 200 && again.replayed && again.seq == first.seq && log_len(root)? == before
+            assert first.node == .Some("ENG-6") && again.node == first.node && again.updated_seq == first.updated_seq
+            assert now.node == was.node && now.fence == was.fence && now.lease == was.lease && now.expires_at == was.expires_at && now.holder == was.holder
+        }
+    }
+}
+
+test "claim-ready stays inside the caller's scope and rights" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            for rights in ["\"read\"", "\"claim\"", "\"write\""] {
+                let r = api(.Post, "/claim-ready", bot(root, "partial", "*", rights, 0)?.token ?? "", "{}")?
+                assert r.status == 403 && r.code() == "missing_right"
+            }
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\",\"claim\"", 0)?.token ?? ""
+            // The same refusal whether or not the place exists.
+            for body in ["{\"under\":\"ENG-3\"}", "{\"under\":\"ENG-99\"}", "{\"stream\":\"OPS\"}", "{\"stream\":\"ENG\",\"under\":\"ENG-1\"}"] {
+                let r = api(.Post, "/claim-ready", child, body)?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            assert took(child, "{\"stream\":\"ENG\"}")? == "ENG-4"
+            // More urgent work lies outside, and is not even hinted at.
+            assert api(.Post, "/claim-ready", child, "{}")?.status == 404
+        }
+    }
+}

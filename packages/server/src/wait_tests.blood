@@ -1,0 +1,251 @@
+/// Integration tests for `GET /api/v1/wait` and `DripExchange` streaming.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------------
+
+/// The `WaitDoc` of the `event` frame that ends `body`.
+priv fn ending(body: str, event: str) -> WaitDoc fails { std.json.Bad } {
+    assert body.contains("event: ${event}\n") && body.ends_with("\n\n")
+    std.json.decode<WaitDoc>(between(body, "data: ", "\n"))?
+}
+
+test "a wait whose answer is already there gets it at once" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_queue(root)?
+            let last = log_len(root)? - 1
+            let r = api(.Get, "/wait?mode=node&node=ENG-4", root, "")?
+            assert r.status == 200 && r.kind == "text/event-stream" && r.text.starts_with("retry: 1000\n\n")
+            let node = ending(r.text, "match")?
+            assert node.mode == "node" && node.cursor == last && node.node is .Some(n) && n.key == "ENG-4" && n.updated_seq == node.seq
+            assert frame_ids(r.text) == ["${last}"]
+            let ready = ending(api(.Get, "/wait?mode=ready&under=ENG-2&after=${last}", root, "")?.text, "match")?
+            assert ready.mode == "ready" && ready.node is .Some(n) && n.key == "ENG-4"
+            let both = ending(api(.Get, "/wait?mode=ready&label=priority%3D1&label=status%3Dtodo%7Cin-progress", root, "")?.text, "match")?
+            assert both.node is .Some(n) && n.key == "ENG-7"
+            let news = ending(api(.Get, "/wait?mode=inbox&stream=ENG", root, "")?.text, "match")?
+            assert news.mode == "inbox" && news.node is .None && news.items.len() == 6 && news.seq <= news.cursor
+            // Nothing new: with no time to wait that is a timeout, and otherwise not over yet.
+            for query in ["mode=node&node=ENG-4", "mode=inbox", "mode=ready&label=area%3Dnone"] {
+                let none = ending(api(.Get, "/wait?${query}&after=${last}&timeout=0", root, "")?.text, "timeout")?
+                assert none.cursor == last && none.node is .None && none.items.is_empty()
+                assert api(.Get, "/wait?${query}&after=${last}", root, "")?.text == "retry: 1000\n\n"
+            }
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.waits.is_empty() && s.wait_log.is_empty() })
+        }
+    }
+}
+
+test "a wait is refused before the stream opens" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for query in ["mode=node&node=ENG-3", "mode=node&node=ENG-99", "mode=inbox&under=ENG-3", "mode=inbox&stream=OPS", "mode=ready&under=ENG-1", "mode=ready&stream=OPS"] {
+                let r = api(.Get, "/wait?${query}", child, "")?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            for query in ["", "mode=all", "mode=node", "mode=node&node=eng", "mode=inbox&after=x", "mode=inbox&timeout=-1", "mode=ready&label=area"] {
+                let r = api(.Get, "/wait?${query}", root, "")?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+            assert api(.Get, "/wait?mode=node&node=ENG-99", root, "")?.status == 404
+            // Ready work outside the scope wakes nobody inside.
+            assert api(.Post, "/nodes/ENG-4/claim", root, "{}")?.status == 200
+            assert ending(api(.Get, "/wait?mode=ready&timeout=0", child, "")?.text, "timeout")?.node is .None
+        }
+    }
+}
+
+/// Holds wait 1 open as the event loop would.
+priv fn hold(h: view ServerHandle, token: str, want: WaitFor, after: u64) needs { drip.engine.Clock } fails { drip.domain.DomainError } {
+    let who = drip.domain.RawToken.parse(token)?
+    let now = drip.engine.Clock.now()
+    let own_cap = lone_cap(1)?
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        s.waits.insert(1, Waiter { token: who.clone(), cap: own_cap.clone(), session: .None, want: want.clone(), after, seen_at: .None, deadline: now + 40, beat_at: now + WAIT_BEAT })
+    })
+}
+
+/// What the held wait writes this turn, and whether that ends it.
+priv fn turn(h: view ServerHandle) -> (bool, str) needs { drip.engine.EventStore, drip.engine.Clock } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let over = Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.step_wait(1, mut out) })
+    (over, out.to_str()?)
+}
+
+test "a held wait stays quiet until its change, a lease running out, or its deadline" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let at = log_len(root)? - 1
+            let leaf = node_key("ENG-4")?
+            hold(h, root, .Node(leaf.clone()), at)?
+            assert turn(h)? == (false, "retry: 1000\n\n") && turn(h)? == (false, "")
+            // A change elsewhere is not it.
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"title\":\"Renamed\"}")?.status == 200
+            assert turn(h)? == (false, "")
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"x\"}")?.status == 201
+            let (over, said) = turn(h)?
+            assert over && ending(said, "match")?.seq == at + 2 && turn(h)? == (true, "")
+            // A lease that runs out readies its node without an event.
+            let place = Place { stream: .None, under: .Some(leaf.clone()) }
+            for want in [WaitFor.Ready { place: place.clone(), labels: [] }, WaitFor.Inbox(place.clone())] {
+                assert api(.Post, "/nodes/ENG-4/claim", root, "{\"ttl\":10}")?.status == 200
+                hold(h, root, want, log_len(root)? - 1)?
+                assert turn(h)? == (false, "retry: 1000\n\n")
+                drip.engine.ClockControl.advance(9)
+                assert turn(h)? == (false, "")
+                drip.engine.ClockControl.advance(1)
+                let (freed, news) = turn(h)?
+                assert freed && ending(news, "match")?.cursor == log_len(root)? - 1
+            }
+            hold(h, root, .Node(leaf), log_len(root)? - 1)?
+            let _ = turn(h)?
+            drip.engine.ClockControl.advance(WAIT_BEAT)
+            assert turn(h)? == (false, ": keepalive\n\n") && turn(h)? == (false, "")
+            drip.engine.ClockControl.advance(40 - WAIT_BEAT)
+            let (late, bye) = turn(h)?
+            assert late && ending(bye, "timeout")?.cursor == log_len(root)? - 1
+        }
+    }
+}
+
+test "a held inbox wait follows the log, and ends when its caller is revoked" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let me = bot(root, "coder (@coder)", "stream:ENG", "\"read\"", 0)?
+            let everywhere = Place { stream: .None, under: .None }
+            hold(h, me.token ?? "", .Inbox(everywhere.clone()), log_len(root)? - 1)?
+            assert turn(h)? == (false, "retry: 1000\n\n")
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"nothing much\"}")?.status == 201
+            assert turn(h)? == (false, "")
+            assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"note@1\",\"body\":\"@coder look\"}")?.status == 201
+            let (over, said) = turn(h)?
+            let doc = ending(said, "match")?
+            assert over && doc.items.len() == 1 && doc.items[0].reasons == ["mention"] && doc.items[0].node == "ENG-3" && doc.seq == doc.cursor
+            hold(h, me.token ?? "", .Inbox(everywhere), doc.cursor)?
+            let _ = turn(h)?
+            assert api(.Post, "/caps/${me.cap ?? ""}/revoke", root, "")?.status == 200
+            let (gone, why) = turn(h)?
+            assert gone && why.contains("event: refused\n") && why.contains("capability_revoked")
+        }
+    }
+}
+
+/// Opens a wait and, while it is held, has other connections read, then write what it waits for;
+/// then opens another and stops the server. Returns all four responses.
+priv fn converse(port: u16, token: str, after: u64, server: http.ServerHandle) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let ask = wire("GET /api/v1/wait?mode=node&node=ENG-4&after=${after}&timeout=600", token, "")
+    let held = dial(port, ask)?
+    defer std.sys.Net.close_quiet(move held)
+    let heard = std.bytes.Bytes.new()
+    let _ = read_to(held, mut heard, "retry: 1000")?
+    let reader = dial(port, wire("GET /api/v1/whoami", token, ""))?
+    defer std.sys.Net.close_quiet(move reader)
+    let me = read_to(reader, mut std.bytes.Bytes.new(), "\"expires_at\"")?
+    let writer = dial(port, wire("POST /api/v1/nodes/ENG-4/blocks", token, "{\"schema\":\"note@1\",\"body\":\"x\"}"))?
+    defer std.sys.Net.close_quiet(move writer)
+    let wrote = read_to(writer, mut std.bytes.Bytes.new(), "\"claim\"")?
+    let matched = read_to(held, mut heard, "")?
+    let last = dial(port, std.text.replace(ask, "after=${after}", "after=${after + 1}"))?
+    defer std.sys.Net.close_quiet(move last)
+    let cut = std.bytes.Bytes.new()
+    let _ = read_to(last, mut cut, "retry: 1000")?
+    server.shutdown()
+    [me, wrote, matched, read_to(last, mut cut, "")?]
+}
+
+test "over real sockets a held wait stalls nobody, and ends on its match or with the server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h) } {
+            let after: u64 = provide { http.Call.Loopback } {
+                plant_tree(root)?
+                log_len(root)? - 1
+            }
+            let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(1000) })?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let (served, said) = scope {
+                let client = fork {
+                    let r: Option<Vec<str>> = try converse(port, root, after, theirs)
+                    theirs.shutdown()
+                    r ?? []
+                }
+                let ok = provide { DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let ran: Option<()> = try bound.run()
+                    ran is .Some(_)
+                }
+                let heard: Vec<str> = match std.tasks.Task.join(move client) {
+                    .Ok(v) => v,
+                    .Err(_) => [],
+                }
+                (ok, heard)
+            }
+            assert served && said.len() == 4
+            assert said[0].contains("200 OK") && said[1].contains("201 Created")
+            assert said[2].contains("Content-Type: text/event-stream") && said[2].contains("Cache-Control: no-store") && said[2].contains("event: match") && said[2].contains("\"key\":\"ENG-4\"")
+            assert said[2].ends_with("0\r\n\r\n")
+            // Cut off by the shutdown: complete as a response, without an event.
+            assert said[3].contains("retry: 1000") && !said[3].contains("event: ") && said[3].ends_with("0\r\n\r\n")
+            assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.waits.is_empty() })
+        }
+    }
+}
+
+test "the exchange asks the pulse about its own flights, and only those" {
+    provide { std.sys.Net.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        let (bound, running) = http.BoundServer.bind(http.ServerConfig {})?
+        defer running.release()
+        defer bound.close()
+        provide { DripApp(h) } {
+            provide { DripExchange(h, running) } {
+                let (pulse, other) = (http.RequestMeta { request_id: 7 }, http.RequestMeta { request_id: 9 })
+                let flight = http.FlightId.new(0)
+                listen(h, 7, root, .None)?
+                let out = std.bytes.Bytes.new()
+                assert http.Exchange.pull(pulse, flight, mut out) == .Wait && out.to_str()?.contains("event: snapshot\n")
+                let once = out.len()
+                assert http.Exchange.pull(pulse, flight, mut out) == .Wait && out.len() == once
+                // Nobody's flight: as before, a wait that is over.
+                assert http.Exchange.pull(other, flight, mut std.bytes.Bytes.new()) == .Done
+                let piped = std.bytes.Bytes.new()
+                assert http.Exchange.pipe_chunk(other, flight, std.bytes.of_str("ab"), false, mut piped) == .More
+                assert http.Exchange.pipe_chunk(other, flight, std.bytes.of_str("c"), true, mut piped) == .Done
+                assert piped.to_str()? == "abc"
+                let plain = http.ResponseHead.ok()
+                http.Exchange.on_send(other, mut plain)
+                assert plain.headers.get("cache-control") is .None
+                http.Exchange.on_close(other, .PeerClosed)
+                assert open_flights(h) == 1
+                http.Exchange.on_close(pulse, .PeerClosed)
+                assert open_flights(h) == 0
+                // With no stream to open, the plain handlers answer.
+                assert http.call_exchange(http.TestReq.get("/pulse/stream")).status == 401
+                assert http.call_exchange(http.TestReq.get("/api/v1/wait?mode=inbox&timeout=0").bearer(root)).status == 200
+                // A stopping server ends every stream it holds.
+                listen(h, 7, root, .None)?
+                running.shutdown()
+                let last = std.bytes.Bytes.new()
+                assert http.Exchange.pull(pulse, flight, mut last) == .Done && last.is_empty()
+            }
+        }
+    }
+}

@@ -1,0 +1,273 @@
+/// Integration tests for core API writes: DAG edges, leases, compare-and-set, retries, redaction and incremental block reads.
+namespace drip.server
+
+// ---------------------------------------------------------------------------------------------
+// Writes: DAG, leases, compare-and-set, retries
+// ---------------------------------------------------------------------------------------------
+
+test "edges that would close a cycle are refused" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 201
+            let r = api(.Post, "/nodes/ENG-3/edges", root, "{\"from\":\"ENG-4\",\"kind\":\"blocks\"}")?
+            assert r.status == 409 && r.code() == "dag_cycle"
+            let own = api(.Post, "/nodes/ENG-3/edges", root, "{\"to\":\"ENG-3\",\"kind\":\"blocks\"}")?
+            assert own.status == 409 && own.code() == "dag_cycle"
+            let again = api(.Post, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?
+            assert again.status == 409 && again.code() == "duplicate_edge"
+            assert api(.Post, "/nodes/ENG-4/edges", root, "{\"kind\":\"blocks\"}")?.status == 400
+            let dag = std.json.decode<DagDoc>(api(.Get, "/streams/ENG/dag", root, "")?.text)?
+            assert dag.nodes.len() == 4 && dag.edges.len() == 4 && !dag.ready.contains("ENG-4")
+            // Removing the edge clears the way for the reverse one.
+            assert api(.Delete, "/nodes/ENG-4/edges", root, "{\"from\":\"ENG-3\",\"kind\":\"blocks\"}")?.status == 200
+            assert api(.Post, "/nodes/ENG-3/edges", root, "{\"from\":\"ENG-4\",\"kind\":\"blocks\"}")?.status == 201
+        }
+    }
+}
+
+test "a lease that expired and was taken over is fenced off" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let a = bot(root, "worker-a", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let b = bot(root, "worker-b", "stream:ENG", "\"read\",\"write\",\"claim\"", 0)?.token ?? ""
+            let .Some(first) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            assert api(.Post, "/nodes/ENG-4/claim", b, "{\"ttl\":60}")?.status == 409
+            drip.engine.ClockControl.advance(61)
+            let .Some(second) = api(.Post, "/nodes/ENG-4/claim", a, "{\"ttl\":60}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            assert second.fence > first.fence
+            // The same worker, waking up with its first lease, must not act on the second.
+            for step in ["renew", "release", "complete"] {
+                let r = api(.Post, "/nodes/ENG-4/${step}", a, "{\"fence\":${first.fence}}")?
+                assert r.status == 409 && r.code() == "stale_fence"
+            }
+            assert api(.Post, "/nodes/ENG-4/complete", a, "{}")?.code() == "fence_required"
+            let thief = api(.Post, "/nodes/ENG-4/complete", b, "{\"fence\":${second.fence}}")?
+            assert thief.status == 409 && thief.code() == "not_holder"
+            assert api(.Post, "/nodes/ENG-4/complete", a, "{\"fence\":${second.fence}}")?.status == 200
+            assert std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", a, "")?.text)?.status == "done"
+        }
+    }
+}
+
+test "expected_node_seq refuses a write based on an old read" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let seq = std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", root, "")?.text)?.updated_seq
+            let body = "{\"labels\":{\"status\":\"in_progress\"},\"expected_node_seq\":${seq}}"
+            let won = api(.Patch, "/nodes/ENG-4", root, body)?
+            assert won.status == 200 && won.applied()?.updated_seq is .Some(n) && n > seq
+            let lost = api(.Patch, "/nodes/ENG-4", root, body)?
+            assert lost.status == 409 && lost.code() == "conflict"
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"x\",\"expected_node_seq\":${seq}}")?.status == 409
+        }
+    }
+}
+
+test "an edit that changes nothing answers 200, says so, and leaves the log alone" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let body = "{\"title\":\"Open leaf\",\"labels\":{\"status\":\"todo\"},\"clear\":[\"area\"]}"
+            let first = api(.Patch, "/nodes/ENG-4", root, body)?.applied()?
+            assert !first.unchanged && first.updated_seq == .Some(first.seq)
+            let before = log_len(root)?
+            let same = api(.Patch, "/nodes/ENG-4", root, body)?
+            assert same.status == 200
+            let doc = same.applied()?
+            assert doc.unchanged && !doc.replayed && doc.node == .Some("ENG-4") && doc.seq == first.seq && doc.updated_seq == first.updated_seq
+            let cas = "{\"title\":\"Open leaf\",\"expected_node_seq\":"
+            assert api(.Patch, "/nodes/ENG-4", root, "${cas}${first.seq}}")?.applied()?.unchanged
+            let stale = api(.Patch, "/nodes/ENG-4", root, "${cas}${first.seq - 1}}")?
+            assert stale.status == 409 && stale.code() == "conflict"
+            // Its key is as good as that of any other write.
+            assert api_with(.Patch, "/nodes/ENG-4", root, body, "Idempotency-Key", "k")?.applied()?.unchanged
+            assert log_len(root)? == before
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"labels\":{\"status\":\"done\"}}")?.applied()?.seq == before
+            let late = api_with(.Patch, "/nodes/ENG-4", root, body, "Idempotency-Key", "k")?.applied()?
+            assert late.replayed && late.seq == first.seq && late.updated_seq == first.updated_seq && log_len(root)? == before + 1
+            // The status buttons of an issue's page make no event for the status it has.
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/n/ENG-4", cookie)?)
+            assert form("/n/ENG-4/status", cookie, "_csrf=${csrf}&status=done")?.location == "/n/ENG-4" && log_len(root)? == before + 1
+        }
+    }
+}
+
+test "a write that names a field its route does not have is refused by that name" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cap = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?
+            let gate = api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Ship?\",\"labels\":{\"kind\":\"gate\"}}")?.applied()?
+            let before = log_len(root)?
+            let id = cap.cap ?? ""
+            let who = cap.principal ?? ""
+            for (method, path, typo) in [
+                (http.Method.Post, "/streams", "{\"key\":\"OPS\",\"title\":\"Ops\",\"titl\":1}"),
+                (http.Method.Post, "/streams/ENG/nodes", "{\"titl\":\"x\"}"),
+                (http.Method.Patch, "/nodes/ENG-4", "{\"titl\":\"x\"}"),
+                (http.Method.Patch, "/nodes/ENG-4", "{\"title\":\"New\",\"titl\":\"x\"}"),
+                (http.Method.Post, "/nodes/ENG-4", "{\"title\":\"New\",\"titl\":null}"),
+                (http.Method.Post, "/nodes/ENG-4/edges", "{\"kind\":\"blocks\",\"to\":\"ENG-3\",\"titl\":{}}"),
+                (http.Method.Delete, "/nodes/ENG-4/edges", "{\"kind\":\"parent_of\",\"from\":\"ENG-2\",\"titl\":[]}"),
+                (http.Method.Post, "/nodes/ENG-4/blocks", "{\"schema\":\"note@1\",\"body\":\"x\",\"titl\":1}"),
+                (http.Method.Post, "/nodes/ENG-4/claim", "{\"titl\":60}"),
+                (http.Method.Post, "/claim-ready", "{\"titl\":\"ENG\"}"),
+                (http.Method.Post, "/nodes/ENG-4/renew", "{\"fence\":1,\"titl\":60}"),
+                (http.Method.Post, "/nodes/ENG-4/release", "{\"fence\":1,\"titl\":60}"),
+                (http.Method.Post, "/nodes/ENG-4/complete", "{\"fence\":1,\"titl\":60}"),
+                (http.Method.Post, "/bots", "{\"display\":\"b\",\"rights\":[\"read\"],\"titl\":1}"),
+                (http.Method.Post, "/invites", "{\"display\":\"b\",\"rights\":[\"read\"],\"titl\":1}"),
+                (http.Method.Post, "/invites/redeem", "{\"code\":\"x\",\"titl\":1}"),
+                (http.Method.Post, "/caps/${id}/revoke", "{\"titl\":1}"),
+                (http.Method.Post, "/principals/${who}/revoke", "{\"titl\":1}"),
+                (http.Method.Post, "/blobs/${"0".repeat(64)}/redact", "{\"reason\":\"x\",\"titl\":1}"),
+                (http.Method.Post, "/views", "{\"titl\":\"x\"}"),
+                (http.Method.Post, "/views", "{\"slug\":\"mine\",\"title\":\"Mine\",\"layout\":\"list\",\"titl\":1}"),
+                (http.Method.Delete, "/views/mine", "{\"titl\":1}"),
+                (http.Method.Post, "/gates/${gate.node ?? ""}/decide", "{\"approve\":true,\"subject_seq\":1,\"titl\":1}"),
+                (http.Method.Post, "/nodes/ENG-4/verdicts", "{\"pass\":true,\"titl\":1}"),
+            ] {
+                let r = api(method, path, root, typo)?
+                assert r.status == 400 && r.code() == "unknown_field" && r.text.contains("request body: unknown field 'titl'")
+            }
+            assert log_len(root)? == before
+            // The names of labels are data, and a body may still be left out where all of it may be.
+            assert api(.Patch, "/nodes/ENG-4", root, "{\"labels\":{\"titl\":\"x\"}}")?.status == 200
+            assert api(.Post, "/views", root, "{\"slug\":\"mine\",\"title\":\"Mine\",\"layout\":\"list\",\"ready_only\":true}")?.status == 201
+            assert api(.Delete, "/views/mine", root, "")?.status == 200 && api(.Post, "/caps/${id}/revoke", root, "{}")?.status == 200
+            // What the caller sent comes back without what could disguise it.
+            let odd = api(.Patch, "/nodes/ENG-4", root, "{\"a\\u001b[2J${"b".repeat(200)}\":1}")?
+            assert odd.status == 400 && odd.text.contains("unknown field 'a [2Jbb") && odd.text.contains("...'") && odd.text.len() < 400
+        }
+    }
+}
+
+test "a retry with the same Idempotency-Key changes nothing and repeats the answer" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let body = "{\"title\":\"Only once\"}"
+            let first = api_with(.Post, "/streams/ENG/nodes", root, body, "Idempotency-Key", "k1")?
+            let second = api_with(.Post, "/streams/ENG/nodes", root, body, "Idempotency-Key", "k1")?
+            assert first.status == 201 && second.status == 200
+            let (a, b) = (first.applied()?, second.applied()?)
+            assert a.node == .Some("ENG-5") && b.node == a.node && b.seq == a.seq && !a.replayed && b.replayed
+            assert api(.Get, "/nodes/ENG-6", root, "")?.status == 404
+            // Secrets are shown once, so a replayed spawn names the result without its token.
+            let bot = "{\"display\":\"Hopper\",\"rights\":[\"read\"]}"
+            let spawned = api_with(.Post, "/bots", root, bot, "Idempotency-Key", "k3")?.applied()?
+            let respawned = api_with(.Post, "/bots", root, bot, "Idempotency-Key", "k3")?.applied()?
+            assert spawned.token is .Some(_) && respawned.token is .None && respawned.cap == spawned.cap
+        }
+    }
+}
+
+test "a redacted payload is gone while the log still verifies" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let before = log_len(root)?
+            assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"note@1\",\"body\":\"leaked key 12345\"}")?.status == 201
+            let hash = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks", root, "")?.text)?[0].payload.clone()
+            assert api(.Post, "/blobs/${hash}/redact", root, "{\"reason\":\"credential\"}")?.status == 200
+            let after = api(.Get, "/nodes/ENG-4/blocks", root, "")?
+            assert !after.text.contains("leaked key") && std.json.decode<Vec<BlockDoc>>(after.text)?[0].redacted
+            let r = api(.Get, "/verify-log", root, "")?
+            let doc = std.json.decode<VerifyDoc>(r.text)?
+            assert r.status == 200 && doc.ok && doc.len == before + 2
+            assert doc.head.len() == 64 && doc.root.len() == 64
+        }
+    }
+}
+
+priv fn blocks_after(node: str, query: str, token: str) -> Vec<BlockDoc> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/nodes/${node}/blocks${query}", token, "")?
+    assert r.status == 200
+    std.json.decode<Vec<BlockDoc>>(r.text)?
+}
+
+test "whoever polls an issue learns that a block they have read was redacted" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let child = bot(root, "coder", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            for (n, text) in [("ENG-4", "leaked key 12345"), ("ENG-4", "fine"), ("ENG-3", "elsewhere")] {
+                assert api(.Post, "/nodes/${n}/blocks", root, "{\"schema\":\"note@1\",\"body\":\"${text}\"}")?.status == 201
+            }
+            let blocks = blocks_after("ENG-4", "", root)?
+            let read = blocks[1].seq
+            assert blocks[0].redacted_seq is .None && blocks_after("ENG-4", "?after=${read}", root)?.is_empty()
+            let done = std.json.decode<RedactedDoc>(api(.Post, "/blobs/${blocks[0].payload}/redact", root, "{\"reason\":\"leak\"}")?.text)?
+            for token in [root.clone(), child] {
+                let news = blocks_after("ENG-4", "?after=${read}", token)?
+                assert news.len() == 1 && news[0].seq == blocks[0].seq && news[0].redacted && news[0].redacted_seq == .Some(done.seq) && news[0].body == .Some(drip.event.TOMBSTONE)
+                assert std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-4", token, "")?.text)?.updated_seq == done.seq
+                // Once told, they are not told again.
+                assert blocks_after("ENG-4", "?after=${done.seq}", token)?.is_empty()
+            }
+            assert std.json.decode<NodeDoc>(api(.Get, "/nodes/ENG-3", root, "")?.text)?.updated_seq == done.seq - 1
+            let stale = api(.Patch, "/nodes/ENG-4", root, "{\"title\":\"New\",\"expected_node_seq\":${read}}")?
+            assert stale.status == 409
+            // A retry answers with the version the first run saw, which a redaction can have made.
+            let first = api_with(.Post, "/nodes/ENG-4/claim", root, "{}", "Idempotency-Key", "c")?.applied()?
+            assert first.updated_seq == .Some(done.seq)
+            let again = api_with(.Post, "/nodes/ENG-4/claim", root, "{}", "Idempotency-Key", "c")?.applied()?
+            assert again.replayed && again.updated_seq == first.updated_seq
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incremental block reads
+// ---------------------------------------------------------------------------------------------
+
+test "blocks after a cursor are only the newer ones, in order" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            for text in ["one", "two", "three"] {
+                assert api(.Post, "/nodes/ENG-4/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"${text}\"}")?.status == 201
+                assert api(.Post, "/nodes/ENG-3/blocks", root, "{\"schema\":\"comment@1\",\"body\":\"elsewhere\"}")?.status == 201
+            }
+            let every = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks", root, "")?.text)?
+            assert [b.body.clone() ?? "" for b in every] == ["one", "two", "three"]
+            let newer = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks?after=${every[0].seq}", root, "")?.text)?
+            assert [b.body.clone() ?? "" for b in newer] == ["two", "three"] && newer[0].seq == every[1].seq
+            assert std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-4/blocks?after=0", root, "")?.text)?.len() == 3
+            assert api(.Get, "/nodes/ENG-4/blocks?after=${every[2].seq}", root, "")?.text == "[]"
+            for bad in ["x", "-1", "1.5", "", "99999999999999999999999"] {
+                let r = api(.Get, "/nodes/ENG-4/blocks?after=${bad}", root, "")?
+                assert r.status == 400 && r.code() == "invalid_request"
+            }
+            let scoped = bot(root, "a", "subtree:ENG-2", "\"read\"", 0)?.token ?? ""
+            assert api(.Get, "/nodes/ENG-4/blocks?after=${every[1].seq}", scoped, "")?.text.contains("three")
+            for outside in ["ENG-3", "ENG-99"] {
+                let r = api(.Get, "/nodes/${outside}/blocks?after=0", scoped, "")?
+                assert r.status == 403 && r.code() == "out_of_scope"
+            }
+            assert api(.Get, "/nodes/ENG-99/blocks?after=0", root, "")?.status == 404
+        }
+    }
+}
