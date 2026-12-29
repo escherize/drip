@@ -1,0 +1,154 @@
+namespace drip.web
+
+test "a lens reads its two parameters and leaves out what it does not know" {
+    for name in ["priority", "updated", "created", "key"] { assert lens(name, "").query() == ["sort=${name}"] }
+    for name in ["15m", "1h", "24h", "5m", "90s", "2h", "7d", "2w", "999999999w"] { assert lens("", name).query() == ["updated=${name}"] }
+    assert lens("key", "1h").query() == ["sort=key", "updated=1h"]
+    for bad in ["", "any", "Priority", "m", "5", "0m", "05m", "5M", "5 m", " 5m", "-5m", "1.5h", "5mm", "5y", "1000000000s", "18446744073709551617s", "<script>"] { assert lens(bad, bad) == Lens {} }
+    assert Lens.parse(.None, .None).query().is_empty()
+}
+
+test "a window is its count times its unit" {
+    for (name, seconds, span) in [
+        ("1s", 1u64, "second"), ("90s", 90, "90 seconds"), ("15m", 900, "15 minutes"), ("60m", 3600, "60 minutes"), ("1h", 3600, "hour"),
+        ("24h", 86_400, "24 hours"), ("1d", 86_400, "day"), ("7d", 604_800, "7 days"), ("1w", 604_800, "week"), ("999999999w", 604_799_999_395_200, "999999999 weeks"),
+    ] {
+        let .Some(w) = Window.parse(name) else { fail NotFound {} }
+        assert w.name() == name && w.seconds() == seconds && w.span() == span
+    }
+}
+
+test "a window that is not a preset filters, and has a pill in its place on every page" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        for (window, faces, face, seconds, list) in [
+            ("", "Any time 15m 1h 24h", "Any time", 0u64, "1 2 3 4 5 6 7"), ("soon", "Any time 15m 1h 24h", "Any time", 0, "1 2 3 4 5 6 7"),
+            ("2m", "Any time 2m 15m 1h 24h", "2m", 120, ""), ("6m", "Any time 6m 15m 1h 24h", "6m", 360, "6"),
+            ("2h", "Any time 15m 1h 2h 24h", "2h", 7200, "4 6"), ("7d", "Any time 15m 1h 24h 7d", "7d", 604_800, "1 2 3 4 5 6 7"),
+            // As long as a preset, whose pill stands for it.
+            ("60m", "Any time 15m 1h 24h", "1h", 3600, "4 6"), ("1d", "Any time 15m 1h 24h", "24h", 86_400, "1 4 6"),
+        ] {
+            let l = lens("", window)
+            let rows: str = render_list_view_with(st, v, fx.stream, [], false, l, now).as_str()
+            assert list_order(rows) == list
+            let dag: str = render_dag_view_with(st, v, fx.stream, .None, l, now).as_str()
+            assert pressed(dag, "data-dag-since") == ["${seconds}"]
+            for html in [rows.clone(), render_board_view_with(st, v, fx.stream, l, now).as_str()] { assert lens_pressed(html) == ["Default", face.clone()] }
+            for html in [rows, render_board_view_with(st, v, fx.stream, l, now).as_str(), dag] {
+                assert check_page(html) && window_faces(html) == faces && hits(html, window_script()) == 1
+                if l.window is .Some(w) { assert cut_out(html, "<nav class=\"rail\"", "</nav>").contains("href=\"/s/DRIP/dag?updated=${w.name()}\"") }
+            }
+        }
+    }
+}
+
+test "a list and every column of a board follow the chosen sort" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        for (sort, face, list, backlog, todo) in [
+            ("", "Default", "1 2 3 4 5 6 7", "3 7 6", "5 4"), ("priority", "Priority", "4 6 1 2 3 5 7", "6 3 7", "4 5"),
+            ("updated", "Recently updated", "6 4 1 2 3 5 7", "6 3 7", "4 5"), ("created", "Newest", "7 6 5 4 3 2 1", "7 6 3", "5 4"),
+            ("key", "Key", "1 2 3 4 5 6 7", "3 6 7", "4 5"),
+        ] {
+            let rows: str = render_list_view_with(st, v, fx.stream, [], false, lens(sort, ""), now).as_str()
+            assert check_page(rows) && lens_pressed(rows) == [face.clone(), "Any time"]
+            assert list_order(rows) == list
+            let board: str = render_board_view_with(st, v, fx.stream, lens(sort, ""), now).as_str()
+            assert check_page(board) && lens_pressed(board) == [face.clone(), "Any time"]
+            assert drawn_order(column(board, "backlog"), "data-key=\"") == backlog && drawn_order(column(board, "todo"), "data-key=\"") == todo
+        }
+    }
+}
+
+test "cancelled issues end a list, whatever its sort" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        // The newest, most urgent and last updated of all, but for being cancelled.
+        let _ = wmk(mut fx.eng, fx.root, .None, "dropped", [drip.event.Label.of("status", "cancelled"), drip.event.Label.of("priority", "1")])?
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: wk("DRIP-1")?, title: .None, set: [drip.event.Label.of("status", "cancelled")], clear: [], expected_seq: .None, fence: .None })?
+        for (sort, order) in [
+            ("", "2 3 4 5 6 7 1 8"), ("key", "2 3 4 5 6 7 1 8"), ("priority", "4 6 2 3 5 7 8 1"),
+            ("updated", "6 4 2 3 5 7 1 8"), ("created", "7 6 5 4 3 2 8 1"),
+        ] {
+            let html: str = render_list_view_with(fx.eng.state(), founder_viewer(fx), fx.stream, [], false, lens(sort, ""), drip.engine.Clock.now()).as_str()
+            assert list_order(html) == order
+        }
+    }
+}
+
+test "the recency pills filter a list and a board, and their counts" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        let spec = drip.views.find_view(st, fx.eng.blobs(), drip.domain.ViewSlug.parse("ready-web")?)?
+        for (window, face, list, backlog, todo, count) in [
+            ("", "Any time", "1 2 3 4 5 6 7", 3u64, 2u64, "6 rows."), ("15m", "15m", "6", 1, 0, "1 row."),
+            ("1h", "1h", "4 6", 1, 1, "2 rows."), ("24h", "24h", "1 4 6", 1, 1, "3 rows."),
+        ] {
+            let rows: str = render_list_view_with(st, v, fx.stream, [], false, lens("", window), now).as_str()
+            assert list_order(rows) == list && lens_pressed(rows) == ["Default", face.clone()]
+            let board: str = render_board_view_with(st, v, fx.stream, lens("", window), now).as_str()
+            assert column(board, "backlog").contains("<span class=\"count\">${backlog}</span>")
+            assert column(board, "todo").contains("<span class=\"count\">${todo}</span>")
+            // The saved view is a grouped list that leaves out DRIP-2.
+            let saved: str = render_saved_view_with(st, events, v, spec, .None, lens("", window), false, now).as_str()
+            assert check_page(saved) && saved.contains(count)
+            assert saved.contains("<div class=\"list-group\">backlog<span class=\"count\">${backlog}</span>")
+        }
+        let none: str = render_list_view_with(st, v, fx.stream, ["status=done"], false, lens("", "1h"), now).as_str()
+        assert none.contains("No issues match.")
+    }
+}
+
+test "every link of a lensed page keeps the rest of its address" {
+    provide { drip.engine.TestKernel } {
+        let fx = aged_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        let both = lens("updated", "1h")
+        let rows: str = render_list_view_with(st, v, fx.stream, ["status!=done"], true, both, now).as_str()
+        // A pill changes its own choice only, a filter chip neither, and the filter form sends both.
+        for href in [
+            "f=status%21%3Ddone&amp;ready=1&amp;updated=1h", "f=status%21%3Ddone&amp;ready=1&amp;sort=key&amp;updated=1h",
+            "f=status%21%3Ddone&amp;ready=1&amp;sort=updated", "f=status%21%3Ddone&amp;ready=1&amp;sort=updated&amp;updated=15m",
+            "f=status%21%3Ddone&amp;sort=updated&amp;updated=1h", "ready=1&amp;sort=updated&amp;updated=1h",
+        ] { assert rows.contains("href=\"/s/DRIP/list?${href}\"") }
+        assert rows.contains("name=\"sort\" value=\"updated\"") && rows.contains("name=\"updated\" value=\"1h\"")
+        // The rail carries the lens between the pages of the stream, and the graph opens on its window.
+        let dag: str = render_dag_view_with(st, v, fx.stream, .None, both, now).as_str()
+        for html in [rows, dag.clone(), render_board_view_with(st, v, fx.stream, both, now).as_str()] {
+            assert check_page(html)
+            for view in ["board", "list", "dag"] { assert cut_out(html, "<nav class=\"rail\"", "</nav>").contains("href=\"/s/DRIP/${view}?sort=updated&amp;updated=1h\"") }
+        }
+        assert pressed(dag, "data-dag-since") == ["3600"] && !dag.contains("lens-bar\"")
+        // So does the switcher of a saved view.
+        let spec = drip.views.find_view(st, fx.eng.blobs(), drip.domain.ViewSlug.parse("ready-web")?)?
+        for layout in ["list", "board", "dag"] {
+            let html: str = render_saved_view_with(st, events, v, spec, .Some(layout.clone()), both, false, now).as_str()
+            assert check_page(html)
+            for to in ["list", "board", "dag"] { assert cut_out(html, "aria-label=\"Layout\"", "</nav>").contains("href=\"/v/ready-web?layout=${to}&amp;sort=updated&amp;updated=1h\"") }
+            if layout == "dag" {
+                assert pressed(html, "data-dag-since") == ["3600"] && !html.contains("lens-bar\"") && html.contains("6 rows.")
+            } else {
+                assert lens_pressed(html) == ["Recently updated", "1h"]
+                assert html.contains("href=\"/v/ready-web?layout=${layout}&amp;updated=1h\"") && html.contains("href=\"/v/ready-web?layout=${layout}&amp;sort=updated\"")
+            }
+            // The view's own sort is not in force, but the form still holds it.
+            assert !html.contains("sort -number") && html.contains("name=\"sort\" value=\"-number\"")
+        }
+        // The graph rewrites those links when its own pills change the window.
+        assert dag_script().contains("u.searchParams.set('updated',name)") && dag_script().contains("querySelectorAll('a[data-lens]')")
+        assert hits(dag, " data-lens=\"1\"") == 3
+    }
+}
