@@ -1,0 +1,65 @@
+namespace drip.cli
+
+test "site export is hidden but works" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-site")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let dest = std.path.join(std.r#test.TempDir.path(dir), "out")
+            let r = cli(["site", "export", dest.clone(), "--repo", "https://example.com/r", "--site", "https://example.com/s/", "--json"])?
+            let docs = drip.web.all_agent_docs()
+            assert r.status == 0 && std.json.decode<Vec<str>>(r.out)?.len() == 3 + docs.len()
+            assert std.sys.Fs.read_text("${dest}/index.html")?.contains("https://example.com/r")
+            for doc in docs {
+                assert std.sys.Fs.read_text("${dest}/${doc.rel_path}")? == doc.content
+            }
+            assert cli(["site", "export", "-h"])?.out == help_text("site export")
+        }
+    }
+}
+
+test "a local database is verified and drawn without a server, and tampering shows" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "drip-db")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            assert cli(["log", "--verify", "--db", db.clone()])?.status == 3
+            assert !std.sys.Fs.exists(db)?
+            plant(db)?
+            let ok = std.json.decode<drip.server.VerifyDoc>(cli(["log", "--verify", "--db", db.clone(), "--json"])?.out)?
+            assert ok.ok && ok.len == 5 && ok.root.len() == 64
+            assert cli(["dag", "--db", db.clone()])?.out == "ENG-1 One [backlog] [READY]\nENG-2 Two [backlog] [READY]\nReady Frontier (2): ENG-1, ENG-2\n"
+            assert std.json.decode<drip.server.DagDoc>(cli(["dag", "ENG", "--db", db.clone(), "--json"])?.out)?.ready == ["ENG-1", "ENG-2"]
+            assert cli(["dag", "OPS", "--db", db.clone()])?.status == 3
+
+            // Cutting the tail leaves a valid chain; only the checkpoint gives it away.
+            tamper(db, sql"DELETE FROM events WHERE seq = (SELECT MAX(seq) FROM events)")?
+            let cut = refusal(cli(["log", "--verify", "--db", db.clone(), "--json-errors"])?)?
+            assert cut.exit == 1 && cut.code == "log_corrupt" && cut.message.contains("checkpoint")
+            assert refusal(cli(["dag", "--db", db.clone(), "--json-errors"])?)?.code == "log_corrupt"
+            tamper(db, sql"UPDATE blobs SET content = 'forged'")?
+            assert refusal(cli(["log", "--verify", "--db", db, "--json-errors"])?)?.code == "log_corrupt"
+        }
+    }
+}
+
+test "the server's settings come from options, then the environment" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("USER", "ada")])?) } {
+        let plain = server_config(invocation(["up"])?)?
+        assert plain.db_path == DEFAULT_DB && plain.host == "127.0.0.1" && plain.port == DEFAULT_PORT && plain.founder_handle == "ada" && !plain.demo
+        let set = server_config(invocation(["up", "--db", "x.db", "--host", "0.0.0.0", "--port", "0", "--demo", "--founder-handle", "bo", "--founder-name", "Bo"])?)?
+        assert set.db_path == "x.db" && set.host == "0.0.0.0" && set.port == 0 && set.demo && set.founder_handle == "bo" && set.founder_name == "Bo"
+        assert (try server_config(invocation(["up", "--port", "65536"])?)).is_err()
+    }
+}
+
+test "a server that cannot start says why" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, NoServer, http.Call.Loopback } {
+            assert cli(["up", "--json"])?.status == 2
+            assert cli(["up", "--db", "/tmp/unused.db", "--host", "not-an-address"])?.status == 2
+            assert refusal(cli(["up", "--db", "/nonexistent/w.db", "--port", "0", "--json-errors"])?)?.code == "storage_error"
+        }
+    }
+}

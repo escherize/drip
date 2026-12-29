@@ -1,0 +1,173 @@
+namespace drip.cli
+
+test "views, the log and redaction" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Core", "--stream", "ENG", "--label", "area=core"])?.status == 0
+                assert cli_as(root, ["new", "Web", "--stream", "ENG", "--label", "area=web"])?.status == 0
+                let spec = "{\"slug\":\"core-only\",\"title\":\"Core only\",\"layout\":\"list\",\"stream\":\"ENG\",\"group_by\":null,\"columns\":[],\"filter\":[\"area=core\"],\"under_node\":null,\"has_schema\":null,\"sort\":[],\"ready_only\":false}"
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-view")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let file = std.path.join(std.r#test.TempDir.path(dir), "view.json")
+                std.sys.write_text(file, spec)?
+                assert cli_as(root, ["view", "--save", spec])?.out == "saved view core-only\n"
+                assert cli_as(root, ["view", "--save", file.clone()])?.status == 0
+                assert cli_as(root, ["view", "--save", "${file}.missing"])?.status == 3
+                assert cli_as(root, ["view", "--save", "{\"slug\":1}"])?.status == 2
+                assert cli_as(root, ["view", "nope"])?.err.ends_with("view nope not found\nhint: List views with 'drip view'\n")
+                // A misspelt field would save a wider view than the one asked for.
+                let typo = cli_as(root, ["view", "--save", "{\"slug\":\"mine\",\"title\":\"Mine\",\"layout\":\"list\",\"filters\":[\"area=web\"]}"])?
+                assert typo.status == 2 && typo.err.contains("there is no field 'filters'") && typo.err.contains("columns, filter, under_node")
+                assert cli_as(root, ["view"])?.out.contains("core-only  list  Core only\n")
+                let run = std.json.decode<drip.server.ViewRunDoc>(cli_as(root, ["view", "core-only", "--json"])?.out)?
+                assert run.groups.len() == 1 && [n.key.clone() for n in run.groups[0].nodes] == ["ENG-1"]
+                assert cli_as(root, ["view", "--rm", "core-only"])?.status == 0
+                assert cli_as(root, ["view", "core-only"])?.status == 3
+
+                let block = applied(cli_as(root, ["note", "ENG-1", "note@1", "password", "--json"])?)?
+                let seen = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                assert cli_as(root, ["log", "--redact", seen.blocks[0].payload.clone(), "--reason", "leak", "--idem", "r1"])?.status == 0
+                assert cli_as(root, ["log", "--redact", "beef"])?.status == 2
+                let hidden = cli_as(root, ["show", "ENG-1"])?.out
+                assert hidden.contains("(redacted)") && !hidden.contains("password")
+                let tail = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--after", "${block.seq - 1}", "--json"])?.out)?
+                assert [e.kind.clone() for e in tail.events] == ["BlockAppended", "PayloadRedacted"]
+                let about = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--node", "ENG-1", "--json"])?.out)?
+                assert [e.kind.clone() for e in about.events] == ["NodeCreated", "BlockAppended", "PayloadRedacted"]
+                assert about.events[2].about == .Some("payload ${seen.blocks[0].payload}: leak")
+                assert hidden.contains("for who did it, when and why: drip log --node ENG-1\n")
+                assert cli_as(root, ["log", "--verify"])?.out.starts_with("ok ")
+            }
+        }
+    }
+}
+
+test "the log is read past one page" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "One", "--stream", "ENG"])?.status == 0
+                let s = Server.at("http://local", .Some(root.clone()))?
+                for i in 0..drip.server.EVENT_PAGE { let _ = comment(s, "ENG-1", "${i}", .None, .None)? }
+                let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--json"])?.out)?
+                assert seen.events.len() > drip.server.EVENT_PAGE
+                for i in 0..seen.events.len() { assert seen.events[i].seq == i }
+            }
+        }
+    }
+}
+
+test "a scoped bot's log reads on past events it may not see" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["Hidden", "Shown"] { assert cli_as(root, ["new", t.clone(), "--stream", "ENG"])?.status == 0 }
+                let bot = applied(cli_as(root, ["spawn", "scoped", "--under", "ENG-2", "--rights", "read", "--json"])?)?.token ?? ""
+                let s = Server.at("http://local", .Some(root.clone()))?
+                let first = comment(s, "ENG-2", "before", .None, .None)?.seq
+                for i in 0..drip.server.EVENT_PAGE + 1 { let _ = comment(s, "ENG-1", "${i}", .None, .None)? }
+                let second = comment(s, "ENG-2", "after", .None, .None)?.seq
+                let last = second
+                for i in 0..3 { last = comment(s, "ENG-1", "tail ${i}", .None, .None)?.seq }
+
+                let seen = std.json.decode<drip.server.EventsDoc>(cli_as(bot, ["log", "--after", "${first - 1}", "--json"])?.out)?
+                assert [e.seq for e in seen.events] == [first, second] && seen.next_after == .Some(last)
+                // With nothing to show, the cursor still passes the hidden stretch.
+                let idle = std.json.decode<drip.server.EventsDoc>(cli_as(bot, ["log", "--after", "${second}", "--json"])?.out)?
+                assert idle.events.is_empty() && idle.next_after == .Some(last)
+                assert cli_as(bot, ["log", "--after", "${second}"])?.out.ends_with("next: drip log --after ${last}\n")
+            }
+        }
+    }
+}
+
+test "the log goes on after an empty page that moved the cursor, and stops at one that did not" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let real = provide { drip.server.DripApp(h), http.Call.Loopback } {
+                std.json.decode<drip.server.EventsDoc>(Server.at("http://local", .Some(root.clone()))?.get("/events")?)?.events
+            }
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                // Neither a cursor that stays, one that goes back, nor none at all is followed.
+                let stops: Vec<Option<u64>> = [.Some(20), .Some(5), .None]
+                for stuck in stops {
+                    http.ClientStubCtrl.clear_routes()
+                    http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=5"), 200, log_page([], .Some(10)))
+                    http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=10"), 200, log_page(real, .Some(20)))
+                    http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=20"), 200, log_page([], stuck))
+                    http.ClientStubCtrl.clear_requests()
+                    let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--after", "5", "--json"])?.out)?
+                    assert seen.events.len() == real.len() && seen.next_after == .Some(20)
+                    assert http.ClientStubCtrl.request_count() == 3
+                }
+                http.ClientStubCtrl.on(.Get, .Target("/api/v1/events?after=30"), 200, log_page(real, .Some(30)))
+                let seen = std.json.decode<drip.server.EventsDoc>(cli_as(root, ["log", "--after", "30", "--json"])?.out)?
+                assert seen.events.len() == real.len() && seen.next_after == .Some(30)
+            }
+        }
+    }
+}
+
+test "the log ends with the command that shows what comes next, but never in JSON" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let end = applied(cli_as(root, ["new", "Two", "--json"])?)?.seq
+                let next = "next: drip log --after ${end}"
+                assert last_line(cli_as(root, ["log"])?) == next
+                // All of the log was read, though the last event is about another issue.
+                assert last_line(cli_as(root, ["log", "--node", "ENG-1"])?) == "${next} --node ENG-1"
+                assert cli_as(root, ["log", "--after", "${end}"])?.out == "${next}\n"
+                assert applied(cli_as(root, ["note", "ENG-2", "news", "--json"])?)?.seq == end + 1
+                assert std.text.lines(cli_as(root, ["log", "--after", "${end}"])?.out).len() == 2
+                for name in ["log", "inbox"] {
+                    let r = cli_as(root, [name.clone(), "--json"])?
+                    assert r.status == 0 && !r.out.contains("next:")
+                }
+                assert last_line(cli_as(root, ["inbox"])?).starts_with("next: drip inbox ")
+            }
+        }
+    }
+}
+
+test "the log of an issue says what each event is about, and which revocation ended its lease" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                assert cli_as(root, ["link", "ENG-2", "ENG-1"])?.status == 0
+                let lead = std.json.decode<drip.server.AppliedDoc>(cli_as(root, ["spawn", "lead", "--rights", "read,write,claim,spawn_bot", "--depth", "1", "--json"])?.out)?
+                let leaf = std.json.decode<drip.server.AppliedDoc>(cli_as(lead.token ?? "", ["spawn", "leaf", "--json"])?.out)?
+                let other = std.json.decode<drip.server.AppliedDoc>(cli_as(root, ["spawn", "other", "--json"])?.out)?
+                let held = std.json.decode<drip.server.AppliedDoc>(cli_as(leaf.token ?? "", ["claim", "ENG-1", "--json"])?.out)?
+                let .Some(c) = held.claim else { fail std.NotFound {} }
+                // Of the two revocations, one has nothing to do with the issue. The other is of the grant above.
+                assert cli_as(root, ["revoke", other.cap.clone() ?? ""])?.status == 0 && cli_as(root, ["revoke", lead.cap.clone() ?? ""])?.status == 0
+                let text = cli_as(root, ["log", "--node", "ENG-1"])?.out
+                assert text.contains("EdgeAdded  ENG-1  ") && text.contains("  ENG-2 blocks ENG-1  -\n") && text.contains("  fence=${c.fence} until ")
+                assert text.contains("CapabilityRevoked  -  ") && text.contains("  ${lead.cap ?? "?"}, which ended the lease of ${leaf.principal ?? "?"} (leaf) fence=${c.fence}  -\n") && !text.contains(other.cap ?? "?")
+                // Reading on from after the claim still finds what ended it.
+                let later = cli_as(root, ["log", "--node", "ENG-1", "--after", "${c.fence}"])?.out
+                assert std.text.lines(later).len() == 2 && later.contains(lead.cap ?? "?")
+            }
+        }
+    }
+}

@@ -1,0 +1,159 @@
+namespace drip.cli
+
+test "a spawned bot's exports work, stay in scope, and die on revocation" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone(), "--stream", "ENG"])?.status == 0 }
+                let spawn: Vec<str> = ["spawn", "worker-42", "--under", "ENG-2", "--rights", "read,write,claim", "--depth", "0", "--ttl", "2h", "--idem", "w42", "--env"]
+                let r = cli_as(root, spawn)?
+                let lead = "unset DRIP_PROFILE; export DRIP_URL=http://local DRIP_TOKEN="
+                assert r.status == 0 && r.out.starts_with(lead) && r.out.ends_with("\n")
+                let token = r.out[lead.len()..r.out.len() - 1].clone()
+                assert !token.contains(" ") && !r.err.contains(token)
+                // Reusing the key for different parameters is refused; retrying the same spawn
+                // refuses to print a blank token because credentials are shown once.
+                assert refusal(cli_as(root, ["spawn", "worker-42", "--idem", "w42", "--env", "--json-errors"])?)?.code == "idempotency_key_reused"
+                let retry_spawn = spawn.clone()
+                retry_spawn.push("--json-errors")
+                assert refusal(cli_as(root, retry_spawn)?)?.code == "token_already_shown"
+                assert cli_as(root, ["spawn", "x", "--env", "--json"])?.status == 2
+
+                let me = std.json.decode<drip.server.WhoamiDoc>(cli_as(token, ["whoami", "--json"])?.out)?
+                assert me.is_bot && me.scope == "subtree:ENG-2" && me.max_bot_depth == 0
+                assert me.rights == ["read", "write", "claim"] && me.expires_at == .Some(drip.engine.MANUAL_EPOCH + 7200)
+                assert cli_as(token, ["dag"])?.out.starts_with("ENG-2 Two")
+                assert cli_as(token, ["show", "ENG-1"])?.status == 4
+                assert cli_as(token, ["spawn", "child"])?.status == 4
+
+                let listed = std.json.decode<Vec<drip.server.AgentDoc>>(cli_as(root, ["agents", "--json"])?.out)?
+                assert listed.len() == 2 && listed[1].display == "worker-42"
+                let gone = cli_as(root, ["revoke", me.cap, "--reason", "done", "--json-errors"])?
+                assert gone.status == 0 && std.json.decode<NoteLine>(gone.err)?.warning.code == "reason_not_stored"
+                assert cli_as(token, ["whoami"])?.status == 6
+                assert cli_as(root, ["revoke", me.principal])?.status == 0
+                for bad in ["cap_", "p_", "cap_A", "x_1", "", "worker-42"] {
+                    assert refusal(cli_as(root, ["revoke", bad.clone(), "--json-errors"])?)?.exit == 2
+                }
+                assert cli_as(root, ["revoke", "cap_nobody"])?.status == 3 && cli_as(root, ["revoke", "p_nobody"])?.status == 3
+                assert cli_as(root, ["agents"])?.out.contains("REVOKED")
+            }
+        }
+    }
+}
+
+test "grants are checked before they are sent" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["spawn", "a b"])?.status == 2
+                assert cli_as(root, ["spawn", "a", "--rights", "read,fly"])?.status == 2
+                assert cli_as(root, ["spawn", "a", "--depth", "256"])?.status == 2
+                assert cli_as(root, ["spawn", "a", "--stream", "OPS", "--under", "ENG-1"])?.status == 2
+                let doc = applied(cli_as(root, ["invite", "@bob", "--name", "Bob", "--stream", "ENG", "--rights", "read", "--json"])?)?
+                assert doc.token is .None && doc.invite_url is .Some(u) && u.starts_with("http://local/invite/inv_")
+                assert cli_as(root, ["agents"])?.out.contains("Bob (@bob)")
+            }
+        }
+    }
+}
+
+test "whoami --check explains access to a target, and plain whoami stays as it was" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                let bot = applied(cli_as(root, ["spawn", "w", "--under", "ENG-1", "--json"])?)?
+                let (token, cap) = (bot.token ?? "", bot.cap ?? "")
+                let plain = cli_as(token, ["whoami"])?.out
+                assert std.text.lines(plain).len() == 7 && !plain.contains("access")
+
+                let .Some(lease) = applied(cli_as(token, ["claim", "ENG-1", "--json"])?)?.claim else { fail std.NotFound {} }
+                let held: Vec<str> = ["read", "write", "claim"]
+                let inside = cli_as(token, ["whoami", "--check", "eng-1"])?
+                assert inside.status == 0 && inside.err == "" && inside.out == """
+                    ${plain}
+                    access         allowed: read, write, claim (scope subtree:ENG-1 covers ENG-1)
+                    target         ENG-1
+                    scope          subtree:ENG-1
+                    allowed        read,write,claim
+                    denied         ${std.text.join([r.name() for r in drip.ocap.all_rights() if !held.contains(r.name())], ",")}
+                    capability     ${cap}
+                    claim          held by you (fence=${lease.fence})
+
+                    """
+                // Outside the scope the answer is a no, not a failure, and does not tell what exists.
+                for out_of in ["ENG-2", "ENG-99", "OPS"] {
+                    let r = cli_as(token, ["whoami", "--check", out_of.clone()])?
+                    assert r.status == 0 && r.out.contains("access         denied: target ${out_of} is outside scope subtree:ENG-1\ntarget         ${out_of} (not in scope)\n")
+                    assert r.out.contains("\nallowed        none\n") && !r.out.contains("\nclaim  ")
+                }
+                let doc = std.json.decode<drip.server.WhoamiDoc>(cli_as(token, ["whoami", "--check", "ENG-1", "--json"])?.out)?
+                assert doc.cap == cap && doc.check is .Some(c) && c.in_scope && c.target == "ENG-1" && c.allowed_rights == ["read", "write", "claim"]
+                assert std.json.decode<drip.server.WhoamiDoc>(cli_as(token, ["whoami", "--json"])?.out)?.check is .None
+
+                // The parent may ask about a capability it granted; the bot may not ask about others.
+                let named = cli_as(root, ["whoami", "--check", "ENG-2", "--cap", cap.clone()])?
+                assert named.status == 0 && named.out.starts_with("Ada (@ada)") && named.out.contains("outside scope subtree:ENG-1") && named.out.contains("\ncapability     ${cap}\n")
+                assert cli_as(token, ["whoami", "--check", "ENG-1", "--cap", cap.clone(), "--json-errors"])?.status == 4
+
+                let bad: Vec<Vec<str>> = [["whoami", "--cap", cap.clone()], ["whoami", "--check", ""], ["whoami", "--check", "a&cap=b"], ["whoami", "--check", "ENG-1", "--cap", "nope"]]
+                for args in bad { assert refusal(cli_as(root, plus(args, ["--json-errors"]))?)?.code == "usage" }
+            }
+        }
+    }
+}
+
+test "a server too old to explain access or filter blocks is noticed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let who = ""
+            let node = ""
+            let blocks = ""
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                for t in ["old", "new"] { assert cli_as(root, ["note", "ENG-1", t.clone()])?.status == 0 }
+                let s = Server.at("http://local", .Some(root.clone()))?
+                who = s.get("/whoami")?
+                node = s.get("/nodes/ENG-1")?
+                blocks = s.get("/nodes/ENG-1/blocks")?
+            }
+            provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                let last = std.json.decode<Vec<drip.server.BlockDoc>>(blocks)?[1].seq
+                http.ClientStubCtrl.on(.Get, .Target("/api/v1/whoami?check=ENG-1"), 200, who)
+                assert refusal(cli_as(root, ["whoami", "--check", "ENG-1", "--json-errors"])?)?.code == "bad_response"
+                http.ClientStubCtrl.on_get("/api/v1/nodes/ENG-1", 200, node)
+                http.ClientStubCtrl.on(.Get, .Target("/api/v1/nodes/ENG-1/blocks?after=${last - 1}"), 200, blocks)
+                let r = cli_as(root, ["show", "ENG-1", "--after", "${last - 1}", "--json"])?
+                assert [b.body.clone() ?? "" for b in std.json.decode<IssueDoc>(r.out)?.blocks] == ["new"]
+            }
+        }
+    }
+}
+
+test "new outside the scope of a bot says to name a parent" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let bot = std.json.decode<drip.server.AppliedDoc>(cli_as(root, ["spawn", "w1", "--under", "ENG-1", "--rights", "read,write,spawn_issue", "--json"])?.out)?.token ?? ""
+                let far = cli_as(bot, ["new", "Two", "--stream", "ENG"])?
+                assert far.status == 4 && far.err.contains("--parent KEY")
+                assert cli_as(bot, ["new", "Two", "--parent", "ENG-1"])?.status == 0
+            }
+        }
+    }
+}

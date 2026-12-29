@@ -1,0 +1,205 @@
+namespace drip.cli
+
+test "issues are created, listed, updated and viewed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let made = cli_as(root, ["stream", "ENG", "Engineering", "--accent", "#a0b1c2"])?
+                assert made.status == 0 && made.out == "created stream ENG\n" && made.err.contains("warning")
+                assert cli_as(root, ["stream", "OPS", "Ops", "--accent", "red"])?.status == 2
+                assert cli_as(root, ["stream"])?.out == "ENG  Engineering\n"
+                // A retry with the same key adds neither an issue nor a second body.
+                let create: Vec<str> = ["new", "First", "--stream", "ENG", "--body", "why\nhow", "--label", "area=core", "--idem", "k1", "--json"]
+                let first = applied(cli_as(root, create)?)?
+                assert first.node == .Some("ENG-1") && !first.replayed
+                assert applied(cli_as(root, create)?)?.replayed
+                assert applied(cli_as(root, ["new", "Second", "--stream", "ENG", "--parent", "ENG-1", "--json"])?)?.node == .Some("ENG-2")
+
+                let seen = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                assert seen.blocks.len() == 1 && seen.blocks[0].schema == "body@1" && seen.blocks[0].body == .Some("why\nhow")
+                assert seen.node.children == ["ENG-2"] && first.updated_seq == .Some(seen.node.updated_seq)
+
+                assert cli_as(root, ["edit", "ENG-2", "--status", "todo", "--label", "area=web"])?.status == 0
+                assert cli_as(root, ["ls", "ENG", "--status", "todo"])?.out.starts_with("ENG-2  [todo]")
+                assert cli_as(root, ["ls", "ENG", "--status", "backlog"])?.out.starts_with("ENG-1  [backlog]")
+                assert cli_as(root, ["ls", "ENG", "--label", "area=core", "--search", "FIRST"])?.out.starts_with("ENG-1")
+                assert cli_as(root, ["ls", "ENG", "--under", "ENG-2"])?.out.starts_with("ENG-2")
+                // No match is a success.
+                let none = cli_as(root, ["ls", "ENG", "--claimed", "--json"])?
+                assert none.status == 0 && none.out == "[]\n"
+                assert applied(cli_as(root, ["edit", "ENG-2", "--clear-label", "area", "--title", "Renamed", "--json"])?)?.updated_seq is .Some(_)
+                let after = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-2", "--json"])?.out)?.node
+                assert after.title == "Renamed" && !after.labels.contains("area")
+                let same = cli_as(root, ["edit", "ENG-2", "--title", "Renamed", "--expected-seq", "${after.updated_seq}"])?
+                assert same.status == 0 && same.out == "unchanged ENG-2 seq=${after.updated_seq}\n"
+                assert applied(cli_as(root, ["edit", "ENG-2", "--title", "Renamed", "--json"])?)?.unchanged
+                // A stale version loses.
+                assert cli_as(root, ["edit", "ENG-2", "--status", "done", "--expected-seq", "1"])?.status == 4
+                assert cli_as(root, ["edit", "ENG-2", "--status", "a", "--label", "status=b"])?.status == 2
+            }
+        }
+    }
+}
+
+test "show --after reads only newer blocks, and says how to go on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                // Without blocks there is nothing to go on from.
+                assert !cli_as(root, ["show", "ENG-1"])?.out.contains("next:")
+                let one = applied(cli_as(root, ["note", "ENG-1", "first words", "--json"])?)?.seq
+                let two = applied(cli_as(root, ["note", "ENG-1", "second words", "--json"])?)?.seq
+                let next = "next: drip show ENG-1 --after ${two}"
+
+                let all = cli_as(root, ["show", "ENG-1"])?
+                assert all.out.contains("first words") && all.out.contains("second words") && last_line(all) == next
+                let newer = cli_as(root, ["show", "eng-1", "--after", "${one}"])?
+                assert newer.status == 0 && newer.out.starts_with("ENG-1  One\nstatus      backlog [READY]\n")
+                assert !newer.out.contains("first words") && newer.out.contains("second words") && last_line(newer) == next
+                let none = cli_as(root, ["show", "ENG-1", "--after", "${two}"])?
+                assert none.status == 0 && none.out.contains("(no new blocks after seq=${two})\n") && !none.out.contains("words") && last_line(none) == next
+                // A cursor past the end is kept rather than moved back.
+                assert last_line(cli_as(root, ["show", "ENG-1", "--after", "9999"])?) == "next: drip show ENG-1 --after 9999"
+
+                let part = cli_as(root, ["show", "ENG-1", "--after", "${one}", "--json"])?
+                let doc = std.json.decode<IssueDoc>(part.out)?
+                assert doc.node.key == "ENG-1" && [b.seq for b in doc.blocks] == [two] && !part.out.contains("next:")
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json", "--after", "${two}"])?.out)?.blocks.is_empty()
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json", "--after", "0"])?.out)?.blocks.len() == 2
+                for bad in ["x", "-1", "", "1.5", "18446744073709551616"] {
+                    let r = refusal(cli_as(root, ["show", "ENG-1", "--after=${bad}", "--json-errors"])?)?
+                    assert r.exit == 2 && r.code == "usage"
+                }
+            }
+        }
+    }
+}
+
+test "show --after tells of a redaction since, once" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                assert cli_as(root, ["note", "ENG-1", "password hunter2"])?.status == 0
+                let read = applied(cli_as(root, ["note", "ENG-1", "harmless", "--json"])?)?.seq
+                let leak = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks[0]
+                assert cli_as(root, ["show", "ENG-1", "--after", "${read}"])?.out.contains("(no new blocks after seq=${read})\n")
+                assert cli_as(root, ["redact", leak.payload.clone()])?.status == 0
+                let gone = read + 1
+
+                let told = cli_as(root, ["show", "ENG-1", "--after", "${read}"])?
+                assert told.out.contains("payload ${leak.payload}\n    (redacted)  seq=${gone}\n") && told.out.contains("seq         ${gone}\n")
+                assert !told.out.contains("no new blocks") && !told.out.contains("harmless") && !told.out.contains("hunter2")
+                assert last_line(told) == "next: drip show ENG-1 --after ${gone}"
+                let doc = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--after", "${read}", "--json"])?.out)?
+                assert doc.node.updated_seq == gone && doc.blocks.len() == 1 && doc.blocks[0].seq == leak.seq && doc.blocks[0].redacted_seq == .Some(gone)
+                // Read from the start, it is not news either.
+                assert last_line(cli_as(root, ["show", "ENG-1"])?) == last_line(told)
+                assert cli_as(root, ["show", "ENG-1", "--after", "${gone}"])?.out.contains("(no new blocks after seq=${gone})\n")
+                assert cli_as(root, ["wait", "ENG-1", "--after", "${read}"])?.out.contains("next: drip wait ENG-1 --after ${gone}\n")
+
+                // The title is no block, so the answer says that the issue changed.
+                assert cli_as(root, ["edit", "ENG-1", "--title", "Two"])?.status == 0
+                let moved = cli_as(root, ["show", "ENG-1", "--after", "${gone}"])?
+                assert moved.out.contains("(no new blocks after seq=${gone}; the issue itself changed at seq=${gone + 1})\n") && last_line(moved) == "next: drip show ENG-1 --after ${gone + 1}"
+            }
+        }
+    }
+}
+
+test "notes need a body, which may come from stdin" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let lone = refusal(cli_as(root, ["note", "ENG-1", "proof@1", "--json-errors"])?)?
+                assert lone.exit == 2 && lone.message == "missing BODY for 'proof@1'; usage: drip note KEY SCHEMA BODY"
+                for blank in ["", "  \n\t"] {
+                    assert cli_as(root, ["note", "ENG-1", blank.clone()])?.status == 2
+                    assert cli_as(root, ["note", "ENG-1", "proof@1", blank.clone()])?.status == 2
+                }
+                // Standard input is empty here.
+                assert cli_as(root, ["note", "ENG-1", "proof@1", "-"])?.status == 2
+                assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks.is_empty()
+            }
+            provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                std.sys.Stdio.Capture.feed_text("line one\n\n  line three\n")
+                assert cli_as(root, ["note", "eng-1", "proof@1", "-"])?.out.starts_with("added proof@1 to ENG-1 seq=")
+                let blocks = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks
+                assert blocks.len() == 1 && blocks[0].body == .Some("line one\n\n  line three")
+            }
+            for extra in 0..3 {
+                provide { std.sys.Stdio.Capture, drip.server.DripApp(h), http.Call.Loopback } {
+                    // The limit does not count the final newline.
+                    std.sys.Stdio.Capture.feed_text("${"x".repeat(drip.engine.MAX_BLOCK_BYTES + extra)}${if extra == 0 { "\n" } else { "" }}")
+                    let r = cli_as(root, ["note", "ENG-1", "-"])?
+                    assert r.status == (if extra == 0 { 0 } else { 2 }) && (extra == 0 || r.err.contains("at most"))
+                }
+            }
+        }
+    }
+}
+
+test "a retry with the same --idem key says that nothing new happened" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering", "--idem", "s"])?.out == "created stream ENG\n"
+                assert cli_as(root, ["stream", "ENG", "Engineering", "--idem", "s"])?.out == "already created stream ENG (replayed)\n"
+                let steps: Vec<Vec<str>> = [
+                    ["new", "One", "--idem", "k1"], ["new", "Two", "--idem", "k2"], ["link", "ENG-1", "ENG-2", "--idem", "k3"], ["edit", "ENG-1", "--status", "todo", "--idem", "k4"],
+                    ["note", "ENG-1", "secret", "--idem", "k5"], ["claim", "ENG-1", "--idem", "k6"], ["spawn", "w", "--idem", "k7"], ["invite", "bob", "--idem", "k8"],
+                ]
+                for args in steps {
+                    let first = cli_as(root, args)?
+                    let again = cli_as(root, args)?
+                    assert first.status == 0 && !first.out.contains("already") && !first.out.contains("(replayed)")
+                    assert again.status == 0 && again.out.starts_with("already ") && again.out.contains(" (replayed)\n")
+                }
+                let hash = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.blocks[0].payload.clone()
+                let redact: Vec<str> = ["log", "--redact", hash.clone(), "--idem", "k9"]
+                let gone = cli_as(root, redact)?.out
+                assert gone.starts_with("redacted ${hash} on ENG-1 seq=") && cli_as(root, redact)?.out == "already ${gone[0..gone.len() - 1]} (replayed)\n"
+                // The refusal of a reused key speaks of the option, not of the HTTP header.
+                let reused = refusal(cli_as(root, ["new", "Other", "--idem", "k1", "--json-errors"])?)?
+                assert reused.exit == 4 && reused.code == "idempotency_key_reused" && reused.message.contains("--idem") && reused.message.contains("use a new key")
+            }
+        }
+    }
+}
+
+test "show names people, tells open blockers from closed ones and counts closed children" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Goal", "--milestone"])?.status == 0
+                for t in ["One", "Two", "Three"] { assert cli_as(root, ["new", t.clone(), "--parent", "ENG-1"])?.status == 0 }
+                for b in ["ENG-2", "ENG-3"] { assert cli_as(root, ["link", b.clone(), "ENG-4"])?.status == 0 }
+                assert cli_as(root, ["edit", "ENG-2", "--status", "done"])?.status == 0
+                let bot = worker(root, "w1")?
+                assert cli_as(bot, ["claim", "ENG-4"])?.status == 0 && cli_as(bot, ["note", "ENG-4", "hello"])?.status == 0
+                let out = cli_as(root, ["show", "ENG-4"])?.out
+                assert out.contains("blocked by  ENG-3\n") && out.contains("came after  ENG-2 (closed)\n")
+                assert std.text.lines(out).any({ l => l.starts_with("claimed by  p_") && l.contains(" (w1) fence=") }) && std.text.lines(out).any({ l => l.starts_with("comment@1  p_") && l.contains(" (w1)  ") })
+                assert cli_as(root, ["show", "ENG-1"])?.out.contains("children    ENG-2, ENG-3, ENG-4 (1/3 closed)\n")
+                // Once all of them are closed it says how to close the goal.
+                assert cli_as(root, ["new", "Goal 2", "--milestone"])?.status == 0 && cli_as(root, ["new", "Four", "--parent", "ENG-5"])?.status == 0
+                assert cli_as(root, ["edit", "ENG-6", "--status", "cancelled"])?.status == 0
+                assert cli_as(root, ["show", "ENG-5"])?.out.contains("children    ENG-6 (1/1 closed; to close this too: drip done ENG-5)\n")
+            }
+        }
+    }
+}
