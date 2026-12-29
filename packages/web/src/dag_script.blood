@@ -7,8 +7,11 @@ namespace drip.web
 ///
 /// A bare wheel is never touched, so the page always scrolls.
 ///
-/// Folding a card, or hiding issues from its menu, keeps that card where it is on the screen and
-/// leaves the zoom alone. The filters, the level presets, Isolate and Show all fit the graph again.
+/// Folding a card, or hiding issues from its menu, runs a bounded refit: smoothly gliding the camera
+/// (honoring `prefers-reduced-motion`) to frame the remaining visible graph or the clicked node's
+/// local neighborhood when the graph is huge, clamped to a readable zoom floor, keeping the anchor
+/// node within safe viewport margins and flashing a brief highlight ring on it. The filters, the
+/// level presets, Isolate and Show all fit the graph again.
 ///
 /// A filter takes issues out of the drawing. What stays is every match and its ancestors, which are
 /// marked as context. Active hides closed issues; with a time window on, it shows everything updated
@@ -57,7 +60,7 @@ pub fn dag_script() -> str {
     r##"(function(){
 document.querySelectorAll('[data-dag]').forEach(function(root){
 var stage=root.querySelector('.dag-stage'),view=root.querySelector('.dag-wrap'),pane=root.querySelector('[data-dag-inspect]');
-var mini=root.hasAttribute('data-dag-mini'),demo=root.hasAttribute('data-dag-demo'),MINI_H=520,MINI_NODES=24,PHONE=480,READABLE=0.75;
+var mini=root.hasAttribute('data-dag-mini'),demo=root.hasAttribute('data-dag-demo'),MINI_H=520,MINI_NODES=24,PHONE=480,READABLE=0.75,REFIT_FLOOR=0.65,REFIT_MARGIN=24,GLIDE_MS=260;
 if(!stage||!view||(!pane&&!mini))return;
 function num(el,name){return Number(el.getAttribute('data-'+name));}
 var W=num(stage,'node-w'),H=num(stage,'node-h'),HGAP=num(stage,'hgap'),VGAP=num(stage,'vgap'),PAD=num(stage,'pad'),VIA=num(stage,'via');
@@ -460,9 +463,100 @@ if(critBtn){critBtn.addEventListener('click',function(){
 // ---- the viewport
 
 // `hand` counts the moves the reader made, so that a filter still waiting to apply can tell.
-var cam={x:0,y:0,k:1},fitted=1,moved=false,hand=0,full=false;
+var cam={x:0,y:0,k:1},fitted=1,moved=false,hand=0,full=false,glideId=0;
+function stopGlide(){if(glideId){cancelAnimationFrame(glideId);glideId=0;}}
+function apply(){stage.style.transform='translate('+cam.x+'px,'+cam.y+'px) scale('+cam.k+')';}
 function steer(){hand++;moved=true;place();}
-function place(){stage.style.transform='translate('+cam.x+'px,'+cam.y+'px) scale('+cam.k+')';}
+function place(){stopGlide();apply();}
+function reducedMotion(){return document.hidden||window.matchMedia('(prefers-reduced-motion: reduce)').matches;}
+function glide(to){
+  stopGlide();
+  var from={x:cam.x,y:cam.y,k:cam.k};
+  if(reducedMotion()||!window.requestAnimationFrame||(Math.abs(to.x-from.x)<1&&Math.abs(to.y-from.y)<1&&Math.abs(to.k-from.k)<0.002)){
+    cam=to;apply();return;
+  }
+  var t0=window.performance?performance.now():Date.now();
+  function step(now){
+    var t=Math.min(1,(now-t0)/GLIDE_MS),e=1-Math.pow(1-t,3);
+    cam={x:from.x+(to.x-from.x)*e,y:from.y+(to.y-from.y)*e,k:from.k+(to.k-from.k)*e};
+    apply();
+    if(t<1){glideId=requestAnimationFrame(step);}else{glideId=0;}
+  }
+  glideId=requestAnimationFrame(step);
+}
+function flashNode(n){
+  if(!n||!n.shown)return;
+  clearTimeout(n._flash);
+  n.cell.classList.remove('is-refit');
+  void n.cell.offsetWidth;
+  n.cell.classList.add('is-refit');
+  n._flash=setTimeout(function(){n.cell.classList.remove('is-refit');},680);
+}
+function boxOf(list){
+  var x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+  list.forEach(function(m){
+    x0=Math.min(x0,m.x);y0=Math.min(y0,m.y);
+    x1=Math.max(x1,m.x+W);y1=Math.max(y1,m.y+H+(m.toggle?HANG:0));
+  });
+  return {x:x0-PAD,y:y0-PAD,w:x1-x0+2*PAD,h:y1-y0+2*PAD};
+}
+function neighborhood(anchor){
+  var seen=new Set([anchor]);
+  if(anchor.parent&&anchor.parent.shown){
+    seen.add(anchor.parent);
+    anchor.parent.kids.forEach(function(sib){if(sib.shown){seen.add(sib);}});
+  }
+  anchor.kids.forEach(function(kid){if(kid.shown){seen.add(kid);}});
+  return Array.from(seen);
+}
+// Runs `change`, then smoothly glides the camera to frame the remaining visible graph (or the local
+// neighborhood of `n`'s parent/siblings if huge), clamped to a readable zoom floor and keeping the
+// anchor node inside safe viewport margins with a brief highlight ring.
+function refit(n,change){
+  stopGlide();
+  function spot(m){var r=m.link.getBoundingClientRect();return {x:r.left,y:r.top};}
+  var was=new Map();
+  nodes.forEach(function(m){if(m.shown){was.set(m,spot(m));}});
+  change();
+  if(!view.clientWidth||!nodes.some(function(m){return m.shown;})){open();return;}
+  function gone(m){return !m.shown||!was.has(m);}
+  function apart(m){var a=was.get(m),b=was.get(n);return Math.hypot(a.x-b.x,a.y-b.y);}
+  var anchor=n;
+  while(anchor&&gone(anchor)){anchor=anchor.parent;}
+  if(!anchor){anchor=nodes.filter(function(m){return !gone(m);}).reduce(function(best,m){return !best||apart(m)<apart(best)?m:best;},null);}
+  if(!anchor){anchor=first();}
+  var b=bounds(),vw=view.clientWidth,floor=least(REFIT_FLOOR);
+  var maxH=full?view.clientHeight:mini?MINI_H:Math.max(360,window.innerHeight-120);
+  var fitWholeK=Math.min(1,vw/b.w,maxH/b.h);
+  var k,targetH,vh,tx,ty;
+  if(fitWholeK>=floor){
+    k=fitWholeK;
+    targetH=full?view.clientHeight:Math.max(240,Math.round(mini?Math.min(MINI_H,b.h*k):Math.min(maxH,b.h*k)));
+    vh=full?view.clientHeight:targetH;
+    tx=(vw-b.w*k)/2-b.x*k;
+    ty=Math.max(0,(vh-b.h*k)/2)-b.y*k;
+    moved=false;
+  }else{
+    var nb=boxOf(neighborhood(anchor));
+    k=Math.max(floor,Math.min(1,vw/nb.w,maxH/nb.h));
+    targetH=full?view.clientHeight:Math.max(240,Math.round(mini?Math.min(MINI_H,b.h*k):Math.min(maxH,b.h*k)));
+    vh=full?view.clientHeight:targetH;
+    tx=(vw-nb.w*k)/2-nb.x*k;
+    ty=(vh-nb.h*k)/2-nb.y*k;
+    if(b.w*k<=vw){tx=(vw-b.w*k)/2-b.x*k;}else{tx=Math.min(-b.x*k,Math.max(vw-(b.x+b.w)*k,tx));}
+    if(b.h*k<=vh){ty=Math.max(0,(vh-b.h*k)/2)-b.y*k;}else{ty=Math.min(-b.y*k,Math.max(vh-(b.y+b.h)*k,ty));}
+    moved=true;
+  }
+  var mx=Math.min(REFIT_MARGIN,Math.max(8,(vw-W*k)/2));
+  var ah=(H+(anchor.toggle?HANG:0))*k,my=Math.min(REFIT_MARGIN,Math.max(8,(vh-ah)/2));
+  var ax=tx+anchor.x*k,ay=ty+anchor.y*k,aw=W*k;
+  if(ax<mx){tx+=mx-ax;}else if(ax+aw>vw-mx){tx-=(ax+aw)-(vw-mx);}
+  if(ay<my){ty+=my-ay;}else if(ay+ah>vh-my){ty-=(ay+ah)-(vh-my);}
+  if(!full){view.style.height=targetH+'px';}
+  fitted=Math.min(k,fitted||k);
+  glide({x:tx,y:ty,k:k});
+  flashNode(anchor);
+}
 function bounds(){
   var x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
   nodes.forEach(function(n){
@@ -565,8 +659,15 @@ function setFull(on){
   open();
 }
 if(fullBtn){fullBtn.addEventListener('click',function(){setFull(!full);});}
+var filters=root.querySelector('[data-dag-filters]');
+if(filters){
+  document.addEventListener('pointerdown',function(e){
+    if(filters.open&&!filters.contains(e.target)&&e.target.isConnected){filters.open=false;}
+  },true);
+}
 document.addEventListener('keydown',function(e){
   if(e.key!=='Escape'||e.defaultPrevented||document.querySelector('dialog[open]'))return;
+  if(filters&&filters.open&&!e.target.matches('input,textarea,select')){e.preventDefault();filters.open=false;return;}
   if(off.size&&!e.target.matches('input,textarea,select')){e.preventDefault();unhide();}
   else if(full){e.preventDefault();setFull(false);}else{unpin();}
 });
@@ -757,7 +858,7 @@ function offers(n){
 function hide(n,list,only){
   if(only){off.clear();collapsed.clear();pinned.clear();onlyMilestones=false;level('all');}
   list.forEach(function(m){off.add(m);});
-  if(only){refresh();open();}else{pinning(n,refresh);}
+  if(only){refresh();open();}else{refit(n,refresh);}
   tidy();
 }
 function unhide(){off.clear();refresh();open();tidy();}
@@ -854,7 +955,7 @@ function setLevel(name){
 function flip(n){
   onlyMilestones=false;
   if(isShut(n)){collapsed.delete(n);}else{collapsed.add(n);eachBelow(n,function(k){pinned.delete(k);});}
-  pinning(n,refresh);
+  refit(n,refresh);
   level(collapsed.size?'':'all');
 }
 levels.forEach(function(btn){btn.addEventListener('click',function(){setLevel(btn.getAttribute('data-dag-level'));});});
@@ -872,6 +973,7 @@ function changed(){return state!==state0||since>0||text()!==''||off.size>0;}
 // Says what is on show and what is not, and offers a way back when nothing is.
 function report(){
   countOff();
+  if(filters){filters.classList.toggle('is-active',since>0||onlyMilestones||collapsed.size>0);}
   if(!sum)return;
   press(stateBtns,'data-dag-state',state);press(sinceBtns(),'data-dag-since',since);
   var shown=count(nodes,function(n){return n.shown;}),cut=nodes.filter(function(n){return !n.kept&&!off.has(n);}),done=count(cut,function(n){return n.state==='done';});
