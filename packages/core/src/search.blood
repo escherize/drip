@@ -1,17 +1,8 @@
-/// drip.search — Full-text search over nodes, ranked by BM25F.
+/// drip.search — Full-text search over nodes, ranked by BM25F (`bm25`).
 ///
-/// A node is one document with four fields: its key, its title, its labels, and the text of all its
-/// blocks. A term's frequency in each field is normalised by the length of that field and weighted,
-/// the fields are added up, and only then is the sum saturated (Robertson, Zaragoza and Taylor's
-/// BM25F). Each term counts by its Robertson-Spärck Jones IDF.
-///
-/// Two rules go beyond the formula. A node whose key the query names comes before any that only
-/// mentions it. And the frequency in blocks levels off at `BLOCK_CEILING`: length normalisation alone
-/// lets a log that repeats a term on every line outrank the issue that is about it.
-///
-/// The last word of a query may still be being typed, so it also finds the words it starts: `crit`
-/// finds "critical". Such a match only ever fills in for a whole word that is not there. It is worth
-/// less than the least a whole word earns anywhere, and leaves the scores of whole words alone.
+/// A node is one document with four fields: its key (tiered via `bm25.Tier`), its title, its
+/// labels, and the text of all its blocks. Ranking, tokenization, prefix-as-you-type capping, and
+/// snippet extraction are delegated to the standalone pure-Blood `bm25` package (`caps: []`).
 ///
 /// Nothing here looks at who is asking. For a scoped reader, pass the state projected to their scope
 /// and the keys they may see: other nodes neither show nor count in any statistic.
@@ -20,13 +11,13 @@
 namespace drip.search
 
 /// How quickly repeating a term stops adding to the score.
-pub const K1: f64 = 1.2
+pub const K1: f64 = bm25.DEFAULT_K1
 
 /// How much the length of a field counts against it, from 0 to 1.
-pub const B: f64 = 0.75
+pub const B: f64 = bm25.DEFAULT_B
 
 /// What a mention in each field is worth against one in a block.
-pub const KEY_WEIGHT: f64 = 10.0
+pub const KEY_WEIGHT: f64 = bm25.DEFAULT_BOOST_WEIGHT
 pub const TITLE_WEIGHT: f64 = 3.0
 pub const LABEL_WEIGHT: f64 = 2.0
 pub const BLOCK_WEIGHT: f64 = 1.0
@@ -36,29 +27,29 @@ pub const BLOCK_WEIGHT: f64 = 1.0
 pub const BLOCK_CEILING: f64 = 1.5
 
 /// What a word that a query only starts is worth against a whole one.
-pub const PREFIX_SHARE: f64 = 0.5
+pub const PREFIX_SHARE: f64 = bm25.DEFAULT_PREFIX_SHARE
 
 /// The shortest word, in bytes, that also finds the longer ones it starts.
-pub const MIN_PREFIX: u64 = 2
+pub const MIN_PREFIX: u64 = bm25.DEFAULT_MIN_PREFIX
 
 /// How many hits a search returns unless told, and at most.
 pub const DEFAULT_LIMIT: u64 = 20
 pub const MAX_LIMIT: u64 = 100
 
 /// The most distinct words of a query that count; the rest are ignored.
-pub const MAX_TERMS: u64 = 32
+pub const MAX_TERMS: u64 = bm25.DEFAULT_MAX_TERMS
 
 /// About how long a snippet is, in bytes, without its ellipses.
-pub const SNIPPET_BYTES: u64 = 140
-
-/// The most bytes given up at either end of a snippet so as not to cut a word.
-priv const MAX_TRIM: u64 = 24
-
-/// The most mentions looked at to place a snippet.
-priv const MAX_SPOTS: u64 = 256
+pub const SNIPPET_BYTES: u64 = bm25.DEFAULT_SNIPPET_BYTES
 
 /// The schema name of a block that describes a file.
 priv const ATTACHMENT: str = "attachment"
+
+/// Field indices inside `bm25.Doc`.
+priv const TITLE: u64 = 0
+priv const LABELS: u64 = 1
+priv const BLOCKS: u64 = 2
+priv const FIELDS: u64 = 3
 
 pub struct Query {
     pub text: str
@@ -91,249 +82,81 @@ pub struct Found {
     pub hits: Vec<Hit>
 }
 
+priv fn config() -> bm25.Config {
+    bm25.Config { k1: K1, prefix_share: PREFIX_SHARE, min_prefix: MIN_PREFIX, max_terms: MAX_TERMS, boost_weight: KEY_WEIGHT }
+}
+
+priv fn fields() -> [bm25.Field; 3] {
+    [
+        bm25.Field { weight: TITLE_WEIGHT, b: B, ceiling: .None },
+        bm25.Field { weight: LABEL_WEIGHT, b: B, ceiling: .None },
+        bm25.Field { weight: BLOCK_WEIGHT, b: B, ceiling: .Some(BLOCK_CEILING) },
+    ]
+}
+
 /// Searches the nodes among `keys`, each given once. The filters of `q` choose among the matches and
 /// leave the statistics alone, so a node scores the same with and without them.
 pub fn search_nodes(st: drip.state.WorldState, blobs: drip.event.BlobStore, keys: Vec<drip.domain.NodeKey>, q: Query) -> Found {
-    let terms = terms_of(q.text)
-    let open = open_term(q.text, terms)
+    let cfg = config()
+    let parsed = bm25.Query.parse_with(q.text, cfg)
     let out = Found { total: 0, hits: [] }
-    if terms.is_empty() { return out }
-    let docs: Vec<Doc> = []
+    if parsed.is_empty() { return out }
+    let nodes: Vec<drip.state.Node> = []
+    let docs: Vec<bm25.Doc> = []
     for k in keys {
-        if st.node(k) is .Some(n) { docs.push(doc_of(st, blobs, n, terms, open)) }
+        if st.node(k) is .Some(n) {
+            docs.push(doc_of(st, blobs, n, parsed))
+            nodes.push(n.clone())
+        }
     }
-    let stats = Stats.of(docs, terms.len(), open)
-    let ranked: Vec<Ranked> = []
+    let stats = bm25.Stats.compute(fields(), docs, parsed, cfg)
+    let ranked: Vec<bm25.Ranked> = []
     for i in 0..docs.len() {
-        if !docs[i].matches() || !wanted(q, docs[i].node) { continue }
-        ranked.push(Ranked { doc: i, score: stats.score(docs[i]) })
+        if !docs[i].matches() || !wanted(q, nodes[i]) { continue }
+        ranked.push(bm25.Ranked { doc: i, score: stats.score(docs[i]) })
     }
     ranked.sort_by { a, b =>
-        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { docs[a.doc].node.key.cmp(docs[b.doc].node.key) }
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { nodes[a.doc].key.cmp(nodes[b.doc].key) }
     }
     out.total = ranked.len()
     for i in 0..std.num.min(ranked.len(), std.num.min(q.limit, MAX_LIMIT)) {
-        out.hits.push(hit_of(st, blobs, docs[ranked[i].doc], ranked[i].score, terms, open, stats))
+        let idx = ranked[i].doc
+        out.hits.push(hit_of(st, blobs, nodes[idx], docs[idx], ranked[i].score, parsed, stats))
     }
     out
 }
 
 /// The distinct words of `text` that a search looks for, in lower case. Without any, nothing matches.
-pub fn terms_of(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let at: u64 = 0
-    while next_word(text, at) is .Some(w) {
-        let term = std.text.lower(text[w.from..w.to])
-        if !out.contains(term) && out.len() < MAX_TERMS { out.push(term) }
-        at = w.to
-    }
-    out
-}
-
-/// Which of `terms` also finds the words it starts: the one that `text` ends in. A key and a number
-/// do not: `DRIP-1` names one node, and 12 is not the start of 1200.
-priv fn open_term(text: str, terms: Vec<str>) -> Option<u64> {
-    let last: Option<Word> = .None
-    let at: u64 = 0
-    while next_word(text, at) is .Some(w) {
-        last = .Some(w)
-        at = w.to
-    }
-    let .Some(w) = last else { return .None }
-    if w.to < text.len() || w.to - w.from < MIN_PREFIX || w.dash > w.from { return .None }
-    let letters: bool = false
-    for i in w.from..w.to { if !is_digit(text.byte(i)) { letters = true } }
-    if !letters { return .None }
-    let term = std.text.lower(text[w.from..w.to])
-    for t in 0..terms.len() {
-        if terms[t] == term { return .Some(t) }
-    }
-    .None
-}
+pub fn terms_of(text: str) -> Vec<str> { bm25.terms_of_limit(text, MAX_TERMS) }
 
 priv fn wanted(q: Query, n: drip.state.Node) -> bool {
     if q.stream is .Some(k) && n.key.stream() != k { return false }
     if q.status is .Some(s) { std.text.split(s, "|").contains(n.status()) } else { true }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Words
-// ---------------------------------------------------------------------------------------------
-
-/// A word of some text, as its bytes `from..to`: a run of letters and digits, or such a run, a hyphen
-/// and a number, written like a node key.
-@derive(Copy)
-priv struct Word {
-    from: u64
-    to: u64
-    /// Where the hyphen of a key is; `from` in any other word.
-    dash: u64
-    ascii: bool
-}
-
-priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-
-/// The first word at or after `start`, which must not lie within one.
-priv fn next_word(text: str, start: u64) -> Option<Word> {
-    // Every byte of every text passes through these two loops, so ASCII takes no call in them.
-    let s: [u8] = text
-    let n = s.len()
-    let i = start
-    while i < n {
-        let c = s[i]
-        if c < 128 {
-            let l = c | 32
-            if (l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') { break }
-            i += 1
-        } else {
-            let d = std.text.decode_char(text, i)
-            if std.text.is_alphanumeric(d.c) { break }
-            i += d.len
-        }
+priv fn doc_of(st: drip.state.WorldState, blobs: drip.event.BlobStore, n: drip.state.Node, parsed: bm25.Query) -> bm25.Doc {
+    let d = bm25.Doc.new(FIELDS, parsed)
+    let alone = parsed.terms.len() == 1
+    for t in 0..parsed.terms.len() {
+        let tier = naming(n.key, parsed.terms[t], alone)
+        if tier != bm25.Tier.None { d.set_tier(t, tier) }
     }
-    if i >= n { return .None }
-    let w = Word { from: i, to: i, dash: i, ascii: true }
-    while w.to < n {
-        let c = s[w.to]
-        if c < 128 {
-            let l = c | 32
-            if !((l >= 'a' && l <= 'z') || (c >= '0' && c <= '9')) { break }
-            w.to += 1
-        } else {
-            let d = std.text.decode_char(text, w.to)
-            if !std.text.is_alphanumeric(d.c) { break }
-            w.ascii = false
-            w.to += d.len
-        }
-    }
-    // `UTF-8` is read this way too, which does no harm: its parts match on their own as well.
-    let long = w.to - w.from
-    if !w.ascii || long < 2 || long > 10 || is_digit(s[w.from]) || w.to + 1 >= n || s[w.to] != '-' { return .Some(w) }
-    let end = w.to + 1
-    while end < n && is_digit(s[end]) { end += 1 }
-    if end == w.to + 1 || (end < n && is_word_char(text, end)) { return .Some(w) }
-    .Some(Word { from: w.from, to: end, dash: w.to, ascii: true })
-}
-
-priv fn is_word_char(s: str, i: u64) -> bool {
-    let c = s.byte(i)
-    if c < 128 { std.text.is_ascii_alnum(c) } else { std.text.is_alphanumeric(std.text.decode_char(s, i).c) }
-}
-
-/// Whether `s[from..to]` is `term`, which is in lower case.
-priv fn same(s: str, from: u64, to: u64, ascii: bool, term: str) -> bool {
-    if !ascii { return std.text.lower(s[from..to]) == term }
-    if to - from != term.len() { return false }
-    for i in 0..term.len() {
-        if std.text.ascii_lower(s.byte(from + i)) != term.byte(i) { return false }
-    }
-    true
-}
-
-/// Whether word `w` of `s` answers `term`. A key also answers for its two halves.
-priv fn is_word(s: str, w: Word, term: str) -> bool {
-    if same(s, w.from, w.to, w.ascii, term) { return true }
-    w.dash > w.from && (same(s, w.from, w.dash, true, term) || same(s, w.dash + 1, w.to, true, term))
-}
-
-/// Whether word `w` of `s` goes on after `term`, which it starts with.
-priv fn goes_on(s: str, w: Word, term: str) -> bool {
-    if !w.ascii {
-        let low = std.text.lower(s[w.from..w.to])
-        return low.len() > term.len() && low.starts_with(term)
-    }
-    w.to - w.from > term.len() && same(s, w.from, w.from + term.len(), true, term)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Documents
-// ---------------------------------------------------------------------------------------------
-
-/// The fields that hold text, as places in `Doc.lens`.
-priv const TITLE: u64 = 0
-priv const LABELS: u64 = 1
-priv const BLOCKS: u64 = 2
-priv const FIELDS: u64 = 3
-
-/// How well a query names a node by its key.
-@derive(Copy, Eq, Ord)
-priv enum Naming {
-    No
-    /// `DRIP-12` for DRIP-125, or `125` as the whole query.
-    Partly
-    Exactly
-}
-
-/// What the ranking needs to know about a node.
-priv struct Doc {
-    node: drip.state.Node
-    /// How many words each field holds.
-    lens: Vec<u64>
-    /// How often term `t` is in field `f`, at `f * terms + t`.
-    counts: Vec<u64>
-    /// How each term names the node.
-    names: Vec<Naming>
-    /// How often each field has a word that the open term only starts.
-    starts: Vec<u64>
-}
-
-priv fn Doc.count(d: Doc, field: u64, term: u64) -> u64 { d.counts[field * d.names.len() + term] }
-
-priv fn Doc.has(d: Doc, term: u64) -> bool {
-    d.names[term] != Naming.No || d.count(TITLE, term) > 0 || d.count(LABELS, term) > 0 || d.count(BLOCKS, term) > 0
-}
-
-priv fn Doc.matches(d: Doc) -> bool {
-    for t in 0..d.names.len() {
-        if d.has(t) { return true }
-    }
-    d.has_start()
-}
-
-priv fn Doc.has_start(d: Doc) -> bool { d.starts[TITLE] > 0 || d.starts[LABELS] > 0 || d.starts[BLOCKS] > 0 }
-
-/// `open` when this document has no whole word for it, so that the words it starts fill in.
-priv fn Doc.filled_in(d: Doc, open: Option<u64>) -> Option<u64> {
-    if open is .Some(t) && !d.has(t) && d.has_start() { .Some(t) } else { .None }
-}
-
-/// Counts the words of `s` into `field`.
-priv fn Doc.read(mut d: Doc, field: u64, s: str, terms: Vec<str>, open: Option<u64>) {
-    let at: u64 = 0
-    while next_word(s, at) is .Some(w) {
-        d.lens[field] += 1
-        for t in 0..terms.len() {
-            if is_word(s, w, terms[t]) { d.counts[field * terms.len() + t] += 1 }
-        }
-        if open is .Some(t) && goes_on(s, w, terms[t]) { d.starts[field] += 1 }
-        at = w.to
-    }
-}
-
-priv fn doc_of(st: drip.state.WorldState, blobs: drip.event.BlobStore, n: drip.state.Node, terms: Vec<str>, open: Option<u64>) -> Doc {
-    let d = Doc {
-        node: n.clone(),
-        lens: Vec.filled(FIELDS, 0),
-        counts: Vec.filled(FIELDS * terms.len(), 0),
-        names: [naming(n.key, t, terms.len() == 1) for t in terms],
-        starts: Vec.filled(FIELDS, 0),
-    }
-    if readable(st, blobs, n.title_payload) { d.read(TITLE, n.title, terms, open) }
+    if readable(st, blobs, n.title_payload) { d.read_field(TITLE, n.title, parsed) }
     for l in n.labels {
-        d.read(LABELS, l.key, terms, open)
-        d.read(LABELS, l.value, terms, open)
+        d.read_field(LABELS, l.key, parsed)
+        d.read_field(LABELS, l.value, parsed)
     }
     for b in st.blocks_of(n.key) {
-        if text_in(st, blobs, b) is .Some(text) { d.read(BLOCKS, text, terms, open) }
+        if text_in(st, blobs, b) is .Some(text) { d.read_field(BLOCKS, text, parsed) }
     }
     d
 }
 
-priv fn naming(k: drip.domain.NodeKey, term: str, alone: bool) -> Naming {
+priv fn naming(k: drip.domain.NodeKey, term: str, alone: bool) -> bm25.Tier {
     let key = std.text.ascii_lower_str(k.as_str())
-    if term == key { return .Exactly }
+    if term == key { return .Exact }
     // Only a term written like a key holds a hyphen.
-    if (term.contains("-") && key.starts_with(term)) || (alone && term == "${k.number()}") { .Partly } else { .No }
+    if (term.contains("-") && key.starts_with(term)) || (alone && term == "${k.number()}") { .Partial } else { .None }
 }
 
 priv fn readable(st: drip.state.WorldState, blobs: drip.event.BlobStore, d: merkle.Digest) -> bool { !st.is_redacted(d) && !blobs.is_redacted(d) }
@@ -376,240 +199,41 @@ priv fn push_values(mut out: str, v: std.json.Value) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Ranking
-// ---------------------------------------------------------------------------------------------
-
-@derive(Copy)
-priv struct Ranked {
-    doc: u64
-    score: f64
-}
-
-/// What the documents searched have in common.
-priv struct Stats {
-    /// The mean number of words in each field.
-    means: Vec<f64>
-    /// The IDF of each term.
-    idf: Vec<f64>
-    /// What no score from words alone reaches.
-    top: f64
-    /// The term that also finds the words it starts.
-    open: Option<u64>
-    /// The IDF of having it or a word it starts.
-    open_idf: f64 = 0.0
-    /// What no document earns with a word it only starts: the least a whole word earns.
-    cap: f64 = 0.0
-}
-
-/// The IDF of what `df` of `n` documents have.
-priv fn idf_of(n: f64, df: u64) -> f64 { std.f64.ln((n - df.to_f64() + 0.5) / (df.to_f64() + 0.5) + 1.0) }
-
-priv fn Stats.of(docs: Vec<Doc>, terms: u64, open: Option<u64>) -> Stats {
-    let n = docs.len().to_f64()
-    let s = Stats { means: [], idf: [], top: 0.0, open }
-    for f in 0..FIELDS {
-        let words: u64 = 0
-        for d in docs { words += d.lens[f] }
-        s.means.push(if docs.is_empty() { 0.0 } else { words.to_f64() / n })
-    }
-    for t in 0..terms {
-        let df: u64 = 0
-        for d in docs {
-            if d.has(t) { df += 1 }
-        }
-        let idf = idf_of(n, df)
-        s.idf.push(idf)
-        s.top += idf * (K1 + 1.0)
-    }
-    if open is .Some(t) {
-        let df: u64 = 0
-        for d in docs {
-            if d.has(t) || d.has_start() { df += 1 }
-        }
-        s.open_idf = idf_of(n, df)
-        s.cap = PREFIX_SHARE * s.open_idf * (K1 + 1.0)
-        for d in docs {
-            if d.has(t) { s.cap = std.f64.min(s.cap, s.worth(d, t)) }
-        }
-    }
-    s
-}
-
-/// `count` words in field `f` of `d`, corrected for how long that field is.
-priv fn Stats.frequency(s: Stats, d: Doc, f: u64, count: u64) -> f64 {
-    // A field that holds a word has a mean above zero.
-    if count == 0 { return 0.0 }
-    count.to_f64() / (1.0 - B + B * d.lens[f].to_f64() / s.means[f])
-}
-
-/// The weighted sum of a word counted this often in each field of `d`.
-priv fn Stats.weigh(s: Stats, d: Doc, title: u64, labels: u64, blocks: u64) -> f64 {
-    let in_blocks = BLOCK_WEIGHT * s.frequency(d, BLOCKS, blocks)
-    // The last part is close to `in_blocks` while that is small.
-    TITLE_WEIGHT * s.frequency(d, TITLE, title) + LABEL_WEIGHT * s.frequency(d, LABELS, labels) + BLOCK_CEILING * in_blocks / (BLOCK_CEILING + in_blocks)
-}
-
-/// What term `t` earns `d` as a whole word.
-priv fn Stats.worth(s: Stats, d: Doc, t: u64) -> f64 {
-    let tf = s.weigh(d, d.count(TITLE, t), d.count(LABELS, t), d.count(BLOCKS, t))
-    if d.names[t] != Naming.No { tf += KEY_WEIGHT }
-    s.idf[t] * (K1 + 1.0) * tf / (K1 + tf)
-}
-
-priv fn Stats.score(s: Stats, d: Doc) -> f64 {
-    let total: f64 = 0.0
-    let best = Naming.No
-    for t in 0..d.names.len() {
-        total += s.worth(d, t)
-        if d.names[t] > best { best = d.names[t] }
-    }
-    if d.filled_in(s.open) is .Some(_) {
-        // Saturation keeps this below `s.cap`, and so below every whole word.
-        let tf = s.weigh(d, d.starts[TITLE], d.starts[LABELS], d.starts[BLOCKS])
-        total += s.cap * tf / (K1 + tf)
-    }
-    // `total` stays below `s.top`, so each step outranks all that is below it.
-    match best {
-        .No => total,
-        .Partly => total + s.top,
-        .Exactly => total + 2.0 * s.top,
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Hits
-// ---------------------------------------------------------------------------------------------
-
-priv fn hit_of(st: drip.state.WorldState, blobs: drip.event.BlobStore, d: Doc, score: f64, terms: Vec<str>, asked: Option<u64>, stats: Stats) -> Hit {
-    let open = d.filled_in(asked)
-    let idf = stats.idf.clone()
-    if open is .Some(t) { idf[t] = PREFIX_SHARE * stats.open_idf }
-    let title: str = if readable(st, blobs, d.node.title_payload) { d.node.title.clone() } else { drip.event.TOMBSTONE.clone() }
+priv fn hit_of(st: drip.state.WorldState, blobs: drip.event.BlobStore, node: drip.state.Node, d: bm25.Doc, score: f64, parsed: bm25.Query, stats: bm25.Stats) -> Hit {
+    let open = d.filled_in(parsed.open)
+    let idf = stats.effective_idf(d)
+    let title: str = if readable(st, blobs, node.title_payload) { node.title.clone() } else { drip.event.TOMBSTONE.clone() }
     let found: Vec<str> = []
-    if d.names.any({ n => n != Naming.No }) { found.push("key") }
-    for (field, name) in [(TITLE, "title"), (LABELS, "labels")] {
-        for t in 0..terms.len() {
-            if d.count(field, t) == 0 && !(open == .Some(t) && d.starts[field] > 0) { continue }
-            found.push(name.clone())
-            break
-        }
-    }
+    if d.tiers.any({ tier => tier != bm25.Tier.None }) { found.push("key") }
+    if d.field_matched(TITLE, open) { found.push("title") }
+    if d.field_matched(LABELS, open) { found.push("labels") }
     // The block that says most of the query, the oldest of equals.
     let best: str = ""
     let worth: f64 = 0.0
-    for b in st.blocks_of(d.node.key) {
+    for b in st.blocks_of(node.key) {
         let .Some(raw) = text_in(st, blobs, b) else { continue }
-        let text = plain(raw)
-        let spots = spots_in(text, terms, open)
+        let text = bm25.plain(raw)
+        let spots = bm25.spots_in(text, parsed.terms, open)
         if spots.is_empty() { continue }
         let tag = b.schema.as_str()
         if !found.contains(tag) { found.push(tag) }
-        let sum = worth_of(spots, idf)
+        let sum = bm25.worth_of(spots, idf)
         if sum > worth {
             worth = sum
             best = text
         }
     }
     if best.is_empty() {
-        best = plain(title)
+        best = bm25.plain(title)
         // Nothing but the labels matched, so they are what there is to show.
-        if found == ["labels"] { best = std.text.join(["${l.key}=${l.value}" for l in d.node.labels], ", ") }
+        if found == ["labels"] { best = std.text.join(["${l.key}=${l.value}" for l in node.labels], ", ") }
     }
-    Hit { key: d.node.key.clone(), title, status: d.node.status(), score, matched_in: found, snippet: snippet(best, spots_in(best, terms, open), idf) }
-}
-
-/// A mention of a term.
-@derive(Copy)
-priv struct Spot {
-    from: u64
-    to: u64
-    term: u64
-}
-
-/// The first mentions in `s`, in order.
-priv fn spots_in(s: str, terms: Vec<str>, open: Option<u64>) -> Vec<Spot> {
-    let out: Vec<Spot> = []
-    let at: u64 = 0
-    while next_word(s, at) is .Some(w) {
-        for t in 0..terms.len() {
-            if is_word(s, w, terms[t]) || (open == .Some(t) && goes_on(s, w, terms[t])) { out.push(Spot { from: w.from, to: w.to, term: t }) }
-        }
-        if out.len() >= MAX_SPOTS { break }
-        at = w.to
+    Hit {
+        key: node.key.clone(),
+        title,
+        status: node.status(),
+        score,
+        matched_in: found,
+        snippet: bm25.extract(best, bm25.spots_in(best, parsed.terms, open), idf, SNIPPET_BYTES),
     }
-    out
-}
-
-/// What the different terms among `spots` are worth together.
-priv fn worth_of(spots: [Spot], idf: Vec<f64>) -> f64 {
-    let seen: Vec<bool> = Vec.filled(idf.len(), false)
-    let sum: f64 = 0.0
-    for s in spots {
-        if !seen[s.term] { sum += idf[s.term] }
-        seen[s.term] = true
-    }
-    sum
-}
-
-/// `text`, one plain line, cut to about `SNIPPET_BYTES` around the mentions that say most together.
-priv fn snippet(text: str, spots: Vec<Spot>, idf: Vec<f64>) -> str {
-    if text.len() <= SNIPPET_BYTES { return text.clone() }
-    let (from, to, best) = (0u64, 0u64, 0.0f64)
-    for i in 0..spots.len() {
-        // From mention `i` to the last one that adds a term and still fits.
-        let (sum, end) = (0.0f64, spots[i].to)
-        for j in i..spots.len() {
-            if j > i && spots[j].to - spots[i].from > SNIPPET_BYTES { break }
-            let more = worth_of(spots.view_of()[i..j + 1], idf)
-            if more > sum { end = spots[j].to }
-            sum = more
-        }
-        if sum > best || (sum == best && end - spots[i].from < to - from) {
-            from = spots[i].from
-            to = end
-            best = sum
-        }
-    }
-    let start = ((from + to) / 2).saturating_sub(SNIPPET_BYTES / 2)
-    if start + SNIPPET_BYTES > text.len() { start = text.len() - SNIPPET_BYTES }
-    let end = text.floor_char_boundary(start + SNIPPET_BYTES)
-    start = text.floor_char_boundary(start)
-    // Whole words, where a space is near enough and not within the mentions.
-    if start > 0 && (try text.find_from(" ", start)).ok() is .Some(gap) && gap < from && gap - start <= MAX_TRIM { start = gap + 1 }
-    if end < text.len() {
-        let cut = end
-        while cut > to && end - cut < MAX_TRIM && text.byte(cut) != ' ' { cut -= 1 }
-        if cut >= to && text.byte(cut) == ' ' { end = cut }
-    }
-    "${if start > 0 { "…" } else { "" }}${text[start..end].trim()}${if end < text.len() { "…" } else { "" }}"
-}
-
-/// `raw` on one line, without the marks of Markdown that only mean something to a renderer.
-priv fn plain(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let (gap, line_start) = (false, true)
-    let i: u64 = 0
-    while i < raw.len() {
-        let c = raw.byte(i)
-        i += 1
-        if c <= ' ' || c == 127 {
-            gap = true
-            if c == '\n' { line_start = true }
-            continue
-        }
-        // Headings and quotes.
-        if line_start && (c == '#' || c == '>') { continue }
-        line_start = false
-        if c == '`' || (c == '*' && i < raw.len() && raw.byte(i) == '*') {
-            if c == '*' { i += 1 }
-            // Between two letters the mark kept them apart.
-            if out.len() > 0 && i < raw.len() && std.text.is_ascii_alnum(out.view_of()[out.len() - 1]) && std.text.is_ascii_alnum(raw.byte(i)) { gap = true }
-            continue
-        }
-        if gap && out.len() > 0 { out.push_byte(' ') }
-        gap = false
-        out.push_byte(c)
-    }
-    out.to_str() ?? ""
 }
