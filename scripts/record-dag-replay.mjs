@@ -26,8 +26,9 @@ const out = resolve(option('--out', join(repo, 'docs'))), checks = resolve(optio
 const mp4 = join(out, 'drip-dag-replay.mp4'), jpg = join(out, 'drip-dag-replay.jpg'), raw = join(checks, 'raw.webm');
 assert(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname), 'the token is only sent to this machine');
 
-const PAGE = '/s/DEMO/dag/DEMO-1?at=2235', FIRST = 2178, FULL = 2190, POSTER = 2193, LAST = 2235;
+const PAGE = '/s/DEMO/dag/DEMO-1?at=2235', FIRST = 2178, POSTER = 2193, LAST = 2235;
 const SIZE = { width: 1920, height: 1080 }, BEAT = 950, MAX_MB = 8;
+const MAX_ZOOM = 1.28, PAD_X = 96, PAD_Y = 56;
 // How long to rest on the steps that tell the story, in ms. Every other step gets BEAT.
 const HOLD = new Map([
   [2190, 3000], // the whole DAG, with DEMO-2 and DEMO-3 on the Ready Frontier
@@ -65,7 +66,91 @@ async function goTo(page, steps, seq) {
 }
 const verified = page => page.waitForSelector('.scrub-ok.is-good', { timeout: 5000 });
 
-/// Opens the replay in full view with finished work on show, zoomed in on the whole graph, at FIRST.
+/// Wraps `dripGraph.replay` so every step smoothly centers all visible cards inside the
+/// unobstructed `.dag-wrap` safe box (below the caption pill and above the scrubber) at a
+/// readable zoom with generous margins on all four sides.
+async function installAutoFrame(page) {
+  await page.evaluate(({ maxZoom, padX, padY }) => {
+    const root = document.querySelector('[data-dag]');
+    const g = root?.dripGraph;
+    if (!g?.replay || !g?.setCamera) throw new Error('dripGraph replay API unavailable');
+    const fitSafe = () => {
+      const view = root.querySelector('.dag-wrap');
+      const vr = view.getBoundingClientRect();
+      const cap = document.querySelector('[data-scrub-caption]')?.getBoundingClientRect();
+      const scrub = document.querySelector('[data-scrub]')?.getBoundingClientRect();
+      const safeTop = cap ? Math.max(0, cap.bottom - vr.top) : 0;
+      const safeBot = scrub ? Math.min(vr.height, scrub.top - vr.top) : vr.height;
+      const cells = [...root.querySelectorAll('.dag-cell:not(.is-hidden,.is-ghost)')];
+      if (!cells.length || !vr.width || safeBot <= safeTop) return null;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const cell of cells) {
+        const link = cell.querySelector('.dag-link');
+        const toggle = cell.querySelector('.dag-toggle');
+        const x = parseFloat(cell.style.left) || Number(cell.dataset.x) || 0;
+        const y = parseFloat(cell.style.top) || Number(cell.dataset.y) || 0;
+        const w = link?.offsetWidth || 236;
+        const h = (link?.offsetHeight || 104) + (toggle ? 16 : 0);
+        x0 = Math.min(x0, x); y0 = Math.min(y0, y);
+        x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h);
+      }
+      const bw = Math.max(1, x1 - x0), bh = Math.max(1, y1 - y0);
+      const availW = Math.max(1, vr.width - 2 * padX);
+      const availH = Math.max(1, (safeBot - safeTop) - 2 * padY);
+      const k = Math.min(maxZoom, availW / bw, availH / bh);
+      return {
+        x: vr.width / 2 - ((x0 + x1) / 2) * k,
+        y: (safeTop + safeBot) / 2 - ((y0 + y1) / 2) * k,
+        k,
+      };
+    };
+    const origReplay = g.replay.bind(g);
+    g.replay = (doc, opts) => {
+      const pair = origReplay(doc, opts);
+      if (!pair) return pair;
+      const cam = fitSafe();
+      if (cam) {
+        const delta = Math.abs(pair.wasCam.x - cam.x) + Math.abs(pair.wasCam.y - cam.y) + Math.abs(pair.wasCam.k - cam.k) * 100;
+        g.setCamera(delta > 0.5 ? pair.wasCam : cam);
+        pair.cam = cam;
+      }
+      return pair;
+    };
+    const initial = fitSafe();
+    if (initial) g.setCamera(initial);
+  }, { maxZoom: MAX_ZOOM, padX: PAD_X, padY: PAD_Y });
+}
+
+/// Asserts that every visible card sits comfortably inside `.dag-wrap` without clipping behind
+/// the right inspector, top caption pill, or bottom scrubber bar.
+async function assertFramed(page, seq) {
+  const report = await page.evaluate(() => {
+    const root = document.querySelector('[data-dag]');
+    const vr = root.querySelector('.dag-wrap').getBoundingClientRect();
+    const cap = document.querySelector('[data-scrub-caption]')?.getBoundingClientRect();
+    const scrub = document.querySelector('[data-scrub]')?.getBoundingClientRect();
+    const capBot = cap ? cap.bottom : vr.top;
+    const scrubTop = scrub ? scrub.top : vr.bottom;
+    const cards = [...root.querySelectorAll('.dag-cell:not(.is-hidden,.is-ghost) .dag-link')].map(el => {
+      const r = el.getBoundingClientRect();
+      return {
+        key: el.dataset.key,
+        left: Math.round(r.left - vr.left),
+        right: Math.round(vr.right - r.right),
+        top: Math.round(r.top - capBot),
+        bottom: Math.round(scrubTop - r.bottom),
+      };
+    });
+    return { cards };
+  });
+  assert(report.cards.length > 0, `seq ${seq}: no visible cards`);
+  for (const c of report.cards) {
+    assert(c.left >= 48 && c.right >= 48 && c.top >= 24 && c.bottom >= 24,
+      `seq ${seq}: ${c.key} clipped or too close to frame edge (margins L=${c.left} R=${c.right} T=${c.top} B=${c.bottom})`);
+  }
+}
+
+/// Opens the replay in full view with finished work on show, framed on every step, at FIRST.
 async function stage(context) {
   const page = await context.newPage();
   const marks = page.waitForResponse(r => r.url().includes('/api/v1/replay/marks'));
@@ -74,8 +159,7 @@ async function stage(context) {
   const steps = (await (await marks).json()).steps;
   await page.click('[data-dag-full]');
   await page.click('[data-dag-state="all"]');
-  await goTo(page, steps, FULL);
-  for (let i = 0; i < 2; i++) { await page.click('[data-dag-zoom="in"]'); await sleep(150); }
+  await installAutoFrame(page);
   await page.evaluate(() => document.activeElement?.blur());
   await page.mouse.move(0, 0);
   // Visit the first and last steps too, so that names and events are loaded before the take.
@@ -94,6 +178,7 @@ try {
   await signIn(still);
   const posed = await stage(still);
   await goTo(posed.page, posed.steps, POSTER); await verified(posed.page); await sleep(1000);
+  await assertFramed(posed.page, POSTER);
   await posed.page.screenshot({ path: jpg, type: 'jpeg', quality: 92 });
   await still.close();
 
@@ -115,6 +200,7 @@ try {
     console.log(`${((Date.now() - began) / 1000).toFixed(1).padStart(5)}s  ${seq}  ${says}`);
     due = Math.max(due, Date.now() - 250) + (HOLD.get(seq) ?? BEAT);
     await sleep(due - Date.now());
+    await assertFramed(page, seq);
   }
   assert.equal(await page.locator('.dag-cell:not(.is-hidden) .dag-link[data-state="done"]').count(), 5, 'the run does not end with all five issues done');
   const ended = Date.now(), video = page.video();
