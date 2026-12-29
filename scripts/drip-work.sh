@@ -3,8 +3,8 @@
 # Thin git-worktree + multi-harness launcher for drip.
 #
 # Delegates isolated git worktree creation/reuse (`--worktree`), ephemeral subtree-scoped leaf
-# capability minting (`--as-bot "<harness>-<KEY>"`), lease renewal, and cleanup directly to
-# `drip run`.
+# capability minting (`--as-bot "<harness>-<KEY>"`), worktree-local TMPDIR, lease renewal, and
+# cleanup directly to `drip run`.
 
 set -euo pipefail
 
@@ -13,6 +13,9 @@ usage() {
 Usage: scripts/drip-work.sh KEY --harness claude|codex|agy|omp|cmd [OPTIONS]
 
 Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot --worktree`.
+By default harnesses run unattended inside the isolated worktree; pass --interactive to keep
+interactive prompts. PATH automatically prepends <repo-root>/.drip, ~/.blood/bin, and ~/.local/bin
+when present, so no inline PATH=... is needed.
 
 Arguments:
   KEY                   Drip issue key (e.g. ENG-42)
@@ -22,6 +25,7 @@ Required:
 
 Options:
   --cmd CMD             Shell command to execute when --harness cmd is selected
+  --interactive         Run the harness interactively instead of unattended non-interactive mode
   --base REF            Git ref to branch from when creating drip/<KEY> (default: HEAD)
   --worktree-dir DIR    Parent directory for worktrees (default: <repo-root>/.worktrees)
   --worktree DIR        Alias: worktree path (uses dirname if ending in /KEY, else DIR as parent)
@@ -32,10 +36,10 @@ Options:
   --rights CSV          Rights passed to `drip run --as-bot` (default: read,write,claim)
   --keep-bot            Keep the ephemeral bot capability live after the harness exits
   --prompt TEXT         Extra task instructions appended to the standard drip worker prompt
-  --bin PATH            Path to drip binary (default: $DRIP_BIN or `drip`)
+  --bin PATH            Path to drip binary (default: $DRIP_BIN, <repo-root>/.drip/drip, or `drip`)
   --profile NAME        Drip profile for the parent `drip run` caller
   --url URL             Drip server URL override
-  --dry-run             Print the `drip run` command without executing it
+  --dry-run             Print the resolved `drip run` command and TMPDIR policy without executing
   -h, --help            Show this help
 USAGE
 }
@@ -53,9 +57,93 @@ quote_cmd() {
   printf '%s' "${out% }"
 }
 
+prepend_path_if_missing() {
+  local dir=$1
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  case ":${PATH:-}:" in
+    *":${dir}:"*) ;;
+    *) PATH="${dir}${PATH:+:${PATH}}" ;;
+  esac
+}
+
+prepend_path_front() {
+  local dir=$1
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  case ":${PATH:-}:" in
+    "${dir}:"*) return 0 ;;
+  esac
+  PATH="${dir}${PATH:+:${PATH}}"
+}
+
+# Resolve repository root relative to this script so invocation needs zero caller PATH setup.
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo_root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null || (cd -- "$script_dir/.." && pwd -P))
+common_repo_root=
+if common_git_dir=$(git -C "$script_dir" rev-parse --git-common-dir 2>/dev/null); then
+  if [[ "$common_git_dir" != /* ]]; then
+    common_git_dir=$(cd -- "$script_dir/$common_git_dir" 2>/dev/null && pwd -P || true)
+  fi
+  if [[ "$common_git_dir" == */.git ]]; then
+    common_repo_root=${common_git_dir%/.git}
+  fi
+fi
+
+prepend_path_if_missing "${HOME:-}/.local/bin"
+prepend_path_front "${HOME:-}/.blood/bin"
+if [ -n "$common_repo_root" ] && [ "$common_repo_root" != "$repo_root" ]; then
+  prepend_path_front "${common_repo_root}/.drip"
+fi
+prepend_path_front "${repo_root}/.drip"
+export PATH
+
+resolve_codex_cmd() {
+  codex_cmd=(codex)
+  local ver_out=""
+  if command -v codex >/dev/null 2>&1; then
+    if ver_out=$(codex --version 2>&1); then
+      return 0
+    fi
+  fi
+  if command -v mise >/dev/null 2>&1; then
+    local mise_data=${MISE_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise}
+    local node_root="${mise_data}/installs/node"
+    local best_ver=""
+    if [ -d "$node_root" ]; then
+      local d ver
+      while IFS= read -r ver; do
+        [ -n "$ver" ] || continue
+        if [ -x "${node_root}/${ver}/bin/codex" ]; then
+          best_ver=$ver
+        fi
+      done < <(
+        for d in "${node_root}"/*; do
+          [ -d "$d" ] && [ ! -L "$d" ] || continue
+          basename "$d"
+        done | sort -V
+      )
+      if [ -z "$best_ver" ]; then
+        for d in "${node_root}"/*; do
+          [ -d "$d" ] && [ -x "${d}/bin/codex" ] || continue
+          best_ver=$(basename "$d")
+          break
+        done
+      fi
+    fi
+    if [ -n "$best_ver" ]; then
+      codex_cmd=(mise x "node@${best_ver}" -- codex)
+      return 0
+    fi
+    if [[ "$ver_out" =~ node@([0-9]+(\.[0-9]+)*) ]]; then
+      codex_cmd=(mise x "node@${BASH_REMATCH[1]}" -- codex)
+      return 0
+    fi
+  fi
+}
+
 key=
 harness=
 custom_cmd=
+interactive=0
 base_ref=
 worktree_dir=
 worktree_alias=
@@ -66,7 +154,15 @@ cap_ttl=
 rights=
 keep_bot=0
 extra_prompt=
-drip_bin=${DRIP_BIN:-drip}
+if [ -n "${DRIP_BIN:-}" ]; then
+  drip_bin=$DRIP_BIN
+elif [ -x "${repo_root}/.drip/drip" ]; then
+  drip_bin="${repo_root}/.drip/drip"
+elif [ -n "$common_repo_root" ] && [ -x "${common_repo_root}/.drip/drip" ]; then
+  drip_bin="${common_repo_root}/.drip/drip"
+else
+  drip_bin=drip
+fi
 profile=
 url=
 dry_run=0
@@ -81,6 +177,7 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || die "--cmd needs a value"
       custom_cmd=$2; shift 2 ;;
     --cmd=?*) custom_cmd=${1#*=}; shift ;;
+    --interactive) interactive=1; shift ;;
     --base)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--base needs a value"
       base_ref=$2; shift 2 ;;
@@ -144,6 +241,7 @@ case "$harness" in
     ;;
   cmd)
     [ -n "$custom_cmd" ] || die "--harness cmd requires --cmd CMD"
+    if [ "$interactive" -eq 1 ]; then die "--interactive is not used with --harness cmd"; fi
     ;;
   *)
     die "unsupported harness '$harness'; expected one of: claude, codex, agy, omp, cmd"
@@ -175,9 +273,9 @@ if [[ "$drip_bin" == */* ]] && [[ "$drip_bin" != /* ]]; then
 fi
 
 if [ "$no_worktree" -eq 0 ]; then
-  env_line="Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, DRIP_WORKTREE, DRIP_BRANCH=drip/${key}, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0)."
+  env_line="Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, DRIP_WORKTREE, DRIP_BRANCH=drip/${key}, TMPDIR (worktree-local .blood/tmp unless preset), and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0)."
 else
-  env_line="Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0)."
+  env_line="Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, TMPDIR, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0)."
 fi
 
 task_prompt="You are working on drip issue ${key}.
@@ -195,13 +293,41 @@ Additional instructions:
 ${extra_prompt}"
 fi
 
+codex_cmd=()
 harness_argv=()
 case "$harness" in
-  claude) harness_argv=(claude -p "$task_prompt") ;;
-  codex)  harness_argv=(codex exec "$task_prompt") ;;
-  agy)    harness_argv=(agy -p "$task_prompt") ;;
-  omp)    harness_argv=(omp -p "$task_prompt") ;;
-  cmd)    harness_argv=(env "DRIP_TASK_PROMPT=${task_prompt}" bash -lc "$custom_cmd") ;;
+  claude)
+    if [ "$interactive" -eq 1 ]; then
+      harness_argv=(claude "$task_prompt")
+    else
+      harness_argv=(claude -p --permission-mode bypassPermissions --no-session-persistence "$task_prompt")
+    fi
+    ;;
+  codex)
+    resolve_codex_cmd
+    if [ "$interactive" -eq 1 ]; then
+      harness_argv=("${codex_cmd[@]}" "$task_prompt")
+    else
+      harness_argv=("${codex_cmd[@]}" exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check "$task_prompt")
+    fi
+    ;;
+  agy)
+    if [ "$interactive" -eq 1 ]; then
+      harness_argv=(agy -i "$task_prompt")
+    else
+      harness_argv=(agy -p --dangerously-skip-permissions "$task_prompt")
+    fi
+    ;;
+  omp)
+    if [ "$interactive" -eq 1 ]; then
+      harness_argv=(omp "$task_prompt")
+    else
+      harness_argv=(omp -p --auto-approve --no-session "$task_prompt")
+    fi
+    ;;
+  cmd)
+    harness_argv=(env "DRIP_TASK_PROMPT=${task_prompt}" bash -lc "$custom_cmd")
+    ;;
 esac
 
 bot_name="${harness}-${key}"
@@ -222,8 +348,20 @@ if [ "$keep_bot" -eq 1 ]; then run_argv+=(--keep-bot); fi
 run_argv+=(-- "${harness_argv[@]}")
 
 if [ "$dry_run" -eq 1 ]; then
+  if [ -n "${TMPDIR:-}" ]; then
+    printf 'tmpdir: %s (preserved from caller env)\n' "$TMPDIR"
+  elif [ "$no_worktree" -eq 0 ]; then
+    printf 'tmpdir: <worktree>/.blood/tmp (created and exported by drip run --worktree)\n'
+  else
+    printf 'tmpdir: %s (created and exported by drip-work --no-worktree)\n' "$PWD/.blood/tmp"
+  fi
   printf 'run cmd: %s\n' "$(quote_cmd "${run_argv[@]}")"
   exit 0
+fi
+
+if [ "$no_worktree" -eq 1 ] && [ -z "${TMPDIR:-}" ]; then
+  mkdir -p "$PWD/.blood/tmp"
+  export TMPDIR="$PWD/.blood/tmp"
 fi
 
 type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"

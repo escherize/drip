@@ -1,3 +1,7 @@
+# Release order: push main -> wait for `check` green -> tag & push tag.
+# Tag pushes always require a completed `check` workflow run with conclusion == success
+# on the tagged commit. For an emergency override, trigger workflow_dispatch with
+# allow_unverified=true.
 name: release
 
 on:
@@ -10,8 +14,14 @@ on:
         description: 'Release tag to build and publish (e.g. v0.7.4)'
         required: false
         type: string
+      allow_unverified:
+        description: 'Emergency override: release without a green check run on this commit'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
@@ -25,7 +35,95 @@ env:
   BLOOD_SHA256_MACOS_ARM64: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
 
 jobs:
+  verify-check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resolve release tag and commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            tag="$REF_NAME"
+          else
+            echo "A tag input is required when dispatching from a non-tag ref." >&2
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          if [[ -n "$INPUT_TAG" ]]; then
+            sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${tag}" --jq '.sha')"
+          else
+            sha="$GITHUB_SHA"
+          fi
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not resolve commit SHA for tag ${tag}: got '${sha}'" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify green check workflow on release commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNVERIFIED: ${{ inputs.allow_unverified }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$ALLOW_UNVERIFIED" == "true" ]]; then
+            echo "::warning::Emergency override enabled (allow_unverified=true): skipping green check verification for ${RELEASE_TAG} (${RELEASE_SHA})."
+            exit 0
+          fi
+
+          runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/check.yml/runs?head_sha=${RELEASE_SHA}&per_page=100")"
+          python3 - "$RELEASE_TAG" "$RELEASE_SHA" "$runs_json" <<'PY'
+          import json, sys
+
+          tag, sha, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+          runs = json.loads(raw).get("workflow_runs", [])
+          for run in runs:
+              if run.get("status") == "completed" and run.get("conclusion") == "success":
+                  print(f"Verified green check workflow run for {tag} ({sha}): {run.get('html_url', '')}")
+                  sys.exit(0)
+
+          print(
+              f"::error::Refusing to release {tag} ({sha}): no completed check workflow run "
+              "with conclusion == success found for this commit.",
+              file=sys.stderr,
+          )
+          if not runs:
+              print("No check workflow runs found for this commit.", file=sys.stderr)
+          else:
+              print("Existing check workflow runs for this commit:", file=sys.stderr)
+              for run in runs:
+                  print(
+                      f"  - id={run.get('id')} status={run.get('status')} "
+                      f"conclusion={run.get('conclusion')} url={run.get('html_url')}",
+                      file=sys.stderr,
+                  )
+          print("Release order: push main -> wait for check green -> tag & push tag.", file=sys.stderr)
+          print("For an emergency override, dispatch this workflow manually with allow_unverified=true.", file=sys.stderr)
+          sys.exit(1)
+          PY
+
   build:
+    needs: verify-check
     strategy:
       fail-fast: false
       matrix:
@@ -42,8 +140,6 @@ jobs:
             include_systemd: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
     env:
       BLOOD_CC: ${{ matrix.cc }}
     defaults:
@@ -52,29 +148,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.verify-check.outputs.sha }}
           persist-credentials: false
-
-      - name: Resolve release tag
-        id: meta
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [[ -n "$INPUT_TAG" ]]; then
-            tag="$INPUT_TAG"
-          elif [[ "$REF_TYPE" == "tag" ]]; then
-            tag="$REF_NAME"
-          else
-            echo "A tag input is required when dispatching from a non-tag ref." >&2
-            exit 1
-          fi
-          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-            echo "Invalid release tag: $tag" >&2
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/setup-blood
         id: blood
@@ -96,7 +171,7 @@ jobs:
 
       - name: Package release archive
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ needs.verify-check.outputs.tag }}
           TARGET: ${{ matrix.target }}
           INCLUDE_SYSTEMD: ${{ matrix.include_systemd }}
         run: |
@@ -120,7 +195,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [verify-check, build]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     defaults:
@@ -136,7 +211,7 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         env:
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ needs.verify-check.outputs.tag }}
         run: |
           cd dist
           expected=(
@@ -156,7 +231,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ needs.verify-check.outputs.tag }}
         run: |
           assets=(
             "dist/drip-${RELEASE_TAG}-linux-x86_64.tar.gz"

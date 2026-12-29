@@ -11,7 +11,8 @@ priv const RUN_HELP: str = """
     subtree:KEY (depth 0), runs CMD with DRIP_TOKEN and DRIP_URL set (and DRIP_PROFILE stripped),
     holds the lease as that bot, and revokes the bot capability on exit unless --keep-bot is given.
     With --worktree it creates or reuses a git worktree at <worktree-dir>/KEY on branch drip/KEY,
-    runs CMD inside it with DRIP_WORKTREE and DRIP_BRANCH set, and prints a summary on exit (removing
+    runs CMD inside it with DRIP_WORKTREE, DRIP_BRANCH, and TMPDIR (defaulting to
+    <worktree>/.blood/tmp unless already set) set, and prints a summary on exit (removing
     a clean worktree when --cleanup is given and CMD exits 0, while keeping the branch).
     All after '--' belongs to CMD, flags too. Stdin, stdout and stderr are CMD's. The exit status is
     that of CMD, or 128 plus the number of the signal that ended it; the ones below are drip's own,
@@ -71,6 +72,7 @@ priv struct WorktreePlan {
 priv struct ActiveWorktree {
     repo_root: str
     path: str
+    tmpdir: str
     branch: str
     base_label: str
     base_oid: str
@@ -329,9 +331,14 @@ priv fn materialize_worktree(p: WorktreePlan) -> ActiveWorktree needs { std.sys.
         }
         final_path = (try std.sys.Fs.resolve(p.path)).ok() ?? p.path.clone()
     }
+    let tmpdir = std.path.join(std.path.join(final_path, ".blood"), "tmp")
+    std.sys.Fs.make_dir_all(tmpdir) catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot create worktree temp directory ${tmpdir}: ${e.kind}"),
+    }
     ActiveWorktree {
         repo_root: p.repo_root.clone(),
         path: final_path,
+        tmpdir,
         branch: p.branch.clone(),
         base_label: p.base_label.clone(),
         base_oid: p.base_oid.clone(),
@@ -339,8 +346,29 @@ priv fn materialize_worktree(p: WorktreePlan) -> ActiveWorktree needs { std.sys.
     }
 }
 
+/// Removes `<worktree>/.blood/tmp` (and `<worktree>/.blood` if now empty) before cleanup checks.
+/// Returns a brief detail if removing either directory failed.
+priv fn clean_worktree_tmp(wt: ActiveWorktree) -> Option<str> needs { std.sys.Fs } {
+    let err: Option<str> = match try std.sys.Fs.remove_tree(wt.tmpdir) {
+        .Ok(_) => .None,
+        .Err(e) => .Some("cannot remove ${wt.tmpdir}: ${e.kind}"),
+    }
+    let blood_dir = std.path.join(wt.path, ".blood")
+    if (try std.sys.Fs.list(blood_dir)).ok() is .Some(entries) && entries.is_empty() {
+        if (try std.sys.Fs.remove(blood_dir)) is .Err(e) && err is .None {
+            return .Some("cannot remove ${blood_dir}: ${e.kind}")
+        }
+    }
+    err
+}
+
 /// Summarizes worktree state on exit and optionally removes it when `--cleanup` is active and clean.
-priv fn finish_worktree(wt: ActiveWorktree, cmd_status: u8) -> Note needs { std.sys.Process } {
+priv fn finish_worktree(wt: ActiveWorktree, cmd_status: u8) -> Note needs { std.sys.Fs, std.sys.Process } {
+    let tmp_cleanup_err: Option<str> = if wt.cleanup && cmd_status == 0 {
+        clean_worktree_tmp(wt)
+    } else {
+        .None
+    }
     let branch = wt.branch.clone()
     if (try run_git(wt.path, ["rev-parse", "--abbrev-ref", "HEAD"])).ok() is .Some(br) && br.ok {
         let name = br.stdout.trim()
@@ -379,13 +407,21 @@ priv fn finish_worktree(wt: ActiveWorktree, cmd_status: u8) -> Note needs { std.
             return Note.of("worktree_kept", "${summary}; --cleanup skipped (could not check git status), kept at ${wt.path}")
         }
         if dirty > 0 {
-            return Note.of("worktree_dirty", "${summary}; --cleanup skipped (dirty working tree kept at ${wt.path})")
+            let extra = match tmp_cleanup_err {
+                .Some(why) => "; ${why}",
+                .None => "",
+            }
+            return Note.of("worktree_dirty", "${summary}; --cleanup skipped (dirty working tree kept at ${wt.path})${extra}")
         }
         match try run_git(wt.repo_root, ["worktree", "remove", wt.path.clone()]) {
             .Ok(rm) if rm.ok => return Note.of("worktree_cleaned", "${summary}; removed ${wt.path} (branch ${branch} kept)"),
             .Ok(rm) => {
                 let detail = git_detail(rm)
-                return Note.of("worktree_cleanup_failed", "${summary}; failed to remove ${wt.path}: ${detail}")
+                let extra = match tmp_cleanup_err {
+                    .Some(why) => if detail.is_empty() { why } else { "${detail}; ${why}" },
+                    .None => detail,
+                }
+                return Note.of("worktree_cleanup_failed", "${summary}; failed to remove ${wt.path}: ${extra}")
             },
             .Err(e) => return Note.of("worktree_cleanup_failed", "${summary}; failed to remove ${wt.path}: ${e.message}"),
         }
@@ -398,11 +434,16 @@ priv fn finish_worktree(wt: ActiveWorktree, cmd_status: u8) -> Note needs { std.
 priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>) -> Vec<str> needs { std.sys.Env } {
     let strip_bot = bot is .Some(_)
     let strip_wt = wt is .Some(_)
+    let has_tmpdir = false
     let out: Vec<str> = []
     for v in std.sys.Env.vars() {
         if v.0 == "DRIP_NODE" || v.0 == "DRIP_FENCE" { continue }
         if strip_bot && (v.0 == "DRIP_TOKEN" || v.0 == "DRIP_URL" || v.0 == "DRIP_PROFILE") { continue }
         if strip_wt && (v.0 == "DRIP_WORKTREE" || v.0 == "DRIP_BRANCH") { continue }
+        if strip_wt && v.0 == "TMPDIR" {
+            if v.1.is_empty() { continue }
+            has_tmpdir = true
+        }
         out.push("${v.0}=${v.1}")
     }
     out.push("DRIP_NODE=${l.key}")
@@ -414,6 +455,7 @@ priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWork
     if wt is .Some(w) {
         out.push("DRIP_WORKTREE=${w.path}")
         out.push("DRIP_BRANCH=${w.branch}")
+        if !has_tmpdir { out.push("TMPDIR=${w.tmpdir}") }
     }
     out
 }
