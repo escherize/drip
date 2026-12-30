@@ -1,8 +1,26 @@
-# Enforce independent verification and multi-model review panels
+# Enforce independent verification with deterministic oracles and optional review panels
 
-**You end up with** a builder (`read,write,claim`) mathematically blocked from closing a `--verify` issue, stripping or lowering its `verify` label, or forging a `verdict@1` block; a delegating builder and its spawned child bot both refused (`self_verification` and `descendant_verification`); a 3-model review panel (`--verifiers 3` with `codex-rev`, `agy-rev`, and `claude-rev` on `--rights read,verify`) where a `FAIL` vetoes auto-close and bounces `in-review` back to `todo`; a builder fix advancing `subject_seq` so old passes reset to `0/3` until all 3 pass on the new subject and auto-close the issue to unblock downstream work; and proof that revoking a verifier capability drops its standing pass live.
+**You end up with** a primary **deterministic eval/oracle bot** (`scripts/drip-verify-ci.sh` minted with `--rights read,verify` for CI test suites, DST/fuzz runners, benchmarks, or Playwright checks) that records zero-hallucination `PASS`/`FAIL` verdicts on `--verify` issues; a builder (`read,write,claim`) mathematically blocked from closing a `--verify` issue, stripping or lowering its `verify` label, or forging a `verdict@1` block; a delegating builder and its spawned child bot both refused (`self_verification` and `descendant_verification`); an optional second-layer 3-verifier panel (`--verifiers 3`, e.g., CI oracle + cross-model reviewers, or a 3-model review panel with `codex-rev`, `agy-rev`, and `claude-rev` on `--rights read,verify`) where a `FAIL` vetoes auto-close and bounces `in-review` back to `todo`; a builder fix advancing `subject_seq` so old passes reset to `0/3` until all 3 pass on the new subject and auto-close the issue to unblock downstream work; and proof that revoking a verifier capability drops its standing pass live.
 
-See also: [Recipes](../recipes.md), `drip verify --help`, `drip new --help`.
+See also: [Recipes](../recipes.md), [Run parallel coding agents in isolated git worktrees](parallel-worktrees.md), `scripts/drip-verify-ci.sh --help`, `drip verify --help`, `drip new --help`.
+
+## Primary pattern: deterministic eval & oracle bots first
+
+`Right.Verify` is built first for **mechanical, zero-hallucination verifiers**: CI test suites, deterministic simulation / fuzz harnesses, benchmarks, or Playwright checks that hold only `--rights read,verify` and judge work strictly by exit code. Because an oracle bot holds neither `write` nor `claim` and is minted as a sibling of builders (never spawned by them), it can close an issue only by recording a `PASS` verdict pinned to the current `subject_seq`.
+
+For most issues, `--verify` (`verify=1`) backed by `scripts/drip-verify-ci.sh` is the cleanest separation-of-duty gate:
+
+```sh
+drip spawn ci-oracle --under SEC-1 --rights read,verify --depth 0 --ttl 8h --save-profile ci-oracle
+
+# Sweep open `in-review` verify=N issues once (use --watch --interval 15 for a resident verifier loop)
+scripts/drip-verify-ci.sh --profile ci-oracle --under SEC-1 --once \
+  --cmd 'make test && ./scripts/fuzz-check.sh'
+```
+
+`scripts/drip-verify-ci.sh` polls eligible `in-review` `verify=N` issues, runs `--cmd` with `DRIP_NODE`, `DRIP_SUBJECT_SEQ`, and `DRIP_VERIFY_TITLE` exported, redacts any token from the last 20 lines of output, and calls `drip verify KEY --pass|--fail --expected-seq SEQ --idem ...`.
+
+When an issue also calls for subjective design, API, or security judgment beyond mechanical checks, raise the quorum with `--verifiers N` (for example `--verifiers 3`: one CI/fuzz oracle plus two cross-model LLM reviewers, or three independent reviewers). The kernel enforces the exact same `VerdictProof` laws regardless of whether each verifier principal is a deterministic runner or an LLM reviewer — as walked through live below.
 
 ## Prerequisites
 
@@ -138,7 +156,7 @@ drip --profile rubber-stamp verify SEC-2 --pass --expected-seq 20 --comment "LGT
 # {"error":{"code":"descendant_verification","message":"p_39a75ee3b1a6bea9b022 cannot verify SEC-2: spawned by work author p_6ae5be566c40e7649a6b","exit":4},"hint":null}
 ```
 
-A sibling verifier minted by the coordinator (not by any builder of `SEC-2`) passes `SEC-2` and auto-closes it to `done`:
+A sibling verifier minted by the coordinator (not by any builder of `SEC-2` — in production, typically your deterministic `scripts/drip-verify-ci.sh` oracle bot) passes `SEC-2` and auto-closes it to `done`:
 
 ```sh
 drip spawn solo-rev --under SEC-2 --rights read,verify --depth 0 --ttl 2h --save-profile solo-rev
@@ -146,9 +164,9 @@ drip --profile solo-rev verify SEC-2 --pass --expected-seq 20 --comment "Audited
 # passed SEC-2 (1/1 passed, subject=20, seq=26) — quorum reached, closed to done
 ```
 
-## 3. Run a 3-model review panel where `FAIL` vetoes auto-close
+## 3. Optional second layer: run a 3-verifier quorum panel where `FAIL` vetoes auto-close
 
-Mint three independent leaf verifiers scoped to `SEC-3` with only `read,verify` (one per model harness: Codex, Antigravity, Claude):
+When mechanical checks alone are not enough and you want subjective security or design judgment alongside (or on top of) your test oracle, mint independent leaf verifiers scoped to `SEC-3` with only `read,verify`. You can mix a deterministic CI oracle with model reviewers or run a 3-model review panel (Codex, Antigravity, Claude) as shown below:
 
 ```sh
 drip spawn codex-rev  --under SEC-3 --rights read,verify --depth 0 --ttl 4h --save-profile codex-rev
@@ -332,7 +350,7 @@ drip --profile rev-a verify SEC-5
 
 ## Limits
 
-- **Verified:** All commands, outputs, and exit codes above (`drip done` / `edit --status done` / `--clear-label verify` / lowering `verify=3` -> `verify=1` / forging `verdict@1` all returning exit `4` `guarded`; `self_verification` and `descendant_verification` returning exit `4`; `read,verify` verifier denied `claim` and `edit` with exit `4`; duplicate `--pass` by the same verifier not double-counting; `comment@1` preserving `subject_seq`; `2/3 pass + 1 fail` staying open, bouncing `in-review` -> `todo`, and delivering `verdict_failed` to the builder's inbox; new `proof@1` + `in-review` advancing `subject_seq` and resetting prior passes to `0/3`; stale `--expected-seq` failing with exit `4` `subject_moved`; `3/3` pass on the new subject auto-closing `SEC-3` and moving `SEC-4` to `[READY]`; `drip revoke` dropping `rev-a`'s standing pass from `1/2` to `0/2` and returning exit `6` on `rev-a`; and `drip log --verify` passing over all 77 events) were executed live against an isolated scratch `drip 0.6.1` server.
+- **Verified:** All commands, outputs, and exit codes in sections 1–5 (`drip done` / `edit --status done` / `--clear-label verify` / lowering `verify=3` -> `verify=1` / forging `verdict@1` all returning exit `4` `guarded`; `self_verification` and `descendant_verification` returning exit `4`; `read,verify` verifier denied `claim` and `edit` with exit `4`; duplicate `--pass` by the same verifier not double-counting; `comment@1` preserving `subject_seq`; `2/3 pass + 1 fail` staying open, bouncing `in-review` -> `todo`, and delivering `verdict_failed` to the builder's inbox; new `proof@1` + `in-review` advancing `subject_seq` and resetting prior passes to `0/3`; stale `--expected-seq` failing with exit `4` `subject_moved`; `3/3` pass on the new subject auto-closing `SEC-3` and moving `SEC-4` to `[READY]`; `drip revoke` dropping `rev-a`'s standing pass from `1/2` to `0/2` and returning exit `6` on `rev-a`; and `drip log --verify` passing over all 77 events) were executed live against an isolated scratch `drip 0.6.1` server. See [parallel-worktrees.md](parallel-worktrees.md) for wiring `scripts/drip-verify-ci.sh` to per-issue git worktrees.
 - **Not verified:** Recording verdicts in the browser UI (`/n/KEY` or `/control`), `drip_verify` / `drip_create_issue` (`verify: N`) over MCP, natural capability TTL expiry dropping a standing pass, and combining `verify=N` with a holding `kind=gate` blocker (covered by kernel tests).
 - **Gotchas observed:**
   - **What moves `subject_seq` (and what does not):** Plain `comment@1` notes, `verdict@1` blocks, and the automatic `in-review` -> `todo` bounce on `FAIL` do **not** advance `subject_seq` (so `node.seq` can be ahead of `subject_seq`). Work blocks (`proof@1`, `finding@1`, `body@1`, `handoff@1`) and explicit `drip edit` changes **do** advance `subject_seq`, invalidating all earlier verdicts. Always copy `--expected-seq` from `drip verify KEY`'s `subject` line, not `seq`.

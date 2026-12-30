@@ -15,8 +15,60 @@ priv const EVIDENCE_MAX: u64 = 40
 /// Bytes of rendered evidence the panel holds, give or take the last piece. See `MAX_BLOCKS_HTML`.
 priv const EVIDENCE_HTML_MAX: u64 = 1_048_576
 
+/// Bytes of rendered comparison cards the gate matrix holds, give or take the last card.
+priv const MATRIX_HTML_MAX: u64 = 524_288
+
 /// How many issues each list of the panel names.
 priv const GATE_LIST_MAX: u64 = 20
+
+/// Whether viewer `v`'s capability scope covers node `k`.
+/// On a historical replay before `v.cap` was minted, `st.capability(v.cap)` is `.None`, and
+/// `Moment.for_reader` has already projected out-of-scope nodes into stubs (`updated_seq == 0`
+/// with zero blocks). Whenever `v.cap` exists in `st`, strict OCap resolution is enforced.
+priv fn viewer_covers(st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey) -> bool {
+    if st.capability(v.cap) is .Some(_) {
+        let .Some(eff) = (try drip.ocap.resolve(st, v.cap, 0)).ok() else { return false }
+        return drip.ocap.covers(st, eff.scope, .Node(k.clone()))
+    }
+    if v.replay is .Some(_) {
+        return st.node(k) is .Some(m) && (m.updated_seq > 0 || !st.blocks_of(k).is_empty())
+    }
+    false
+}
+
+/// Upstream blockers of `gate` (`blocks` edges pointing into `gate`) that exist in `st` and fall
+/// strictly inside viewer `v`'s OCap scope. Out-of-scope stubs are never included.
+priv fn visible_blockers(st: drip.state.WorldState, v: Viewer, gate: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for k in st.dag().blockers(gate) {
+        if st.node(k) is .Some(_) && viewer_covers(st, v, k) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Value of label `key` on `labels`, or `.None` when absent or blank.
+priv fn label_value(labels: Vec<drip.event.Label>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for l in labels {
+        if l.key == key {
+            let trimmed = l.value.trim()
+            out = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+    }
+    out
+}
+
+/// Whether `bl`'s payload is redacted in either the folded state or the blob store.
+priv fn is_block_redacted(st: drip.state.WorldState, blobs: drip.event.BlobStore, bl: drip.state.Block) -> bool {
+    st.is_redacted(bl.payload) || blobs.is_redacted(bl.payload)
+}
+
+/// Whether node `m`'s title payload is redacted in either the folded state or the blob store.
+priv fn is_title_redacted(st: drip.state.WorldState, blobs: drip.event.BlobStore, m: drip.state.Node) -> bool {
+    st.is_redacted(m.title_payload) || blobs.is_redacted(m.title_payload)
+}
 
 /// What the panel says about a gate: a badge of one of the `badge--` colours, always with the
 /// words that mean the same, and a sentence when there is more to say.
@@ -59,7 +111,14 @@ priv fn gate_panel(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.
         gate_links(mut b, st, waits)
     }
     gate_unlocks(mut b, st, v, n)
-    gate_evidence(mut b, st, blobs, v, n.key, g, now)
+    let blockers = visible_blockers(st, v, n.key)
+    let has_matrix = !blockers.is_empty()
+    let is_human: bool = st.principal(v.principal) is .Some(p) && !p.is_bot()
+    let can_decide: bool = refusal is .None && is_human
+    if has_matrix {
+        gate_matrix(mut b, st, blobs, v, n, blockers, can_decide, now)
+    }
+    gate_evidence(mut b, st, blobs, v, n.key, g, blockers.len() >= 2, now)
     match refusal {
         .Some(why) => b.elem("p", "callout gate-refusal", why),
         .None => gate_form(mut b, v, n.key, g),
@@ -244,11 +303,36 @@ priv fn evidence_of(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Vec<dr
     out
 }
 
-/// The evidence, folded past the first `EVIDENCE_OPEN`. What came after the last decision is marked
-/// as new.
-priv fn gate_evidence(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, k: drip.domain.NodeKey, g: drip.state.Gate, now: u64) {
-    let all = evidence_of(st, k)
-    let linked: Vec<str> = [s.key.as_str() for s in reachable_streams(st, grant_of(st, v))]
+/// The evidence, folded past the first `EVIDENCE_OPEN` (or folded completely inside a disclosure
+/// when `folded` is true because `gate_matrix` already renders upstream proofs side-by-side).
+/// What came after the last decision is marked as new. Strictly filtered to nodes covered by viewer `v`.
+priv fn gate_evidence(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, k: drip.domain.NodeKey, g: drip.state.Gate, folded: bool, now: u64) {
+    let raw_all = evidence_of(st, k)
+    let all: Vec<drip.state.Block> = [bl.clone() for bl in raw_all if viewer_covers(st, v, bl.node)]
+    let read_grant = (try drip.ocap.resolve(st, v.cap, 0)).ok()
+    let linked: Vec<str> = [s.key.as_str() for s in reachable_streams(st, read_grant)]
+    if folded {
+        if all.is_empty() { return }
+        b.open("details")
+        b.attr("class", "fold gate-evidence-fold")
+        b.open("summary")
+        b.elem("span", "fold-more", "All attached evidence (${all.len()})")
+        b.close("summary")
+        let shown: u64 = 0
+        let size: u64 = 0
+        while shown < std.num.min(all.len(), EVIDENCE_MAX) && size < EVIDENCE_HTML_MAX {
+            let one: HtmlBuf = HtmlBuf.new()
+            let fresh: bool = g.decision is .Some(d) && all[shown].seq > d.seq
+            gate_exhibit(mut one, st, blobs, all[shown], false, fresh, linked, now)
+            let html = one.finish()
+            size += html.len()
+            shown += 1
+            b.html(html)
+        }
+        if shown < all.len() { b.elem("p", "hint", "The ${all.len() - shown} oldest are not shown here. Read them on the issues they belong to.") }
+        b.close("details")
+        return
+    }
     b.elem("h3", "panel-head", "Evidence (${all.len()})")
     if all.is_empty() { return b.elem("p", "hint", "No proof, review or diff yet.") }
     let shown: u64 = 0
@@ -263,6 +347,279 @@ priv fn gate_evidence(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.eve
         b.html(html)
     }
     if shown < all.len() { b.elem("p", "hint", "The ${all.len() - shown} oldest are not shown here. Read them on the issues they belong to.") }
+}
+
+/// Latest verdict outcome per verifier on an upstream blocker.
+priv struct BlockerVerdict {
+    verifier: drip.domain.PrincipalId
+    passed: bool
+    /// `"standing"`, `"stale"`, or `"revoked"`.
+    state: str
+    comment: str
+    redacted: bool
+}
+
+/// Latest verdict recorded by each verifier on node `k`, standing first, then stale/revoked.
+priv fn blocker_verdicts(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey) -> Vec<BlockerVerdict> {
+    let records = st.verdicts(k)
+    if records.is_empty() { return [] }
+    let current_seq = st.verify_subject_seq(k)
+    let blocks = st.blocks_of(k)
+    let latest_idx: Map<drip.domain.PrincipalId, u64> = Map.new()
+    let order: Vec<drip.domain.PrincipalId> = []
+    for i in 0..records.len() {
+        let who = records[i].verifier
+        if !latest_idx.contains(who) { order.push(who.clone()) }
+        latest_idx.insert(who.clone(), i)
+    }
+    let standing: Vec<BlockerVerdict> = []
+    let other: Vec<BlockerVerdict> = []
+    for who in order {
+        let .Some(idx) = latest_idx.get_cloned(who) else { continue }
+        let vr = records[idx]
+        let revoked: bool = (try drip.ocap.principal_live(st, vr.verifier)).is_err() || !drip.ocap.chain_unrevoked(st, vr.cap)
+        let stale: bool = !revoked && current_seq > 0 && vr.subject_seq != current_seq
+        let state: str = if revoked { "revoked" } else if stale { "stale" } else { "standing" }
+        let comment: str = ""
+        let redacted: bool = false
+        for bl in blocks {
+            if bl.seq == vr.seq + 1 && bl.schema.as_str() == drip.state.VERDICT_SCHEMA {
+                if is_block_redacted(st, blobs, bl) {
+                    redacted = true
+                } else if blobs.text(bl.payload) is .Some(raw) {
+                    let body: str = match parse_verdict_text(raw) {
+                        .Some(pv) => pv.comment,
+                        .None => "",
+                    }
+                    if !body.is_empty() { comment = clip_text(note_line(body), 96) }
+                }
+                break
+            }
+        }
+        let item = BlockerVerdict { verifier: vr.verifier.clone(), passed: vr.passed, state: state.clone(), comment, redacted }
+        if state == "standing" { standing.push(item) } else { other.push(item) }
+    }
+    for x in other { standing.push(x.clone()) }
+    standing
+}
+
+/// Compact verdict outcome `(signal_class, label, bucket)` for an upstream blocker, where `bucket`
+/// is `"pass"`, `"fail"`, `"partial"`, `"stale"`, `"revoked"`, or `"pending"`.
+/// Handles failed-then-cancelled `verify=N` basins cleanly so cancelling a failed basin to unblock
+/// a gate does not mask its failure behind an amber `VERIFY 0/1` label.
+priv fn blocker_verdict_summary(st: drip.state.WorldState, k: drip.domain.NodeKey, verdicts: Vec<BlockerVerdict>, now: u64) -> Option<(str, str, str)> {
+    let vs = st.verdict_standing(k, now)
+    if !vs.failed.is_empty() {
+        let label = if vs.required > 0 { "VERIFY FAIL ${vs.passed.len()}/${vs.required}" } else { "FAIL (${vs.passed.len()} pass, ${vs.failed.len()} fail)" }
+        return .Some(("signal--red", label, "fail"))
+    }
+    let closed: bool = st.node(k) is .Some(m) && m.is_closed()
+    if closed && vs.passed.is_empty() && !verdicts.is_empty() {
+        let prior_fail: bool = false
+        let live_pass: u64 = 0
+        for vr in verdicts {
+            if vr.state == "revoked" { continue }
+            if !vr.passed { prior_fail = true } else { live_pass += 1 }
+        }
+        if prior_fail {
+            let label = if vs.required > 0 { "FAIL (${live_pass}/${vs.required}, closed)" } else { "FAIL (closed)" }
+            return .Some(("signal--red", label, "fail"))
+        }
+    }
+    if vs.required > 0 {
+        if vs.satisfied { return .Some(("signal--green", "PASS ${vs.passed.len()}/${vs.required}", "pass")) }
+        let bucket: str = if !vs.passed.is_empty() { "partial" } else { "pending" }
+        return .Some(("signal--amber", "VERIFY ${vs.passed.len()}/${vs.required}", bucket))
+    }
+    if !vs.passed.is_empty() {
+        return .Some(("signal--green", "PASS (${vs.passed.len()})", "pass"))
+    }
+    if !verdicts.is_empty() {
+        let stale: u64 = 0
+        for vr in verdicts { if vr.state == "stale" { stale += 1 } }
+        if stale > 0 { return .Some(("signal--amber", "${stale} stale", "stale")) }
+        return .Some(("signal--red", "revoked", "revoked"))
+    }
+    .None
+}
+
+/// Responsive side-by-side comparison grid of visible upstream blockers on a gate page, rendered
+/// directly above the gate decision form. Strictly respects OCap scoped visibility and payload
+/// redaction. Only offers `data-pick-winner` when `can_decide` is true and there are 2+ blockers.
+priv fn gate_matrix(
+    mut b: HtmlBuf,
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    v: Viewer,
+    n: drip.state.Node,
+    blockers: [drip.domain.NodeKey],
+    can_decide: bool,
+    now: u64,
+) {
+    if blockers.is_empty() { return }
+    let read_grant = (try drip.ocap.resolve(st, v.cap, 0)).ok()
+    let linked: Vec<str> = [s.key.as_str() for s in reachable_streams(st, read_grant)]
+    let can_pick: bool = can_decide && !n.is_closed() && blockers.len() >= 2
+    let cols_cls: str = if blockers.len() >= 3 { "gate-matrix gate-matrix--3" } else if blockers.len() == 2 { "gate-matrix gate-matrix--2" } else { "gate-matrix gate-matrix--1" }
+    b.open("div")
+    b.attr("class", "gate-matrix-wrap")
+    b.open("div")
+    b.attr("class", "gate-matrix-head")
+    b.elem("h3", "panel-head", if blockers.len() >= 2 { "Compare candidates (${blockers.len()})" } else { "Upstream candidate (1)" })
+    if can_pick { b.elem("span", "gate-matrix-hint", "Select a winner to prefill the approval comment.") }
+    b.close("div")
+    b.open("div")
+    b.attr("class", cols_cls)
+    b.attr("data-gate-matrix", "1")
+    let shown: u64 = 0
+    let size: u64 = 0
+    while shown < std.num.min(blockers.len(), GATE_LIST_MAX) && size < MATRIX_HTML_MAX {
+        let one: HtmlBuf = HtmlBuf.new()
+        gate_basin_card(mut one, st, blobs, blockers[shown], can_pick, linked, now)
+        let html = one.finish()
+        size += html.len()
+        shown += 1
+        b.html(html)
+    }
+    b.close("div")
+    if shown < blockers.len() { b.elem("p", "hint", "And ${blockers.len() - shown} more upstream blockers.") }
+    b.close("div")
+}
+
+/// One column in the side-by-side gate comparison grid (Velvet Glacier de-badged typography).
+priv fn gate_basin_card(
+    mut b: HtmlBuf,
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    k: drip.domain.NodeKey,
+    can_pick: bool,
+    linked: Vec<str>,
+    now: u64,
+) {
+    let .Some(m) = st.node(k) else { return }
+    let key_str = k.as_str()
+    let verdicts = blocker_verdicts(st, blobs, k)
+    let title_redacted = is_title_redacted(st, blobs, m)
+    b.open("article")
+    b.attr("class", "gate-basin")
+    b.attr("data-basin-key", key_str)
+    b.open("div")
+    b.attr("class", "gate-basin-top")
+    b.open("a")
+    b.attr("class", "gate-basin-key issue-key")
+    b.attr("href", node_path(k))
+    b.text(key_str)
+    b.close("a")
+    if label_value(m.labels, "basin") is .Some(bv) {
+        b.elem("span", "gate-basin-tag", "basin=${bv}")
+    }
+    b.open("span")
+    b.attr("class", "gate-basin-st")
+    status_dot(mut b, m.status())
+    b.text(m.status())
+    b.close("span")
+    b.close("div")
+    b.open("h4")
+    b.attr("class", "gate-basin-title")
+    b.open("a")
+    b.attr("href", node_path(k))
+    if title_redacted { b.elem("span", "muted", "Title redacted") } else { b.text(m.title) }
+    b.close("a")
+    b.close("h4")
+    // Verdict tally and verifier outcomes.
+    b.open("div")
+    b.attr("class", "gate-basin-verdicts")
+    b.open("div")
+    b.attr("class", "gate-basin-sub")
+    b.elem("span", "gate-basin-label", "Verdicts")
+    match blocker_verdict_summary(st, k, verdicts, now) {
+        .Some((sig_cls, label, _)) => b.elem("span", "signal ${sig_cls}", label),
+        .None => b.elem("span", "muted", "None"),
+    }
+    b.close("div")
+    if !verdicts.is_empty() {
+        b.open("ul")
+        b.attr("class", "gate-v-list")
+        for vr in verdicts {
+            b.open("li")
+            b.attr("class", "gate-v-item")
+            let (mark_cls, mark_word): (str, str) = if vr.state == "stale" {
+                ("gate-v-mark is-warn", if vr.passed { "PASS" } else { "FAIL" })
+            } else if vr.state == "revoked" {
+                ("gate-v-mark is-muted", if vr.passed { "PASS" } else { "FAIL" })
+            } else if vr.passed {
+                ("gate-v-mark is-good", "PASS")
+            } else {
+                ("gate-v-mark is-bad", "FAIL")
+            }
+            b.open("div")
+            b.attr("class", "gate-v-row")
+            b.elem("span", mark_cls, mark_word)
+            b.elem("span", "gate-v-who", clip_text(principal_name(st, vr.verifier), 24))
+            b.elem("span", "gate-v-state", vr.state)
+            b.close("div")
+            if vr.redacted {
+                b.elem("span", "signal signal--red", "redacted")
+            } else if !vr.comment.is_empty() {
+                b.elem("p", "gate-v-note", vr.comment)
+            }
+            b.close("li")
+        }
+        b.close("ul")
+    }
+    b.close("div")
+    // Parsed proof@1 card/excerpt.
+    b.open("div")
+    b.attr("class", "gate-basin-proof")
+    match newest_proof(st, k) {
+        .Some(bl) => {
+            b.open("div")
+            b.attr("class", "gate-basin-sub")
+            b.elem("span", "gate-basin-label", "proof@1")
+            b.open("span")
+            b.attr("class", "gate-basin-proof-meta")
+            b.elem("span", "muted", fmt_rel(std.num.min(bl.at, now), now))
+            b.open("a")
+            b.attr("href", "${node_path(k)}#block-${bl.seq}")
+            b.text("Open")
+            b.close("a")
+            b.close("span")
+            b.close("div")
+            b.open("div")
+            b.attr("class", "prose gate-basin-body")
+            if is_block_redacted(st, blobs, bl) {
+                b.elem("span", "signal signal--red", "redacted")
+            } else {
+                match blobs.text(bl.payload) {
+                    .Some(t) => proof_excerpt_html(mut b, t, linked),
+                    .None => b.elem("span", "muted", "Payload missing from the blob store."),
+                }
+            }
+            b.close("div")
+        },
+        .None => {
+            b.open("div")
+            b.attr("class", "gate-basin-sub")
+            b.elem("span", "gate-basin-label", "proof@1")
+            b.elem("span", "muted", "None yet")
+            b.close("div")
+        },
+    }
+    b.close("div")
+    if can_pick {
+        b.open("div")
+        b.attr("class", "gate-basin-act")
+        b.open("button")
+        b.attr("class", "btn btn--sm gate-pick")
+        b.attr("type", "button")
+        b.attr("data-pick-winner", key_str)
+        b.attr("data-winner-title", if title_redacted { "" } else { m.title.clone() })
+        b.attr("aria-pressed", "false")
+        b.text("Select winner")
+        b.close("button")
+        b.close("div")
+    }
+    b.close("article")
 }
 
 /// One piece of evidence, which folds without a script.
@@ -286,9 +643,13 @@ priv fn gate_exhibit(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
     b.close("p")
     b.open("div")
     b.attr("class", "prose")
-    match blobs.text(bl.payload) {
-        .Some(t) => if st.is_redacted(bl.payload) { b.elem("span", "badge badge--red", "redacted") } else { block_text_html(mut b, t, linked) },
-        .None => b.elem("span", "muted", "Payload missing from the blob store."),
+    if is_block_redacted(st, blobs, bl) {
+        b.elem("span", "badge badge--red", "redacted")
+    } else {
+        match blobs.text(bl.payload) {
+            .Some(t) => block_text_html(mut b, t, linked),
+            .None => b.elem("span", "muted", "Payload missing from the blob store."),
+        }
     }
     b.close("div")
     b.close("details")
@@ -370,13 +731,65 @@ pub fn gates_css() -> str {
 .gate-exhibit .prose{padding:var(--s-3)}
 .gate-panel .md-code pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .gate-form,.gate-refusal{margin-top:var(--s-4)}
+.split>div>.gate-panel{margin:0 0 var(--s-5)}
+.gate-evidence-fold{margin-top:var(--s-3)}
+.gate-evidence-fold>summary{padding:6px var(--s-3);font:500 var(--fs-1)/1.3 var(--mono);color:var(--muted)}
+.gate-matrix-wrap{margin-top:var(--s-4);padding-top:var(--s-4);border-top:var(--hair)}
+.gate-matrix-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:var(--s-1) var(--s-3)}
+.gate-matrix-head>.panel-head{margin:0}
+.gate-matrix-hint{font:400 var(--fs-1)/1.4 var(--sans);color:var(--muted)}
+.gate-matrix{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--s-3);margin-top:var(--s-3)}
+.gate-basin{display:flex;flex-direction:column;gap:var(--s-3);min-width:0;padding:var(--s-3);border:var(--hair-2);border-radius:var(--r-2);
+  background:var(--bg-1);transition:border-color .15s var(--ease),box-shadow .15s var(--ease),background-color .15s var(--ease)}
+.gate-basin:hover{border-color:var(--line-3)}
+.gate-basin.is-picked{border-color:var(--cyan-2);box-shadow:0 0 0 1px color-mix(in srgb,var(--cyan-2) 28%,transparent);
+  background:color-mix(in srgb,var(--cyan) 6%,var(--bg-1))}
+.gate-basin-top{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.gate-basin-key{font-weight:600;color:var(--iris)}
+.gate-basin-tag{font:500 var(--fs-0)/1.2 var(--mono);color:var(--muted);max-width:100%;overflow-wrap:anywhere}
+.gate-basin-st{margin-left:auto;display:inline-flex;align-items:center;gap:5px;font:500 var(--fs-0)/1 var(--mono);color:var(--muted);white-space:nowrap}
+.gate-basin-title{font:600 var(--fs-3)/1.3 var(--sans);color:var(--silk-pearl);overflow-wrap:anywhere}
+.gate-basin-title a{color:inherit}
+.gate-basin-title a:hover{color:var(--cyan)}
+.gate-basin-verdicts,.gate-basin-proof{display:flex;flex-direction:column;gap:var(--s-2);min-width:0;padding-top:var(--s-2);border-top:var(--hair)}
+.gate-basin-proof{flex:1}
+.gate-basin-sub{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s-2);font:500 var(--fs-0)/1.3 var(--mono)}
+.gate-basin-label{text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.gate-basin-proof-meta{display:inline-flex;align-items:center;gap:var(--s-2)}
+.gate-v-list{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}
+.gate-v-item{display:flex;flex-direction:column;gap:2px;min-width:0;font-size:var(--fs-1)}
+.gate-v-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.gate-v-mark{font:600 var(--fs-0)/1 var(--mono);letter-spacing:.04em}
+.gate-v-mark.is-good{color:var(--green)}
+.gate-v-mark.is-bad{color:var(--red)}
+.gate-v-mark.is-warn{color:var(--amber)}
+.gate-v-mark.is-muted{color:var(--muted)}
+.gate-v-who{color:var(--text-2);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gate-v-state{margin-left:auto;font:500 var(--fs-0)/1 var(--mono);color:var(--muted)}
+.gate-v-note{color:var(--muted);font-size:var(--fs-1);line-height:1.4;overflow-wrap:anywhere}
+.gate-basin-body{font-size:var(--fs-1);line-height:1.5;white-space:normal}
+.gate-basin-body .facts{margin-bottom:var(--s-2)}
+.gate-basin-body .fact{min-height:20px;padding:2px 6px;font-size:var(--fs-0)}
+.gate-basin-body .fold{margin-top:var(--s-2)}
+.gate-basin-body .fold>summary{padding:5px var(--s-2);font-size:var(--fs-0)}
+.gate-json-sig{margin:0 0 4px;font:600 var(--fs-0)/1.3 var(--mono)}
+.gate-json-excerpt{margin:0;color:var(--text-2);font-size:var(--fs-1);line-height:1.45;overflow-wrap:anywhere}
+.gate-basin-act{margin-top:auto;padding-top:var(--s-2);border-top:var(--hair)}
+.gate-pick{width:100%;justify-content:center;min-height:36px;border-color:var(--line-3)}
+.gate-pick:hover{border-color:var(--cyan-2);color:var(--cyan)}
+.gate-pick[aria-pressed="true"]{border-color:var(--cyan);background:var(--cyan-wash);color:var(--cyan);font-weight:600}
 .gate-actions{display:flex;flex-direction:column;gap:12px}
 .gate-actions .btn{justify-content:center;width:100%;height:auto;min-height:48px;font-size:var(--fs-3);font-weight:600}
 .gate-yes,.gate-yes:hover{border-color:var(--green);background:var(--green);color:#04231a}
 .gate-no{border-color:var(--red);color:var(--red)}
 .gate-no:hover{border-color:var(--red);background:var(--red-wash)}
 .gate-form[aria-busy="true"] .btn{opacity:.75;cursor:progress}
-@media (max-width:720px){.gate-actions{position:fixed;left:0;right:0;bottom:calc(56px + env(safe-area-inset-bottom,0px));z-index:10;
+@media (min-width:721px){.gate-matrix--2,.gate-matrix--3{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .split>div>.gate-panel .gate-actions{flex-direction:row}.split>div>.gate-panel .gate-actions .btn{max-width:240px}}
+@media (min-width:1081px){.split:has(.gate-matrix){grid-template-columns:minmax(0,1fr) 272px}}
+@media (min-width:1400px){.gate-matrix--3{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:720px){.gate-pick{min-height:44px;font-size:var(--fs-2)}
+  .gate-actions{position:fixed;left:0;right:0;bottom:calc(56px + env(safe-area-inset-bottom,0px));z-index:10;
   padding:12px max(12px,env(safe-area-inset-right,0px)) 12px max(12px,env(safe-area-inset-left,0px));border-top:var(--hair-2);background:var(--bg-1)}
   .gate-form .textarea{font-size:16px;scroll-margin:64px 0 220px}
   .content:has(.gate-actions){padding-bottom:calc(220px + env(safe-area-inset-bottom,0px))}}

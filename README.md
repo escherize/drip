@@ -5,7 +5,7 @@ drip is a single-binary work graph, event log, and capability layer for people r
 When several agents work on a repo at once, listing tasks is the easy part. Four harder problems show up quickly:
 
 1. **Authority boundaries** — keeping a worker inside its subtree and stopping runaway sub-agent loops.
-2. **Independent verification** — stopping a builder (or any bot it spawns) from marking its own work done.
+2. **Independent verification** — gating completion on independent deterministic eval/oracle bots (and optional reviewers) while stopping any builder or spawned child from marking its own work done.
 3. **Human-only approvals** — holding deploys, migrations, and deletions until a person signs off on the exact evidence.
 4. **Catching up after stepping away** — seeing what finished, what is waiting on you (and why), and rewinding any run across harnesses.
 
@@ -64,12 +64,17 @@ drip revoke cap_...          # immediately invalidates this cap, every descendan
 
 ### 2. Agents self-grading broken work → Independent `verify` right + sealed `VerdictProof`
 
-Mark work with `--verify` (`verify=1`) or `--verifiers 3` (`verify=3`) for a multi-model review panel (e.g., Codex + Antigravity + Claude) minted with only `--rights read,verify`. The kernel refuses any builder **and any bot it spawns at any depth** from verifying (`self_verification` / `descendant_verification`), and refuses early closes, stripping/lowering `verify=N`, or forging `verdict@1`. A `FAIL` vetoes auto-close and bounces `in-review` → `todo`; editing work advances `subject_seq` so prior passes go stale; reaching quorum auto-closes to `done` without ever granting verifiers `write` or `claim`; revoking a verifier drops its standing pass live:
+Start with **independent deterministic eval/oracle bots** — CI test suites, DST/fuzz runners, benchmarks, or Playwright checks (such as `scripts/drip-verify-ci.sh`) minted with only `--rights read,verify` — as your primary, zero-hallucination separation-of-duty verifier (`--verify` sets `verify=1`). When an issue also warrants subjective design or security judgment, layer on optional cross-model LLM reviewers with `--verifiers N` (for example `--verifiers 3`: a CI/fuzz oracle plus two independent model reviewers). The kernel refuses any builder **and any bot it spawns at any depth** from verifying (`self_verification` / `descendant_verification`), and refuses early closes, stripping/lowering `verify=N`, or forging `verdict@1`. A `FAIL` vetoes auto-close and bounces `in-review` → `todo`; editing work advances `subject_seq` so prior passes go stale; reaching quorum auto-closes to `done` without ever granting verifiers `write` or `claim`; revoking a verifier drops its standing pass live:
 
 ```sh
-drip new "Ship constant-time HMAC verifier" --parent SEC-1 --verifiers 3
-drip spawn codex-rev --under SEC-3 --rights read,verify --depth 0 --ttl 4h --save-profile codex-rev
-drip --profile codex-rev verify SEC-3 --pass --expected-seq 37 --comment "Branchless XOR loop verified."
+# Primary layer: deterministic CI/eval oracle with read,verify only
+drip new "Ship constant-time HMAC verifier" --parent SEC-1 --verify
+drip spawn ci-oracle --under SEC-1 --rights read,verify --depth 0 --ttl 8h --save-profile ci-oracle
+scripts/drip-verify-ci.sh --profile ci-oracle --under SEC-1 --once --cmd "make test"
+
+# Optional second layer: combine the oracle with cross-model LLM reviewers (--verifiers 3)
+drip new "Audit constant-time HMAC verifier" --parent SEC-1 --verifiers 3
+drip spawn claude-rev --under SEC-3 --rights read,verify --depth 0 --ttl 4h --save-profile claude-rev
 drip --profile claude-rev verify SEC-3 --fail --expected-seq 37 --comment "Early return leaks MAC length."
 ```
 
@@ -121,7 +126,7 @@ Every recipe in [docs/recipes.md](docs/recipes.md) was executed end-to-end again
 
 | Recipe | What it proves end-to-end |
 | --- | --- |
-| [Independent verification & multi-model review panels](docs/recipes/independent-verification.md) | `--verify` / `--verifiers 3` quorum, `self_verification` & `descendant_verification` refusals, `FAIL` veto + bounce to `todo`, `subject_seq` invalidation, auto-close, and live pass drop on `drip revoke`. |
+| [Independent verification: deterministic oracles & review panels](docs/recipes/independent-verification.md) | Mechanical CI/eval oracles (`scripts/drip-verify-ci.sh`, `--verify`) + optional multi-model panels (`--verifiers 3`), `self_verification` & `descendant_verification` refusals, `FAIL` veto + bounce to `todo`, `subject_seq` invalidation, auto-close, and live pass drop on `drip revoke`. |
 | [Gate irreversible actions on human approval](docs/recipes/gate-on-human-approval.md) | `kind=gate` blocking bots from claiming or deciding, human `--approve --expected-seq`, `--check && CMD`, and post-approval evidence invalidation. |
 | [Scoped, revocable access to one subtree](docs/recipes/scoped-contractor-access.md) | Read-only leaf bot, `--depth 1` delegating bot attenuating a child, and one ancestor `drip revoke` cutting off both and dropping leases. |
 | [Multiple coding harnesses on one shared DAG](docs/recipes/multi-harness-dag.md) | Claude, Codex, and Antigravity profiles sharing one milestone, race-free leases, `finding@1` handoffs, `drip log --verify`, and `/api/v1/replay?at=SEQ`. |
@@ -150,7 +155,7 @@ Every mutating kernel command takes compiler-sealed `linear struct` witnesses fr
 - **`HeldClaimProof`** — Caller holds the live exclusive lease and presents the current fencing token (blocking stale zombies).
 - **`AttenuationProof`** — Every delegated or spawned child capability strictly narrows (`C' <= C`) scope, rights, `max_bot_depth`, and TTL.
 - **`ApprovalProof`** — Gate decision comes from a live human principal (`Person`, never a bot) pinned to the gate's current `subject_seq`.
-- **`VerdictProof`** — Independent `Right.Verify` decision pinned to `subject_seq`, barring self-verification and descendant-verification at any bot depth.
+- **`VerdictProof`** — Independent `Right.Verify` decision (from deterministic eval/oracle bots or optional reviewers) pinned to `subject_seq`, barring self-verification and descendant-verification at any bot depth.
 
 ## Connect agents over MCP (19 tools) or CLI
 
@@ -162,17 +167,8 @@ claude mcp add drip -- drip mcp --profile worker-1
 
 `drip mcp` exposes up to **19 tools** filtered to the profile's rights (including `drip_verify`, `drip_request_approval`, `drip_check_gate`, `drip_spawn_worker`, `drip_revoke_worker`, and `drip_search`) and is compiler-restricted from running commands or reading local files. See [docs/MCP.md](docs/MCP.md) for Claude Code, Antigravity, Codex, and Cursor setups.
 
-## Hosting & bundled skills
+## Hosting & bundled skill
 
 Run `scripts/install-systemd.sh --dry-run` to inspect a persistent Linux user `systemd` unit, and `drip backup drip-backup.db` for verified live SQLite copies. Human web sign-in uses capability tokens by default, with optional GitHub OAuth (`DRIP_GITHUB_CLIENT_ID`, `DRIP_GITHUB_CLIENT_SECRET`, explicit `DRIP_GITHUB_MAP`, and a dedicated revocable `DRIP_AUTH_ROOT_TOKEN`) and Tailscale Serve (`DRIP_TRUST_TAILSCALE=1` on isolated loopback hosts that do not run untrusted local bots).
 
-Install all 6 bundled skills into `.agents/skills`, `.claude/skills`, or `.cursor/skills` with `drip skill --install`:
-
-| Skill | Use it to |
-| --- | --- |
-| [drip](skills/drip/SKILL.md) | Navigate, claim, record evidence, and handle scoped credentials. |
-| [drip-coordinator](skills/drip-coordinator/SKILL.md) | Decompose goals, delegate ready units, and review submissions. |
-| [drip-worker](skills/drip-worker/SKILL.md) | Execute a bounded assignment and hand it off cleanly. |
-| [drip-pstack](skills/drip-pstack/SKILL.md) | Run pstack playbooks and preserve their verification verdicts. |
-| [drip-views](skills/drip-views/SKILL.md) | Write declarative `ViewSpec` views and workflow conventions. |
-| [drip-verify](skills/drip-verify/SKILL.md) | Run `pkg/verify` model checks, replay logs, and verify multi-actor flows. |
+Install the bundled entry skill into `.agents/skills`, `.claude/skills`, or `.cursor/skills` with `drip skill --install` ([skills/drip/SKILL.md](skills/drip/SKILL.md)) — agents discover the rest directly from `drip status --json`, `drip --help`, `drip <cmd> --help`, and structured `--json-errors` hints.

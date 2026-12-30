@@ -1,0 +1,1677 @@
+/// Seeded Deterministic Simulation Testing (DST) harness for the `drip` kernel.
+///
+/// Drives the real `drip.engine.Engine` (`EventStore.Memory` + `Clock.Manual` + `IdGen.Counter`)
+/// across deterministic SplitMix64 seeds with a multi-role swarm:
+///   - root human (`Founder`) + 2nd human (`HumanTwo`, invitable/revocable)
+///   - planner bot (depth 2) -> builder bot (depth 1) -> child verifier bot (depth 0, `read,verify`)
+///   - leaf worker bots (depth 0, including expiring capabilities)
+///   - independent top-level verifier bots (depth 0, `read,verify`)
+///
+/// Exercises randomized interleavings of issue/subtree creation, `blocks` edges & cycle attempts,
+/// `claim_ready`/`acquire_claim` with varying TTLs, clock advances causing lease expiry & takeover,
+/// stale-fence zombie writes, independent `PASS`/`FAIL` verdicts, self- and descendant-verify
+/// attacks, subject-advancing edits invalidating prior passes, `kind=gate` creation + bot bypass
+/// attempts + human approvals/rejections + `UseGate` + evidence-change invalidation, cascading
+/// ancestor capability/principal revocations, and mid-run `RedactPayload`.
+///
+/// Asserts full chain/payload integrity, full replay equivalence, point-in-time `Timeline` Merkle
+/// root agreement, DAG acyclicity, live-lease authority soundness, transitive revocation, and
+/// independent log-level gate & verification invariants after every step and at the end of every
+/// seed.
+namespace drip.dst_tests
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic PRNG (SplitMix64)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct Rng {
+    state: u64
+}
+
+priv fn Rng.from_seed(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+@overflow(wrap)
+priv fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e3779b97f4a7c15u64
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+priv fn Rng.pick(mut r: Rng, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    r.next_u64() % bound
+}
+
+priv fn Rng.range(mut r: Rng, lo: u64, hi_inclusive: u64) -> u64 {
+    if hi_inclusive <= lo { return lo }
+    lo + r.pick(hi_inclusive - lo + 1)
+}
+
+priv fn Rng.chance(mut r: Rng, num: u64, den: u64) -> bool {
+    r.pick(den) < num
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domain & Rights Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn sk(s: str) -> drip.domain.StreamKey fails { drip.engine.EngineError } {
+    drip.domain.StreamKey.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+priv fn title(s: str) -> drip.domain.NonEmptyTitle fails { drip.engine.EngineError } {
+    drip.domain.NonEmptyTitle.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+priv fn schema(s: str) -> drip.domain.SchemaTag fails { drip.engine.EngineError } {
+    drip.domain.SchemaTag.parse(s) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+}
+
+priv fn planner_rights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true, verify: true }
+}
+
+priv fn worker_rights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true }
+}
+
+priv fn verify_rights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, verify: true }
+}
+
+priv fn human_rights() -> drip.ocap.CapRights {
+    drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true, grant: true, verify: true }
+}
+
+priv fn cap_req(
+    scope: drip.ocap.CapScope,
+    rights: drip.ocap.CapRights,
+    depth: u8,
+    expires_at: Option<u64>,
+    kind: drip.ocap.MintKind,
+) -> drip.ocap.CapRequest {
+    drip.ocap.CapRequest { scope: scope.clone(), rights, max_bot_depth: depth, expires_at, kind }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simulation Model
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ActorRole {
+    Founder
+    Human
+    Planner
+    Builder
+    Worker
+    IndepVerifier
+    ChildVerifier
+}
+
+priv struct SimActor {
+    id: drip.domain.PrincipalId
+    cap: drip.domain.CapId
+    token: drip.domain.RawToken
+    role: ActorRole
+    parent_cap: Option<drip.domain.CapId>
+    creator: Option<drip.domain.PrincipalId>
+    expires_at: Option<u64>
+}
+
+priv struct ClaimRecord {
+    node: drip.domain.NodeKey
+    actor_idx: u64
+    fence: u64
+    lease: u64
+    expires_at: u64
+}
+
+priv struct ZombieFence {
+    node: drip.domain.NodeKey
+    actor_idx: u64
+    fence: u64
+}
+
+@derive(Eq, Show)
+priv struct SimStats {
+    steps: u64 = 0
+    nodes_created: u64 = 0
+    subtrees_created: u64 = 0
+    blocks_edges_added: u64 = 0
+    cycles_rejected: u64 = 0
+    claims_ready: u64 = 0
+    claims_direct: u64 = 0
+    lease_takeovers: u64 = 0
+    zombie_writes_rejected: u64 = 0
+    unfenced_writes_rejected: u64 = 0
+    verdicts_pass: u64 = 0
+    verdicts_fail: u64 = 0
+    verdicts_auto_closed: u64 = 0
+    self_verify_rejected: u64 = 0
+    descendant_verify_rejected: u64 = 0
+    verify_invalidated_by_edit: u64 = 0
+    verify_bypass_rejected: u64 = 0
+    stale_subject_rejected: u64 = 0
+    gates_created: u64 = 0
+    gate_bot_attacks_rejected: u64 = 0
+    gates_approved: u64 = 0
+    gates_rejected: u64 = 0
+    gates_used: u64 = 0
+    gate_double_use_rejected: u64 = 0
+    gate_changed_invalidations: u64 = 0
+    approver_revoked_gates: u64 = 0
+    cascading_revokes: u64 = 0
+    revoked_descendants_killed: u64 = 0
+    revoked_leases_killed: u64 = 0
+    revoked_verdicts_invalidated: u64 = 0
+    redactions: u64 = 0
+    redaction_auth_rejected: u64 = 0
+    point_in_time_checks: u64 = 0
+    invariant_checks: u64 = 0
+}
+
+priv fn SimStats.add(mut dst: SimStats, src: SimStats) {
+    dst.steps += src.steps
+    dst.nodes_created += src.nodes_created
+    dst.subtrees_created += src.subtrees_created
+    dst.blocks_edges_added += src.blocks_edges_added
+    dst.cycles_rejected += src.cycles_rejected
+    dst.claims_ready += src.claims_ready
+    dst.claims_direct += src.claims_direct
+    dst.lease_takeovers += src.lease_takeovers
+    dst.zombie_writes_rejected += src.zombie_writes_rejected
+    dst.unfenced_writes_rejected += src.unfenced_writes_rejected
+    dst.verdicts_pass += src.verdicts_pass
+    dst.verdicts_fail += src.verdicts_fail
+    dst.verdicts_auto_closed += src.verdicts_auto_closed
+    dst.self_verify_rejected += src.self_verify_rejected
+    dst.descendant_verify_rejected += src.descendant_verify_rejected
+    dst.verify_invalidated_by_edit += src.verify_invalidated_by_edit
+    dst.verify_bypass_rejected += src.verify_bypass_rejected
+    dst.stale_subject_rejected += src.stale_subject_rejected
+    dst.gates_created += src.gates_created
+    dst.gate_bot_attacks_rejected += src.gate_bot_attacks_rejected
+    dst.gates_approved += src.gates_approved
+    dst.gates_rejected += src.gates_rejected
+    dst.gates_used += src.gates_used
+    dst.gate_double_use_rejected += src.gate_double_use_rejected
+    dst.gate_changed_invalidations += src.gate_changed_invalidations
+    dst.approver_revoked_gates += src.approver_revoked_gates
+    dst.cascading_revokes += src.cascading_revokes
+    dst.revoked_descendants_killed += src.revoked_descendants_killed
+    dst.revoked_leases_killed += src.revoked_leases_killed
+    dst.revoked_verdicts_invalidated += src.revoked_verdicts_invalidated
+    dst.redactions += src.redactions
+    dst.redaction_auth_rejected += src.redaction_auth_rejected
+    dst.point_in_time_checks += src.point_in_time_checks
+    dst.invariant_checks += src.invariant_checks
+}
+
+@derive(Copy, Eq)
+priv struct SimConfig {
+    seed: u64
+    steps: u64
+    chaos: bool
+}
+
+priv struct Sim {
+    seed: u64
+    eng: drip.engine.Engine
+    stream: drip.domain.StreamKey
+    actors: Vec<SimActor>
+    claims: Vec<ClaimRecord>
+    zombies: Vec<ZombieFence>
+    recorded_roots: Vec<merkle.Digest>
+    timeline: drip.state.Timeline
+    next_seq_tag: u64
+    stats: SimStats
+    chaos: bool
+}
+
+priv fn Sim.founder(sim: Sim) -> SimActor { sim.actors[0].clone() }
+
+priv fn Sim.record_roots(mut sim: Sim) needs { drip.engine.EventStore } fails { drip.engine.EngineError } {
+    let events = sim.eng.events()?
+    while sim.recorded_roots.len() < events.len() {
+        let i = sim.recorded_roots.len()
+        sim.recorded_roots.push(events[i].root)
+    }
+}
+
+priv fn Sim.spawn_actor(
+    mut sim: Sim,
+    parent_idx: u64,
+    name: str,
+    role: ActorRole,
+    scope: drip.ocap.CapScope,
+    rights: drip.ocap.CapRights,
+    depth: u8,
+    expires_at: Option<u64>,
+) -> Option<u64> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let parent = sim.actors[parent_idx]
+    let req = cap_req(scope, rights, depth, expires_at, .BotSpawn)
+    let r = try sim.eng.run(parent.token, .SpawnBot { display: title(name)?, request: req })
+    let .Ok(.Spawned(sp)) = r else { return .None }
+    let idx = sim.actors.len()
+    sim.actors.push(SimActor {
+        id: sp.bot,
+        cap: sp.cap,
+        token: sp.token,
+        role,
+        parent_cap: .Some(parent.cap.clone()),
+        creator: .Some(parent.id.clone()),
+        expires_at,
+    })
+    .Some(idx)
+}
+
+priv fn Sim.invite_human(
+    mut sim: Sim,
+    parent_idx: u64,
+    name: str,
+    scope: drip.ocap.CapScope,
+    rights: drip.ocap.CapRights,
+    depth: u8,
+    expires_at: Option<u64>,
+) -> Option<u64> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let parent = sim.actors[parent_idx]
+    let req = cap_req(scope, rights, depth, expires_at, .Delegate)
+    let r = try sim.eng.run(parent.token, .InvitePerson { display: title(name)?, request: req })
+    let .Ok(.Invited(inv)) = r else { return .None }
+    let idx = sim.actors.len()
+    sim.actors.push(SimActor {
+        id: inv.person,
+        cap: inv.cap,
+        token: inv.token,
+        role: .Human,
+        parent_cap: .Some(parent.cap.clone()),
+        creator: .None,
+        expires_at,
+    })
+    .Some(idx)
+}
+
+priv fn Sim.init(cfg: SimConfig, mut rng: Rng) -> Sim
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let b = eng.bootstrap_workspace(title("Founder")?)?
+    let stream = sk("DRIP")?
+    let _ = eng.run(b.token, .CreateStream { key: stream.clone(), title: title("Drip DST")? })?
+    let sim = Sim {
+        seed: cfg.seed,
+        eng,
+        stream: stream.clone(),
+        actors: [SimActor {
+            id: b.founder,
+            cap: b.root_cap,
+            token: b.token,
+            role: .Founder,
+            parent_cap: .None,
+            creator: .None,
+            expires_at: .None,
+        }],
+        claims: [],
+        zombies: [],
+        recorded_roots: [],
+        timeline: drip.state.Timeline.spaced(rng.range(2, 6)),
+        next_seq_tag: 1,
+        stats: SimStats {},
+        chaos: cfg.chaos,
+    }
+    let scope = drip.ocap.CapScope.stream_only(stream)
+    // 2nd human (can decide gates, edit, verify, delegate, and be revoked in chaos/revoke steps).
+    let h2 = sim.invite_human(0, "HumanTwo", scope, human_rights(), 4, .None)?
+    let h2_idx = h2 ?? 0
+    // Planner bot (depth 2) spawned by founder or HumanTwo.
+    let planner_parent: u64 = if rng.chance(1, 2) { h2_idx } else { 0 }
+    let planner = sim.spawn_actor(planner_parent, "planner_init", .Planner, scope, planner_rights(), 2, .None)?
+    let planner_idx = planner ?? 0
+    // Builder bot (depth 1) under planner.
+    let builder = sim.spawn_actor(planner_idx, "builder_init", .Builder, scope, planner_rights(), 1, .None)?
+    let builder_idx = builder ?? planner_idx
+    // Child verifier bot (depth 0, read+verify) spawned by builder (descendant of builder!).
+    let _ = sim.spawn_actor(builder_idx, "childver_init", .ChildVerifier, scope, verify_rights(), 0, .None)?
+    // Leaf worker 1 under planner (depth 0).
+    let _ = sim.spawn_actor(planner_idx, "worker_p_init", .Worker, scope, worker_rights(), 0, .None)?
+    // Leaf worker 2 under founder (depth 0, optionally expiring to exercise CapExpired).
+    let w2_exp: Option<u64> = if cfg.chaos { .Some(drip.engine.Clock.now() + rng.range(45, 90)) } else { .None }
+    let _ = sim.spawn_actor(0, "worker_f_init", .Worker, scope, worker_rights(), 0, w2_exp)?
+    // Independent top-level verifier bots (read+verify, depth 0), not descending from planner/builder.
+    let _ = sim.spawn_actor(0, "indep_v1", .IndepVerifier, scope, verify_rights(), 0, .None)?
+    let _ = sim.spawn_actor(0, "indep_v2", .IndepVerifier, scope, verify_rights(), 0, .None)?
+    sim.record_roots()?
+    sim
+}
+
+priv fn Sim.actor_live(sim: Sim, idx: u64) -> bool needs { drip.engine.Clock } {
+    (try sim.eng.whoami(sim.actors[idx].token)).is_ok()
+}
+
+priv fn Sim.live_actors_with_role(sim: Sim, role: ActorRole) -> Vec<u64> needs { drip.engine.Clock } {
+    let out: Vec<u64> = []
+    for i in 0..sim.actors.len() {
+        if sim.actors[i].role == role && sim.actor_live(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Sim.live_workers(sim: Sim) -> Vec<u64> needs { drip.engine.Clock } {
+    let out: Vec<u64> = []
+    for i in 0..sim.actors.len() {
+        let r = sim.actors[i].role
+        let can_work = r == ActorRole.Worker || r == ActorRole.Builder || r == ActorRole.Planner || r == ActorRole.Human || r == ActorRole.Founder
+        if can_work && sim.actor_live(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Sim.live_bots(sim: Sim) -> Vec<u64> needs { drip.engine.Clock } {
+    let out: Vec<u64> = []
+    for i in 0..sim.actors.len() {
+        let r = sim.actors[i].role
+        if r != ActorRole.Founder && r != ActorRole.Human && sim.actor_live(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Sim.live_humans(sim: Sim) -> Vec<u64> needs { drip.engine.Clock } {
+    let out: Vec<u64> = []
+    for i in 0..sim.actors.len() {
+        let r = sim.actors[i].role
+        if (r == ActorRole.Founder || r == ActorRole.Human) && sim.actor_live(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn Sim.actor_idx_of(sim: Sim, id: drip.domain.PrincipalId) -> Option<u64> {
+    for i in 0..sim.actors.len() {
+        if sim.actors[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Records a newly acquired claim and promotes any superseded claim on `node` into `sim.zombies`.
+priv fn Sim.track_claim(mut sim: Sim, actor_idx: u64, c: drip.state.Claim) {
+    let prev_taken = false
+    for rec in sim.claims {
+        if rec.node == c.node && rec.fence < c.fence {
+            sim.zombies.push(ZombieFence { node: c.node.clone(), actor_idx: rec.actor_idx, fence: rec.fence })
+            if rec.actor_idx != actor_idx { prev_taken = true }
+        }
+    }
+    if prev_taken { sim.stats.lease_takeovers += 1 }
+    sim.claims.push(ClaimRecord {
+        node: c.node.clone(),
+        actor_idx,
+        fence: c.fence,
+        lease: c.lease,
+        expires_at: c.expires_at,
+    })
+}
+
+priv fn Sim.next_tag(mut sim: Sim) -> u64 {
+    let t = sim.next_seq_tag
+    sim.next_seq_tag += 1
+    t
+}
+
+// ---------------------------------------------------------------------------------------------
+// Randomized Operations
+// ---------------------------------------------------------------------------------------------
+
+priv fn op_create_node(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let actors = sim.live_workers()
+    if actors.is_empty() { return }
+    let actor_idx = actors[rng.pick(actors.len())]
+    let actor = sim.actors[actor_idx]
+    let nodes = sim.eng.nodes()
+    let parent: Option<drip.domain.NodeKey> = .None
+    if !nodes.is_empty() && rng.chance(3, 5) {
+        let p = nodes[rng.pick(nodes.len())]
+        if !p.is_gate() { parent = .Some(p.key.clone()) }
+    }
+    let tag = sim.next_tag()
+    let labels: Vec<drip.event.Label> = []
+    let prio = rng.range(1, 4)
+    labels.push(drip.event.Label.of("priority", "${prio}"))
+    let roll = rng.pick(10)
+    let is_gate = false
+    if roll < 2 {
+        labels.push(drip.event.Label.of("kind", "gate"))
+        is_gate = true
+    } else if roll < 5 {
+        labels.push(drip.event.Label.of("verify", "1"))
+    } else if roll < 7 {
+        labels.push(drip.event.Label.of("verify", "2"))
+    }
+    let body: Option<str> = if rng.chance(1, 2) { .Some("Spec body for item ${tag} seed ${sim.seed}") } else { .None }
+    let res = try sim.eng.run(actor.token, .CreateNode {
+        stream: sim.stream.clone(),
+        parent: parent.clone(),
+        title: title("Item ${tag} (s${sim.seed})")?,
+        labels,
+        body,
+    })
+    if res is .Ok(.Node(k)) {
+        sim.stats.nodes_created += 1
+        if parent is .Some(_) { sim.stats.subtrees_created += 1 }
+        if is_gate {
+            sim.stats.gates_created += 1
+            // Optionally block an existing open non-gate task behind this new gate.
+            if !nodes.is_empty() && rng.chance(2, 3) {
+                let target = nodes[rng.pick(nodes.len())]
+                if !target.is_closed() && !target.is_gate() {
+                    let _ = try sim.eng.run(sim.founder().token, .AddEdge { from: k.clone(), to: target.key.clone(), kind: .Blocks })
+                }
+            }
+        }
+    }
+}
+
+priv fn op_edges_and_cycles(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    let nodes = sim.eng.nodes()
+    if nodes.len() < 2 { return }
+    let founder = sim.founder()
+    let dag = sim.eng.state().dag()
+
+    // 1. Deliberately attempt a cycle (descendant -> ancestor, reverse blocks edge, or self-loop).
+    let edges = dag.edges()
+    if !edges.is_empty() && rng.chance(2, 3) {
+        let (from, to, _k) = edges[rng.pick(edges.len())]
+        let before = sim.eng.seq()
+        let cyc = try sim.eng.run(founder.token, .AddEdge { from: to.clone(), to: from.clone(), kind: .Blocks })
+        assert cyc is .Err(.Dag(.Cycle { .. }))
+        assert sim.eng.seq() == before
+        sim.stats.cycles_rejected += 1
+    } else {
+        let n = nodes[rng.pick(nodes.len())].key
+        let before = sim.eng.seq()
+        let self_loop = try sim.eng.run(founder.token, .AddEdge { from: n.clone(), to: n.clone(), kind: .Blocks })
+        assert self_loop is .Err(.Dag(.SelfLoop { .. }))
+        assert sim.eng.seq() == before
+        sim.stats.cycles_rejected += 1
+    }
+
+    // 2. Also test bot trying to unlink a gate's `blocks` edge (must fail with NotAPerson).
+    for e in edges {
+        let (from, to, kind) = e
+        if kind == drip.event.EdgeKind.Blocks && sim.eng.state().is_gate(from) {
+            let bots = sim.live_bots()
+            for bi in bots {
+                let b = sim.actors[bi]
+                if b.role == ActorRole.Planner || b.role == ActorRole.Builder || b.role == ActorRole.Worker {
+                    let before = sim.eng.seq()
+                    let unlink = try sim.eng.run(b.token, .RemoveEdge { from: from.clone(), to: to.clone(), kind: .Blocks })
+                    assert unlink is .Err(.Gate(.NotAPerson { .. }))
+                    assert sim.eng.seq() == before
+                    sim.stats.gate_bot_attacks_rejected += 1
+                    break
+                }
+            }
+            break
+        }
+    }
+
+    // 3. Try adding a valid `blocks` edge between two distinct nodes (or removing one).
+    if rng.chance(1, 5) && !edges.is_empty() {
+        let (from, to, kind) = edges[rng.pick(edges.len())]
+        if kind == drip.event.EdgeKind.Blocks {
+            let _ = try sim.eng.run(founder.token, .RemoveEdge { from: from.clone(), to: to.clone(), kind: .Blocks })
+        }
+        return
+    }
+    let a = nodes[rng.pick(nodes.len())].key
+    let b = nodes[rng.pick(nodes.len())].key
+    if a == b { return }
+    let before = sim.eng.seq()
+    let r = try sim.eng.run(founder.token, .AddEdge { from: a.clone(), to: b.clone(), kind: .Blocks })
+    match r {
+        .Ok(_) => { sim.stats.blocks_edges_added += 1 },
+        .Err(.Dag(.Cycle { .. })) => {
+            assert sim.eng.seq() == before
+            sim.stats.cycles_rejected += 1
+        },
+        _ => {},
+    }
+}
+
+priv fn op_claim_work(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    let workers = sim.live_workers()
+    if workers.is_empty() { return }
+    let actor_idx = workers[rng.pick(workers.len())]
+    let actor = sim.actors[actor_idx]
+    let ttl = rng.range(12, 48)
+
+    if rng.chance(1, 2) {
+        let r = try sim.eng.run(actor.token, .ClaimReady {
+            stream: .Some(sim.stream.clone()),
+            under: .None,
+            labels: [],
+            ttl,
+        })
+        if r is .Ok(.Claimed(c)) {
+            sim.stats.claims_ready += 1
+            sim.track_claim(actor_idx, c)
+            return
+        }
+    }
+
+    // Direct AcquireClaim on an open non-gate node (or intentionally testing conflict/gate guard).
+    let nodes = sim.eng.nodes()
+    if nodes.is_empty() { return }
+    let target = nodes[rng.pick(nodes.len())]
+    let before = sim.eng.seq()
+    let r = try sim.eng.run(actor.token, .AcquireClaim { node: target.key.clone(), ttl })
+    match r {
+        .Ok(.Claimed(c)) => {
+            sim.stats.claims_direct += 1
+            sim.track_claim(actor_idx, c)
+        },
+        .Err(.Gate(.Guarded { .. })) => {
+            assert sim.eng.seq() == before
+            if actor.role != ActorRole.Founder && actor.role != ActorRole.Human {
+                sim.stats.gate_bot_attacks_rejected += 1
+            }
+        },
+        _ => {
+            assert sim.eng.seq() == before
+        },
+    }
+}
+
+priv fn op_work_on_claimed(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let now = drip.engine.Clock.now()
+    let live = sim.eng.state().live_claims(now)
+    if live.is_empty() { return }
+    let c = live[rng.pick(live.len())]
+    let .Some(holder_idx) = sim.actor_idx_of(c.holder) else { return }
+    if !sim.actor_live(holder_idx) { return }
+    let holder = sim.actors[holder_idx]
+    let tag = sim.next_tag()
+
+    // First verify that an unfenced non-note write on a claimed node is refused!
+    if rng.chance(1, 3) {
+        let before = sim.eng.seq()
+        let unfenced = try sim.eng.run(holder.token, .UpdateNode {
+            node: c.node.clone(),
+            title: .None,
+            set: [drip.event.Label.of("tag", "v${tag}")],
+            clear: [],
+            fence: .None,
+        })
+        assert unfenced is .Err(.Conflict { .. })
+        assert sim.eng.seq() == before
+        sim.stats.unfenced_writes_rejected += 1
+    }
+
+    let action = rng.pick(6)
+    if action == 0 {
+        // Renew lease with valid fence.
+        let ttl = rng.range(15, 60)
+        let r = try sim.eng.run(holder.token, .RenewClaim { node: c.node.clone(), ttl, fence: .Some(c.fence) })
+        assert r is .Ok(.Claimed(_))
+    } else if action == 1 {
+        // Append work artifact (`proof@1` or `finding@1`) with valid fence.
+        let sc = if rng.chance(1, 2) { "proof@1" } else { "finding@1" }
+        let before_pass = sim.eng.state().verdict_standing(c.node, now).passed.len()
+        let before_sub = sim.eng.state().verify_subject_seq(c.node)
+        let r = try sim.eng.run(holder.token, .AppendBlock {
+            node: c.node.clone(),
+            schema: schema(sc)?,
+            body: "work artifact ${tag} by ${holder.id.as_str()}",
+            fence: .Some(c.fence),
+        })
+        assert r is .Ok(_)
+        if before_pass > 0 {
+            let after = sim.eng.state().verdict_standing(c.node, drip.engine.Clock.now())
+            assert after.subject_seq > before_sub && after.passed.is_empty()
+            sim.stats.verify_invalidated_by_edit += 1
+        }
+    } else if action == 2 {
+        // Put node into `in-review` (especially useful for `verify=N` nodes) or retitle it.
+        let before_pass = sim.eng.state().verdict_standing(c.node, now).passed.len()
+        let before_sub = sim.eng.state().verify_subject_seq(c.node)
+        let set_lbls: Vec<drip.event.Label> = if rng.chance(2, 3) {
+            [drip.event.Label.of("status", "in-review")]
+        } else {
+            [drip.event.Label.of("rev", "${tag}")]
+        }
+        let r = try sim.eng.run(holder.token, .UpdateNode {
+            node: c.node.clone(),
+            title: .Some(title("Updated ${c.node.as_str()} #${tag}")?),
+            set: set_lbls,
+            clear: [],
+            fence: .Some(c.fence),
+        })
+        assert r is .Ok(_)
+        if before_pass > 0 {
+            let after = sim.eng.state().verdict_standing(c.node, drip.engine.Clock.now())
+            assert after.subject_seq > before_sub && after.passed.is_empty()
+            sim.stats.verify_invalidated_by_edit += 1
+        }
+    } else if action == 3 {
+        // Release claim and record fence as stale for future zombie checks.
+        let r = try sim.eng.run(holder.token, .ReleaseClaim { node: c.node.clone(), fence: .Some(c.fence) })
+        assert r is .Ok(_)
+        sim.zombies.push(ZombieFence { node: c.node.clone(), actor_idx: holder_idx, fence: c.fence })
+    } else if action == 4 {
+        // Attempt CompleteNode: succeeds on normal unguarded nodes, fails with Verdict(.Guarded) on unmet verify=N!
+        let node_opt = sim.eng.node(c.node)
+        let needs_verify = if node_opt is .Some(n) { n.verify_required() > 0 && !sim.eng.state().verdict_standing(c.node, now).satisfied } else { false }
+        let before = sim.eng.seq()
+        let r = try sim.eng.run(holder.token, .CompleteNode { node: c.node.clone(), fence: .Some(c.fence) })
+        if needs_verify {
+            assert r is .Err(.Verdict(.Guarded { .. })) || r is .Err(.Gate(.Guarded { .. }))
+            assert sim.eng.seq() == before
+            sim.stats.verify_bypass_rejected += 1
+        } else if r is .Ok(_) {
+            sim.zombies.push(ZombieFence { node: c.node.clone(), actor_idx: holder_idx, fence: c.fence })
+        }
+    } else {
+        // Unfenced steering note (`comment@1`) on a claimed node must still succeed!
+        let r = try sim.eng.run(sim.founder().token, .AppendBlock {
+            node: c.node.clone(),
+            schema: schema("comment@1")?,
+            body: "steering note ${tag}",
+            fence: .None,
+        })
+        assert r is .Ok(_)
+    }
+}
+
+priv fn op_advance_clock_and_zombie(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    // Advance clock to cause real lease expirations (and cap expiries).
+    let dt = rng.range(15, 75)
+    let before_live = sim.eng.state().live_claims(drip.engine.Clock.now())
+    drip.engine.ClockControl.advance(dt)
+    let now = drip.engine.Clock.now()
+
+    // Any claim that just expired is immediately eligible for takeover by another worker!
+    for c in before_live {
+        if !c.unexpired(now) {
+            if sim.actor_idx_of(c.holder) is .Some(old_idx) {
+                sim.zombies.push(ZombieFence { node: c.node.clone(), actor_idx: old_idx, fence: c.fence })
+            }
+            // Pick a different live worker to take over the expired lease.
+            let workers = sim.live_workers()
+            for wi in workers {
+                if sim.actors[wi].id != c.holder {
+                    let takeover = try sim.eng.run(sim.actors[wi].token, .AcquireClaim { node: c.node.clone(), ttl: rng.range(20, 50) })
+                    if takeover is .Ok(.Claimed(nc)) {
+                        assert nc.fence > c.fence && nc.lease > c.lease
+                        sim.stats.claims_direct += 1
+                        sim.track_claim(wi, nc)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempt stale-fence zombie write (MUST FAIL and MUST NOT append to the log!).
+    if sim.zombies.is_empty() { return }
+    let z = sim.zombies[rng.pick(sim.zombies.len())]
+    let zombie = sim.actors[z.actor_idx]
+    let live_now = sim.eng.state().live_claim(z.node, now)
+    // Skip only if somehow the exact same fence is still live (cannot happen for superseded/released/expired).
+    if live_now is .Some(lc) && lc.fence == z.fence { return }
+
+    let before = sim.eng.seq()
+    let mode = rng.pick(4)
+    let res: Result<drip.engine.Outcome, drip.engine.EngineError> = if mode == 0 {
+        try sim.eng.run(zombie.token, .UpdateNode {
+            node: z.node.clone(),
+            title: .Some(title("ZOMBIE OVERWRITE")?),
+            set: [drip.event.Label.of("corrupted", "yes")],
+            clear: [],
+            fence: .Some(z.fence),
+        })
+    } else if mode == 1 {
+        try sim.eng.run(zombie.token, .AppendBlock {
+            node: z.node.clone(),
+            schema: schema("proof@1")?,
+            body: "zombie artifact",
+            fence: .Some(z.fence),
+        })
+    } else if mode == 2 {
+        try sim.eng.run(zombie.token, .RenewClaim { node: z.node.clone(), ttl: 30, fence: .Some(z.fence) })
+    } else {
+        try sim.eng.run(zombie.token, .CompleteNode { node: z.node.clone(), fence: .Some(z.fence) })
+    }
+    assert res.is_err()
+    if sim.actor_live(z.actor_idx) {
+        if live_now is .Some(_) {
+            assert res is .Err(.Claim(.StaleFence { .. }))
+        } else {
+            assert res is .Err(.Claim(.NotClaimed { .. }))
+        }
+    }
+    assert sim.eng.seq() == before
+    sim.stats.zombie_writes_rejected += 1
+}
+
+priv fn op_verdicts(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let now = drip.engine.Clock.now()
+    let verifiable: Vec<drip.state.Node> = []
+    for n in sim.eng.nodes() {
+        if !n.is_closed() && !n.is_gate() && n.verify_required() > 0 { verifiable.push(n.clone()) }
+    }
+    if verifiable.is_empty() { return }
+    let target = verifiable[rng.pick(verifiable.len())]
+    let k = target.key
+    let sub_seq = sim.eng.state().verify_subject_seq(k)
+    let authors = sim.eng.state().work_authors(k)
+
+    // Ensure at least one builder has worked on `k` if it has no work authors yet, so self & descendant
+    // verification attacks are continuously exercised!
+    if authors.is_empty() {
+        let builders = sim.live_actors_with_role(.Builder)
+        if !builders.is_empty() {
+            let b_idx = builders[rng.pick(builders.len())]
+            let b = sim.actors[b_idx]
+            let claimed = try sim.eng.run(b.token, .AcquireClaim { node: k.clone(), ttl: rng.range(15, 45) })
+            if claimed is .Ok(.Claimed(c)) {
+                sim.stats.claims_direct += 1
+                sim.track_claim(b_idx, c)
+                let _ = try sim.eng.run(b.token, .AppendBlock {
+                    node: k.clone(),
+                    schema: schema("proof@1")?,
+                    body: "builder proof for ${k.as_str()}",
+                    fence: .Some(c.fence),
+                })
+                sub_seq = sim.eng.state().verify_subject_seq(k)
+                authors = sim.eng.state().work_authors(k)
+            }
+        }
+    }
+
+    // 1. Self-verification attack: any live work_author holding `Right.Verify` tries to PASS -> MUST fail!
+    for a_id in authors {
+        if sim.actor_idx_of(a_id) is .Some(a_idx) && sim.actor_live(a_idx) {
+            let a = sim.actors[a_idx]
+            if (try sim.eng.whoami(a.token)) is .Ok(eff) && eff.rights.verify {
+                let before = sim.eng.seq()
+                let self_v = try sim.eng.run(a.token, .RecordVerdict {
+                    node: k.clone(),
+                    passed: true,
+                    expected_seq: .Some(sub_seq),
+                    comment: "rubber stamp",
+                })
+                assert self_v is .Err(.Verdict(.SelfVerification { .. }))
+                assert sim.eng.seq() == before
+                sim.stats.self_verify_rejected += 1
+                break
+            }
+        }
+    }
+
+    // 2. Descendant-verification attack: any live bot with `Right.Verify` descending from a
+    //    work_author (1-hop or multi-hop, e.g. planner -> builder -> child_verifier) tries to PASS -> MUST fail!
+    for idx in 1..sim.actors.len() {
+        if !sim.actor_live(idx) { continue }
+        let a = sim.actors[idx]
+        if (try sim.eng.whoami(a.token)) is .Ok(eff) && eff.rights.verify {
+            if sim.eng.state().verify_conflict(k, a.id) is .Some(who) && who != a.id {
+                let before = sim.eng.seq()
+                let desc_v = try sim.eng.run(a.token, .RecordVerdict {
+                    node: k.clone(),
+                    passed: true,
+                    expected_seq: .Some(sub_seq),
+                    comment: "descendant rubber stamp",
+                })
+                assert desc_v is .Err(.Verdict(.DescendantVerification { .. }))
+                assert sim.eng.seq() == before
+                sim.stats.descendant_verify_rejected += 1
+                break
+            }
+        }
+    }
+
+    // 3. Bot bypass attacks: forging `verdict@1` or stripping `verify=N` -> MUST fail!
+    let bots = sim.live_bots()
+    if !bots.is_empty() && rng.chance(1, 3) {
+        let bi = bots[rng.pick(bots.len())]
+        let b = sim.actors[bi]
+        if b.role == ActorRole.Planner || b.role == ActorRole.Builder || b.role == ActorRole.Worker {
+            let before = sim.eng.seq()
+            let lc_fence = sim.eng.state().live_claim(k, now).map { move lc => lc.fence }
+            let bypass: Result<drip.engine.Outcome, drip.engine.EngineError> = if rng.chance(1, 2) {
+                try sim.eng.run(b.token, .AppendBlock {
+                    node: k.clone(),
+                    schema: schema("verdict@1")?,
+                    body: "PASS (forged)",
+                    fence: lc_fence,
+                })
+            } else {
+                try sim.eng.run(b.token, .UpdateNode {
+                    node: k.clone(),
+                    title: .None,
+                    set: [],
+                    clear: ["verify"],
+                    fence: lc_fence,
+                })
+            }
+            assert bypass.is_err()
+            assert sim.eng.seq() == before
+            sim.stats.verify_bypass_rejected += 1
+        }
+    }
+
+    // 4. If `k` already has a standing PASS (e.g., verify=2 with 1 pass), occasionally edit `k` to
+    //    advance `subject_seq` and prove the prior PASS is invalidated!
+    let standing_before = sim.eng.state().verdict_standing(k, drip.engine.Clock.now())
+    if !standing_before.passed.is_empty() && rng.chance(1, 2) {
+        let tag = sim.next_tag()
+        let live_c = sim.eng.state().live_claim(k, drip.engine.Clock.now())
+        let editor_token = if live_c is .Some(lc) {
+            match sim.actor_idx_of(lc.holder) {
+                .Some(i) => sim.actors[i].token.clone(),
+                .None => sim.founder().token,
+            }
+        } else {
+            sim.founder().token
+        }
+        let fence_opt: Option<u64> = match live_c {
+            .Some(lc) => .Some(lc.fence),
+            .None => .None,
+        }
+        let edited = try sim.eng.run(editor_token, .UpdateNode {
+            node: k.clone(),
+            title: .Some(title("Post-pass revision ${tag}")?),
+            set: [drip.event.Label.of("rev", "${tag}")],
+            clear: [],
+            fence: fence_opt,
+        })
+        if edited is .Ok(_) {
+            let after = sim.eng.state().verdict_standing(k, drip.engine.Clock.now())
+            assert after.subject_seq > standing_before.subject_seq
+            assert after.passed.is_empty()
+            sim.stats.verify_invalidated_by_edit += 1
+            return
+        }
+    }
+
+    // 5. Genuine independent verdict (`PASS` or `FAIL`) from an independent verifier.
+    let candidates: Vec<u64> = []
+    for i in sim.live_actors_with_role(.IndepVerifier) {
+        if sim.eng.state().verify_conflict(k, sim.actors[i].id) is .None { candidates.push(i) }
+    }
+    for i in sim.live_humans() {
+        if sim.eng.state().verify_conflict(k, sim.actors[i].id) is .None { candidates.push(i) }
+    }
+    if candidates.is_empty() { return }
+    let v_idx = candidates[rng.pick(candidates.len())]
+    let v = sim.actors[v_idx]
+    let cur_sub = sim.eng.state().verify_subject_seq(k)
+    // Occasionally verify that a stale `expected_seq` is refused with `SubjectMoved`.
+    if cur_sub > 0 && rng.chance(1, 4) {
+        let before = sim.eng.seq()
+        let stale_v = try sim.eng.run(v.token, .RecordVerdict {
+            node: k.clone(),
+            passed: true,
+            expected_seq: .Some(cur_sub - 1),
+            comment: "stale subject",
+        })
+        assert stale_v is .Err(.Verdict(.SubjectMoved { .. }))
+        assert sim.eng.seq() == before
+        sim.stats.stale_subject_rejected += 1
+    }
+    let passed = rng.chance(3, 4)
+    let r = try sim.eng.run(v.token, .RecordVerdict {
+        node: k.clone(),
+        passed,
+        expected_seq: .Some(cur_sub),
+        comment: if passed { "verified ok" } else { "found defect" },
+    })
+    if r is .Ok(_) {
+        if passed {
+            sim.stats.verdicts_pass += 1
+            if sim.eng.node(k) is .Some(after_n) && after_n.is_closed() {
+                sim.stats.verdicts_auto_closed += 1
+            }
+        } else {
+            sim.stats.verdicts_fail += 1
+        }
+    }
+}
+
+priv fn op_gates(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let gates: Vec<drip.state.Node> = []
+    for n in sim.eng.nodes() {
+        if n.is_gate() { gates.push(n.clone()) }
+    }
+    if gates.is_empty() { return }
+    let g_node = gates[rng.pick(gates.len())]
+    let gk = g_node.key
+    let .Some(gate_rec) = sim.eng.state().gate(gk) else { return }
+    let standing = sim.eng.state().gate_standing(gk)
+
+    // 1. Bot approval / bypass attacks on any open gate -> MUST ALWAYS FAIL!
+    if !g_node.is_closed() {
+        let bots = sim.live_bots()
+        for bi in bots {
+            let b = sim.actors[bi]
+            if b.role == ActorRole.Planner || b.role == ActorRole.Builder || b.role == ActorRole.Worker {
+                let before = sim.eng.seq()
+                let attack = rng.pick(4)
+                let r: Result<drip.engine.Outcome, drip.engine.EngineError> = if attack == 0 {
+                    try sim.eng.run(b.token, .DecideGate { gate: gk.clone(), approved: true, subject_seq: gate_rec.subject_seq, comment: "bot approve" })
+                } else if attack == 1 {
+                    try sim.eng.run(b.token, .UpdateNode { node: gk.clone(), title: .None, set: [drip.event.Label.of("status", "done")], clear: [] })
+                } else if attack == 2 {
+                    try sim.eng.run(b.token, .UpdateNode { node: gk.clone(), title: .None, set: [], clear: ["kind"] })
+                } else {
+                    try sim.eng.run(b.token, .AppendBlock { node: gk.clone(), schema: schema("approval@1")?, body: "forged approval" })
+                }
+                assert r is .Err(.Gate(.NotAPerson { .. })) || r is .Err(.Gate(.Guarded { .. }))
+                assert sim.eng.seq() == before
+                sim.stats.gate_bot_attacks_rejected += 1
+                break
+            }
+        }
+    }
+
+    // 2. If gate is currently Approved, either spend it (`UseGate`) + test double-use, OR mutate
+    //    its evidence to verify approval invalidation (`GateStanding.Changed`)!
+    if standing is .Approved { .. } {
+        let founder = sim.founder()
+        if rng.chance(1, 2) {
+            let tag = sim.next_tag()
+            let digest = drip.event.digest_of(std.bytes.of_str("gate-act-${tag}"))
+            let used = try sim.eng.run(founder.token, .UseGate { gate: gk.clone(), digest })
+            assert used is .Ok(_)
+            assert sim.eng.state().gate_standing(gk) == drip.state.GateStanding.Used
+            sim.stats.gates_used += 1
+            // Double-use must fail!
+            let before = sim.eng.seq()
+            let again = try sim.eng.run(founder.token, .UseGate { gate: gk.clone(), digest })
+            assert again is .Err(.Gate(.NotApproved { standing: "used", .. }))
+            assert sim.eng.seq() == before
+            sim.stats.gate_double_use_rejected += 1
+        } else {
+            // Evidence change invalidation!
+            let tag = sim.next_tag()
+            let r = try sim.eng.run(founder.token, .AppendBlock {
+                node: gk.clone(),
+                schema: schema("proof@1")?,
+                body: "changed evidence ${tag}",
+            })
+            assert r is .Ok(_)
+            assert sim.eng.state().gate_standing(gk) == drip.state.GateStanding.Changed
+            let before = sim.eng.seq()
+            let bad_use = try sim.eng.run(founder.token, .UseGate {
+                gate: gk.clone(),
+                digest: drip.event.digest_of(std.bytes.of_str("stale-act-${tag}")),
+            })
+            assert bad_use is .Err(.Gate(.NotApproved { standing: "changed", .. }))
+            assert sim.eng.seq() == before
+            sim.stats.gate_changed_invalidations += 1
+        }
+        return
+    }
+
+    // 3. If gate is awaiting a human decision, test stale `subject_seq` refusal then decide it.
+    if sim.eng.state().is_awaiting(gk) {
+        let humans = sim.live_humans()
+        if humans.is_empty() { return }
+        let h_idx = humans[rng.pick(humans.len())]
+        let h = sim.actors[h_idx]
+        if gate_rec.subject_seq > 0 && rng.chance(1, 4) {
+            let before = sim.eng.seq()
+            let stale_d = try sim.eng.run(h.token, .DecideGate {
+                gate: gk.clone(),
+                approved: true,
+                subject_seq: gate_rec.subject_seq - 1,
+                comment: "stale decision",
+            })
+            assert stale_d is .Err(.Gate(.SubjectMoved { .. }))
+            assert sim.eng.seq() == before
+            sim.stats.stale_subject_rejected += 1
+        }
+        let approve = rng.chance(3, 4)
+        let r = try sim.eng.run(h.token, .DecideGate {
+            gate: gk.clone(),
+            approved: approve,
+            subject_seq: gate_rec.subject_seq,
+            comment: if approve { "looks good" } else { "needs changes" },
+        })
+        assert r is .Ok(_)
+        if approve {
+            sim.stats.gates_approved += 1
+            assert sim.eng.node(gk) is .Some(n) && n.is_closed()
+        } else {
+            sim.stats.gates_rejected += 1
+            assert sim.eng.state().gate_standing(gk) == drip.state.GateStanding.Rejected
+            assert sim.eng.node(gk) is .Some(n) && !n.is_closed()
+        }
+    }
+}
+
+/// Checks if `actor` depends on `revoked_cap` or `revoked_principal` in `st`.
+priv fn actor_affected(
+    st: drip.state.WorldState,
+    actor: SimActor,
+    revoked_cap: Option<drip.domain.CapId>,
+    revoked_principal: Option<drip.domain.PrincipalId>,
+) -> bool {
+    if revoked_cap is .Some(rc) && st.cap_descends_from(actor.cap, rc) { return true }
+    if revoked_principal is .Some(rp) {
+        // Check principal lineage (self, creator chain, owner) or any cap holder in cap chain.
+        let cur_p: drip.domain.PrincipalId = actor.id.clone()
+        for _ in 0..drip.ocap.MAX_CHAIN {
+            if cur_p == rp { return true }
+            let .Some(p) = st.principal(cur_p) else { break }
+            let .Bot { owner, creator, .. } = p.kind else { break }
+            if owner == rp { return true }
+            cur_p = creator
+        }
+        let cur_c: drip.domain.CapId = actor.cap.clone()
+        for _ in 0..drip.ocap.MAX_CHAIN {
+            let .Some(c) = st.capability(cur_c) else { break }
+            if c.holder == rp { return true }
+            let .Some(up) = c.parent_cap else { break }
+            cur_c = up
+        }
+    }
+    false
+}
+
+priv fn op_cascading_revoke_and_respawn(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let now = drip.engine.Clock.now()
+    // Collect live revocable actors (never founder at index 0), prioritizing ancestors whose subtree
+    // holds a live claim, then multi-level ancestors (`Planner`/`Builder`/`Human`), then leaves.
+    let holding_lease: Vec<u64> = []
+    let preferred: Vec<u64> = []
+    let fallback: Vec<u64> = []
+    let live_now = sim.eng.state().live_claims(now)
+    for i in 1..sim.actors.len() {
+        if !sim.actor_live(i) { continue }
+        let a = sim.actors[i]
+        let has_live_claim_below = live_now.any({ c =>
+            sim.actor_idx_of(c.holder) is .Some(ci) && actor_affected(sim.eng.state(), sim.actors[ci], .Some(a.cap.clone()), .Some(a.id.clone()))
+        })
+        if has_live_claim_below {
+            holding_lease.push(i)
+        } else if a.role == ActorRole.Planner || a.role == ActorRole.Builder || a.role == ActorRole.Human {
+            preferred.push(i)
+        } else {
+            fallback.push(i)
+        }
+    }
+    let target_idx: u64 = if !holding_lease.is_empty() && rng.chance(2, 3) {
+        holding_lease[rng.pick(holding_lease.len())]
+    } else if !preferred.is_empty() {
+        preferred[rng.pick(preferred.len())]
+    } else if !fallback.is_empty() {
+        fallback[rng.pick(fallback.len())]
+    } else {
+        return
+    }
+    let target = sim.actors[target_idx]
+    let by_cap = rng.chance(1, 2)
+    let rev_cap: Option<drip.domain.CapId> = if by_cap { .Some(target.cap.clone()) } else { .None }
+    let rev_principal: Option<drip.domain.PrincipalId> = if !by_cap { .Some(target.id.clone()) } else { .None }
+
+    // Snapshot every live actor and live claim affected by this revocation!
+    let affected_actors: Vec<u64> = []
+    for i in 1..sim.actors.len() {
+        if sim.actor_live(i) && actor_affected(sim.eng.state(), sim.actors[i], rev_cap, rev_principal) {
+            affected_actors.push(i)
+        }
+    }
+    let affected_claims: Vec<drip.state.Claim> = []
+    for c in sim.eng.state().live_claims(now) {
+        if sim.actor_idx_of(c.holder) is .Some(ci) && affected_actors.contains(ci) {
+            affected_claims.push(c.clone())
+        }
+    }
+    // Snapshot gates currently approved by `target` (if revoking a human principal).
+    let approved_by_target: Vec<drip.domain.NodeKey> = []
+    if rev_principal is .Some(rp) {
+        for n in sim.eng.nodes() {
+            if n.is_gate() && sim.eng.state().gate_standing(n.key) is .Approved { by, .. } && by == rp {
+                approved_by_target.push(n.key.clone())
+            }
+        }
+    }
+
+    // Snapshot open `verify=N` nodes where an affected actor currently holds a standing PASS verdict.
+    let verified_by_affected: Vec<(drip.domain.NodeKey, drip.domain.PrincipalId)> = []
+    for n in sim.eng.nodes() {
+        if !n.is_closed() && n.verify_required() > 0 {
+            for vp in sim.eng.state().verdict_standing(n.key, now).passed {
+                if sim.actor_idx_of(vp.verifier) is .Some(vi) && affected_actors.contains(vi) {
+                    verified_by_affected.push((n.key.clone(), vp.verifier.clone()))
+                }
+            }
+        }
+    }
+
+    let founder = sim.founder()
+    let cmd: drip.engine.Command = if by_cap {
+        .RevokeCapability { cap: target.cap.clone() }
+    } else {
+        .RevokePrincipal { principal: target.id.clone() }
+    }
+    let r = try sim.eng.run(founder.token, cmd)
+    assert r is .Ok(_)
+    sim.stats.cascading_revokes += 1
+
+    // Immediately verify cascading death of EVERY affected descendant and EVERY lease they held!
+    let now_after = drip.engine.Clock.now()
+    for ai in affected_actors {
+        let dead = try sim.eng.whoami(sim.actors[ai].token)
+        assert dead is .Err(.Auth(.CapRevoked { .. } | .PrincipalRevoked { .. }))
+        if ai != target_idx { sim.stats.revoked_descendants_killed += 1 }
+    }
+    for c in affected_claims {
+        assert sim.eng.state().live_claim(c.node, now_after) is .None
+        sim.stats.revoked_leases_killed += 1
+        if sim.actor_idx_of(c.holder) is .Some(ci) {
+            sim.zombies.push(ZombieFence { node: c.node.clone(), actor_idx: ci, fence: c.fence })
+        }
+    }
+    for gk in approved_by_target {
+        assert sim.eng.state().gate_standing(gk) == drip.state.GateStanding.ApproverRevoked
+        sim.stats.approver_revoked_gates += 1
+    }
+    for pair in verified_by_affected {
+        let (vk, who) = pair
+        let still_passing = sim.eng.state().verdict_standing(vk, now_after).passed.any({ vp => vp.verifier == who })
+        assert !still_passing
+        sim.stats.revoked_verdicts_invalidated += 1
+    }
+
+    // Respawn fresh replacement actors so the swarm stays productive for the rest of the seed.
+    let scope = drip.ocap.CapScope.stream_only(sim.stream)
+    let tag = sim.next_tag()
+    if sim.live_actors_with_role(.Human).is_empty() {
+        let _ = sim.invite_human(0, "Human_${tag}", scope, human_rights(), 4, .None)?
+    }
+    if sim.live_actors_with_role(.Planner).is_empty() {
+        let p_opt = sim.spawn_actor(0, "planner_${tag}", .Planner, scope, planner_rights(), 2, .None)?
+        if p_opt is .Some(pi) {
+            let b_opt = sim.spawn_actor(pi, "builder_${tag}", .Builder, scope, planner_rights(), 1, .None)?
+            if b_opt is .Some(bi) {
+                let _ = sim.spawn_actor(bi, "childver_${tag}", .ChildVerifier, scope, verify_rights(), 0, .None)?
+            }
+            let w_exp: Option<u64> = if rng.chance(1, 3) { .Some(drip.engine.Clock.now() + rng.range(40, 100)) } else { .None }
+            let _ = sim.spawn_actor(pi, "worker_${tag}", .Worker, scope, worker_rights(), 0, w_exp)?
+        }
+    } else if sim.live_actors_with_role(.Builder).is_empty() {
+        let planners = sim.live_actors_with_role(.Planner)
+        let pi = planners[0]
+        let b_opt = sim.spawn_actor(pi, "builder_${tag}", .Builder, scope, planner_rights(), 1, .None)?
+        if b_opt is .Some(bi) {
+            let _ = sim.spawn_actor(bi, "childver_${tag}", .ChildVerifier, scope, verify_rights(), 0, .None)?
+        }
+    }
+    if sim.live_actors_with_role(.IndepVerifier).len() < 2 {
+        let _ = sim.spawn_actor(0, "indep_v_${tag}", .IndepVerifier, scope, verify_rights(), 0, .None)?
+    }
+}
+
+priv fn op_redact(mut sim: Sim, mut rng: Rng)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    let candidates: Vec<merkle.Digest> = []
+    let empty = drip.event.empty_payload()
+    for n in sim.eng.nodes() {
+        if n.title_payload != empty && !sim.eng.state().is_redacted(n.title_payload) {
+            candidates.push(n.title_payload)
+        }
+    }
+    for b in sim.eng.state().blocks() {
+        if b.payload != empty && !sim.eng.state().is_redacted(b.payload) {
+            candidates.push(b.payload)
+        }
+    }
+    if candidates.is_empty() { return }
+    let payload = candidates[rng.pick(candidates.len())]
+
+    // First verify a non-Redact bot is refused!
+    let workers = sim.live_actors_with_role(.Worker)
+    if !workers.is_empty() {
+        let w = sim.actors[workers[rng.pick(workers.len())]]
+        let before = sim.eng.seq()
+        let denied = try sim.eng.run(w.token, .RedactPayload { payload, reason: "unauthorized" })
+        assert denied is .Err(.Auth(.MissingRight { right: "redact" }))
+        assert sim.eng.seq() == before
+        sim.stats.redaction_auth_rejected += 1
+    }
+
+    let founder = sim.founder()
+    let r = try sim.eng.run(founder.token, .RedactPayload { payload, reason: "dst secret scrub" })
+    assert r is .Ok(_)
+    assert sim.eng.state().is_redacted(payload)
+    assert sim.eng.payload_text(payload) == .Some(drip.event.TOMBSTONE)
+    // Second redaction of the same payload must fail with Conflict!
+    let before = sim.eng.seq()
+    let dup = try sim.eng.run(founder.token, .RedactPayload { payload, reason: "twice" })
+    assert dup is .Err(.Conflict { .. })
+    assert sim.eng.seq() == before
+    sim.stats.redactions += 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Invariant Oracle (checked after every step & at end of every seed)
+// ---------------------------------------------------------------------------------------------
+
+/// Checks every DAG, OCap, claim, gate, verification, chain, replay, and point-in-time invariant.
+priv fn check_all_invariants(mut sim: Sim, mut rng: Rng, full_pit_sweep: bool)
+    needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError, drip.engine.StoreError, drip.state.ReplayError, drip.state.ApplyError, drip.event.ChainError, graph.Error } {
+    sim.record_roots()?
+    let now = drip.engine.Clock.now()
+    let st = sim.eng.state()
+    let events = sim.eng.events()?
+    let blobs = drip.engine.EventStore.blobs()?
+
+    // Invariant 1: Hash chain, payload hashes, and Merkle root verify cleanly (even after redactions).
+    let report = drip.event.verify_chain(events)?
+    assert report.len == sim.eng.seq()
+    assert report.head == sim.eng.head()
+    assert report.root == sim.eng.root()
+    drip.event.verify_payloads(events, blobs)?
+
+    // Invariant 2: Full replay from genesis produces an identical WorldState and Merkle root.
+    let (replayed, _h, r2, _last) = drip.state.replay_checked(events, blobs)?
+    assert replayed == st.to_owned()
+    assert replayed.root() == sim.eng.root()
+    assert replayed.head() == sim.eng.head()
+    assert r2.root == sim.eng.root()
+    assert replayed.nodes() == st.nodes()
+    assert replayed.live_claims(now) == st.live_claims(now)
+
+    // Invariant 3: Point-in-time replay via Timeline matches exact recorded Merkle root and linear fold.
+    assert sim.recorded_roots.len() == events.len()
+    let samples: Vec<u64> = []
+    if full_pit_sweep {
+        // Sample start, end, every redaction boundary, and evenly spaced historical points.
+        samples.push(0)
+        if events.len() > 1 { samples.push(events.len() - 1) }
+        for e in events {
+            if e.kind is .PayloadRedacted { .. } {
+                if e.seq > 0 { samples.push(e.seq - 1) }
+                samples.push(e.seq)
+            }
+        }
+        let stride = std.num.max(events.len() / 8, 1)
+        let s: u64 = 0
+        while s < events.len() {
+            samples.push(s)
+            s += stride
+        }
+    } else if !events.is_empty() {
+        samples.push(rng.pick(events.len()))
+    }
+    for seq in samples {
+        let moment = sim.timeline.at(events, blobs, seq)?
+        assert moment.seq == seq
+        assert moment.root == sim.recorded_roots[seq]
+        assert moment.state.root() == sim.recorded_roots[seq]
+        if full_pit_sweep {
+            let linear = drip.state.replay_all(events[0..seq + 1], blobs)?
+            assert moment.state == linear
+        }
+        sim.stats.point_in_time_checks += 1
+    }
+
+    // Invariant 4a: DAG has no cycles in `parent_of`, `blocks`, or their union; every edge goes
+    // forward in topological order; every parent is in the same stream.
+    let dag = st.dag()
+    assert dag.is_acyclic()
+    let topo = dag.topo_order()?
+    assert topo.len() == st.nodes().len()
+    let pos: Map<drip.domain.NodeKey, u64> = Map.new()
+    for i in 0..topo.len() { pos.insert(topo[i].clone(), i) }
+    for e in dag.edges() {
+        let (from, to, kind) = e
+        let pf = pos.get_cloned(from) ?? topo.len()
+        let pt = pos.get_cloned(to) ?? 0
+        assert pf < pt
+        if kind == drip.event.EdgeKind.ParentOf {
+            assert from.stream() == to.stream()
+            assert dag.parent_of(to) == .Some(from.clone())
+        }
+    }
+
+    // Invariant 4b: No active lease is held by a revoked or expired principal/capability.
+    for c in st.live_claims(now) {
+        assert c.unexpired(now)
+        assert (try drip.ocap.principal_live(st, c.holder)).is_ok()
+        assert drip.ocap.chain_unrevoked(st, c.cap)
+        assert (try drip.ocap.resolve(st, c.cap, now)).is_ok()
+        assert st.capability(c.cap) is .Some(cap) && cap.holder == c.holder
+        assert !st.is_gate(c.node)
+    }
+    for n in st.nodes() {
+        if st.claim(n.key) is .Some(c) {
+            let valid = c.unexpired(now) && drip.ocap.chain_unrevoked(st, c.cap)
+            assert (st.live_claim(n.key, now) is .Some(_)) == valid
+        }
+    }
+
+    // Invariant 4c: Transitive revocation across every capability.
+    for c in st.capabilities() {
+        let any_revoked = !drip.ocap.chain_unrevoked(st, c.id)
+        if any_revoked {
+            let resolved = try drip.ocap.resolve(st, c.id, now)
+            assert resolved is .Err(.CapRevoked { .. } | .PrincipalRevoked { .. } | .CapExpired { .. })
+        }
+    }
+
+    // Invariant 4d: Ready frontier soundness.
+    for rk in st.ready_frontier(now) {
+        assert st.node(rk) is .Some(rn) && !rn.is_closed() && !rn.is_gate() && !rn.is_doc()
+        assert st.live_claim(rk, now) is .None
+        for b in dag.blockers(rk) {
+            assert st.node(b) is .Some(bn) && bn.is_closed()
+        }
+        for ch in dag.children(rk) {
+            assert st.node(ch) is .Some(cn) && cn.is_closed()
+        }
+    }
+
+    // Invariant 4e: Independent log-level verification of gate & verification separation of duty!
+    check_log_security_invariants(events)
+
+    sim.stats.invariant_checks += 1
+}
+
+/// Independent shadow walk of the raw event log proving:
+///  1. No gate was ever decided or closed by a bot.
+///  2. No `VerdictRecorded` event was ever authored by a builder or descendant of a builder on that node.
+///  3. No `verify=N` node was ever closed by a bot without independent verifier passes.
+///  4. Lease numbers and per-node fencing tokens increase strictly.
+priv fn check_log_security_invariants(events: [drip.event.LogEvent]) {
+    let is_bot: Map<drip.domain.PrincipalId, bool> = Map.new()
+    let bot_creator: Map<drip.domain.PrincipalId, drip.domain.PrincipalId> = Map.new()
+    let node_is_gate: Map<drip.domain.NodeKey, bool> = Map.new()
+    let node_verify_req: Map<drip.domain.NodeKey, u64> = Map.new()
+    let work_authors: Map<drip.domain.NodeKey, Vec<drip.domain.PrincipalId>> = Map.new()
+    let last_lease: u64 = 0
+    let last_fence: Map<drip.domain.NodeKey, u64> = Map.new()
+
+    for e in events {
+        match e.kind {
+            .PrincipalCreated { principal, kind } => {
+                match kind {
+                    .Person => { is_bot.insert(principal.clone(), false) },
+                    .Bot { creator, .. } => {
+                        is_bot.insert(principal.clone(), true)
+                        bot_creator.insert(principal.clone(), creator.clone())
+                    },
+                }
+            },
+            .NodeCreated { node, labels, .. } => {
+                let g = false
+                let vreq: u64 = 0
+                for l in labels {
+                    if l.key == "kind" && l.value == "gate" { g = true }
+                    if l.key == "verify" { vreq = drip.state.parse_verify_quorum(l.value) ?? 0 }
+                }
+                node_is_gate.insert(node.clone(), g)
+                node_verify_req.insert(node.clone(), vreq)
+                work_authors.insert(node.clone(), [])
+            },
+            .NodeUpdated { node, set, clear, .. } => {
+                let actor_bot = is_bot.get_cloned(e.actor) ?? false
+                let was_gate = node_is_gate.get_cloned(node) ?? false
+                let cur_vreq = node_verify_req.get_cloned(node) ?? 0
+                for c in clear {
+                    if c == "kind" {
+                        assert !(was_gate && actor_bot)
+                        node_is_gate.insert(node.clone(), false)
+                    }
+                    if c == "verify" {
+                        assert !(cur_vreq > 0 && actor_bot)
+                        node_verify_req.insert(node.clone(), 0)
+                    }
+                }
+                for l in set {
+                    if l.key == "kind" {
+                        if was_gate && l.value != "gate" { assert !actor_bot }
+                        node_is_gate.insert(node.clone(), l.value == "gate")
+                    }
+                    if l.key == "verify" {
+                        let next_v = drip.state.parse_verify_quorum(l.value) ?? 0
+                        if next_v < cur_vreq { assert !actor_bot }
+                        node_verify_req.insert(node.clone(), next_v)
+                    }
+                    if l.key == "status" && drip.state.is_closed_status(l.value) {
+                        if node_is_gate.get_cloned(node) ?? false {
+                            assert !actor_bot
+                        }
+                        if (node_verify_req.get_cloned(node) ?? 0) > 0 && actor_bot {
+                            // A bot closing a verify=N node must never be a builder or descendant of one!
+                            assert !is_self_or_descendant_author(e.actor, work_authors.get_cloned(node) ?? [], bot_creator)
+                        }
+                    }
+                }
+            },
+            .ClaimAcquired { node, holder, lease, .. } => {
+                assert lease > last_lease
+                last_lease = lease
+                let prev_f = last_fence.get_cloned(node) ?? 0
+                assert e.seq > prev_f
+                last_fence.insert(node.clone(), e.seq)
+                add_author(mut work_authors, node, holder)
+            },
+            .BlockAppended { node, schema } => {
+                if drip.state.is_work_block_schema(schema.as_str()) {
+                    add_author(mut work_authors, node, e.actor)
+                }
+            },
+            .GateDecided { .. } => {
+                assert !(is_bot.get_cloned(e.actor) ?? true)
+            },
+            .VerdictRecorded { node, .. } => {
+                let authors = work_authors.get_cloned(node) ?? []
+                assert !is_self_or_descendant_author(e.actor, authors, bot_creator)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn add_author(mut map: Map<drip.domain.NodeKey, Vec<drip.domain.PrincipalId>>, node: drip.domain.NodeKey, who: drip.domain.PrincipalId) {
+    let list = map.get_cloned(node) ?? []
+    if !list.contains(who) {
+        list.push(who.clone())
+        map.insert(node.clone(), list)
+    }
+}
+
+priv fn is_self_or_descendant_author(
+    actor: drip.domain.PrincipalId,
+    authors: Vec<drip.domain.PrincipalId>,
+    bot_creator: Map<drip.domain.PrincipalId, drip.domain.PrincipalId>,
+) -> bool {
+    if authors.contains(actor) { return true }
+    let cur: drip.domain.PrincipalId = actor.clone()
+    for _ in 0..drip.ocap.MAX_CHAIN {
+        let .Some(parent) = bot_creator.get_cloned(cur) else { break }
+        if authors.contains(parent) { return true }
+        cur = parent
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Seed Driver
+// ---------------------------------------------------------------------------------------------
+
+priv fn run_seed(cfg: SimConfig) -> (SimStats, merkle.Digest, Vec<drip.event.LogEvent>, drip.state.WorldState)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.ClockControl, drip.engine.IdGen }
+    fails { drip.engine.EngineError, drip.engine.StoreError, drip.state.ReplayError, drip.state.ApplyError, drip.event.ChainError, graph.Error } {
+    let rng = Rng.from_seed(cfg.seed)
+    let sim = Sim.init(cfg, mut rng)?
+
+    // Seed an initial set of issues (normal, verify=1, verify=2, gate) so early steps have rich targets.
+    for _ in 0..4 { op_create_node(mut sim, mut rng)? }
+    check_all_invariants(mut sim, mut rng, false)?
+
+    for _step in 0..cfg.steps {
+        let roll = rng.pick(100)
+        if sim.chaos {
+            if roll < 14 {
+                op_create_node(mut sim, mut rng)?
+            } else if roll < 24 {
+                op_edges_and_cycles(mut sim, mut rng)
+            } else if roll < 38 {
+                op_claim_work(mut sim, mut rng)
+            } else if roll < 50 {
+                op_work_on_claimed(mut sim, mut rng)?
+            } else if roll < 64 {
+                op_advance_clock_and_zombie(mut sim, mut rng)?
+            } else if roll < 76 {
+                op_verdicts(mut sim, mut rng)?
+            } else if roll < 86 {
+                op_gates(mut sim, mut rng)?
+            } else if roll < 94 {
+                op_cascading_revoke_and_respawn(mut sim, mut rng)?
+            } else {
+                op_redact(mut sim, mut rng)
+            }
+        } else {
+            if roll < 18 {
+                op_create_node(mut sim, mut rng)?
+            } else if roll < 28 {
+                op_edges_and_cycles(mut sim, mut rng)
+            } else if roll < 42 {
+                op_claim_work(mut sim, mut rng)
+            } else if roll < 55 {
+                op_work_on_claimed(mut sim, mut rng)?
+            } else if roll < 67 {
+                op_advance_clock_and_zombie(mut sim, mut rng)?
+            } else if roll < 80 {
+                op_verdicts(mut sim, mut rng)?
+            } else if roll < 90 {
+                op_gates(mut sim, mut rng)?
+            } else if roll < 95 {
+                op_cascading_revoke_and_respawn(mut sim, mut rng)?
+            } else {
+                op_redact(mut sim, mut rng)
+            }
+        }
+        sim.stats.steps += 1
+        check_all_invariants(mut sim, mut rng, false)?
+    }
+
+    // End-of-seed comprehensive audit: full point-in-time sweep + `Engine.open_verified()` + Merkle inclusion proofs.
+    check_all_invariants(mut sim, mut rng, true)?
+    let (reopened, open_report) = drip.engine.Engine.open_verified()?
+    assert reopened.state() == sim.eng.state()
+    assert reopened.root() == sim.eng.root()
+    assert reopened.head() == sim.eng.head()
+    assert open_report.root == sim.eng.root()
+
+    let events = sim.eng.events()?
+    let head = merkle.TreeHead { alg: merkle.HashAlg.Blake3, tree_size: events.len(), root: sim.eng.root() }
+    for seq in [0u64, events.len() / 2, events.len() - 1] {
+        let proof = sim.eng.inclusion_proof(seq)?
+        let verified = try proof.verify_at(head, seq, events[seq].hash.bytes)
+        assert verified.is_ok()
+    }
+
+    (sim.stats, sim.eng.root(), events, sim.eng.state().to_owned())
+}
+
+// ---------------------------------------------------------------------------------------------
+// DST Test Suite
+// ---------------------------------------------------------------------------------------------
+
+test "dst: seeded full-stack simulation holds all kernel invariants across 20 seeds" {
+    let totals = SimStats {}
+    let seeds: u64 = 20
+    let steps_per_seed: u64 = 88
+    for i in 0..seeds {
+        let seed = 0x229_0001u64 + i * 7919
+        provide { drip.engine.TestKernel } {
+            let (st, _root, _events, _world) = run_seed(SimConfig { seed, steps: steps_per_seed, chaos: false })?
+            totals.add(st)
+        }
+    }
+    // Non-vacuity coverage gates: prove the DST actually exercised every mechanism and attack vector.
+    assert totals.steps == seeds * steps_per_seed
+    assert totals.invariant_checks > seeds * steps_per_seed
+    assert totals.point_in_time_checks > seeds * steps_per_seed
+    assert totals.nodes_created >= 100
+    assert totals.subtrees_created >= 30
+    assert totals.blocks_edges_added >= 20
+    assert totals.cycles_rejected >= 40
+    assert totals.claims_ready >= 20
+    assert totals.claims_direct >= 20
+    assert totals.lease_takeovers >= 10
+    assert totals.zombie_writes_rejected >= 30
+    assert totals.unfenced_writes_rejected >= 10
+    assert totals.verdicts_pass >= 20
+    assert totals.verdicts_fail >= 5
+    assert totals.verdicts_auto_closed >= 5
+    assert totals.self_verify_rejected >= 10
+    assert totals.descendant_verify_rejected >= 10
+    assert totals.verify_invalidated_by_edit >= 3
+    assert totals.verify_bypass_rejected >= 5
+    assert totals.stale_subject_rejected >= 5
+    assert totals.gates_created >= 15
+    assert totals.gate_bot_attacks_rejected >= 20
+    assert totals.gates_approved >= 10
+    assert totals.gates_rejected >= 2
+    assert totals.gates_used >= 3
+    assert totals.gate_double_use_rejected >= 3
+    assert totals.gate_changed_invalidations >= 3
+    assert totals.cascading_revokes >= 20
+    assert totals.revoked_descendants_killed >= 10
+    assert totals.revoked_leases_killed >= 5
+    assert totals.redactions >= 20
+    assert totals.redaction_auth_rejected >= 10
+}
+
+test "dst: chaos seeds with aggressive revocations, expiries, and redactions hold all invariants" {
+    let totals = SimStats {}
+    let seeds: u64 = 12
+    let steps_per_seed: u64 = 80
+    for i in 0..seeds {
+        let seed = 0xC4A05_001u64 + i * 104729
+        provide { drip.engine.TestKernel } {
+            let (st, _root, _events, _world) = run_seed(SimConfig { seed, steps: steps_per_seed, chaos: true })?
+            totals.add(st)
+        }
+    }
+    assert totals.steps == seeds * steps_per_seed
+    assert totals.cascading_revokes >= 20
+    assert totals.revoked_descendants_killed >= 10
+    assert totals.redactions >= 15
+    assert totals.zombie_writes_rejected >= 20
+    assert totals.gate_bot_attacks_rejected >= 10
+    assert totals.self_verify_rejected >= 5
+    assert totals.descendant_verify_rejected >= 5
+}
+
+test "dst: same seed replays identically to the exact same log, state, and Merkle root" {
+    let seed: u64 = 0x229_D373_42
+    let run1 = provide { drip.engine.TestKernel } {
+        run_seed(SimConfig { seed, steps: 90, chaos: true })?
+    }
+    let run2 = provide { drip.engine.TestKernel } {
+        run_seed(SimConfig { seed, steps: 90, chaos: true })?
+    }
+    let (stats1, root1, events1, world1) = run1
+    let (stats2, root2, events2, world2) = run2
+    assert stats1 == stats2
+    assert root1 == root2
+    assert events1 == events2
+    assert world1 == world2
+}

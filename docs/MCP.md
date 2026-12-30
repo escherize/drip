@@ -123,7 +123,7 @@ drip spawn planner --stream CORE --rights read,write,claim,spawn_issue,spawn_bot
 
 ## Independent verification over MCP
 
-To require independent review before an issue closes, pass `verify: N` (`1` to `64`, setting `verify=N`) when calling `drip_create_issue`, then spawn sibling verifiers with `rights: ["read", "verify"]` and `depth: 0` (either via `drip_spawn_worker` or `drip spawn ... --rights read,verify --depth 0 --save-profile NAME`).
+Use deterministic eval/oracle bots (`scripts/drip-verify-ci.sh` with `--rights read,verify`) as the primary `verify=1` check for tests, fuzzers, and benchmarks. When an issue also warrants subjective design or security judgment, pass `verify: N` (`1` to `64`, setting `verify=N`) when calling `drip_create_issue` and spawn sibling LLM reviewers over MCP with `rights: ["read", "verify"]` and `depth: 0` (either via `drip_spawn_worker` or `drip spawn ... --rights read,verify --depth 0 --save-profile NAME`).
 
 1. A builder submits `drip_submit_proof`, parks the issue in `in-review` (`drip edit KEY --status in-review --fence N`), and calls `drip_release`. Calling `drip_complete` before quorum is met is refused.
 2. Each verifier sees `verify` in `drip_inbox`, inspects the issue and `node.verify_subject_seq` with `drip_show`, and calls `drip_verify` with `node`, `pass` (`true` or `false`), `expected_seq`, and `comment`.

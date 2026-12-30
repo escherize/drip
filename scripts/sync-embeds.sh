@@ -116,11 +116,6 @@ existing_skills = read_text(skills_embed_path) if os.path.exists(skills_embed_pa
 
 default_skill_order = [
     "drip",
-    "drip-coordinator",
-    "drip-worker",
-    "drip-pstack",
-    "drip-views",
-    "drip-verify",
 ]
 
 m_names = re.search(
