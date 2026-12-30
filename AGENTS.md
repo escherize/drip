@@ -1,6 +1,6 @@
 # drip — Agent & HQ Operating Guide
 
-This repository is **`drip`**: a first-principles causal event-log, DAG, and object-capability coordination system for people and coding agents, written **100% in Blood** (`v0.0.26`).
+This repository is **`drip`**: a first-principles causal event-log, DAG, and object-capability coordination system for people and coding agents, written **100% in Blood** (`v0.0.27`).
 
 ## Workflow & Engineering Rigor (`pstack`)
 
@@ -16,7 +16,7 @@ Core rules for every contributor and spawned agent:
    - No global "Admin" boolean, no legacy all-team hacks.
    - Every capability chains back to a root grant via `parent_cap`. Child capabilities MUST strictly attenuate (`C' <= C` in scope, rights, `max_bot_depth`, and TTL).
    - Revoking any ancestor capability or principal instantaneously invalidates all descendants.
-5. **Blood Idioms (`v0.0.26`):**
+5. **Blood Idioms (`v0.0.27`):**
    - Use `needs { ... }` / `fails { ... }` / `layer` / `provide { ... }` (Blood's native Effect-style architecture).
    - Keep `packages/core` and `packages/web` at `caps: []` (zero ambient IO).
    - No `/* */` block comments (`//` and `///` only). No `let mut` (locals are mutable until borrowed).
