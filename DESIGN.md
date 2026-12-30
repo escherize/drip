@@ -134,7 +134,7 @@ An update that leaves the title and every label of an issue as they are appends 
 - **Proof.** The state is folded from the nearest of at most 32 keyframes and checked against the Merkle root that its event committed to.
 - **Redaction.** Text comes from the current blob store. What is redacted today is redacted at every earlier moment.
 - **Authority.** The caller is checked against the live state first, and sees of the past only what they may see today. For a scoped caller, an event out of sight answers exactly like one that never happened.
-- **Steps.** The bar of a graph or an issue stops only at the events that touched what the page draws. `GET /api/v1/replay/marks` lists them in `steps` for a `stream`, `subtree` or `node`. `?at=` still takes any event.
+- **Steps.** The bar of a graph or an issue stops only at the events that touched what the page draws. `GET /api/v1/replay/marks` lists them in `steps` for a `stream`, `subtree` or `node`. The `tone` of a mark names the milestone it is (`create`, `claim`, `done`, `gate`, `fail` or `people`), which gives its tick a colour and full height; everyday events have none and stay short and muted. `?at=` still takes any event.
 - **Motion.** Going from one moment to another moves the cards that both have, and keeps the zoom, the filters and the critical path. With reduced motion nothing moves.
 - **Read-only.** A replayed page has no forms. The control room shows only the present.
 
