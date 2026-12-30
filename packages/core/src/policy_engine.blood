@@ -87,6 +87,42 @@ pub fn Engine.save_policy(
     append_steps(mut eng, g, steps)?
 }
 
+/// Atomically approves a `policy-proposal@1` gate AND applies its proposed policy in one batch
+/// (`GateDecided` + `approval@1` + `NodeUpdated(done)` + `GateUsed` + `PolicySaved`). Consumes
+/// both `AuthProof` (Write on stream) and a human `ApprovalProof` for the gate.
+pub fn Engine.approve_and_apply_policy_gate(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move approval: drip.proofs.ApprovalProof,
+    comment: str,
+) needs { EventStore, Clock } fails { EngineError } {
+    let a = drip.proofs.consume_approval(move approval)
+    let g = drip.proofs.consume_auth(move auth)
+    check_fresh(eng, g.seq, g.head)?
+    check_fresh(eng, a.seq, a.head)?
+    let stream = a.gate.stream()
+    need(g, .Write, .Stream(stream.clone()))?
+    if a.approver != g.actor { fail EngineError.Forbidden { why: "approval proof belongs to another principal" } }
+    let (_, policy, digest) = read_policy_proposal(eng.state, eng.blobs, a.gate)?
+    policy.check_budgets() catch { e => fail policy_err(e) }
+    let json = policy.to_json()
+    if json.len() > drip.policy.MAX_POLICY_BYTES {
+        fail policy_err(.Bad { why: "policy JSON over ${drip.policy.MAX_POLICY_BYTES} bytes" })
+    }
+    let note = "approved (subject ${a.subject_seq})"
+    let body = if comment.trim().is_empty() { note } else { "${note}\n\n${comment}" }
+    if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+    let schema = drip.domain.SchemaTag.parse(drip.state.APPROVAL_SCHEMA) catch { e => fail domain_err(e) }
+    let steps: Vec<Step> = [
+        Step { kind: .GateDecided { gate: a.gate.clone(), approved: true, subject_seq: a.subject_seq }, text: comment.clone() },
+        Step { kind: .BlockAppended { node: a.gate.clone(), schema }, text: body },
+        Step { kind: .NodeUpdated { node: a.gate.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" },
+        Step { kind: .GateUsed { gate: a.gate.clone(), digest }, text: "" },
+        Step { kind: .PolicySaved { stream }, text: json },
+    ]
+    append_steps(mut eng, g, steps)?
+}
+
 /// Deletes/clears the workflow policy on `stream` (returning it to open/unguarded mode). Consumes
 /// a human-only linear `PolicyProof`.
 pub fn Engine.clear_policy(

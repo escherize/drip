@@ -232,3 +232,64 @@ test "bot policy proposal opens a kind=gate with diff and applies atomically onc
         assert (try fx.eng.run(bot, .ApplyPolicyGate { gate: gate_key })) is .Err(.Policy(.GateNotApproved { .. }))
     }
 }
+
+test "on_gate_reject bounces linked work back and ApprovePolicyGate applies atomically in one step" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rev = drip.domain.StreamKey.parse("REV")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: rev.clone(), title: drip.domain.NonEmptyTitle.parse("Reviews")? })?
+        let _ = fx.eng.run(fx.root, .SavePolicy { stream: rev.clone(), policy: drip.policy.pr_review_preset_policy() })?
+
+        // Create a PR review node with pr@1, evidence@1, review@1, move to ready-to-post, and link a human gate.
+        let pr_schema = drip.domain.SchemaTag.parse("pr@1")?
+        let ev_schema = drip.domain.SchemaTag.parse("evidence@1")?
+        let rev_schema = drip.domain.SchemaTag.parse("review@1")?
+        let pr_key = match fx.eng.run(fx.root, .CreateNode {
+            stream: rev.clone(),
+            parent: .None,
+            title: drip.domain.NonEmptyTitle.parse("PR #55")?,
+            labels: [drip.event.Label.of("kind", "pr-review")],
+            blocks: [
+                drip.engine.InitialBlock { schema: pr_schema, body: "{\"pr\":55}" },
+                drip.engine.InitialBlock { schema: ev_schema, body: "ok" },
+                drip.engine.InitialBlock { schema: rev_schema, body: "lgtm" },
+            ],
+        })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected Node" },
+        }
+        let lease = match fx.eng.run(fx.root, .AcquireClaim { node: pr_key.clone(), ttl: 600 })? {
+            .Claimed(c) => c,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected Claimed" },
+        }
+        let _ = fx.eng.run(fx.root, .UpdateNode { node: pr_key.clone(), title: .None, set: [drip.event.Label.of("status", "ready-to-post")], clear: [], fence: .Some(lease.fence) })?
+        let _ = fx.eng.run(fx.root, .ReleaseClaim { node: pr_key.clone(), fence: .Some(lease.fence) })?
+
+        let gate_key = match fx.eng.run(fx.root, .CreateNode {
+            stream: rev.clone(),
+            parent: .Some(pr_key.clone()),
+            title: drip.domain.NonEmptyTitle.parse("Approve PR #55 post")?,
+            labels: [drip.event.Label.of("kind", "gate")],
+        })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected gate" },
+        }
+        // Rejecting the gate bounces parent PR #55 from ready-to-post -> reviewing (on_gate_reject).
+        let .Some(g) = fx.eng.state().gate(gate_key) else { fail drip.engine.EngineError.NotFound { what: "gate" } }
+        let _ = fx.eng.run(fx.root, .DecideGate { gate: gate_key, approved: false, subject_seq: g.subject_seq, comment: "needs sharper evidence" })?
+        let .Some(bounced) = fx.eng.state().node(pr_key) else { fail drip.engine.EngineError.NotFound { what: "pr" } }
+        assert bounced.status() == "reviewing"
+
+        // 1-step ApprovePolicyGate approves + spends GateUsed + saves policy atomically.
+        let cand = drip.policy.pr_review_preset_policy()
+        cand.guides.push(drip.policy.Guide { slug: "fast-apply", title: "Fast Apply", roles: ["reviewer"], body: "Concise." })
+        let prop_gate = match fx.eng.run(fx.root, .ProposePolicy { stream: rev.clone(), policy: cand, summary: "1-click apply" })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected prop gate" },
+        }
+        let .Some(pg) = fx.eng.state().gate(prop_gate) else { fail drip.engine.EngineError.NotFound { what: "prop gate" } }
+        let _ = fx.eng.run(fx.root, .ApprovePolicyGate { gate: prop_gate.clone(), subject_seq: pg.subject_seq, comment: "ship it" })?
+        assert fx.eng.state().effective_policy(fx.eng.blobs(), rev).guides.len() == 2
+        assert fx.eng.state().gate_standing(prop_gate) is .Used { .. }
+    }
+}

@@ -25,6 +25,17 @@ priv const CONTEXT_HELP: str = """
       drip context REV-10 --role reviewer
     """
 
+priv const UPSERT_HELP: str = """
+    Idempotent producer ingestion for scanners and webhooks (e.g. github-scanner, CI watchers).
+    Finds an existing issue in STREAM whose labels match every --match K=V. If none exists, creates
+    one with the merged labels and --block payloads. If one exists, appends only blocks whose body
+    changed (triggering reopen_on_schema on fresh commit SHAs) and reports 'unchanged' otherwise.
+
+    Example:
+      drip upsert "PR #482: fix auth" --stream REV --match repo=org/app --match pr=482 \\
+        --label kind=pr-review --block 'pr@1={"sha":"abc123"}' --json
+    """
+
 priv enum PolicyAct {
     Show(Option<drip.domain.StreamKey>)
     Set { stream: Option<drip.domain.StreamKey>, file: str }
@@ -247,6 +258,41 @@ priv fn tool_policy_show(s: Server, g: Given) -> ToolAnswer needs { http.Call } 
     tool_answer<drip.server.StreamPolicyDoc>("Policy for ${doc.stream} (${doc.source}): ${doc.policy.statuses.len()} statuses, ${doc.policy.guards.len()} guards.", doc)
 }
 
+priv fn upsert_command(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Fs } fails { CliError } {
+    if inv.operands.is_empty() { fail CliError.usage("missing TITLE; usage: drip upsert TITLE --match K=V...") }
+    let match_map: Map<str, str> = Map.new()
+    for raw in inv.values("--match") {
+        let eq = raw.find("=") catch { _ => fail CliError.usage("--match must be K=V, not '${raw}'") }
+        let k = raw[0..eq].trim()
+        let v = raw[eq + 1..].trim()
+        if k.is_empty() || v.is_empty() { fail CliError.usage("--match must have non-empty K and V") }
+        match_map.insert(k, v)
+    }
+    if match_map.len() == 0 { fail CliError.usage("at least one --match K=V is required") }
+    let within = node_option(inv, "--parent")?
+    let named = named_stream(inv.value("--stream"), "--parent", within)?
+    let st = stream_or_default(s, named)?
+    let extra = labels_of(inv)?
+    let blocks = initial_blocks_of(inv)?
+    let parent: Option<str> = match within {
+        .Some(k) => .Some(k.as_str()),
+        .None => .None,
+    }
+    let body = drip.server.UpsertNodeBody {
+        match_labels: match_map,
+        title: title_of(inv.operands[0])?.as_str(),
+        parent,
+        labels: if extra.len() == 0 { .None } else { .Some(extra) },
+        body: inv.value("--body"),
+        blocks,
+        include_closed: inv.has("--include-closed"),
+    }
+    let text = s.send(.Post, "/streams/${st.as_str()}/upsert", std.json.encode<drip.server.UpsertNodeBody>(body), idem)?
+    let doc = decoded<drip.server.UpsertDoc>(text)?
+    either<drip.server.UpsertDoc>(as_json, doc, "${doc.action} ${doc.node} seq=${doc.seq}\n")
+}
+
 priv fn tool_policy_propose(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
     let st = stream_named(needed_text(g, "stream")?)?
     let raw = needed_text(g, "policy_json")?
@@ -260,4 +306,39 @@ priv fn tool_policy_propose(s: Server, g: Given) -> ToolAnswer needs { http.Call
     let text = s.send(.Post, "/streams/${st.as_str()}/policy/proposals", body, given_idem(g)?)?
     let doc = decoded<drip.server.PolicyProposedDoc>(text)?
     tool_answer<drip.server.PolicyProposedDoc>("Proposed policy gate ${doc.gate} on ${doc.stream}. Waiting for human approval.", doc)
+}
+
+priv fn tool_upsert(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let st = stream_named(needed_text(g, "stream")?)?
+    let title = title_of(needed_text(g, "title")?)?.as_str()
+    let match_map: Map<str, str> = Map.new()
+    for raw in texts_of(g, "match_labels") {
+        let eq = raw.find("=") catch { _ => fail CliError.usage("match_labels entry '${raw}' must be K=V") }
+        let k = raw[0..eq].trim()
+        let v = raw[eq + 1..].trim()
+        if k.is_empty() || v.is_empty() { fail CliError.usage("match_labels entry '${raw}' must have non-empty K and V") }
+        match_map.insert(k, v)
+    }
+    if match_map.len() == 0 { fail CliError.usage("match_labels must not be empty") }
+    let extra: Map<str, str> = Map.new()
+    for raw in texts_of(g, "labels") {
+        let eq = raw.find("=") catch { _ => fail CliError.usage("labels entry '${raw}' must be K=V") }
+        let k = raw[0..eq].trim()
+        let v = raw[eq + 1..].trim()
+        if !k.is_empty() && !v.is_empty() { extra.insert(k, v) }
+    }
+    let blocks: Vec<drip.server.InitialBlockBody> = []
+    if text_of(g, "schema") is .Some(sc) && text_of(g, "block_body") is .Some(bb) {
+        let tag = drip.domain.SchemaTag.parse(sc) catch { e => fail bad_value(e) }
+        blocks.push(drip.server.InitialBlockBody { schema: tag.as_str(), body: bb })
+    }
+    let req = drip.server.UpsertNodeBody {
+        match_labels: match_map,
+        title,
+        labels: if extra.len() == 0 { .None } else { .Some(extra) },
+        blocks,
+    }
+    let text = s.send(.Post, "/streams/${st.as_str()}/upsert", std.json.encode<drip.server.UpsertNodeBody>(req), given_idem(g)?)?
+    let doc = decoded<drip.server.UpsertDoc>(text)?
+    tool_answer<drip.server.UpsertDoc>("${doc.action} ${doc.node} (changed=${doc.changed}).", doc)
 }

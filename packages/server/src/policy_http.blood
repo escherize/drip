@@ -47,6 +47,31 @@ pub struct PolicyApplyBody {
     pub gate: str
 }
 
+/// Request body for `POST /api/v1/streams/{stream}/upsert`: idempotent producer ingestion.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct UpsertNodeBody {
+    /// Label pairs that uniquely identify the external item (e.g. `{"repo":"org/app","pr":"482"}`).
+    pub match_labels: Map<str, str>
+    pub title: str
+    pub parent: Option<str> = .None
+    pub labels: Option<Map<str, str>> = .None
+    pub body: Option<str> = .None
+    pub blocks: Vec<InitialBlockBody> = []
+    pub include_closed: bool = false
+}
+
+/// Response of `POST /api/v1/streams/{stream}/upsert`.
+@derive(std.Json)
+pub struct UpsertDoc {
+    pub node: str
+    /// `"created"`, `"updated"`, or `"unchanged"`.
+    pub action: str
+    pub changed: bool
+    pub seq: u64
+    pub replayed: bool
+}
+
 /// Node snapshot included in `GET /api/v1/context` when `?node=KEY` is requested.
 @derive(std.Json)
 pub struct ContextNodeDoc {
@@ -286,6 +311,59 @@ pub fn ServerState.policy_form(mut s: ServerState, req: http.Request) -> http.Re
                 .None => redirect("${drip.web.policy_path(k)}?notice=Proposal+gate+created"),
             }
         },
+        "add_guard" => {
+            let pol = s.engine.state().effective_policy(s.engine.blobs(), k)
+            let on_status = (value_of(form, "on_status") ?? "").trim()
+            if on_status.is_empty() { fail ApiError.bad("on_status is required") }
+            let when_raw = (value_of(form, "when") ?? "").trim()
+            let when_list: Vec<str> = [t.trim() for t in when_raw.split(",") if !t.trim().is_empty()]
+            let schemas_raw = (value_of(form, "require_schemas") ?? "").trim()
+            let schemas_list: Vec<str> = [t.trim() for t in schemas_raw.split(",") if !t.trim().is_empty()]
+            let verify_opt: Option<u64> = match value_of(form, "require_verify") {
+                .Some(raw_v) => if raw_v.trim().is_empty() { .None } else { .Some(number("require_verify", raw_v.trim())?) },
+                .None => .None,
+            }
+            let doc = pol.to_doc()
+            doc.guards.push(drip.policy.TransitionGuardDoc {
+                when: when_list,
+                on_status,
+                require_schemas: schemas_list,
+                require_claim: value_of(form, "require_claim") == .Some("1"),
+                require_verify: verify_opt,
+                require_gate: value_of(form, "require_gate") == .Some("1"),
+                note: (http.Form.get_cloned(form, "note") ?? "").trim(),
+            })
+            let updated = drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+            let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: updated })?
+            redirect("${drip.web.policy_path(k)}?notice=Transition+guard+added")
+        },
+        "add_guide" => {
+            let pol = s.engine.state().effective_policy(s.engine.blobs(), k)
+            let slug = (value_of(form, "slug") ?? "").trim()
+            let title = (http.Form.get_cloned(form, "title") ?? "").trim()
+            let roles_raw = (value_of(form, "roles") ?? "").trim()
+            let roles_list: Vec<str> = [t.trim() for t in roles_raw.split(",") if !t.trim().is_empty()]
+            let body = http.Form.get_cloned(form, "body") ?? ""
+            let doc = pol.to_doc()
+            // Replace existing guide with the same slug, or append a new one.
+            let next_guides: Vec<drip.policy.GuideDoc> = []
+            let replaced = false
+            for g in doc.guides {
+                if g.slug == slug {
+                    next_guides.push(drip.policy.GuideDoc { slug: slug.clone(), title: title.clone(), roles: roles_list.clone(), body: body.clone() })
+                    replaced = true
+                } else {
+                    next_guides.push(g.clone())
+                }
+            }
+            if !replaced {
+                next_guides.push(drip.policy.GuideDoc { slug, title, roles: roles_list, body })
+            }
+            doc.guides = next_guides
+            let updated = drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+            let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: updated })?
+            redirect("${drip.web.policy_path(k)}?notice=Guide+saved")
+        },
         _ => {
             let raw = http.Form.get_cloned(form, "policy_json") ?? ""
             let pol = drip.policy.WorkflowPolicy.parse_json(raw) catch { e => fail from_policy(e) }
@@ -293,6 +371,122 @@ pub fn ServerState.policy_form(mut s: ServerState, req: http.Request) -> http.Re
             redirect("${drip.web.policy_path(k)}?notice=Workflow+policy+saved")
         },
     }
+}
+
+/// `POST /api/v1/streams/{stream}/upsert`: idempotent producer ingestion keyed on `match_labels`.
+/// Creates the node if absent, or appends only changed blocks (triggering `reopen_on_schema` on
+/// fresh SHA updates) while returning `unchanged` when nothing changed.
+pub fn ServerState.stream_upsert(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let stream = stream_key(segment(req, 0))?
+    let b = body_of<UpsertNodeBody>(req)?
+    if b.match_labels.len() == 0 {
+        fail ApiError.bad("match_labels must contain at least one key=value pair")
+    }
+    let init_blocks: Vec<drip.engine.InitialBlock> = []
+    for blk in b.blocks {
+        if blk.body.trim().is_empty() { fail ApiError.bad("block body must not be empty") }
+        init_blocks.push(drip.engine.InitialBlock { schema: written_schema(blk.schema)?, body: blk.body.clone() })
+    }
+    let found: Option<drip.state.Node> = .None
+    let existing_latest: Map<str, str> = Map.new()
+    {
+        let st = s.engine.state()
+        let blobs = s.engine.blobs()
+        for n in st.nodes() {
+            if n.key.stream() != stream { continue }
+            if !b.include_closed && n.is_closed() { continue }
+            if !drip.ocap.covers(st, c.eff.scope, .Node(n.key.clone())) { continue }
+            let ok = true
+            b.match_labels.for_each { mk, mv =>
+                if n.label(mk) != .Some(mv.clone()) { ok = false }
+            }
+            if ok {
+                found = .Some(n.clone())
+                for eb in st.blocks_of(n.key) {
+                    if blobs.text(eb.payload) is .Some(t) { existing_latest.insert(eb.schema.as_str(), t) }
+                }
+                break
+            }
+        }
+    }
+    match found {
+        .None => {
+            let merged_map: Map<str, str> = Map.new()
+            if b.labels is .Some(extra) {
+                extra.for_each { ek, ev => merged_map.insert(ek.clone(), ev.clone()) }
+            }
+            b.match_labels.for_each { mk, mv => merged_map.insert(mk.clone(), mv.clone()) }
+            let parent: Option<drip.domain.NodeKey> = match b.parent {
+                .Some(p) => .Some(node_key(p)?),
+                .None => .None,
+            }
+            if parent is .Some(pk) { s.reach(c, pk)? }
+            let cmd: drip.engine.Command = .CreateNode {
+                stream: stream.clone(),
+                parent,
+                title: title_of(b.title)?,
+                labels: labels_of(.Some(merged_map))?,
+                body: b.body,
+                blocks: init_blocks,
+            }
+            let doc = s.apply(c, retry_of(req)?, cmd)?
+            json<UpsertDoc>(if doc.replayed { 200 } else { 201 }, UpsertDoc {
+                node: doc.node ?? "",
+                action: "created",
+                changed: true,
+                seq: doc.seq,
+                replayed: doc.replayed,
+            })
+        },
+        .Some(existing) => {
+            let changed = false
+            let last_seq = existing.updated_seq
+            let new_title = title_of(b.title)?
+            if new_title.as_str() != existing.title {
+                let d = s.apply(c, .None, .UpdateNode { node: existing.key.clone(), title: .Some(new_title), set: [], clear: [] })?
+                last_seq = d.seq
+                changed = true
+            }
+            for blk in init_blocks {
+                if existing_latest.get_cloned(blk.schema.as_str()) != .Some(blk.body.clone()) {
+                    let d = s.apply(c, .None, .AppendBlock { node: existing.key.clone(), schema: blk.schema.clone(), body: blk.body.clone() })?
+                    last_seq = d.seq
+                    changed = true
+                }
+            }
+            json<UpsertDoc>(200, UpsertDoc {
+                node: existing.key.as_str(),
+                action: if changed { "updated" } else { "unchanged" },
+                changed,
+                seq: last_seq,
+                replayed: false,
+            })
+        },
+    }
+}
+
+/// `POST /n/{key}/policy-approve-apply`: 1-click atomic Approve + Apply on a `policy-proposal@1` Gate.
+pub fn ServerState.policy_approve_apply_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    same_origin(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    let gate = node_key(segment(req, 0))?
+    s.reach(c, gate)?
+    let subject_seq: u64 = match value_of(form, "subject_seq") {
+        .Some(raw) => number("subject_seq", raw)?,
+        .None => match s.engine.state().gate(gate) {
+            .Some(g) => g.subject_seq,
+            .None => fail ApiError.bad("not a gate"),
+        },
+    }
+    let comment = http.Form.get_cloned(form, "comment") ?? ""
+    let _ = s.apply(c, retry_of(req)?, .ApprovePolicyGate { gate: gate.clone(), subject_seq, comment })?
+    redirect("${drip.web.policy_path(gate.stream())}?notice=Policy+proposal+approved+and+applied")
 }
 
 /// `POST /n/{key}/policy-apply`: browser 1-click button on an approved `policy-proposal@1` Gate.
