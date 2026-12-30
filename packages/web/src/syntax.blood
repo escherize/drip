@@ -1,0 +1,927 @@
+namespace drip.web
+
+// Syntax highlighting for fenced code, on the server and by CSS class only.
+//
+// Each family has one `syn_*_next`: given a position it names the next token and where that ends.
+// `highlight` alone writes markup. It joins neighbours of one kind, keeps every cut on a character
+// boundary, and sends all code through `HtmlBuf.text`, so no scanner can drop, split or fail to
+// escape what the user wrote. The scanners guess where a language needs a real parser: a wrong
+// guess costs a colour, never a character.
+
+@derive(Copy, Eq)
+priv enum Syn {
+    Blood
+    Rust
+    Go
+    Js
+    Py
+    Sql
+    Css
+    Html
+    Shell
+    Json
+    Toml
+    Yaml
+}
+
+@derive(Copy, Eq)
+priv enum SynKind {
+    Plain
+    Kw
+    Ty
+    Fn
+    Str
+    Num
+    Key
+    Cmt
+    Op
+    Prompt
+}
+
+/// What a language has embedded in HTML: the inside of `<script>` or `<style>`.
+@derive(Copy, Eq)
+priv enum SynEmbed {
+    None
+    Script
+    Style
+}
+
+@derive(Copy)
+priv struct SynTok {
+    end: u64
+    kind: SynKind
+}
+
+/// What a scanner remembers between tokens. Each family uses a few of these.
+@derive(Copy)
+priv struct SynState {
+    /// Shell: a command may start here. YAML: a key may. CSS: a declaration or selector may.
+    fresh: bool = true
+    /// Code: the next name is being defined. Shell: an `in` may follow.
+    def: bool = false
+    /// CSS: right of a property's colon, or in the head of an at-rule.
+    value: bool = false
+    /// Shell: the code has prompts, so a line without one is output.
+    session: bool = false
+    /// TOML and YAML: how many brackets are open.
+    depth: u64 = 0
+    /// YAML: the indentation of this line, and one more than that of the line that opened a block scalar.
+    indent: u64 = 0
+    block: u64 = 0
+    /// Shell: where the word that ends the pending here-document is written.
+    here: u64 = 0
+    here_end: u64 = 0
+    /// HTML: between `<name` and `>`.
+    tag: bool = false
+    embed: SynEmbed = .None
+}
+
+/// Write `code` into `b`, inside an open `<code>`, with a `tok-*` span around each token.
+/// `lang` is a fence's info string. False, with nothing written, when its language is not known.
+pub fn highlight(mut b: HtmlBuf, lang: str, code: str) -> bool {
+    let .Some(syn) = syn_of(lang) else { return false }
+    let st = SynState { session: syn == .Shell && (code.starts_with("$ ") || code.contains("\n$ ")) }
+    let from: u64 = 0
+    let at: u64 = 0
+    let kind: SynKind = .Plain
+    while at < code.len() {
+        let t = syn_next(syn, code, at, mut st)
+        if t.kind != kind {
+            syn_emit(mut b, code[from..at], kind)
+            from = at
+            kind = t.kind
+        }
+        at = std.num.max(t.end, at + 1)
+        while at < code.len() && !code.is_char_boundary(at) { at += 1 }
+        at = std.num.min(at, code.len())
+    }
+    syn_emit(mut b, code[from..at], kind)
+    true
+}
+
+priv fn syn_emit(mut b: HtmlBuf, s: str, kind: SynKind) {
+    if s.is_empty() { return }
+    if kind == .Plain { b.text(s) } else { b.elem("span", syn_class(kind), s) }
+}
+
+priv fn syn_class(kind: SynKind) -> str {
+    match kind {
+        .Plain => "",
+        .Kw => "tok-kw",
+        .Ty => "tok-ty",
+        .Fn => "tok-fn",
+        .Str => "tok-str",
+        .Num => "tok-num",
+        .Key => "tok-key",
+        .Cmt => "tok-cmt",
+        .Op => "tok-op",
+        .Prompt => "tok-prompt",
+    }
+}
+
+/// The language a fence names: the first word of its info string, in any case.
+priv fn syn_of(info: str) -> Option<Syn> {
+    let s: str = lower_ascii(info.trim())
+    let n: u64 = 0
+    while n < s.len() && !is_space(s.byte(n)) && s.byte(n) != ',' && s.byte(n) != '{' { n += 1 }
+    match s[..n] {
+        "blood" => .Some(.Blood),
+        "rust" | "rs" => .Some(.Rust),
+        "go" | "golang" => .Some(.Go),
+        "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => .Some(.Js),
+        "py" | "python" => .Some(.Py),
+        "sql" => .Some(.Sql),
+        "css" => .Some(.Css),
+        "html" | "xml" => .Some(.Html),
+        "sh" | "bash" | "zsh" | "shell" | "console" => .Some(.Shell),
+        "json" => .Some(.Json),
+        "toml" => .Some(.Toml),
+        "yaml" | "yml" => .Some(.Yaml),
+        _ => .None,
+    }
+}
+
+priv fn syn_next(syn: Syn, code: str, i: u64, mut st: SynState) -> SynTok {
+    match syn {
+        .Css => syn_css_next(code, i, mut st),
+        .Html => syn_html_next(code, i, mut st),
+        .Shell => syn_shell_next(code, i, mut st),
+        .Json => syn_json_next(code, i),
+        .Toml => syn_toml_next(code, i, mut st),
+        .Yaml => syn_yaml_next(code, i, mut st),
+        .Blood | .Rust | .Go | .Js | .Py | .Sql => syn_code_next(syn, code, i, mut st),
+    }
+}
+
+// ---------------------------------------------------------------- shared scanning
+
+priv fn syn_tok(end: u64, kind: SynKind) -> SynTok { SynTok { end, kind } }
+
+/// The byte at `i`, or 0 past the end.
+priv fn syn_byte(code: str, i: u64) -> u8 { if i < code.len() { code.byte(i) } else { 0 } }
+
+/// The byte before `i`, or a newline at the start.
+priv fn syn_before(code: str, i: u64) -> u8 { if i > 0 { code.byte(i - 1) } else { '\n' } }
+
+priv fn syn_blank(c: u8) -> bool { is_space(c) || c == '\r' }
+
+/// Whether `c` can stand in a name. Every byte of a character past ASCII can.
+priv fn syn_ident(c: u8) -> bool { is_word(c) || c >= 128 }
+
+priv fn syn_has(code: str, i: u64, s: str) -> bool {
+    if i + s.len() > code.len() { return false }
+    for k in 0..s.len() {
+        if code.byte(i + k) != s.byte(k) { return false }
+    }
+    true
+}
+
+priv fn syn_in(w: str, table: [str]) -> bool {
+    for x in table {
+        if x == w { return true }
+    }
+    false
+}
+
+priv fn syn_ident_end(code: str, i: u64) -> u64 {
+    let e: u64 = i
+    while e < code.len() && syn_ident(code.byte(e)) { e += 1 }
+    e
+}
+
+/// The end of a name that may hold `-`, as CSS and TOML write them.
+priv fn syn_dashed_end(code: str, i: u64) -> u64 {
+    let e: u64 = i
+    while e < code.len() && (syn_ident(code.byte(e)) || code.byte(e) == '-') { e += 1 }
+    e
+}
+
+priv fn syn_line_end(code: str, i: u64) -> u64 { code.find_from("\n", i) ?? code.len() }
+
+/// Just past the next `mark` from `i`, or the end of the code.
+priv fn syn_past(code: str, i: u64, mark: str) -> u64 {
+    if i >= code.len() { return code.len() }
+    let hit: u64 = code.find_from(mark, i) ?? code.len()
+    std.num.min(hit + mark.len(), code.len())
+}
+
+/// The next byte from `i` that is not a space or a tab.
+priv fn syn_skip_gap(code: str, i: u64) -> u64 {
+    let e: u64 = i
+    while syn_byte(code, e) == ' ' || syn_byte(code, e) == '\t' { e += 1 }
+    e
+}
+
+/// The end of the string whose quote is at `i`. One that is never closed ends with its line, or
+/// with the code when it may span lines.
+priv fn syn_quoted_end(code: str, i: u64, escapes: bool, lines: bool) -> u64 {
+    let quote: u8 = code.byte(i)
+    let e: u64 = i + 1
+    while e < code.len() {
+        let c: u8 = code.byte(e)
+        if c == quote { return e + 1 }
+        if c == '\n' && !lines { return e }
+        e += if c == '\\' && escapes && (lines || syn_byte(code, e + 1) != '\n') { 2 } else { 1 }
+    }
+    code.len()
+}
+
+/// The end of a string in `'` or `"`, tripled or not, as Python and TOML write them.
+priv fn syn_triple_end(code: str, i: u64, escapes: bool) -> u64 {
+    if syn_has(code, i, "\"\"\"") { return syn_past(code, i + 3, "\"\"\"") }
+    if syn_has(code, i, "'''") { return syn_past(code, i + 3, "'''") }
+    syn_quoted_end(code, i, escapes, false)
+}
+
+/// The end of a number: its digits, base prefix, fraction, exponent and suffix. `0..n` is not a fraction.
+priv fn syn_number_end(code: str, i: u64) -> u64 {
+    let hex: bool = syn_byte(code, i + 1) == 'x' || syn_byte(code, i + 1) == 'X'
+    let e: u64 = i + 1
+    while e < code.len() {
+        let c: u8 = code.byte(e)
+        let digit_next: bool = is_digit(syn_byte(code, e + 1))
+        let exponent: bool = !hex && (code.byte(e - 1) == 'e' || code.byte(e - 1) == 'E')
+        if !is_word(c) && !(c == '.' && digit_next) && !((c == '+' || c == '-') && exponent && digit_next) { break }
+        e += 1
+    }
+    e
+}
+
+/// `Name` or `T`, but not `MAX_LEN`.
+priv fn syn_pascal(w: str) -> bool {
+    if w.is_empty() || !is_upper(w.byte(0)) { return false }
+    if w.len() == 1 { return true }
+    for i in 1..w.len() {
+        if is_letter(w.byte(i)) && !is_upper(w.byte(i)) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- blood, rust, go, js, python, sql
+
+priv const SYN_BLOOD_KW: [str; 51] = [
+    "fn", "pub", "priv", "let", "mut", "move", "struct", "enum", "linear", "namespace", "import", "extern", "needs", "fails",
+    "fail", "layer", "service", "bundle", "provide", "match", "if", "else", "while", "for", "loop", "in", "return", "break",
+    "continue", "is", "as", "test", "assert", "self", "Self", "type", "trait", "impl", "const", "mod", "use", "where", "try",
+    "catch", "defer", "errdefer", "requires", "ensures", "view", "dyn", "fork",
+]
+
+priv const SYN_RUST_KW: [str; 38] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "fn", "for", "if", "impl",
+    "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+    "trait", "type", "union", "unsafe", "use", "where", "while", "yield",
+]
+
+priv const SYN_GO_KW: [str; 25] = [
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if",
+    "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var",
+]
+
+priv const SYN_JS_KW: [str; 53] = [
+    "abstract", "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "declare", "default",
+    "delete", "do", "else", "enum", "export", "extends", "finally", "for", "from", "function", "if", "implements", "import", "in",
+    "instanceof", "interface", "keyof", "let", "namespace", "new", "of", "private", "protected", "public", "readonly", "return",
+    "satisfies", "static", "super", "switch", "this", "throw", "try", "type", "typeof", "var", "void", "while", "with", "yield",
+]
+
+priv const SYN_PY_KW: [str; 36] = [
+    "and", "as", "assert", "async", "await", "break", "case", "class", "cls", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "match", "nonlocal", "not", "or", "pass", "raise",
+    "return", "self", "try", "while", "with", "yield",
+]
+
+priv const SYN_SQL_KW: [str; 78] = [
+    "add", "all", "alter", "and", "as", "asc", "begin", "between", "by", "cascade", "case", "check", "column", "commit",
+    "conflict", "constraint", "create", "cross", "default", "delete", "desc", "distinct", "do", "drop", "else", "end", "except",
+    "exists", "explain", "foreign", "from", "full", "group", "having", "if", "in", "index", "inner", "insert", "intersect", "into",
+    "is", "join", "key", "left", "like", "limit", "not", "nothing", "offset", "on", "or", "order", "outer", "over", "partition",
+    "pragma", "primary", "recursive", "references", "returning", "right", "rollback", "select", "set", "table", "then",
+    "transaction", "trigger", "union", "unique", "update", "using", "values", "view", "when", "where", "with",
+]
+
+priv const SYN_NATIVE_TY: [str; 19] = [
+    "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f16", "f32", "f64", "bool", "str",
+    "char", "buf",
+]
+
+priv const SYN_GO_TY: [str; 22] = [
+    "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32",
+    "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+]
+
+priv const SYN_JS_TY: [str; 9] = ["any", "bigint", "boolean", "never", "number", "object", "string", "symbol", "unknown"]
+
+priv const SYN_PY_TY: [str; 11] = ["bool", "bytes", "dict", "float", "frozenset", "int", "list", "object", "set", "str", "tuple"]
+
+priv const SYN_SQL_TY: [str; 23] = [
+    "bigint", "blob", "boolean", "bytea", "char", "date", "decimal", "double", "float", "int", "integer", "json", "jsonb", "numeric",
+    "real", "serial", "smallint", "text", "time", "timestamp", "timestamptz", "uuid", "varchar",
+]
+
+priv fn syn_keyword(syn: Syn, w: str) -> bool {
+    match syn {
+        .Blood => syn_in(w, SYN_BLOOD_KW),
+        .Rust => syn_in(w, SYN_RUST_KW),
+        .Go => syn_in(w, SYN_GO_KW),
+        .Js => syn_in(w, SYN_JS_KW),
+        .Py => syn_in(w, SYN_PY_KW),
+        .Sql => syn_in(w, SYN_SQL_KW),
+        _ => false,
+    }
+}
+
+priv fn syn_builtin_type(syn: Syn, w: str) -> bool {
+    match syn {
+        .Blood | .Rust => syn_in(w, SYN_NATIVE_TY),
+        .Go => syn_in(w, SYN_GO_TY),
+        .Js => syn_in(w, SYN_JS_TY),
+        .Py => syn_in(w, SYN_PY_TY),
+        .Sql => syn_in(w, SYN_SQL_TY),
+        _ => false,
+    }
+}
+
+/// Booleans, the null of each language, and the numbers that are spelled out.
+priv fn syn_literal(syn: Syn, w: str) -> bool {
+    match w {
+        "true" | "false" => syn != .Py,
+        "null" => syn == .Js || syn == .Sql,
+        "undefined" | "NaN" | "Infinity" => syn == .Js,
+        "nil" | "iota" => syn == .Go,
+        "True" | "False" | "None" => syn == .Py,
+        _ => false,
+    }
+}
+
+/// The end of the comment at `i`, or `i`.
+priv fn syn_comment_end(syn: Syn, code: str, i: u64) -> u64 {
+    let slashes: bool = syn != .Py && syn != .Sql
+    let mark: str = if slashes { "//" } else if syn == .Py { "#" } else { "--" }
+    if syn_has(code, i, mark) { return syn_line_end(code, i) }
+    if syn != .Py && syn != .Blood && syn_has(code, i, "/*") { return syn_past(code, i + 2, "*/") }
+    i
+}
+
+/// The end of the raw string whose `#`s or quote are at `i`, or 0 when none is there.
+priv fn syn_raw_end(code: str, i: u64) -> u64 {
+    let hashes: u64 = run_of(code, i, '#')
+    if syn_byte(code, i + hashes) != '"' { return 0 }
+    let e: u64 = i + hashes + 1
+    while e < code.len() {
+        e = syn_past(code, e, "\"")
+        if run_of(code, e, '#') >= hashes { return e + hashes }
+    }
+    code.len()
+}
+
+/// The end of the character literal at `i`, or `i`: a Rust lifetime has no second quote.
+priv fn syn_char_end(code: str, i: u64) -> u64 {
+    let c: u8 = syn_byte(code, i + 1)
+    if c == '\\' { return syn_quoted_end(code, i, true, false) }
+    let e: u64 = i + 2
+    while e < code.len() && !code.is_char_boundary(e) { e += 1 }
+    if c != '\n' && syn_byte(code, e) == '\'' { e + 1 } else { i }
+}
+
+/// The end of the JavaScript regex at `i`, or `i`: a `/` after a value, or alone on its line, divides.
+priv fn syn_regex_end(code: str, i: u64) -> u64 {
+    let p: u64 = i
+    while p > 0 && syn_blank(code.byte(p - 1)) { p -= 1 }
+    let before: u8 = syn_before(code, p)
+    // Past a `\` too: that keeps a line of `\/` from being searched once for each.
+    let value: bool = match before {
+        ')' | ']' | '}' | '<' | '"' | '\'' | '`' | '\\' => true,
+        _ => syn_ident(before),
+    }
+    if value { return i }
+    let e: u64 = syn_quoted_end(code, i, true, false)
+    if e > i + 1 && code.byte(e - 1) == '/' { syn_ident_end(code, e) } else { i }
+}
+
+priv fn syn_py_prefix(c: u8) -> bool {
+    let l: u8 = lower_byte(c)
+    l == 'r' || l == 'b' || l == 'f' || l == 'u'
+}
+
+/// The end of the string at `i`, with any prefix such as `r#` or `f`, or `i`.
+priv fn syn_string_end(syn: Syn, code: str, i: u64) -> u64 {
+    let c: u8 = code.byte(i)
+    match syn {
+        .Blood | .Rust => {
+            let p: u64 = if c == 'b' || (c == 'c' && syn == .Rust) { i + 1 } else { i }
+            if syn_byte(code, p) == 'r' {
+                let raw: u64 = syn_raw_end(code, p + 1)
+                if raw > 0 { return raw }
+            }
+            if syn == .Blood && syn_has(code, i, "\"\"\"") { return syn_past(code, i + 3, "\"\"\"") }
+            if syn_byte(code, p) == '"' { return syn_quoted_end(code, p, true, syn == .Rust) }
+            if syn_byte(code, p) != '\'' { return i }
+            let end: u64 = syn_char_end(code, p)
+            if end > p { end } else { i }
+        }
+        .Go => {
+            if c == '"' { return syn_quoted_end(code, i, true, false) }
+            if c == '`' { return syn_quoted_end(code, i, false, true) }
+            if c == '\'' { syn_char_end(code, i) } else { i }
+        }
+        .Js => {
+            if c == '"' || c == '\'' { return syn_quoted_end(code, i, true, false) }
+            if c == '`' { return syn_quoted_end(code, i, true, true) }
+            if c == '/' { syn_regex_end(code, i) } else { i }
+        }
+        .Py => {
+            let p: u64 = i
+            while p < i + 2 && syn_py_prefix(syn_byte(code, p)) { p += 1 }
+            let q: u8 = syn_byte(code, p)
+            if q == '"' || q == '\'' { syn_triple_end(code, p, true) } else { i }
+        }
+        _ => if c == '\'' || c == '"' || c == '`' { syn_quoted_end(code, i, false, true) } else { i },
+    }
+}
+
+priv fn syn_code_next(syn: Syn, code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    let comment: u64 = syn_comment_end(syn, code, i)
+    if comment > i { return syn_tok(comment, .Cmt) }
+    let text: u64 = syn_string_end(syn, code, i)
+    if text > i { return syn_tok(text, .Str) }
+    if is_digit(c) { return syn_tok(syn_number_end(code, i), .Num) }
+    if syn_ident(c) || (c == '$' && syn == .Js) { return syn_word(syn, code, i, mut st) }
+    // `func (r *T) name(`: what follows the bracket is not the name. `function* name` has it.
+    if c != '*' { st.def = false }
+    let next: u8 = syn_byte(code, i + 1)
+    if c == '@' && syn_ident(next) {
+        let e: u64 = syn_ident_end(code, i + 1)
+        while syn_byte(code, e) == '.' && syn_ident(syn_byte(code, e + 1)) { e = syn_ident_end(code, e + 1) }
+        return syn_tok(e, .Ty)
+    }
+    if syn == .Rust && c == '#' && (next == '[' || syn_has(code, i, "#![")) { return syn_tok(syn_attr_end(code, i), .Ty) }
+    if syn == .Rust && c == '\'' && syn_ident(next) { return syn_tok(syn_ident_end(code, i + 1), .Ty) }
+    syn_tok(i + 1, .Op)
+}
+
+/// The end of the Rust attribute at `i`: its last bracket, or its line.
+priv fn syn_attr_end(code: str, i: u64) -> u64 {
+    let open: u64 = 0
+    for e in i..code.len() {
+        let c: u8 = code.byte(e)
+        if c == '\n' { return e }
+        if c == '[' { open += 1 }
+        if c == ']' {
+            if open <= 1 { return e + 1 }
+            open -= 1
+        }
+    }
+    code.len()
+}
+
+/// Whether the name at `i` is the tag of a JSX element, and not the right side of `a<b`.
+priv fn syn_jsx_tag(code: str, i: u64) -> bool {
+    if syn_before(code, i) == '/' { return i > 1 && code.byte(i - 2) == '<' }
+    syn_before(code, i) == '<' && !syn_ident(syn_before(code, i - 1))
+}
+
+priv fn syn_word(syn: Syn, code: str, i: u64, mut st: SynState) -> SynTok {
+    let def: bool = st.def
+    st.def = false
+    // `r#type` is a name, whatever it spells.
+    let raw: bool = (syn == .Blood || syn == .Rust) && syn_has(code, i, "r#") && syn_ident(syn_byte(code, i + 2))
+    if raw { return syn_tok(syn_ident_end(code, i + 2), .Plain) }
+    let end: u64 = syn_ident_end(code, i)
+    while syn == .Js && syn_byte(code, end) == '$' { end = syn_ident_end(code, end + 1) }
+    let w: str = if syn == .Sql { lower_ascii(code[i..end]) } else { code[i..end].clone() }
+    // A member may be named like a keyword; `0..n` is no member.
+    let member: bool = syn_before(code, i) == '.' && syn_before(code, i - 1) != '.'
+    if !member || w == "await" {
+        if syn_literal(syn, w) { return syn_tok(end, .Num) }
+        if syn_keyword(syn, w) {
+            st.def = w == "fn" || w == "func" || w == "function" || w == "def"
+            return syn_tok(end, .Kw)
+        }
+        if syn_builtin_type(syn, w) { return syn_tok(end, .Ty) }
+    }
+    let next: u8 = syn_byte(code, end)
+    let pascal: bool = syn_pascal(w)
+    if def && next != '.' { return syn_tok(end, .Fn) }
+    if syn == .Rust && next == '!' && syn_byte(code, end + 1) != '=' { return syn_tok(end + 1, .Fn) }
+    // Go exports a function by its capital. Elsewhere a capital before `(` builds a value.
+    if next == '(' && (!pascal || syn == .Go) { return syn_tok(end, .Fn) }
+    if pascal { return syn_tok(end, .Ty) }
+    syn_tok(end, if syn == .Js && syn_jsx_tag(code, i) { .Fn } else { .Plain })
+}
+
+// ---------------------------------------------------------------- json, toml, yaml
+
+priv fn syn_json_next(code: str, i: u64) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    if c == '"' {
+        let end: u64 = syn_quoted_end(code, i, true, false)
+        let next: u64 = end
+        while syn_blank(syn_byte(code, next)) { next += 1 }
+        return syn_tok(end, if syn_byte(code, next) == ':' { .Key } else { .Str })
+    }
+    if syn_has(code, i, "//") { return syn_tok(syn_line_end(code, i), .Cmt) }
+    if syn_has(code, i, "/*") { return syn_tok(syn_past(code, i + 2, "*/"), .Cmt) }
+    if is_digit(c) || (c == '-' && is_digit(syn_byte(code, i + 1))) { return syn_tok(syn_number_end(code, i), .Num) }
+    if syn_ident(c) {
+        let end: u64 = syn_ident_end(code, i)
+        return syn_tok(end, if syn_scalar_word(code[i..end]) { .Num } else { .Plain })
+    }
+    syn_tok(i + 1, .Op)
+}
+
+priv fn syn_scalar_word(w: str) -> bool {
+    match w {
+        "true" | "false" | "null" | "True" | "False" | "Null" | "~" | "inf" | "nan" => true,
+        _ => false,
+    }
+}
+
+/// Whether the unquoted value `w` is a number, a date or a time.
+priv fn syn_scalar_number(w: str) -> bool {
+    let i: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
+    if w[i..].starts_with("0x") { return syn_number_end(w, i) == w.len() }
+    if !is_digit(syn_byte(w, i)) { return false }
+    for k in i..w.len() {
+        let c: u8 = w.byte(k)
+        let sign: bool = c == '.' || c == '_' || c == '-' || c == '+' || c == ':'
+        if !is_digit(c) && !sign && c != 'e' && c != 'E' && c != 'T' && c != 'Z' && c != 'o' { return false }
+    }
+    true
+}
+
+priv fn syn_scalar_kind(w: str, other: SynKind) -> SynKind {
+    if syn_scalar_word(w) || syn_scalar_number(w) { .Num } else { other }
+}
+
+priv fn syn_toml_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_blank(c) {
+        if c == '\n' { st.fresh = true }
+        return syn_tok(i + 1, .Plain)
+    }
+    let first: bool = st.fresh && st.depth == 0
+    st.fresh = false
+    if c == '#' { return syn_tok(syn_line_end(code, i), .Cmt) }
+    if c == '"' || c == '\'' {
+        let end: u64 = syn_triple_end(code, i, c == '"')
+        return syn_tok(end, if syn_byte(code, syn_skip_gap(code, end)) == '=' { .Key } else { .Str })
+    }
+    if c == '[' && first { return syn_tok(syn_section_end(code, i), .Ty) }
+    let end: u64 = i
+    while end < code.len() {
+        let w: u8 = code.byte(end)
+        if !syn_ident(w) && w != '-' && w != '.' && w != '+' && w != ':' { break }
+        end += 1
+    }
+    if end > i {
+        if syn_byte(code, syn_skip_gap(code, end)) == '=' { return syn_tok(end, .Key) }
+        return syn_tok(end, syn_scalar_kind(code[i..end], .Plain))
+    }
+    syn_brackets(c, mut st)
+    syn_tok(i + 1, .Op)
+}
+
+priv fn syn_brackets(c: u8, mut st: SynState) {
+    if c == '[' || c == '{' { st.depth += 1 }
+    if (c == ']' || c == '}') && st.depth > 0 { st.depth -= 1 }
+}
+
+/// The end of a `[section]` or `[[section]]`, or of its line when nothing closes it.
+priv fn syn_section_end(code: str, i: u64) -> u64 {
+    for e in i..code.len() {
+        let c: u8 = code.byte(e)
+        if c == '\n' { return e }
+        if c == ']' { return e + run_of(code, e, ']') }
+    }
+    code.len()
+}
+
+priv fn syn_yaml_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_before(code, i) == '\n' {
+        st.indent = syn_indent(code, i)
+        let blank: bool = syn_blank(syn_byte(code, i + st.indent))
+        if st.block > 0 && !blank && st.indent < st.block { st.block = 0 }
+        if st.block > 0 && c != '\n' { return syn_tok(syn_line_end(code, i), .Str) }
+        st.fresh = true
+    }
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    if c == '#' && syn_blank(syn_before(code, i)) { return syn_tok(syn_line_end(code, i), .Cmt) }
+    let next: u8 = if i + 1 < code.len() { code.byte(i + 1) } else { ' ' }
+    let first: bool = st.fresh
+    // An item's dash may be followed by a key.
+    if first && (c == '-' || c == '?') && syn_blank(next) { return syn_tok(i + 1, .Op) }
+    if first && st.indent == 0 && (syn_has(code, i, "---") || syn_has(code, i, "...")) { return syn_tok(i + 3, .Op) }
+    st.fresh = false
+    if c == '"' || c == '\'' {
+        let end: u64 = syn_quoted_end(code, i, c == '"', true)
+        return syn_tok(end, if syn_byte(code, syn_skip_gap(code, end)) == ':' { .Key } else { .Str })
+    }
+    if c == '[' || c == ']' || c == '{' || c == '}' || (c == ',' && st.depth > 0) {
+        syn_brackets(c, mut st)
+        st.fresh = c == '{' || c == ','
+        return syn_tok(i + 1, .Op)
+    }
+    if (c == '&' || c == '*' || c == '!') && !syn_blank(next) { return syn_tok(syn_scalar_end(code, i, true, st.depth > 0), .Ty) }
+    if c == ':' && (syn_blank(next) || st.depth > 0) { return syn_tok(i + 1, .Op) }
+    if (c == '|' || c == '>') && !first {
+        st.block = st.indent + 1
+        let end: u64 = i + 1
+        while syn_byte(code, end) == '-' || syn_byte(code, end) == '+' || is_digit(syn_byte(code, end)) { end += 1 }
+        return syn_tok(end, .Op)
+    }
+    let end: u64 = syn_scalar_end(code, i, false, st.depth > 0)
+    if first && syn_byte(code, end) == ':' { return syn_tok(end, .Key) }
+    while end > i + 1 && syn_blank(code.byte(end - 1)) { end -= 1 }
+    syn_tok(end, syn_scalar_kind(code[i..end], .Str))
+}
+
+/// How many spaces the line at `i` starts with.
+priv fn syn_indent(code: str, i: u64) -> u64 { run_of(code, i, ' ') }
+
+/// The end of the unquoted YAML at `i`: a `: `, a ` #`, the line, a bracket or comma inside
+/// brackets, or for a single `word` any space.
+priv fn syn_scalar_end(code: str, i: u64, word: bool, flow: bool) -> u64 {
+    let e: u64 = i + 1
+    while e < code.len() {
+        let c: u8 = code.byte(e)
+        if c == '\n' || (word && syn_blank(c)) { break }
+        if c == ':' && (e + 1 == code.len() || syn_blank(code.byte(e + 1))) { break }
+        if c == '#' && syn_blank(code.byte(e - 1)) { break }
+        if flow && (c == ',' || c == ']' || c == '}' || c == '[' || c == '{') { break }
+        e += 1
+    }
+    e
+}
+
+// ---------------------------------------------------------------- shell
+
+priv const SYN_SHELL_KW: [str; 23] = [
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function", "export", "local",
+    "return", "declare", "readonly", "unset", "break", "continue", "exit",
+]
+
+/// Keywords, and commands that run another, after which a command may start.
+priv const SYN_SHELL_LEAD: [str; 12] = [
+    "if", "then", "else", "elif", "while", "until", "do", "sudo", "env", "exec", "time", "command",
+]
+
+/// What ends a shell word.
+priv fn syn_shell_meta(c: u8) -> bool {
+    match c {
+        ';' | '&' | '|' | '(' | ')' | '<' | '>' | '"' | '\'' | '`' | '$' | '\\' => true,
+        _ => syn_blank(c),
+    }
+}
+
+priv fn syn_shell_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    let before: u8 = syn_before(code, i)
+    let continued: bool = i > 1 && before == '\n' && code.byte(i - 2) == '\\'
+    if before == '\n' && !continued {
+        let at: u64 = syn_skip_gap(code, i)
+        if st.here_end > 0 {
+            let end: u64 = syn_here_end(code, i, st.here, st.here_end)
+            st.here_end = 0
+            if end > i { return syn_tok(end, .Str) }
+        }
+        st.fresh = true
+        st.def = false
+        if syn_has(code, at, "$ ") {
+            if at == i { return syn_tok(i + 2, .Prompt) }
+            return syn_tok(at, .Plain)
+        }
+        if st.session && syn_byte(code, at) != '#' && c != '\n' { return syn_tok(syn_line_end(code, i), .Plain) }
+    }
+    if c == '$' && syn_byte(code, i + 1) == ' ' && syn_opens_line(code, i) { return syn_tok(i + 2, .Prompt) }
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    if c == '#' && syn_blank(before) { return syn_tok(syn_line_end(code, i), .Cmt) }
+    // Part of the word before it, as the value in `A=b` is: a command may still follow.
+    let glued: bool = !syn_blank(before) && before != ';' && before != '&' && before != '|' && before != '(' && before != '`'
+    match c {
+        '"' | '\'' => {
+            if !glued { st.fresh = false }
+            syn_tok(syn_quoted_end(code, i, c == '"', true), .Str)
+        }
+        '$' => syn_shell_var(code, i, glued, mut st),
+        '\\' => syn_tok(if syn_byte(code, i + 1) < 128 { i + 2 } else { i + 1 }, .Op),
+        ';' | '|' | '(' | '`' => {
+            st.fresh = true
+            st.def = false
+            syn_tok(i + 1, .Op)
+        }
+        '&' => {
+            // `2>&1` and `&>` redirect.
+            if before != '>' && syn_byte(code, i + 1) != '>' { st.fresh = true }
+            syn_tok(i + 1, .Op)
+        }
+        '<' => {
+            if syn_has(code, i, "<<<") { return syn_tok(i + 3, .Op) }
+            if syn_has(code, i, "<<") { return syn_here(code, i, mut st) }
+            syn_tok(i + 1, .Op)
+        }
+        ')' | '>' => syn_tok(i + 1, .Op),
+        _ => syn_shell_word(code, i, glued, mut st),
+    }
+}
+
+/// Whether only spaces stand before `i` on its line.
+priv fn syn_opens_line(code: str, i: u64) -> bool {
+    let p: u64 = i
+    while p > 0 && (code.byte(p - 1) == ' ' || code.byte(p - 1) == '\t') { p -= 1 }
+    syn_before(code, p) == '\n'
+}
+
+/// Just past the `}` that closes a `${`, or the end of the line.
+priv fn syn_braced_end(code: str, i: u64) -> u64 {
+    let e: u64 = i
+    while e < code.len() && code.byte(e) != '\n' {
+        if code.byte(e) == '}' { return e + 1 }
+        e += 1
+    }
+    e
+}
+
+priv fn syn_shell_var(code: str, i: u64, glued: bool, mut st: SynState) -> SynTok {
+    let next: u8 = syn_byte(code, i + 1)
+    if next == '(' {
+        st.fresh = true
+        return syn_tok(i + 2, .Op)
+    }
+    if !glued { st.fresh = false }
+    if next == '{' { return syn_tok(syn_braced_end(code, i + 2), .Ty) }
+    if is_letter(next) || next == '_' { return syn_tok(syn_ident_end(code, i + 1), .Ty) }
+    let special: bool = is_digit(next) || next == '?' || next == '@' || next == '#' || next == '*' || next == '!' || next == '$' || next == '-'
+    if special { syn_tok(i + 2, .Ty) } else { syn_tok(i + 1, .Op) }
+}
+
+/// The `<<` at `i`, noting the word that ends its here-document.
+priv fn syn_here(code: str, i: u64, mut st: SynState) -> SynTok {
+    let end: u64 = if syn_byte(code, i + 2) == '-' { i + 3 } else { i + 2 }
+    let at: u64 = syn_skip_gap(code, end)
+    if syn_byte(code, at) == '\'' || syn_byte(code, at) == '"' || syn_byte(code, at) == '\\' { at += 1 }
+    let word_end: u64 = syn_dashed_end(code, at)
+    if word_end > at {
+        st.here = at
+        st.here_end = word_end
+    }
+    syn_tok(end, .Op)
+}
+
+/// The end of the here-document whose text starts at `i`, with the line that closes it.
+priv fn syn_here_end(code: str, i: u64, word: u64, word_end: u64) -> u64 {
+    let mark: view str = code[word..word_end]
+    let line: u64 = i
+    while line < code.len() {
+        let end: u64 = syn_line_end(code, line)
+        if code[line..end].trim() == mark { return end }
+        line = end + 1
+    }
+    code.len()
+}
+
+priv fn syn_shell_word(code: str, i: u64, glued: bool, mut st: SynState) -> SynTok {
+    let end: u64 = i
+    while end < code.len() && !syn_shell_meta(code.byte(end)) { end += 1 }
+    let w: view str = code[i..end]
+    if glued { return syn_tok(end, if syn_digits(w) { .Num } else { .Plain }) }
+    let name: u64 = syn_ident_end(code, i)
+    if name > i && name < end && code.byte(name) == '=' && !is_digit(code.byte(i)) { return syn_tok(name, .Ty) }
+    let first: bool = st.fresh
+    st.fresh = false
+    if w == "{" || w == "!" {
+        st.fresh = true
+        return syn_tok(end, .Op)
+    }
+    if w == "}" || w == "[" || w == "]" || w == "[[" || w == "]]" { return syn_tok(end, .Op) }
+    if w.starts_with("-") && w.len() > 1 { return syn_tok(i + (w.find("=") ?? w.len()), .Num) }
+    if syn_digits(w) { return syn_tok(end, .Num) }
+    if st.def && w == "in" {
+        st.def = false
+        return syn_tok(end, .Kw)
+    }
+    if !first { return syn_tok(end, .Plain) }
+    st.fresh = syn_in(w, SYN_SHELL_LEAD)
+    st.def = w == "for" || w == "case" || w == "select"
+    syn_tok(end, if syn_in(w, SYN_SHELL_KW) { .Kw } else { .Fn })
+}
+
+priv fn syn_digits(w: str) -> bool {
+    for i in 0..w.len() {
+        if !is_digit(w.byte(i)) { return false }
+    }
+    !w.is_empty()
+}
+
+// ---------------------------------------------------------------- css
+
+priv fn syn_css_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    if syn_has(code, i, "/*") { return syn_tok(syn_past(code, i + 2, "*/"), .Cmt) }
+    if c == '"' || c == '\'' { return syn_tok(syn_quoted_end(code, i, true, false), .Str) }
+    if c == '{' || c == '}' || c == ';' {
+        st.fresh = true
+        st.value = false
+        return syn_tok(i + 1, .Op)
+    }
+    let first: bool = st.fresh
+    st.fresh = false
+    let next: u8 = syn_byte(code, i + 1)
+    let end: u64 = syn_dashed_end(code, i + 1)
+    if c == '@' {
+        st.value = true
+        return syn_tok(end, .Kw)
+    }
+    if c == '!' { return syn_tok(end, .Kw) }
+    if c == '#' { return syn_tok(end, if st.value { .Num } else { .Ty }) }
+    let signed: bool = c == '.' || ((c == '-' || c == '+') && (is_digit(next) || next == '.'))
+    if is_digit(c) || (signed && st.value) {
+        let e: u64 = syn_number_end(code, i)
+        return syn_tok(if syn_byte(code, e) == '%' { e + 1 } else { e }, .Num)
+    }
+    if c == '.' && syn_ident(next) { return syn_tok(end, .Ty) }
+    if c == ':' && !st.value { return syn_tok(syn_dashed_end(code, i + run_of(code, i, ':')), .Kw) }
+    if !syn_ident(c) && (c != '-' || end == i + 1) { return syn_tok(i + 1, .Op) }
+    if syn_has(code, i, "--") {
+        if first { st.value = true }
+        return syn_tok(end, .Key)
+    }
+    if syn_byte(code, end) == '(' { return syn_tok(end, .Fn) }
+    let colon: bool = syn_byte(code, syn_skip_gap(code, end)) == ':'
+    if colon && (st.value || (first && !syn_css_selector(code, end))) {
+        st.value = true
+        return syn_tok(end, .Key)
+    }
+    syn_tok(end, if st.value { .Plain } else { .Fn })
+}
+
+/// Whether what stands at `i` leads to a `{` before its declaration could end: `a:hover {`.
+priv fn syn_css_selector(code: str, i: u64) -> bool {
+    for e in i..code.len() {
+        let c: u8 = code.byte(e)
+        if c == '{' { return true }
+        if c == ';' || c == '}' { return false }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- html, xml
+
+priv fn syn_html_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if st.tag { return syn_attr_next(code, i, mut st) }
+    if st.embed != .None && !syn_has(code, i, "</") {
+        return if st.embed == .Script { syn_code_next(.Js, code, i, mut st) } else { syn_css_next(code, i, mut st) }
+    }
+    st.embed = .None
+    if c == '&' {
+        let from: u64 = if syn_byte(code, i + 1) == '#' { i + 2 } else { i + 1 }
+        let end: u64 = syn_ident_end(code, from)
+        return if end > from && syn_byte(code, end) == ';' { syn_tok(end + 1, .Num) } else { syn_tok(i + 1, .Plain) }
+    }
+    if c != '<' { return syn_tok(i + 1, .Plain) }
+    if syn_has(code, i, "<!--") { return syn_tok(syn_past(code, i + 4, "-->"), .Cmt) }
+    if syn_has(code, i, "<![CDATA[") { return syn_tok(syn_past(code, i + 9, "]]>"), .Str) }
+    let next: u8 = syn_byte(code, i + 1)
+    let from: u64 = if next == '/' { i + 2 } else { i + 1 }
+    if next == '!' || next == '?' {
+        st.tag = true
+        return syn_tok(syn_ident_end(code, i + 2), .Kw)
+    }
+    if !syn_ident(syn_byte(code, from)) { return syn_tok(i + 1, .Plain) }
+    st.tag = true
+    if next != '/' {
+        let name: str = lower_ascii(code[from..syn_ident_end(code, from)])
+        st.embed = if name == "script" { .Script } else if name == "style" { .Style } else { .None }
+    }
+    syn_tok(from, .Op)
+}
+
+/// The next token between `<` and `>`: the element's name, an attribute or its value.
+priv fn syn_attr_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    if c == '"' || c == '\'' { return syn_tok(syn_quoted_end(code, i, false, true), .Str) }
+    if c == '>' {
+        st.tag = false
+        st.fresh = true
+        st.value = false
+        st.def = false
+        if syn_before(code, i) == '/' { st.embed = .None }
+        return syn_tok(i + 1, .Op)
+    }
+    let before: u8 = syn_before(code, i)
+    let end: u64 = i
+    while end < code.len() {
+        let w: u8 = code.byte(end)
+        if syn_blank(w) || w == '>' || w == '"' || w == '\'' || (before != '=' && (w == '=' || w == '/' || w == '?')) { break }
+        end += 1
+    }
+    if end == i { return syn_tok(i + 1, .Op) }
+    let name: bool = before == '<' || (before == '/' && syn_before(code, i - 1) == '<')
+    syn_tok(end, if before == '=' { .Str } else if name { .Fn } else { .Ty })
+}
