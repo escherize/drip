@@ -1,0 +1,234 @@
+/// Tests for per-stream declarative workflow policies (`policy@1`), linear `PolicyProof`,
+/// hard role character budgets, `on_create`, `guards`, `reopen_on_schema`, human override audit,
+/// proposal gates, and replay/scoped visibility.
+namespace drip.tests
+
+priv fn spawn_policy_bot(
+    mut eng: drip.engine.Engine,
+    root: drip.domain.RawToken,
+    stream: drip.domain.StreamKey,
+    name: str,
+    rights: drip.ocap.CapRights,
+) -> drip.domain.RawToken needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let req = drip.ocap.CapRequest {
+        scope: drip.ocap.CapScope { stream: .Some(stream.clone()), subtree: .None },
+        rights,
+        max_bot_depth: 1,
+        expires_at: .None,
+        kind: .BotSpawn,
+    }
+    match eng.run(root, .SpawnBot { display: drip.domain.NonEmptyTitle.parse(name)?, request: req })? {
+        .Spawned(s) => s.token,
+        _ => fail drip.engine.EngineError.Invalid { why: "expected Spawned" },
+    }
+}
+
+test "streams start with default backlog..cancelled workflow policy, editable and deletable by humans only" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let st = fx.eng.state()
+        assert st.policy_source(fx.stream) == .Default
+        let def = st.effective_policy(fx.eng.blobs(), fx.stream)
+        assert def.statuses == ["backlog", "todo", "in-progress", "in-review", "done", "cancelled"]
+        assert def.guards.is_empty() && def.on_create.is_empty()
+
+        // Bot cannot directly save or clear a stream policy.
+        let bot_rights = drip.ocap.CapRights { read: true, write: true, spawn_issue: true, claim: true }
+        let bot = spawn_policy_bot(mut fx.eng, fx.root, fx.stream, "worker-bot", bot_rights)?
+        let custom = drip.policy.pr_review_preset_policy()
+        assert (try fx.eng.run(bot, .SavePolicy { stream: fx.stream.clone(), policy: custom.clone() })) is .Err(.Policy(.NotAPerson { .. }))
+        assert (try fx.eng.run(bot, .ClearPolicy { stream: fx.stream.clone() })) is .Err(.Policy(.NotAPerson { .. }))
+
+        // Human can save a custom policy.
+        let _ = fx.eng.run(fx.root, .SavePolicy { stream: fx.stream.clone(), policy: custom.clone() })?
+        assert fx.eng.state().policy_source(fx.stream) == .Custom
+        assert fx.eng.state().board_columns_for(fx.eng.blobs(), fx.stream) == ["queued", "reviewing", "ready-to-post", "done", "cancelled"]
+
+        // Human can delete/clear the policy back to open/unguarded mode.
+        let _ = fx.eng.run(fx.root, .ClearPolicy { stream: fx.stream.clone() })?
+        assert fx.eng.state().policy_source(fx.stream) == .Cleared
+        let cleared = fx.eng.state().effective_policy(fx.eng.blobs(), fx.stream)
+        assert cleared.guards.is_empty() && cleared.on_create.is_empty()
+        assert fx.eng.state().board_columns_for(fx.eng.blobs(), fx.stream) == ["backlog", "todo", "in-progress", "in-review", "done", "cancelled"]
+
+        // Replay from raw events reproduces exact policy state.
+        let events = drip.engine.EventStore.events()?
+        let replayed = drip.state.WorldState.new()
+        let hasher = merkle.RootHasher.new(.Blake3)
+        for e in events { drip.state.apply_event(mut replayed, mut hasher, e, fx.eng.blobs())? }
+        assert replayed.policy_source(fx.stream) == .Cleared
+        assert replayed.head() == fx.eng.state().head()
+    }
+}
+
+test "hard role character budgets are enforced for both bots and humans" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let pol = drip.policy.default_workflow_policy()
+        pol.roles = [drip.policy.RoleBudget { role: "reviewer", max_chars: 100, description: "Tight cap" }]
+        let over = ""
+        for _ in 0..12 { over.push("0123456789") } // 120 chars > 100
+        pol.guides = [drip.policy.Guide { slug: "standards", title: "Standards", roles: ["reviewer"], body: over }]
+
+        // Even a human cannot save an over-budget policy.
+        assert (try fx.eng.run(fx.root, .SavePolicy { stream: fx.stream.clone(), policy: pol.clone() })) is .Err(.Policy(.BudgetExceeded { role: "reviewer", used: 120, max: 100 }))
+        // Neither can a bot propose one.
+        let bot_rights = drip.ocap.CapRights { read: true, write: true, spawn_issue: true }
+        let bot = spawn_policy_bot(mut fx.eng, fx.root, fx.stream, "proposer-bot", bot_rights)?
+        assert (try fx.eng.run(bot, .ProposePolicy { stream: fx.stream.clone(), policy: pol.clone(), summary: "too big" })) is .Err(.Policy(.BudgetExceeded { role: "reviewer", used: 120, max: 100 }))
+        // Parsing over-budget JSON also refuses at the boundary.
+        assert (try drip.policy.WorkflowPolicy.parse_json(pol.to_json())) is .Err(.BudgetExceeded { role: "reviewer", used: 120, max: 100 })
+    }
+}
+
+test "PR review queue policy enforces on_create, transition guards, reopen_on_schema, and human override" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let rev = drip.domain.StreamKey.parse("REV")?
+        let _ = fx.eng.run(fx.root, .CreateStream { key: rev.clone(), title: drip.domain.NonEmptyTitle.parse("PR Review Queue")? })?
+        let _ = fx.eng.run(fx.root, .SavePolicy { stream: rev.clone(), policy: drip.policy.pr_review_preset_policy() })?
+
+        let scanner = spawn_policy_bot(mut fx.eng, fx.root, rev, "github-scanner", drip.ocap.CapRights { read: true, write: true, spawn_issue: true })?
+        let reviewer = spawn_policy_bot(mut fx.eng, fx.root, rev, "reviewer-bot", drip.ocap.CapRights { read: true, write: true, claim: true })?
+        let verifier = spawn_policy_bot(mut fx.eng, fx.root, rev, "verifier-bot", drip.ocap.CapRights { read: true, verify: true })?
+
+        let pr_label: Vec<drip.event.Label> = [drip.event.Label.of("kind", "pr-review")]
+        // 1. Producer cannot enqueue PR review without pr@1 block.
+        assert (try fx.eng.run(scanner, .CreateNode {
+            stream: rev.clone(),
+            parent: .None,
+            title: drip.domain.NonEmptyTitle.parse("PR #482: fix auth")?,
+            labels: pr_label.clone(),
+        })) is .Err(.Policy(.Violation { .. }))
+
+        // 2. Producer supplies pr@1 atomically -> defaults status=queued, verify=1 auto-applied.
+        let pr_schema = drip.domain.SchemaTag.parse("pr@1")?
+        let pr_key = match fx.eng.run(scanner, .CreateNode {
+            stream: rev.clone(),
+            parent: .None,
+            title: drip.domain.NonEmptyTitle.parse("PR #482: fix auth")?,
+            labels: pr_label.clone(),
+            blocks: [drip.engine.InitialBlock { schema: pr_schema.clone(), body: "{\"repo\":\"org/app\",\"pr\":482,\"sha\":\"aaa111\"}" }],
+        })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected Node" },
+        }
+        let .Some(created) = fx.eng.state().node(pr_key) else { fail drip.engine.EngineError.NotFound { what: "pr node" } }
+        assert created.status() == "queued"
+        assert created.verify_required() == 1
+
+        // 3. Reviewer cannot move to reviewing without claiming first.
+        assert (try fx.eng.run(reviewer, .UpdateNode {
+            node: pr_key.clone(),
+            title: .None,
+            set: [drip.event.Label.of("status", "reviewing")],
+            clear: [],
+        })) is .Err(.Policy(.Violation { .. }))
+
+        // Claim and move to reviewing.
+        let lease = match fx.eng.run(reviewer, .AcquireClaim { node: pr_key.clone(), ttl: 600 })? {
+            .Claimed(c) => c,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected Claimed" },
+        }
+        let _ = fx.eng.run(reviewer, .UpdateNode {
+            node: pr_key.clone(),
+            title: .None,
+            set: [drip.event.Label.of("status", "reviewing")],
+            clear: [],
+            fence: .Some(lease.fence),
+        })?
+
+        // 4. Cannot move to ready-to-post without evidence@1 AND review@1.
+        let ev_schema = drip.domain.SchemaTag.parse("evidence@1")?
+        let rev_schema = drip.domain.SchemaTag.parse("review@1")?
+        let _ = fx.eng.run(reviewer, .AppendBlock { node: pr_key.clone(), schema: ev_schema, body: "tests pass", fence: .Some(lease.fence) })?
+        assert (try fx.eng.run(reviewer, .UpdateNode {
+            node: pr_key.clone(),
+            title: .None,
+            set: [drip.event.Label.of("status", "ready-to-post")],
+            clear: [],
+            fence: .Some(lease.fence),
+        })) is .Err(.Policy(.Violation { .. }))
+
+        // Attach review@1 -> now ready-to-post succeeds!
+        let _ = fx.eng.run(reviewer, .AppendBlock { node: pr_key.clone(), schema: rev_schema, body: "LGTM with 1 nit", fence: .Some(lease.fence) })?
+        let _ = fx.eng.run(reviewer, .UpdateNode {
+            node: pr_key.clone(),
+            title: .None,
+            set: [drip.event.Label.of("status", "ready-to-post")],
+            clear: [],
+            fence: .Some(lease.fence),
+        })?
+        let .Some(rtp) = fx.eng.state().node(pr_key) else { fail drip.engine.EngineError.NotFound { what: "rtp" } }
+        assert rtp.status() == "ready-to-post"
+
+        // 5. Bot cannot bypass policy via CompleteNode or override_reason.
+        assert (try fx.eng.run(reviewer, .CompleteNode { node: pr_key.clone(), fence: .Some(lease.fence), override_reason: .Some("please") })) is .Err(_)
+
+        // 6. Scanner appends a fresh pr@1 (new commit SHA) -> reopen_on_schema moves back to queued!
+        let _ = fx.eng.run(reviewer, .ReleaseClaim { node: pr_key.clone(), fence: .Some(lease.fence) })?
+        let _ = fx.eng.run(scanner, .AppendBlock { node: pr_key.clone(), schema: pr_schema, body: "{\"sha\":\"bbb222\"}" })?
+        let .Some(requeued) = fx.eng.state().node(pr_key) else { fail drip.engine.EngineError.NotFound { what: "requeued" } }
+        assert requeued.status() == "queued"
+
+        // 7. Independent verifier records PASS; human override on create records policy-override@1.
+        let _ = fx.eng.run(verifier, .RecordVerdict { node: pr_key.clone(), passed: true, comment: "verified bbb222" })?
+        let pr2 = match fx.eng.run(fx.root, .CreateNode {
+            stream: rev.clone(),
+            parent: .None,
+            title: drip.domain.NonEmptyTitle.parse("PR #483: hotfix")?,
+            labels: pr_label,
+            override_reason: .Some("emergency hotfix without scanner payload"),
+        })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected Node" },
+        }
+        let ov_blocks = fx.eng.state().blocks_of(pr2)
+        assert ov_blocks.any({ b => b.schema.as_str() == drip.policy.POLICY_OVERRIDE_SCHEMA })
+
+        // Forging policy-override@1 directly via AppendBlock is refused.
+        let ov_tag = drip.domain.SchemaTag.parse(drip.policy.POLICY_OVERRIDE_SCHEMA)?
+        assert (try fx.eng.run(fx.root, .AppendBlock { node: pr2, schema: ov_tag, body: "{}" })) is .Err(.Policy(.Bad { .. }))
+    }
+}
+
+test "bot policy proposal opens a kind=gate with diff and applies atomically once approved" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let bot = spawn_policy_bot(mut fx.eng, fx.root, fx.stream, "policy-bot", drip.ocap.CapRights { read: true, write: true, spawn_issue: true })?
+
+        let candidate = drip.policy.default_workflow_policy()
+        candidate.guides.push(drip.policy.Guide {
+            slug: "proof-rule",
+            title: "Proof Rule",
+            roles: ["builder"],
+            body: "Always attach proof@1 before closing.",
+        })
+        let gate_key = match fx.eng.run(bot, .ProposePolicy {
+            stream: fx.stream.clone(),
+            policy: candidate.clone(),
+            summary: "Add proof-rule guide for builders",
+        })? {
+            .Node(k) => k,
+            _ => fail drip.engine.EngineError.Invalid { why: "expected gate node" },
+        }
+        assert fx.eng.state().is_gate(gate_key)
+        let (doc, _, _) = drip.engine.read_policy_proposal(fx.eng.state(), fx.eng.blobs(), gate_key)?
+        assert doc.diff.contains("+") && doc.stream == fx.stream.as_str()
+
+        // Cannot apply before human approval.
+        assert (try fx.eng.run(bot, .ApplyPolicyGate { gate: gate_key.clone() })) is .Err(.Policy(.GateNotApproved { .. }))
+
+        // Human approves the gate -> bot (or human) applies atomically!
+        let .Some(g) = fx.eng.state().gate(gate_key) else { fail drip.engine.EngineError.NotFound { what: "gate" } }
+        let _ = fx.eng.run(fx.root, .DecideGate { gate: gate_key.clone(), approved: true, subject_seq: g.subject_seq, comment: "looks clean" })?
+        let _ = fx.eng.run(bot, .ApplyPolicyGate { gate: gate_key.clone() })?
+
+        assert fx.eng.state().policy_source(fx.stream) == .Custom
+        let active = fx.eng.state().effective_policy(fx.eng.blobs(), fx.stream)
+        assert active.guides.len() == 1 && active.guides[0].slug == "proof-rule"
+
+        // Gate approval is single-use: applying again fails!
+        assert (try fx.eng.run(bot, .ApplyPolicyGate { gate: gate_key })) is .Err(.Policy(.GateNotApproved { .. }))
+    }
+}

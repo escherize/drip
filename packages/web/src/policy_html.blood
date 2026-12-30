@@ -1,0 +1,666 @@
+namespace drip.web
+
+// Workflow Policy viewer & editor (`/s/{stream}/policy`), pure Blood HTML + SVG (`caps: []`).
+//
+// Shows a stream's active `policy@1` at a glance as a left-to-right SVG state/guard flowchart,
+// lists active rules (`on_create`, `guards`, `reopen_on_schema`), displays per-role character
+// budget bars and boot guides, links any pending `policy=proposal` Gates, and lets humans edit,
+// load presets, or delete/clear the stream's workflow policy cleanly.
+
+/// `/s/{stream}/policy`: visual workflow policy flowchart, role budgets, and human editor.
+pub fn policy_path(s: drip.domain.StreamKey) -> str { stream_path(s, "policy") }
+
+/// Renders the `/s/{stream}/policy` page.
+pub fn render_policy_view(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    v: Viewer,
+    stream: drip.domain.StreamKey,
+    notice: Option<str>,
+    err: Option<str>,
+    now: u64,
+) -> SafeHtml {
+    let .Some(info) = st.stream(stream) else { return missing_stream(st, v, stream) }
+    let source = st.policy_source(stream)
+    let pol = st.effective_policy(blobs, stream)
+    let is_human: bool = v.replay is .None && st.principal(v.principal) is .Some(p) && !p.is_bot()
+    let grant = grant_of(st, v)
+    let can_write: bool = v.replay is .None && allows(grant, .Write)
+    let can_propose: bool = v.replay is .None && allows(grant, .SpawnIssue) && allows(grant, .Write)
+
+    let b: HtmlBuf = HtmlBuf.new()
+    let source_label: str = match source {
+        .Default => "starter default (backlog..cancelled — editable & deletable)",
+        .Custom => "custom stream policy (enforced by engine)",
+        .Cleared => "cleared / open (no guards — editable anytime)",
+    }
+    page_head_cta(mut b, "${info.title} — Workflow Policy", source_label, .None)
+
+    if notice is .Some(msg) && !msg.is_empty() {
+        b.elem("p", "callout policy-ok", msg)
+    }
+    if err is .Some(msg) && !msg.is_empty() {
+        b.elem("p", "callout policy-err", msg)
+    }
+
+    // 1. Visual Flowchart / State Machine (pure Blood SVG)
+    b.open("section")
+    b.attr("class", "panel panel-pad policy-section")
+    b.open("div")
+    b.attr("class", "panel-head")
+    b.elem("h2", "", "Workflow Flowchart")
+    b.elem("span", "badge", "${pol.board_columns().len()} stages · ${pol.on_create.len()} create · ${pol.guards.len()} guards")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "policy-flow-wrap")
+    policy_flowchart_svg(mut b, pol)
+    b.close("div")
+    b.close("section")
+
+    // 2. Pending policy proposal gates (if any)
+    let proposals = open_policy_proposals(st, stream)
+    if !proposals.is_empty() {
+        b.open("section")
+        b.attr("class", "panel panel-pad policy-section")
+        b.open("div")
+        b.attr("class", "panel-head")
+        b.elem("h2", "", "Pending Policy Proposals (${proposals.len()})")
+        b.elem("span", "badge badge--amber", "Needs human gate")
+        b.close("div")
+        b.open("div")
+        b.attr("class", "list")
+        for n in proposals {
+            b.open("a")
+            b.attr("class", "issue-row")
+            b.attr("href", node_path(n.key))
+            b.elem("span", "issue-key", n.key.as_str())
+            b.elem("span", "issue-title", n.title)
+            b.elem("span", "badge badge--amber", "Review diff")
+            b.close("a")
+        }
+        b.close("div")
+        b.close("section")
+    }
+
+    // 3. Active Rules + Role Budgets two-column grid
+    b.open("div")
+    b.attr("class", "policy-grid")
+
+    // Left: Active rules
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.elem("h2", "policy-h2", "Active Rules")
+    if pol.on_create.is_empty() && pol.guards.is_empty() && pol.reopen_on_schema.is_empty() {
+        b.elem("p", "muted", "No create or transition guards are active. Every status transition is open.")
+    } else {
+        for r in pol.on_create {
+            b.open("div")
+            b.attr("class", "policy-rule")
+            b.open("div")
+            b.attr("class", "policy-rule-top")
+            b.elem("span", "badge badge--green", "ON CREATE")
+            b.elem("code", "mono", "when ${join_filters(r.when)}")
+            b.close("div")
+            let parts: Vec<str> = []
+            for d in r.defaults { parts.push("default ${d.key}=${d.value}") }
+            for sc in r.require_schemas { parts.push("require ${sc.as_str()}") }
+            if !parts.is_empty() { b.elem("p", "muted mono", std.text.join(parts, " · ")) }
+            b.close("div")
+        }
+        for g in pol.guards {
+            b.open("div")
+            b.attr("class", "policy-rule")
+            b.open("div")
+            b.attr("class", "policy-rule-top")
+            let tone: str = if g.require_gate { "badge badge--amber" } else if g.require_verify is .Some(_) { "badge badge--violet" } else { "badge badge--cyan" }
+            let kind_lbl: str = if g.require_gate { "GATE" } else if g.require_verify is .Some(n) { "VERIFY=${n}" } else { "GUARD" }
+            b.elem("span", tone, kind_lbl)
+            b.elem("code", "mono", "-> status=${g.on_status}")
+            b.close("div")
+            if !g.note.is_empty() { b.elem("p", "policy-note", g.note) }
+            let parts: Vec<str> = ["when ${join_filters(g.when)}"]
+            for sc in g.require_schemas { parts.push("block ${sc.as_str()}") }
+            if g.require_claim { parts.push("active claim") }
+            if g.require_verify is .Some(n) { parts.push("${n} PASS verdicts") }
+            if g.require_gate { parts.push("ApprovalProof") }
+            b.elem("p", "muted mono", std.text.join(parts, " · "))
+            b.close("div")
+        }
+        for ro in pol.reopen_on_schema {
+            b.open("div")
+            b.attr("class", "policy-rule")
+            b.open("div")
+            b.attr("class", "policy-rule-top")
+            b.elem("span", "badge", "REOPEN")
+            b.elem("code", "mono", "on ${ro.schema.as_str()} -> status=${ro.to_status}")
+            b.close("div")
+            b.elem("p", "muted mono", "when ${join_filters(ro.when)}")
+            b.close("div")
+        }
+    }
+    b.close("section")
+
+    // Right: Role Budgets & Guides
+    b.open("section")
+    b.attr("class", "panel panel-pad")
+    b.elem("h2", "policy-h2", "Role Budgets & Guides")
+    let budgets = pol.budget_usages()
+    if budgets.is_empty() {
+        b.elem("p", "muted", "No role character budgets configured.")
+    } else {
+        for u in budgets {
+            let pct: u64 = if u.max_chars == 0 { 100 } else { std.num.min(100, (u.used * 100) / u.max_chars) }
+            b.open("div")
+            b.attr("class", "policy-budget")
+            b.open("div")
+            b.attr("class", "policy-budget-top")
+            b.elem("code", "mono", u.role)
+            b.elem("span", if u.over { "mono policy-over" } else { "muted mono" }, "${u.used} / ${u.max_chars} chars (${pct}%)")
+            b.close("div")
+            b.open("div")
+            b.attr("class", "policy-bar")
+            b.open("div")
+            b.attr("class", if u.over { "policy-bar-fill is-over" } else if pct >= 85 { "policy-bar-fill is-warn" } else { "policy-bar-fill" })
+            b.attr("style", "width:${pct}%")
+            b.close("div")
+            b.close("div")
+            if !u.description.is_empty() { b.elem("p", "muted", u.description) }
+            b.close("div")
+        }
+    }
+    if !pol.guides.is_empty() {
+        for g in pol.guides {
+            b.open("details")
+            b.attr("class", "policy-guide")
+            b.open("summary")
+            b.elem("strong", "", g.title)
+            b.text(" ")
+            b.elem("span", "muted mono", "(${g.slug} · ${std.text.join(g.roles, ", ")} · ${g.body.len()} chars)")
+            b.close("summary")
+            b.elem("pre", "policy-pre", g.body)
+            b.close("details")
+        }
+    }
+    b.elem("p", "muted mono policy-cli-hint", "CLI boot packet: drip context --stream ${stream.as_str()} --role builder --json")
+    b.close("section")
+
+    b.close("div")
+
+    // 4. Human editor / presets / delete (or bot proposal form)
+    if v.replay is .None && (can_write || can_propose) {
+        b.open("section")
+        b.attr("class", "panel panel-pad policy-section")
+        b.open("div")
+        b.attr("class", "panel-head")
+        b.elem("h2", "", if is_human { "Edit Policy (policy@1 JSON)" } else { "Propose Policy Change (Gate)" })
+        b.elem("span", "muted", if is_human { "Human changes apply directly; hard role char budgets still enforced." } else { "Bots open a kind=gate diff for human approval." })
+        b.close("div")
+
+        if is_human && can_write {
+            b.open("div")
+            b.attr("class", "policy-presets")
+            // Preset: Starter backlog..cancelled
+            form_open(mut b, policy_path(stream), v, "inline-form")
+            hidden_field(mut b, "action", "preset_default")
+            b.open("button")
+            b.attr("class", "btn")
+            b.attr("type", "submit")
+            b.text("Reset to starter (backlog..cancelled)")
+            b.close("button")
+            b.close("form")
+            // Preset: PR Review Queue
+            form_open(mut b, policy_path(stream), v, "inline-form")
+            hidden_field(mut b, "action", "preset_review")
+            b.open("button")
+            b.attr("class", "btn")
+            b.attr("type", "submit")
+            b.text("Load PR Review Queue preset")
+            b.close("button")
+            b.close("form")
+            // Delete / Clear Policy
+            form_open(mut b, policy_path(stream), v, "inline-form")
+            hidden_field(mut b, "action", "clear")
+            b.open("button")
+            b.attr("class", "btn btn--danger")
+            b.attr("type", "submit")
+            b.text("Delete policy")
+            b.close("button")
+            b.close("form")
+            b.close("div")
+        }
+
+        form_open(mut b, policy_path(stream), v, "form")
+        b.open("label")
+        b.attr("class", "label")
+        b.attr("for", "policy-json")
+        b.text("Workflow policy JSON (policy@1)")
+        b.close("label")
+        b.open("textarea")
+        b.attr("id", "policy-json")
+        b.attr("name", "policy_json")
+        b.attr("class", "input policy-textarea mono")
+        b.attr("rows", "18")
+        b.attr("spellcheck", "false")
+        b.text(pol.to_pretty_json())
+        b.close("textarea")
+        b.open("div")
+        b.attr("class", "policy-actions")
+        if is_human && can_write {
+            b.open("button")
+            b.attr("class", "btn btn--primary")
+            b.attr("type", "submit")
+            b.attr("name", "action")
+            b.attr("value", "save")
+            b.text("Save policy")
+            b.close("button")
+        }
+        if can_propose {
+            b.void_elem("input")
+            b.attr("type", "text")
+            b.attr("name", "summary")
+            b.attr("class", "input policy-summary-in")
+            b.attr("placeholder", "Optional proposal summary...")
+            b.open("button")
+            b.attr("class", if is_human { "btn" } else { "btn btn--primary" })
+            b.attr("type", "submit")
+            b.attr("name", "action")
+            b.attr("value", "propose")
+            b.text("Propose via Gate")
+            b.close("button")
+        }
+        b.close("div")
+        b.close("form")
+        b.close("section")
+    }
+
+    let _ = now
+    app_page(
+        st,
+        v,
+        AppNav { stream: .Some(stream.clone()), active: "policy", crumbs: stream_crumbs(st, stream, "Policy") },
+        "${stream.as_str()} Policy",
+        b.finish(),
+    )
+}
+
+priv fn open_policy_proposals(st: drip.state.WorldState, stream: drip.domain.StreamKey) -> Vec<drip.state.Node> {
+    let out: Vec<drip.state.Node> = []
+    for n in st.nodes() {
+        if n.key.stream() == stream && !n.is_closed() && n.is_gate() && n.label("policy") == .Some("proposal") {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+priv fn join_filters(fs: Vec<drip.views.LabelFilter>) -> str {
+    if fs.is_empty() { return "*" }
+    let parts: Vec<str> = [f.text() for f in fs]
+    std.text.join(parts, " & ")
+}
+
+/// Pure-Blood SVG flowchart of a `WorkflowPolicy`: `+ CREATE` -> ordered stages -> guard pills
+/// above edges -> optional conditional branches below -> optional `reopen_on_schema` loop above.
+priv fn policy_flowchart_svg(mut b: HtmlBuf, pol: drip.policy.WorkflowPolicy) {
+    let all_cols = pol.board_columns()
+    let main_cols: Vec<str> = []
+    let has_cancelled: bool = false
+    for s in all_cols {
+        if s == "cancelled" { has_cancelled = true } else { main_cols.push(s.clone()) }
+    }
+    if main_cols.is_empty() { main_cols.push("open") }
+
+    let node_w: u64 = 152
+    let node_h: u64 = 60
+    let entry_x: u64 = 20
+    let entry_w: u64 = 128
+    let start_x: u64 = 200
+    let gap_x: u64 = 62
+    let count: u64 = main_cols.len()
+    let total_w: u64 = std.num.max(820, start_x + count * node_w + (if count > 0 { count - 1 } else { 0 }) * gap_x + 36)
+    let has_reopen: bool = !pol.reopen_on_schema.is_empty()
+    let main_y: u64 = if has_reopen { 118 } else { 88 }
+
+    // Count extra guards (2nd+ guard targeting the same status) to size canvas height cleanly.
+    let extra_guards: Vec<(u64, drip.policy.TransitionGuard)> = []
+    for i in 0..count {
+        let st_name = main_cols[i]
+        let seen: u64 = 0
+        for g in pol.guards {
+            if g.on_status == st_name || (g.on_status == "@closed" && drip.state.is_closed_status(st_name)) {
+                if seen >= 1 { extra_guards.push((i, g.clone())) }
+                seen += 1
+            }
+        }
+    }
+    let total_h: u64 = main_y + node_h + (if extra_guards.is_empty() { 48 } else { 132 })
+
+    b.open("svg")
+    b.attr("class", "policy-svg")
+    b.attr("viewBox", "0 0 ${total_w} ${total_h}")
+    b.attr("role", "img")
+    b.attr("aria-label", "Workflow policy flowchart")
+
+    // Arrowhead markers
+    b.raw_trusted(r##"<defs><marker id="pf-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 8.5 5 1 8.5z" fill="#56CCF2"/></marker><marker id="pf-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 8.5 5 1 8.5z" fill="#85E3C6"/></marker><marker id="pf-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 8.5 5 1 8.5z" fill="#FFD092"/></marker><marker id="pf-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 8.5 5 1 8.5z" fill="#CFBAFF"/></marker><marker id="pf-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 8.5 5 1 8.5z" fill="#909DBE"/></marker></defs>"##)
+
+    // + CREATE box
+    b.void_elem("rect")
+    b.attr("x", "${entry_x}")
+    b.attr("y", "${main_y}")
+    b.attr("width", "${entry_w}")
+    b.attr("height", "${node_h}")
+    b.attr("rx", "9")
+    b.attr("fill", "#0D1A21")
+    b.attr("stroke", "#85E3C688")
+    b.attr("stroke-width", "1.4")
+    svg_label(mut b, entry_x + 12, main_y + 24, SvgStyle { fill: "#85E3C6", size: 11, bold: true, centered: false }, "+ CREATE")
+    let create_sub: str = if pol.on_create.is_empty() {
+        "open defaults"
+    } else {
+        "${pol.on_create.len()} create rule(s)"
+    }
+    svg_label(mut b, entry_x + 12, main_y + 44, SvgStyle { fill: "#D8DFF7", size: 11, bold: false, centered: false }, create_sub)
+
+    // Arrow CREATE -> first stage
+    let line_y = main_y + node_h / 2
+    b.void_elem("line")
+    b.attr("x1", "${entry_x + entry_w}")
+    b.attr("y1", "${line_y}")
+    b.attr("x2", "${start_x - 6}")
+    b.attr("y2", "${line_y}")
+    b.attr("stroke", "#85E3C6")
+    b.attr("stroke-width", "1.6")
+    b.attr("marker-end", "url(#pf-green)")
+
+    // Stage boxes & connecting arrows
+    for i in 0..count {
+        let st_name = main_cols[i]
+        let x: u64 = start_x + i * (node_w + gap_x)
+        let first_guard: Option<drip.policy.TransitionGuard> = .None
+        let gcount: u64 = 0
+        for g in pol.guards {
+            if g.on_status == st_name || (g.on_status == "@closed" && drip.state.is_closed_status(st_name)) {
+                if first_guard is .None { first_guard = .Some(g.clone()) }
+                gcount += 1
+            }
+        }
+        if i > 0 {
+            let prev_right: u64 = start_x + (i - 1) * (node_w + gap_x) + node_w
+            let (col, mk) = match first_guard {
+                .Some(g) => if g.require_gate { ("#FFD092", "pf-amber") } else if g.require_verify is .Some(_) { ("#CFBAFF", "pf-violet") } else { ("#56CCF2", "pf-cyan") },
+                .None => ("#909DBE", "pf-muted"),
+            }
+            b.void_elem("line")
+            b.attr("x1", "${prev_right}")
+            b.attr("y1", "${line_y}")
+            b.attr("x2", "${x - 6}")
+            b.attr("y2", "${line_y}")
+            b.attr("stroke", col)
+            b.attr("stroke-width", "1.75")
+            b.attr("marker-end", "url(#${mk})")
+            if first_guard is .Some(g) {
+                let mx: u64 = (prev_right + x) / 2
+                let lbl = guard_pill_label(g)
+                let pw: u64 = std.num.clamp(lbl.len() * 6 + 16, 76, 176)
+                let py: u64 = main_y - 40
+                b.void_elem("line")
+                b.attr("x1", "${mx}")
+                b.attr("y1", "${py + 24}")
+                b.attr("x2", "${mx}")
+                b.attr("y2", "${line_y - 2}")
+                b.attr("stroke", col)
+                b.attr("stroke-dasharray", "3 3")
+                b.void_elem("rect")
+                b.attr("x", "${mx - pw / 2}")
+                b.attr("y", "${py}")
+                b.attr("width", "${pw}")
+                b.attr("height", "24")
+                b.attr("rx", "5")
+                b.attr("fill", "#0B1120")
+                b.attr("stroke", col)
+                svg_label(mut b, mx, py + 16, SvgStyle { fill: col, size: 10, bold: false, centered: true }, lbl)
+            }
+        }
+        let is_done: bool = drip.state.is_closed_status(st_name)
+        let has_gate: bool = first_guard is .Some(g) && g.require_gate
+        let stroke: str = if has_gate { "#FFD09299" } else if is_done { "#85E3C688" } else { "#A5B4FC44" }
+        let fill: str = if has_gate { "#1A1622" } else if is_done { "#0D1A1E" } else { "#11172B" }
+        let title_col: str = if has_gate { "#FFD092" } else if is_done { "#85E3C6" } else { "#F6F8FF" }
+        b.void_elem("rect")
+        b.attr("x", "${x}")
+        b.attr("y", "${main_y}")
+        b.attr("width", "${node_w}")
+        b.attr("height", "${node_h}")
+        b.attr("rx", "9")
+        b.attr("fill", fill)
+        b.attr("stroke", stroke)
+        b.attr("stroke-width", "1.4")
+        svg_label(mut b, x + 12, main_y + 25, SvgStyle { fill: title_col, size: 13, bold: true, centered: false }, st_name)
+        let sub: str = if gcount == 0 { "open" } else if gcount == 1 { "1 guard" } else { "${gcount} guards" }
+        svg_label(mut b, x + 12, main_y + 45, SvgStyle { fill: "#909DBE", size: 11, bold: false, centered: false }, sub)
+    }
+
+    // Reopen loop arrow along the top when `reopen_on_schema` is present
+    if has_reopen && count >= 2 {
+        let ro = pol.reopen_on_schema[0]
+        let dst_idx: u64 = 0
+        for i in 0..count {
+            if main_cols[i] == ro.to_status { dst_idx = i }
+        }
+        let src_idx: u64 = if count >= 2 { count - 2 } else { count - 1 }
+        if src_idx > dst_idx {
+            let sx = start_x + src_idx * (node_w + gap_x) + node_w / 2
+            let dx = start_x + dst_idx * (node_w + gap_x) + node_w / 2
+            let ty: u64 = 24
+            b.void_elem("path")
+            b.attr("d", "M${sx} ${main_y} V${ty + 8} Q${sx} ${ty} ${sx - 8} ${ty} H${dx + 8} Q${dx} ${ty} ${dx} ${ty + 8} V${main_y - 6}")
+            b.attr("fill", "none")
+            b.attr("stroke", "#B9C3FF")
+            b.attr("stroke-width", "1.4")
+            b.attr("stroke-dasharray", "5 4")
+            b.attr("marker-end", "url(#pf-cyan)")
+            let mx = (sx + dx) / 2
+            let txt = "new ${ro.schema.as_str()} -> ${ro.to_status}"
+            let lw = txt.len() * 6 + 20
+            b.void_elem("rect")
+            b.attr("x", "${mx - lw / 2}")
+            b.attr("y", "${ty - 11}")
+            b.attr("width", "${lw}")
+            b.attr("height", "22")
+            b.attr("rx", "5")
+            b.attr("fill", "#0D1326")
+            b.attr("stroke", "#B9C3FF55")
+            svg_label(mut b, mx, ty + 4, SvgStyle { fill: "#B9C3FF", size: 10, bold: false, centered: true }, txt)
+        }
+    }
+
+    // Extra conditional guard cards below the main rail
+    let branch_y = main_y + node_h + 44
+    for ei in 0..extra_guards.len() {
+        let (ci, g) = extra_guards[ei]
+        let cx = start_x + ci * (node_w + gap_x) + node_w / 2
+        let bw: u64 = 216
+        let bx: u64 = if cx > bw / 2 + 16 { cx - bw / 2 } else { 16 }
+        let col: str = if g.require_gate { "#FFD092" } else if g.require_verify is .Some(_) { "#CFBAFF" } else { "#56CCF2" }
+        let mk: str = if g.require_gate { "pf-amber" } else if g.require_verify is .Some(_) { "pf-violet" } else { "pf-cyan" }
+        b.void_elem("line")
+        b.attr("x1", "${cx}")
+        b.attr("y1", "${branch_y}")
+        b.attr("x2", "${cx}")
+        b.attr("y2", "${main_y + node_h + 6}")
+        b.attr("stroke", col)
+        b.attr("stroke-dasharray", "4 3")
+        b.attr("marker-end", "url(#${mk})")
+        b.void_elem("rect")
+        b.attr("x", "${bx}")
+        b.attr("y", "${branch_y}")
+        b.attr("width", "${bw}")
+        b.attr("height", "54")
+        b.attr("rx", "8")
+        b.attr("fill", "#0D1222")
+        b.attr("stroke", col)
+        svg_label(mut b, bx + 10, branch_y + 20, SvgStyle { fill: col, size: 10, bold: true, centered: false }, "WHEN ${join_filters(g.when)}")
+        svg_label(mut b, bx + 10, branch_y + 40, SvgStyle { fill: "#D8DFF7", size: 11, bold: false, centered: false }, guard_pill_label(g))
+    }
+
+    if has_cancelled {
+        let cy = total_h - 24
+        svg_label(mut b, entry_x, cy, SvgStyle { fill: "#909DBE", size: 10, bold: false, centered: false }, "any stage -> cancelled (open)")
+    }
+    b.close("svg")
+}
+
+priv fn guard_pill_label(g: drip.policy.TransitionGuard) -> str {
+    let parts: Vec<str> = []
+    for sc in g.require_schemas { parts.push(sc.as_str()) }
+    if g.require_claim { parts.push("claimed") }
+    if g.require_verify is .Some(n) { parts.push("verify=${n}") }
+    if g.require_gate { parts.push("gate") }
+    if parts.is_empty() { "guarded" } else { std.text.join(parts, " · ") }
+}
+
+priv struct SvgStyle {
+    fill: str
+    size: u64
+    bold: bool
+    centered: bool
+}
+
+priv fn svg_label(mut b: HtmlBuf, x: u64, y: u64, st: SvgStyle, text: str) {
+    b.open("text")
+    b.attr("x", "${x}")
+    b.attr("y", "${y}")
+    b.attr("fill", st.fill)
+    b.attr("font-size", "${st.size}")
+    b.attr("font-weight", if st.bold { "600" } else { "400" })
+    b.attr("text-anchor", if st.centered { "middle" } else { "start" })
+    b.attr("font-family", "JetBrains Mono, ui-monospace, monospace")
+    b.text(text)
+    b.close("text")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gate page additions: `policy-proposal@1` diff & apply button + line-anchored `feedback@1`
+// ---------------------------------------------------------------------------------------------
+
+/// Renders a `policy-proposal@1` unified diff (and 1-click Apply button once approved) on a Gate page.
+priv fn policy_proposal_gate_panel(
+    mut b: HtmlBuf,
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    v: Viewer,
+    n: drip.state.Node,
+    g: drip.state.Gate,
+) {
+    let latest: Option<str> = .None
+    for blk in st.blocks_of(n.key) {
+        if blk.schema.as_str() == drip.policy.POLICY_PROPOSAL_SCHEMA {
+            if blobs.text(blk.payload) is .Some(t) { latest = .Some(t) }
+        }
+    }
+    let .Some(raw) = latest else { return }
+    let .Some(doc) = (try drip.policy.parse_proposal(raw)).ok() else { return }
+    b.open("div")
+    b.attr("class", "policy-prop-box")
+    b.open("div")
+    b.attr("class", "panel-head")
+    b.elem("h3", "", "Policy Proposal Diff (${doc.stream})")
+    b.elem("code", "muted mono", "digest ${doc.digest[0..std.num.min(12, doc.digest.len())]}")
+    b.close("div")
+    if !doc.summary.is_empty() { b.elem("p", "muted", doc.summary) }
+    b.open("div")
+    b.attr("class", "policy-diff")
+    for line in doc.diff.lines() {
+        let cls: str = if line.starts_with("+ ") {
+            "pdiff-line pdiff-add"
+        } else if line.starts_with("- ") {
+            "pdiff-line pdiff-del"
+        } else {
+            "pdiff-line pdiff-ctx"
+        }
+        b.elem("div", cls, line)
+    }
+    b.close("div")
+    // Once approved and not yet spent, offer 1-click Apply (`GateUsed` + `PolicySaved`).
+    if v.replay is .None && st.gate_standing(n.key) is .Approved { .. } && g.used is .None {
+        form_open(mut b, node_action(n.key, "policy-apply"), v, "inline-form")
+        b.open("button")
+        b.attr("class", "btn btn--primary")
+        b.attr("type", "submit")
+        b.text("Apply approved policy (GateUsed + PolicySaved)")
+        b.close("button")
+        b.close("form")
+    }
+    b.close("div")
+}
+
+/// Collapsible Plannotator-style line-anchored feedback form (`feedback@1`) on Gate pages.
+priv fn gate_feedback_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey) {
+    if v.replay is .Some(_) { return }
+    let grant = grant_of(st, v)
+    if !allows(grant, .Write) { return }
+    b.open("details")
+    b.attr("class", "policy-guide")
+    b.elem("summary", "", "Leave line-anchored feedback (feedback@1)")
+    form_open(mut b, node_action(k, "feedback"), v, "form")
+    input_field(mut b, fld("fb-ref", "ref", "Line or section reference"), "", "e.g. review@1:L42 or guards[1]", false)
+    b.open("label")
+    b.attr("class", "label")
+    b.attr("for", "fb-body")
+    b.text("Feedback")
+    b.close("label")
+    b.open("textarea")
+    b.attr("id", "fb-body")
+    b.attr("name", "comment")
+    b.attr("class", "input")
+    b.attr("rows", "3")
+    b.attr("placeholder", "What should change before approval?")
+    b.flag("required")
+    b.close("textarea")
+    b.open("button")
+    b.attr("class", "btn")
+    b.attr("type", "submit")
+    b.text("Attach feedback@1")
+    b.close("button")
+    b.close("form")
+    b.close("details")
+}
+
+priv fn policy_css() -> str {
+    r##".policy-section{margin-bottom:var(--s-4)}
+.policy-flow-wrap{overflow-x:auto;padding:var(--s-3);border-radius:var(--r-2);background:#090C18;border:var(--hair)}
+.policy-svg{display:block;max-width:100%;height:auto;margin:0 auto}
+.policy-grid{display:grid;grid-template-columns:1.1fr .9fr;gap:var(--s-4);margin-bottom:var(--s-4);align-items:start}
+@media(max-width:860px){.policy-grid{grid-template-columns:1fr}}
+.policy-h2{margin-bottom:var(--s-3);font-size:var(--fs-3)}
+.policy-rule{padding:var(--s-3);border-radius:var(--r-2);border:var(--hair);background:var(--bg-1);margin-bottom:var(--s-2)}
+.policy-rule-top{display:flex;align-items:center;justify-content:space-between;gap:var(--s-2);margin-bottom:4px}
+.policy-note{color:var(--text-2);font-size:var(--fs-1);margin-bottom:4px}
+.policy-budget{padding:var(--s-3);border-radius:var(--r-2);border:var(--hair);background:var(--bg-1);margin-bottom:var(--s-2)}
+.policy-budget-top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+.policy-bar{height:7px;border-radius:99px;background:var(--panel-3);overflow:hidden;margin-bottom:4px}
+.policy-bar-fill{height:100%;border-radius:99px;background:var(--cyan-2)}
+.policy-bar-fill.is-warn{background:var(--amber)}
+.policy-bar-fill.is-over{background:var(--red)}
+.policy-over{color:var(--red);font-weight:600}
+.policy-guide{margin-top:var(--s-2);padding:var(--s-2) var(--s-3);border:var(--hair);border-radius:var(--r-2);background:var(--bg-1)}
+.policy-guide summary{cursor:pointer;font-size:var(--fs-1)}
+.policy-pre{margin:var(--s-2) 0 0;padding:var(--s-2);border-radius:var(--r-1);background:#070A14;border:var(--hair);white-space:pre-wrap;font-size:11.5px;overflow-x:auto}
+.policy-cli-hint{margin-top:var(--s-3);font-size:11px}
+.policy-presets{display:flex;flex-wrap:wrap;gap:var(--s-2);margin:var(--s-3) 0}
+.policy-textarea{height:auto;min-height:280px;padding:var(--s-3);line-height:1.5;resize:vertical}
+.policy-actions{display:flex;flex-wrap:wrap;gap:var(--s-2);margin-top:var(--s-3);align-items:center}
+.policy-summary-in{max-width:260px}
+.policy-ok{border-color:#85E3C644;background:var(--green-wash);color:var(--green);margin-bottom:var(--s-3)}
+.policy-err{border-color:#FFADB955;background:var(--red-wash);color:var(--red);margin-bottom:var(--s-3)}
+.policy-prop-box{margin:var(--s-3) 0;padding:var(--s-3);border:var(--hair-2);border-radius:var(--r-2);background:var(--bg-1)}
+.policy-diff{margin:var(--s-2) 0 var(--s-3);padding:var(--s-2);border-radius:var(--r-1);background:#070A14;border:var(--hair);font-family:var(--mono);font-size:11.5px;max-height:360px;overflow:auto}
+.pdiff-line{white-space:pre-wrap;padding:1px 6px}
+.pdiff-add{background:#85E3C618;color:var(--green)}
+.pdiff-del{background:#FF82941A;color:var(--red)}
+.pdiff-ctx{color:var(--muted)}
+.btn--danger{border-color:#FFADB955;color:var(--red)}
+.btn--danger:hover{background:var(--red-wash);border-color:var(--red)}
+"##
+}

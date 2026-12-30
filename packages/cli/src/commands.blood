@@ -68,6 +68,8 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Inbox => inbox(s, inv, as_json)?,
         .Gate => gate_command(s, inv, idem, as_json)?,
         .Verify => verify_command(s, inv, idem, as_json)?,
+        .Policy => policy_command(s, inv, idem, as_json)?,
+        .Context => context_command(s, inv, as_json)?,
         .Doc => doc_command(s, inv, idem, as_json)?,
         .Done => complete(s, inv, idem, as_json)?,
         .Dag => dag(s, inv, as_json)?,
@@ -584,7 +586,7 @@ priv fn create_node(s: Server, stream: drip.domain.StreamKey, node: drip.server.
     doc
 }
 
-priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Fs, std.sys.Stdio } fails { CliError } {
     if inv.has("--dry-run") { fail CliError.usage("--dry-run goes with --file") }
     if inv.operands.is_empty() { fail CliError.usage("missing TITLE; usage: drip new TITLE, or drip new --file PATH for a whole plan") }
     let within = node_option(inv, "--parent")?
@@ -595,7 +597,15 @@ priv fn issue_create(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
     }
     let labels = labels_of(inv)?
     apply_verify_flags(inv, mut labels)?
-    let node = drip.server.NodeBody { title: title_of(inv.operands[0])?.as_str(), parent, labels: .Some(labels.clone()) }
+    let init_blocks = initial_blocks_of(inv)?
+    let override_reason = override_reason_of(inv)?
+    let node = drip.server.NodeBody {
+        title: title_of(inv.operands[0])?.as_str(),
+        parent,
+        labels: .Some(labels.clone()),
+        blocks: init_blocks,
+        override_reason,
+    }
     let body = inv.value("--body")
     if body is .Some(given) && given == "-" {
         let text = body_from_stdin()?
@@ -770,9 +780,11 @@ priv fn issue_update(s: Server, inv: Invocation, idem: Option<str>, as_json: boo
     if title is .None && labels.len() == 0 && clear.is_empty() {
         fail CliError.of(.NothingToDo, "nothing_to_do", "nothing to change: give --title, --status, --label or --clear-label")
     }
+    let override_reason = override_reason_of(inv)?
     let body = drip.server.UpdateBody {
         title, labels: .Some(labels.clone()), clear: .Some(clear),
         expected_node_seq: number_option(inv, "--expected-seq")?, fence: number_option(inv, "--fence")?,
+        override_reason,
     }
     let doc = s.write(.Patch, "/nodes/${key}", std.json.encode<drip.server.UpdateBody>(body), idem)?
     let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "updated", "${key} ${at_seq(doc)}"))
@@ -931,20 +943,25 @@ priv fn result_of(inv: Invocation) -> str needs { std.sys.Stdio } fails { CliErr
 }
 
 /// Marks an issue done under `fence`, after recording `result` if there is one.
-priv fn finish(s: Server, key: str, fence: u64, result: str, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
+priv fn finish_with_override(s: Server, key: str, fence: u64, result: str, override_reason: Option<str>, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
     if !result.is_empty() {
         // Recorded atomically under the live fence, so a finished issue always has its result.
         let _ = comment(s, key, result, .Some(fence), idem)?
     }
-    s.write(.Post, "/nodes/${key}/complete", lease_body(.None, .Some(fence)), idem) catch {
+    let body = std.json.encode<drip.server.LeaseBody>(drip.server.LeaseBody { ttl: .None, fence: .Some(fence), override_reason: override_reason.clone() })
+    s.write(.Post, "/nodes/${key}/complete", body, idem) catch {
         e => fail if result.is_empty() { e.clone() } else { e.retold("the result was recorded, but ${key} was not completed: ${e.message}") },
     }
+}
+
+priv fn finish(s: Server, key: str, fence: u64, result: str, idem: Option<str>) -> drip.server.AppliedDoc needs { http.Call } fails { CliError } {
+    finish_with_override(s, key, fence, result, .None, idem)?
 }
 
 priv fn complete(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
     let key = node_key(inv.operands[0])?.as_str()
     let fence = fence_of(inv)?
-    let doc = finish(s, key, fence, result_of(inv)?, idem)?
+    let doc = finish_with_override(s, key, fence, result_of(inv)?, override_reason_of(inv)?, idem)?
     either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "completed", key))
 }
 

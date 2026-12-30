@@ -48,6 +48,8 @@ pub enum EngineError {
     Gate(drip.proofs.GateError)
     /// A verification verdict was refused, or an operation tried to bypass `verify=N`.
     Verdict(drip.proofs.VerdictError)
+    /// A stream workflow policy error or guarded mutation refusal.
+    Policy(drip.policy.PolicyError)
     Domain(drip.domain.DomainError)
     Apply(drip.state.ApplyError)
     Chain(drip.event.ChainError)
@@ -1044,6 +1046,21 @@ pub fn Engine.create_node(
     labels: Vec<drip.event.Label>,
     body: Option<str>,
 ) -> drip.domain.NodeKey needs { EventStore, Clock } fails { EngineError } {
+    eng.create_node_with_blocks(move auth, move place, title, labels, body, [], .None)?
+}
+
+/// `create_node` with optional initial typed blocks (committed atomically with the node) and an
+/// optional human-only policy override reason.
+pub fn Engine.create_node_with_blocks(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move place: drip.proofs.AcyclicEdgeProof,
+    title: drip.domain.NonEmptyTitle,
+    labels: Vec<drip.event.Label>,
+    body: Option<str>,
+    blocks: Vec<InitialBlock>,
+    override_reason: Option<str>,
+) -> drip.domain.NodeKey needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     let p = drip.proofs.consume_acyclic(move place)
     eng.fresh(g.seq, g.head)?
@@ -1057,15 +1074,35 @@ pub fn Engine.create_node(
     for l in labels {
         if l.key.trim().is_empty() { fail EngineError.Invalid { why: "empty label key" } }
     }
-    guard_create(eng, g.actor, p.to, labels)?
-    guard_verify_create(p.to, labels)?
-    let steps: Vec<Step> = [Step { kind: .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: labels.clone() }, text: title.as_str() }]
+    let supplied_schemas: Vec<drip.domain.SchemaTag> = []
+    if body is .Some(_) {
+        let bs = drip.domain.SchemaTag.parse(BODY_SCHEMA) catch { e => fail EngineError.Domain(e.clone()) }
+        supplied_schemas.push(bs)
+    }
+    for blk in blocks {
+        guard_policy_block(p.to, blk.schema)?
+        guard_verify_block(p.to, blk.schema)?
+        if blk.schema.as_str() == drip.state.APPROVAL_SCHEMA {
+            fail gate_err(.Guarded { node: p.to.as_str(), why: "cannot forge ${drip.state.APPROVAL_SCHEMA}" })
+        }
+        supplied_schemas.push(blk.schema.clone())
+    }
+    let (merged_labels, override_step) = guard_policy_create(eng, g, p.to, labels, supplied_schemas, override_reason)?
+    guard_create(eng, g.actor, p.to, merged_labels)?
+    guard_verify_create(p.to, merged_labels)?
+    let steps: Vec<Step> = [Step { kind: .NodeCreated { node: p.to.clone(), parent: p.from.clone(), labels: merged_labels }, text: title.as_str() }]
     if body is .Some(text) {
         if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
         if text.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
         let schema = drip.domain.SchemaTag.parse(BODY_SCHEMA) catch { e => fail EngineError.Domain(e.clone()) }
         steps.push(Step { kind: .BlockAppended { node: p.to.clone(), schema }, text: text.clone() })
     }
+    for blk in blocks {
+        if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
+        if blk.body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
+        steps.push(Step { kind: .BlockAppended { node: p.to.clone(), schema: blk.schema.clone() }, text: blk.body.clone() })
+    }
+    if override_step is .Some(st) { steps.push(st) }
     eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), steps, .None)?
     p.to
 }
@@ -1094,11 +1131,24 @@ pub fn Engine.update_node_cas(
     clear: Vec<str>,
     expected_node_seq: Option<u64>,
 ) needs { EventStore, Clock } fails { EngineError } {
+    eng.update_node_cas_override(move auth, node, title, set, clear, expected_node_seq, .None)?
+}
+
+pub fn Engine.update_node_cas_override(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    node: drip.domain.NodeKey,
+    title: Option<drip.domain.NonEmptyTitle>,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+    expected_node_seq: Option<u64>,
+    override_reason: Option<str>,
+) needs { EventStore, Clock } fails { EngineError } {
     let g = drip.proofs.consume_auth(move auth)
     eng.fresh(g.seq, g.head)?
     need(g, .Write, .Node(node.clone()))?
     eng.check_unclaimed(g.actor, node)?
-    eng.write_node(g, node, title, set, clear, expected_node_seq)?
+    eng.write_node(g, node, title, set, clear, expected_node_seq, false, override_reason)?
 }
 
 /// A fenced write (DDIA ch. 8): `update_node_cas` by the live lease holder, consuming a
@@ -1113,8 +1163,21 @@ pub fn Engine.update_node_fenced(
     clear: Vec<str>,
     expected_node_seq: Option<u64>,
 ) needs { EventStore, Clock } fails { EngineError } {
+    eng.update_node_fenced_override(move auth, move held, title, set, clear, expected_node_seq, .None)?
+}
+
+pub fn Engine.update_node_fenced_override(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+    title: Option<drip.domain.NonEmptyTitle>,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+    expected_node_seq: Option<u64>,
+    override_reason: Option<str>,
+) needs { EventStore, Clock } fails { EngineError } {
     let (g, h) = eng.fenced_grant(move auth, move held, .Write)?
-    eng.write_node(g, h.node, title, set, clear, expected_node_seq)?
+    eng.write_node(g, h.node, title, set, clear, expected_node_seq, true, override_reason)?
 }
 
 /// Refuses a write that carries no fence while the node is leased. Otherwise a worker that lost
@@ -1132,7 +1195,7 @@ priv fn Engine.check_unclaimed(eng: Engine, actor: drip.domain.PrincipalId, node
 /// other versions of these two included, stays with the lease holder.
 pub fn is_note(schema: drip.domain.SchemaTag) -> bool {
     let tag = schema.as_str()
-    tag == "comment@1" || tag == "decision@1"
+    tag == "comment@1" || tag == "decision@1" || tag == drip.policy.FEEDBACK_SCHEMA
 }
 
 /// Refuses `expected` unless it is the node's current `updated_seq`.
@@ -1180,6 +1243,8 @@ priv fn Engine.write_node(
     set: Vec<drip.event.Label>,
     clear: Vec<str>,
     expected_node_seq: Option<u64>,
+    claimed_by_actor: bool,
+    override_reason: Option<str>,
 ) needs { EventStore, Clock } fails { EngineError } {
     eng.check_version(node, expected_node_seq)?
     for l in set {
@@ -1187,13 +1252,18 @@ priv fn Engine.write_node(
     }
     guard_relabel(eng, g, node, set, clear)?
     guard_verify_relabel(eng, g, node, set, clear)?
+    let override_step = guard_policy_transition(eng, g, node, set, clear, claimed_by_actor, override_reason)?
     if eng.is_unchanged(node, title, set, clear) { return eng.check_current()? }
     let text: str = match title {
         .Some(t) => t.as_str(),
         .None => "",
     }
     let kind = drip.event.EventKind.NodeUpdated { node: node.clone(), set: set.clone(), clear: clear.clone(), retitled: title is .Some(_) }
-    eng.commit(g, kind, text)?
+    if override_step is .Some(st) {
+        eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [st, Step { kind, text }], .None)?
+    } else {
+        eng.commit(g, kind, text)?
+    }
 }
 
 /// Adds an edge an `AcyclicEdgeProof` proved safe. Needs `Write` on the edge's target node, and
@@ -1290,7 +1360,14 @@ priv fn Engine.write_block(
     if body.len() > MAX_BLOCK_BYTES { fail EngineError.Invalid { why: "block body over ${MAX_BLOCK_BYTES} bytes" } }
     guard_block(eng, g.actor, node, schema)?
     guard_verify_block(node, schema)?
-    eng.commit(g, .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
+    guard_policy_block(node, schema)?
+    let reopen = policy_reopen_step(eng, node, schema)
+    let block_step = Step { kind: .BlockAppended { node: node.clone(), schema: schema.clone() }, text: body.clone() }
+    if reopen is .Some(reopen_step) {
+        eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [block_step, reopen_step], .None)?
+    } else {
+        eng.commit(g, .BlockAppended { node: node.clone(), schema: schema.clone() }, body)?
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1469,16 +1546,28 @@ pub fn Engine.complete_node(
     move auth: drip.proofs.AuthProof,
     move held: drip.proofs.HeldClaimProof,
 ) needs { EventStore, Clock } fails { EngineError } {
+    eng.complete_node_override(move auth, move held, .None)?
+}
+
+pub fn Engine.complete_node_override(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move held: drip.proofs.HeldClaimProof,
+    override_reason: Option<str>,
+) needs { EventStore, Clock } fails { EngineError } {
     let (g, h) = eng.fenced_grant(move auth, move held, .Claim)?
     if !g.effective.rights.has(.Write) { fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() }) }
     // Taken before the node became a gate, a lease is no way to close it either.
     if eng.state.is_gate(h.node) { fail closing_err(eng, g.actor, h.node) }
     guard_held(eng, g, h.node, "close")?
     guard_verify_complete(eng, h.node)?
-    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), [
-        Step { kind: .NodeUpdated { node: h.node.clone(), set: [drip.event.Label.of("status", "done")], clear: [], retitled: false }, text: "" },
-        Step { kind: .ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }, text: "" },
-    ], .None)?
+    let done_set: Vec<drip.event.Label> = [drip.event.Label.of("status", "done")]
+    let override_step = guard_policy_transition(eng, g, h.node, done_set, [], true, override_reason)?
+    let steps: Vec<Step> = []
+    if override_step is .Some(st) { steps.push(st) }
+    steps.push(Step { kind: .NodeUpdated { node: h.node.clone(), set: done_set, clear: [], retitled: false }, text: "" })
+    steps.push(Step { kind: .ClaimReleased { node: h.node.clone(), holder: h.holder.clone(), lease: h.lease }, text: "" })
+    eng.commit_all(eng.stamp(), g.actor, .Some(g.cap.clone()), steps, .None)?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1587,7 +1676,15 @@ pub enum Command {
     RevokeCapability { cap: drip.domain.CapId }
     RevokePrincipal { principal: drip.domain.PrincipalId }
     SpawnBot { display: drip.domain.NonEmptyTitle, request: drip.ocap.CapRequest }
-    CreateNode { stream: drip.domain.StreamKey, parent: Option<drip.domain.NodeKey>, title: drip.domain.NonEmptyTitle, labels: Vec<drip.event.Label>, body: Option<str> = .None }
+    CreateNode {
+        stream: drip.domain.StreamKey,
+        parent: Option<drip.domain.NodeKey>,
+        title: drip.domain.NonEmptyTitle,
+        labels: Vec<drip.event.Label>,
+        body: Option<str> = .None,
+        blocks: Vec<InitialBlock> = [],
+        override_reason: Option<str> = .None,
+    }
     /// `expected_seq`: causal compare-and-set against the node's `updated_seq`. `fence`: a fenced
     /// write by the live lease holder, required while the node is claimed.
     UpdateNode {
@@ -1597,6 +1694,7 @@ pub enum Command {
         clear: Vec<str>,
         expected_seq: Option<u64> = .None,
         fence: Option<u64> = .None,
+        override_reason: Option<str> = .None,
     }
     AddEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
     RemoveEdge { from: drip.domain.NodeKey, to: drip.domain.NodeKey, kind: drip.event.EdgeKind }
@@ -1609,7 +1707,7 @@ pub enum Command {
     /// `fence`, when given, must be the live lease's fencing token (`Claim.fence`).
     RenewClaim { node: drip.domain.NodeKey, ttl: u64, fence: Option<u64> = .None }
     ReleaseClaim { node: drip.domain.NodeKey, fence: Option<u64> = .None }
-    CompleteNode { node: drip.domain.NodeKey, fence: Option<u64> = .None }
+    CompleteNode { node: drip.domain.NodeKey, fence: Option<u64> = .None, override_reason: Option<str> = .None }
     RedactPayload { payload: merkle.Digest, reason: str }
     SaveView { spec: drip.views.ViewSpec }
     DeleteView { slug: drip.domain.ViewSlug }
@@ -1619,6 +1717,14 @@ pub enum Command {
     UseGate { gate: drip.domain.NodeKey, digest: merkle.Digest }
     /// Records an independent verification verdict (`PASS` or `FAIL`) on a `verify=N` node.
     RecordVerdict { node: drip.domain.NodeKey, passed: bool, expected_seq: Option<u64> = .None, comment: str = "" }
+    /// Saves a stream workflow policy (human-only).
+    SavePolicy { stream: drip.domain.StreamKey, policy: drip.policy.WorkflowPolicy }
+    /// Deletes/clears a stream workflow policy (human-only).
+    ClearPolicy { stream: drip.domain.StreamKey }
+    /// Proposes a candidate stream workflow policy into a `kind=gate` node (`policy-proposal@1`).
+    ProposePolicy { stream: drip.domain.StreamKey, policy: drip.policy.WorkflowPolicy, summary: str = "" }
+    /// Applies a standing approved policy proposal gate (`GateUsed` + `PolicySaved` atomically).
+    ApplyPolicyGate { gate: drip.domain.NodeKey }
 }
 
 /// Domain separator mixed into every command fingerprint.
@@ -1667,7 +1773,7 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             fields(mut b, "SpawnBot", [display.as_str()])
             field_request(mut b, request)
         },
-        .CreateNode { stream, parent, title, labels, body } => {
+        .CreateNode { stream, parent, title, labels, body, blocks, override_reason } => {
             fields(mut b, "CreateNode", [stream.as_str(), title.as_str()])
             let under: Option<str> = match parent {
                 .Some(p) => .Some(p.as_str()),
@@ -1677,8 +1783,16 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             drip.event.field_labels(mut b, labels)
             // Only when there is one, so the fingerprints stored before bodies existed still match.
             if body is .Some(t) { drip.event.field(mut b, t) }
+            if !blocks.is_empty() {
+                drip.event.field_u64(mut b, blocks.len())
+                for blk in blocks {
+                    drip.event.field(mut b, blk.schema.as_str())
+                    drip.event.field(mut b, blk.body)
+                }
+            }
+            if override_reason is .Some(r) { drip.event.field(mut b, r) }
         },
-        .UpdateNode { node, title, set, clear, expected_seq, fence } => {
+        .UpdateNode { node, title, set, clear, expected_seq, fence, override_reason } => {
             fields(mut b, "UpdateNode", [node.as_str()])
             let text: Option<str> = match title {
                 .Some(t) => .Some(t.as_str()),
@@ -1690,6 +1804,7 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             for k in clear { drip.event.field(mut b, k) }
             drip.event.field_opt_u64(mut b, expected_seq)
             drip.event.field_opt_u64(mut b, fence)
+            if override_reason is .Some(r) { drip.event.field(mut b, r) }
         },
         .AddEdge { from, to, kind } => fields(mut b, "AddEdge", [from.as_str(), to.as_str(), kind.name()]),
         .RemoveEdge { from, to, kind } => fields(mut b, "RemoveEdge", [from.as_str(), to.as_str(), kind.name()]),
@@ -1726,9 +1841,10 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             fields(mut b, "ReleaseClaim", [node.as_str()])
             drip.event.field_opt_u64(mut b, fence)
         },
-        .CompleteNode { node, fence } => {
+        .CompleteNode { node, fence, override_reason } => {
             fields(mut b, "CompleteNode", [node.as_str()])
             drip.event.field_opt_u64(mut b, fence)
+            if override_reason is .Some(r) { drip.event.field(mut b, r) }
         },
         .RedactPayload { payload, reason } => fields(mut b, "RedactPayload", [payload.to_hex(), reason.clone()]),
         .SaveView { spec } => fields(mut b, "SaveView", [spec.to_json()]),
@@ -1742,6 +1858,10 @@ priv fn Command.encode_into(c: Command, mut b: std.bytes.Bytes) {
             fields(mut b, "RecordVerdict", [node.as_str(), if passed { "pass" } else { "fail" }, comment.clone()])
             drip.event.field_opt_u64(mut b, expected_seq)
         },
+        .SavePolicy { stream, policy } => fields(mut b, "SavePolicy", [stream.as_str(), policy.to_json()]),
+        .ClearPolicy { stream } => fields(mut b, "ClearPolicy", [stream.as_str()]),
+        .ProposePolicy { stream, policy, summary } => fields(mut b, "ProposePolicy", [stream.as_str(), policy.to_json(), summary.clone()]),
+        .ApplyPolicyGate { gate } => fields(mut b, "ApplyPolicyGate", [gate.as_str()]),
     }
 }
 
@@ -1847,7 +1967,7 @@ pub fn Engine.run(
             let (auth, att) = eng.mint_proofs(token, .SpawnBot, request)?
             .Spawned(eng.spawn_bot(move auth, move att, display)?)
         },
-        .CreateNode { stream, parent, title, labels, body } => {
+        .CreateNode { stream, parent, title, labels, body, blocks, override_reason } => {
             let target: drip.ocap.Target = match parent {
                 .Some(p) => .Node(p.clone()),
                 .None => .Stream(stream.clone()),
@@ -1860,16 +1980,16 @@ pub fn Engine.run(
                     fail e
                 },
             }
-            .Node(eng.create_node(move auth, move place, title, labels, body)?)
+            .Node(eng.create_node_with_blocks(move auth, move place, title, labels, body, blocks, override_reason)?)
         },
-        .UpdateNode { node, title, set, clear, expected_seq, fence } => {
+        .UpdateNode { node, title, set, clear, expected_seq, fence, override_reason } => {
             let before = eng.seq()
             if fence is .Some(_) {
                 let (auth, held) = eng.claim_proofs(token, .Write, node, fence)?
-                eng.update_node_fenced(move auth, move held, title, set, clear, expected_seq)?
+                eng.update_node_fenced_override(move auth, move held, title, set, clear, expected_seq, override_reason)?
             } else {
                 let auth = eng.authorize(token, .Write, .Node(node.clone()))?
-                eng.update_node_cas(move auth, node, title, set, clear, expected_seq)?
+                eng.update_node_cas_override(move auth, node, title, set, clear, expected_seq, override_reason)?
             }
             if eng.seq() == before { .Unchanged } else { .Done }
         },
@@ -1918,9 +2038,9 @@ pub fn Engine.run(
             eng.release_claim(move auth, move held)?
             .Done
         },
-        .CompleteNode { node, fence } => {
+        .CompleteNode { node, fence, override_reason } => {
             let (auth, held) = eng.claim_proofs(token, .Claim, node, fence)?
-            eng.complete_node(move auth, move held)?
+            eng.complete_node_override(move auth, move held, override_reason)?
             .Done
         },
         .RedactPayload { payload, reason } => {
@@ -1965,6 +2085,55 @@ pub fn Engine.run(
                 },
             }
             eng.record_verdict(move auth, move verdict, comment)?
+            .Done
+        },
+        .SavePolicy { stream, policy } => {
+            let auth = eng.authorize(token, .Write, .Stream(stream.clone()))?
+            let proof = match move (try drip.proofs.prove_policy_human(eng.state, auth, stream, policy, eng.stamp())) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail policy_err(e)
+                },
+            }
+            eng.save_policy(move auth, move proof, policy)?
+            .Done
+        },
+        .ClearPolicy { stream } => {
+            let auth = eng.authorize(token, .Write, .Stream(stream.clone()))?
+            let proof = match move (try drip.proofs.prove_policy_clear(eng.state, auth, stream, eng.stamp())) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail policy_err(e)
+                },
+            }
+            eng.clear_policy(move auth, move proof)?
+            .Done
+        },
+        .ProposePolicy { stream, policy, summary } => {
+            let auth = eng.authorize(token, .SpawnIssue, .Stream(stream.clone()))?
+            let place = match move (try eng.prove_fresh_node(stream, .None)) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail e
+                },
+            }
+            .Node(eng.propose_policy(move auth, move place, policy, summary)?)
+        },
+        .ApplyPolicyGate { gate } => {
+            let stream = gate.stream()
+            let (_, policy, expected) = read_policy_proposal(eng.state, eng.blobs, gate)?
+            let auth = eng.authorize(token, .Write, .Stream(stream.clone()))?
+            let proof = match move (try drip.proofs.prove_policy_from_gate(eng.state, auth, stream, gate, policy, expected, eng.stamp())) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    forfeit(move auth)
+                    fail policy_err(e)
+                },
+            }
+            eng.save_policy(move auth, move proof, policy)?
             .Done
         },
     }

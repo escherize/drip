@@ -272,6 +272,17 @@ pub struct SavedView {
     pub at: u64
 }
 
+/// Per-stream workflow policy state: `payload: .Some(d)` for `PolicySaved`, `.None` for `PolicyCleared`.
+@derive(Eq, Show)
+pub struct SavedPolicy {
+    pub stream: drip.domain.StreamKey
+    pub payload: Option<merkle.Digest>
+    pub statuses: Vec<str> = []
+    pub saved_by: drip.domain.PrincipalId
+    pub at: u64
+    pub seq: u64
+}
+
 /// Why an event could not be folded.
 @derive(Eq, Show)
 pub enum ApplyError {
@@ -618,6 +629,8 @@ pub struct WorldState {
     priv gates: Map<drip.domain.NodeKey, Gate>
     /// Per-node verification subject version, work authors, and recorded verdicts.
     priv verifies: Map<drip.domain.NodeKey, VerifyState>
+    /// Per-stream workflow policy records (`PolicySaved` / `PolicyCleared`).
+    priv policies: Map<drip.domain.StreamKey, SavedPolicy>
 }
 
 pub fn WorldState.new() -> WorldState {
@@ -643,7 +656,50 @@ pub fn WorldState.new() -> WorldState {
         deleted_views: Map.new(),
         gates: Map.new(),
         verifies: Map.new(),
+        policies: Map.new(),
     }
+}
+
+/// The raw saved/cleared policy record for `stream`, if any policy event has ever landed on it.
+pub fn WorldState.saved_policy(s: WorldState, stream: drip.domain.StreamKey) -> Option<SavedPolicy> {
+    s.policies.get_cloned(stream)
+}
+
+/// Whether `stream` uses the starter default policy, a custom saved policy, or an explicitly cleared one.
+pub fn WorldState.policy_source(s: WorldState, stream: drip.domain.StreamKey) -> drip.policy.PolicySource {
+    match s.policies.get_view(stream) {
+        .None => .Default,
+        .Some(rec) => if rec.payload is .Some(_) { .Custom } else { .Cleared },
+    }
+}
+
+/// Resolves the effective `WorkflowPolicy` for `stream` (`Custom` -> parsed blob, `Cleared` -> empty,
+/// `Default` -> starter `backlog..cancelled` policy).
+pub fn WorldState.effective_policy(s: WorldState, blobs: drip.event.BlobStore, stream: drip.domain.StreamKey) -> drip.policy.WorkflowPolicy {
+    match s.policies.get_cloned(stream) {
+        .None => drip.policy.default_workflow_policy(),
+        .Some(rec) => match rec.payload {
+            .None => drip.policy.empty_policy(),
+            .Some(d) => match blobs.text(d) {
+                .Some(raw) => (try drip.policy.WorkflowPolicy.parse_json(raw)).ok() ?? drip.policy.default_workflow_policy(),
+                .None => drip.policy.default_workflow_policy(),
+            },
+        },
+    }
+}
+
+/// Effective board status columns for `stream` directly from folded state (no `BlobStore` needed).
+pub fn WorldState.stream_board_columns(s: WorldState, stream: drip.domain.StreamKey) -> Vec<str> {
+    match s.policies.get_view(stream) {
+        .Some(rec) => if !rec.statuses.is_empty() { rec.statuses.clone() } else { drip.views.board_columns() },
+        .None => drip.views.board_columns(),
+    }
+}
+
+/// Effective board status columns for `stream` (custom policy `statuses` if configured, else
+/// standard `backlog..cancelled`).
+pub fn WorldState.board_columns_for(s: WorldState, blobs: drip.event.BlobStore, stream: drip.domain.StreamKey) -> Vec<str> {
+    s.effective_policy(blobs, stream).board_columns()
 }
 
 /// How many events have been folded in (the next event's `seq`).
@@ -1036,6 +1092,7 @@ priv enum UndoStep {
     RestorePayloadNode { key: str, prev: Option<Option<drip.domain.NodeKey>> }
     RestoreGate { node: drip.domain.NodeKey, prev: Option<Gate> }
     RestoreVerify { node: drip.domain.NodeKey, prev: Option<VerifyState> }
+    RestorePolicy { stream: drip.domain.StreamKey, prev: Option<SavedPolicy> }
 }
 
 /// Like `apply_event`, recording O(1) undo steps into `undo` so a failed batch can be rolled back
@@ -1183,6 +1240,12 @@ priv fn UndoLog.rollback_to(mut undo: UndoLog, mut s: WorldState, target: u64) {
                 match move prev {
                     .Some(v) => { s.verifies.insert(node, v) },
                     .None => { let _ = s.verifies.shift_remove(node) },
+                }
+            },
+            .RestorePolicy { stream, prev } => {
+                match move prev {
+                    .Some(p) => { s.policies.insert(stream, p) },
+                    .None => { let _ = s.policies.shift_remove(stream) },
                 }
             },
         }
@@ -1468,6 +1531,23 @@ priv fn record_fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.
         .GateDecided { gate, subject_seq, .. } => check_decision(s, e, gate, subject_seq)?,
         .GateUsed { gate, .. } => check_use(s, seq, gate)?,
         .VerdictRecorded { node, subject_seq, .. } => check_verdict(s, e, node, subject_seq)?,
+        .PolicySaved { stream } => {
+            if !s.streams.contains(stream) { fail invalid(seq, "unknown stream ${stream.as_str()}") }
+            let statuses: Vec<str> = match blobs.text(e.payload_hash) {
+                .Some(raw) => match try drip.policy.WorkflowPolicy.parse_json(raw) {
+                    .Ok(pol) => pol.statuses,
+                    .Err(_) => [],
+                },
+                .None => [],
+            }
+            undo.steps.push(.RestorePolicy { stream: stream.clone(), prev: s.policies.get_cloned(stream) })
+            s.policies.insert(stream.clone(), SavedPolicy { stream: stream.clone(), payload: .Some(e.payload_hash), statuses, saved_by: e.actor.clone(), at: e.at, seq })
+        },
+        .PolicyCleared { stream } => {
+            if !s.streams.contains(stream) { fail invalid(seq, "unknown stream ${stream.as_str()}") }
+            undo.steps.push(.RestorePolicy { stream: stream.clone(), prev: s.policies.get_cloned(stream) })
+            s.policies.insert(stream.clone(), SavedPolicy { stream: stream.clone(), payload: .None, statuses: [], saved_by: e.actor.clone(), at: e.at, seq })
+        },
     }
 }
 
@@ -1667,6 +1747,21 @@ priv fn fold_kind(mut s: WorldState, e: drip.event.LogEvent, blobs: drip.event.B
         .GateDecided { gate, subject_seq, .. } => check_decision(s, e, gate, subject_seq)?,
         .GateUsed { gate, .. } => check_use(s, seq, gate)?,
         .VerdictRecorded { node, subject_seq, .. } => check_verdict(s, e, node, subject_seq)?,
+        .PolicySaved { stream } => {
+            if !s.streams.contains(stream) { fail invalid(seq, "unknown stream ${stream.as_str()}") }
+            let statuses: Vec<str> = match blobs.text(e.payload_hash) {
+                .Some(raw) => match try drip.policy.WorkflowPolicy.parse_json(raw) {
+                    .Ok(pol) => pol.statuses,
+                    .Err(_) => [],
+                },
+                .None => [],
+            }
+            s.policies.insert(stream.clone(), SavedPolicy { stream: stream.clone(), payload: .Some(e.payload_hash), statuses, saved_by: e.actor.clone(), at: e.at, seq })
+        },
+        .PolicyCleared { stream } => {
+            if !s.streams.contains(stream) { fail invalid(seq, "unknown stream ${stream.as_str()}") }
+            s.policies.insert(stream.clone(), SavedPolicy { stream: stream.clone(), payload: .None, statuses: [], saved_by: e.actor.clone(), at: e.at, seq })
+        },
     }
 }
 

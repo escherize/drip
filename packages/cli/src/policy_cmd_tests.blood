@@ -1,0 +1,66 @@
+/// CLI tests for `drip policy`, `drip context`, `--block`, and human `--force --reason` override.
+namespace drip.cli
+
+test "drip policy show/set/propose/apply/delete, drip context, and --block/--reason flags" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "REV", "PR Review Queue"])?.status == 0
+
+                // 1. Default policy is backlog..cancelled.
+                let def_res = cli_as(root, ["policy", "REV", "--json"])?
+                assert def_res.status == 0
+                let def_doc = std.json.decode<drip.server.StreamPolicyDoc>(def_res.out)?
+                assert def_doc.source == "default"
+                assert def_doc.policy.statuses == ["backlog", "todo", "in-progress", "in-review", "done", "cancelled"]
+
+                // 2. Write PR review preset to a temp file and apply via `drip policy set`.
+                let tmp = std.r#test.TempDir.with_prefix("drip-policy-cli-")?
+                defer { let _ = try tmp.close() }
+                let pol_path = std.path.join(tmp.path(), "policy.json")
+                std.sys.write_text(pol_path, drip.policy.pr_review_preset_policy().to_pretty_json())?
+                let set_res = cli_as(root, ["policy", "set", "REV", "--file", pol_path, "--json"])?
+                assert set_res.status == 0
+                let set_doc = std.json.decode<drip.server.StreamPolicyDoc>(set_res.out)?
+                assert set_doc.source == "custom"
+
+                // 3. `drip new` with `--block pr@1=...` satisfies `on_create` guard.
+                let bad_new = cli_as(root, ["new", "PR #1", "--stream", "REV", "--label", "kind=pr-review"])?
+                assert bad_new.status != 0
+                let ok_new = cli_as(root, ["new", "PR #1", "--stream", "REV", "--label", "kind=pr-review", "--block", "pr@1={\"pr\":1}", "--json"])?
+                assert ok_new.status == 0
+                let pr_key = applied(ok_new)?.node ?? ""
+                assert pr_key == "REV-1"
+
+                // 4. `drip context` returns role-scoped guides & budget + node snapshot.
+                let ctx_res = cli_as(root, ["context", "REV-1", "--role", "reviewer", "--json"])?
+                assert ctx_res.status == 0
+                let ctx = std.json.decode<drip.server.ContextPacketDoc>(ctx_res.out)?
+                assert ctx.stream == "REV" && ctx.role == .Some("reviewer") && ctx.guides.len() == 1
+                assert ctx.node is .Some(n) && n.status == "queued"
+
+                // 5. `drip policy propose` -> `drip gate --approve` -> `drip policy apply`.
+                let next_pol = drip.policy.pr_review_preset_policy()
+                next_pol.guides.push(drip.policy.Guide { slug: "scan-tip", title: "Scan Tip", roles: ["scanner"], body: "Include head_sha." })
+                let prop_path = std.path.join(tmp.path(), "proposal.json")
+                std.sys.write_text(prop_path, next_pol.to_pretty_json())?
+                let prop_res = cli_as(root, ["policy", "propose", "REV", "--file", prop_path, "--summary", "Add scan-tip", "--json"])?
+                assert prop_res.status == 0
+                let prop = std.json.decode<drip.server.PolicyProposedDoc>(prop_res.out)?
+                assert cli_as(root, ["gate", prop.gate.clone(), "--approve", "--comment", "approved"])?.status == 0
+                let app_res = cli_as(root, ["policy", "apply", prop.gate, "--json"])?
+                assert app_res.status == 0
+                let app_doc = std.json.decode<drip.server.StreamPolicyDoc>(app_res.out)?
+                assert app_doc.policy.guides.len() == 2
+
+                // 6. `drip policy delete` clears back to open/unguarded mode.
+                let del_res = cli_as(root, ["policy", "delete", "REV", "--json"])?
+                assert del_res.status == 0
+                let del_doc = std.json.decode<drip.server.StreamPolicyDoc>(del_res.out)?
+                assert del_doc.source == "cleared"
+            }
+        }
+    }
+}

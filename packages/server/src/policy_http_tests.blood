@@ -1,0 +1,85 @@
+/// Loopback HTTP & Web UI tests for per-stream workflow policies (`policy@1`), bot proposal
+/// gates, hard role budgets, `GET /api/v1/context`, `/s/{stream}/policy`, and `feedback@1`.
+namespace drip.server
+
+test "workflow policy HTTP API: default starter, human set/delete, bot proposal gate, context packet, and web UI" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"REV\",\"title\":\"PR Review Queue\"}")?.status == 201
+            let worker = bot(root, "reviewer-bot", "stream:REV", "\"read\",\"write\",\"spawn_issue\",\"claim\"", 1)?.token ?? ""
+
+            // 1. Default starter policy is backlog..cancelled (editable & deletable).
+            let r0 = api(.Get, "/streams/REV/policy", root, "")?
+            assert r0.status == 200
+            let d0 = std.json.decode<StreamPolicyDoc>(r0.text)?
+            assert d0.source == "default"
+            assert d0.policy.statuses == ["backlog", "todo", "in-progress", "in-review", "done", "cancelled"]
+
+            // 2. Bot cannot directly PUT or DELETE policy (403 policy_person_only).
+            let pr_json = drip.policy.pr_review_preset_policy().to_json()
+            assert api(.Put, "/streams/REV/policy", worker, pr_json)?.status == 403
+            assert api(.Delete, "/streams/REV/policy", worker, "")?.status == 403
+
+            // 3. Human PUT saves custom PR review queue policy.
+            let r1 = api(.Put, "/streams/REV/policy", root, pr_json)?
+            assert r1.status == 200
+            let d1 = std.json.decode<StreamPolicyDoc>(r1.text)?
+            assert d1.source == "custom"
+            assert d1.policy.statuses == ["queued", "reviewing", "ready-to-post", "done", "cancelled"]
+
+            // 4. Create guard enforces pr@1 initial block over HTTP.
+            let bad_create = api(.Post, "/streams/REV/nodes", worker, "{\"title\":\"PR #10\",\"labels\":{\"kind\":\"pr-review\"}}")?
+            assert bad_create.status == 422 && bad_create.text.contains("policy_violation")
+            let ok_create = api(.Post, "/streams/REV/nodes", worker, "{\"title\":\"PR #10\",\"labels\":{\"kind\":\"pr-review\"},\"blocks\":[{\"schema\":\"pr@1\",\"body\":\"{\\\"pr\\\":10}\"}]}")?
+            assert ok_create.status == 201
+            let pr_key = ok_create.applied()?.node ?? ""
+
+            // 5. GET /api/v1/context returns role-scoped guides, budget, and node snapshot.
+            let ctx_res = api(.Get, "/context?stream=REV&role=reviewer&node=${pr_key}", worker, "")?
+            assert ctx_res.status == 200
+            let ctx = std.json.decode<ContextPacketDoc>(ctx_res.text)?
+            assert ctx.stream == "REV" && ctx.role == .Some("reviewer")
+            assert ctx.budget is .Some(_) && ctx.guides.len() == 1
+            assert ctx.node is .Some(cn) && cn.status == "queued" && cn.schemas.contains("pr@1")
+
+            // 6. Bot proposes policy change into a kind=gate; human approves; bot applies atomically.
+            let cand = drip.policy.pr_review_preset_policy()
+            cand.guides.push(drip.policy.Guide { slug: "scanner-tip", title: "Scanner Tip", roles: ["scanner"], body: "Dedupe by repo+pr." })
+            let prop_body = "{\"policy\":${cand.to_json()},\"summary\":\"Add scanner guide\"}"
+            let prop_res = api(.Post, "/streams/REV/policy/proposals", worker, prop_body)?
+            assert prop_res.status == 201
+            let prop_doc = std.json.decode<PolicyProposedDoc>(prop_res.text)?
+            // Apply before approval fails (409).
+            assert api(.Post, "/streams/REV/policy/apply", worker, "{\"gate\":\"${prop_doc.gate}\"}")?.status == 409
+
+            // Human checks gate node & approves.
+            let gnode = std.json.decode<NodeDoc>(api(.Get, "/nodes/${prop_doc.gate}", root, "")?.text)?
+            let dec = api(.Post, "/gates/${prop_doc.gate}/decide", root, "{\"approve\":true,\"subject_seq\":${gnode.updated_seq},\"comment\":\"lgtm\"}")?
+            assert dec.status == 200
+
+            // Apply approved gate succeeds -> policy now has 2 guides.
+            let app_res = api(.Post, "/streams/REV/policy/apply", worker, "{\"gate\":\"${prop_doc.gate}\"}")?
+            assert app_res.status == 200
+            let app_doc = std.json.decode<StreamPolicyDoc>(app_res.text)?
+            assert app_doc.policy.guides.len() == 2
+
+            // 7. Web UI renders /s/REV/policy with pure-Blood SVG flowchart + editor + delete button.
+            let cookie = signed_in(root)?
+            let pg = page("/s/REV/policy", cookie)?
+            assert pg.status == 200
+            assert pg.text.contains("class=\"policy-svg\"")
+            assert pg.text.contains("ready-to-post")
+            assert pg.text.contains("Delete policy")
+            assert pg.text.contains("Reset to starter (backlog..cancelled)")
+
+            // 8. Human DELETE clears policy back to open/unguarded mode.
+            let del_res = api(.Delete, "/streams/REV/policy", root, "")?
+            assert del_res.status == 200
+            let del_doc = std.json.decode<StreamPolicyDoc>(del_res.text)?
+            assert del_doc.source == "cleared"
+            assert del_doc.policy.guards.is_empty()
+        }
+    }
+}

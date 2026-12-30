@@ -1,0 +1,327 @@
+/// drip.server — Workflow policy HTTP API, boot-context packet, proposal gates, and web forms.
+namespace drip.server
+
+/// One role's budget usage in API responses.
+@derive(std.Json)
+pub struct PolicyBudgetDoc {
+    pub role: str
+    pub description: str = ""
+    pub used_chars: u64
+    pub max_chars: u64
+    pub over: bool
+}
+
+/// Answer of `GET|PUT|DELETE /api/v1/streams/{stream}/policy` and `POST .../policy/apply`.
+@derive(std.Json)
+pub struct StreamPolicyDoc {
+    pub stream: str
+    pub source: str
+    pub seq: Option<u64> = .None
+    pub digest: str
+    pub budgets: Vec<PolicyBudgetDoc> = []
+    pub policy: drip.policy.PolicyDoc
+}
+
+/// Request body for `POST /api/v1/streams/{stream}/policy/proposals`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PolicyProposeBody {
+    pub policy: drip.policy.PolicyDoc
+    pub summary: Option<str> = .None
+}
+
+/// Response of `POST /api/v1/streams/{stream}/policy/proposals`.
+@derive(std.Json)
+pub struct PolicyProposedDoc {
+    pub gate: str
+    pub stream: str
+    pub digest: str
+    pub seq: u64
+    pub replayed: bool
+}
+
+/// Request body for `POST /api/v1/streams/{stream}/policy/apply`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PolicyApplyBody {
+    pub gate: str
+}
+
+/// Node snapshot included in `GET /api/v1/context` when `?node=KEY` is requested.
+@derive(std.Json)
+pub struct ContextNodeDoc {
+    pub key: str
+    pub title: str
+    pub status: str
+    pub labels: Map<str, str>
+    pub schemas: Vec<str> = []
+    pub open_blockers: Vec<str> = []
+    pub claimed_by: Option<str> = .None
+}
+
+/// Harness-agnostic boot packet returned by `GET /api/v1/context`.
+@derive(std.Json)
+pub struct ContextPacketDoc {
+    pub stream: str
+    pub source: str
+    pub role: Option<str> = .None
+    pub budget: Option<PolicyBudgetDoc> = .None
+    pub statuses: Vec<str> = []
+    pub on_create: Vec<drip.policy.CreateRuleDoc> = []
+    pub guards: Vec<drip.policy.TransitionGuardDoc> = []
+    pub reopen_on_schema: Vec<drip.policy.ReopenRuleDoc> = []
+    pub guides: Vec<drip.policy.GuideDoc> = []
+    pub node: Option<ContextNodeDoc> = .None
+}
+
+priv fn budget_docs(pol: drip.policy.WorkflowPolicy) -> Vec<PolicyBudgetDoc> {
+    [
+        PolicyBudgetDoc {
+            role: u.role.clone(),
+            description: u.description.clone(),
+            used_chars: u.used,
+            max_chars: u.max_chars,
+            over: u.over,
+        }
+        for u in pol.budget_usages()
+    ]
+}
+
+priv fn stream_policy_doc(st: drip.state.WorldState, blobs: drip.event.BlobStore, stream: drip.domain.StreamKey) -> StreamPolicyDoc {
+    let source = st.policy_source(stream)
+    let pol = st.effective_policy(blobs, stream)
+    let seq: Option<u64> = match st.saved_policy(stream) {
+        .Some(rec) => .Some(rec.seq),
+        .None => .None,
+    }
+    StreamPolicyDoc {
+        stream: stream.as_str(),
+        source: source.name(),
+        seq,
+        digest: pol.digest().to_hex(),
+        budgets: budget_docs(pol),
+        policy: pol.to_doc(),
+    }
+}
+
+/// `GET /api/v1/streams/{stream}/policy`.
+pub fn ServerState.policy_get(s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let st = s.engine.state()
+    let k = read_stream(st, c.eff.scope, stream_key(segment(req, 0))?)?.key
+    json<StreamPolicyDoc>(200, stream_policy_doc(st, s.engine.blobs(), k))
+}
+
+/// `PUT /api/v1/streams/{stream}/policy` (human-only).
+pub fn ServerState.policy_set(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let k = stream_key(segment(req, 0))?
+    let doc = body_of<drip.policy.PolicyDoc>(req)?
+    let pol = drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+    let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: pol })?
+    json<StreamPolicyDoc>(200, stream_policy_doc(s.engine.state(), s.engine.blobs(), k))
+}
+
+/// `DELETE /api/v1/streams/{stream}/policy` (human-only).
+pub fn ServerState.policy_clear(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let k = stream_key(segment(req, 0))?
+    let _ = s.apply(c, retry_of(req)?, .ClearPolicy { stream: k.clone() })?
+    json<StreamPolicyDoc>(200, stream_policy_doc(s.engine.state(), s.engine.blobs(), k))
+}
+
+/// `POST /api/v1/streams/{stream}/policy/proposals` (bot or human -> creates `kind=gate`).
+pub fn ServerState.policy_propose(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let k = stream_key(segment(req, 0))?
+    let b = body_of<PolicyProposeBody>(req)?
+    let pol = drip.policy.WorkflowPolicy.from_doc(b.policy) catch { e => fail from_policy(e) }
+    let digest = pol.digest().to_hex()
+    let applied = s.apply(c, retry_of(req)?, .ProposePolicy { stream: k.clone(), policy: pol, summary: b.summary ?? "" })?
+    let gate = applied.node ?? ""
+    json<PolicyProposedDoc>(if applied.replayed { 200 } else { 201 }, PolicyProposedDoc {
+        gate,
+        stream: k.as_str(),
+        digest,
+        seq: applied.seq,
+        replayed: applied.replayed,
+    })
+}
+
+/// `POST /api/v1/streams/{stream}/policy/apply`: applies a standing approved proposal gate.
+pub fn ServerState.policy_apply(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(req.header(CSRF_HEADER))?
+    let k = stream_key(segment(req, 0))?
+    let b = body_of<PolicyApplyBody>(req)?
+    let gate = node_key(b.gate)?
+    if gate.stream() != k { fail ApiError.bad("gate ${gate.as_str()} is not in stream ${k.as_str()}") }
+    s.reach(c, gate)?
+    let _ = s.apply(c, retry_of(req)?, .ApplyPolicyGate { gate })?
+    json<StreamPolicyDoc>(200, stream_policy_doc(s.engine.state(), s.engine.blobs(), k))
+}
+
+/// `GET /api/v1/context`: harness-agnostic boot packet (`?stream=S&role=R&node=KEY`).
+pub fn ServerState.context_get(s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    let st = s.engine.state()
+    let now = drip.engine.Clock.now()
+    let node_opt: Option<drip.state.Node> = match value_of(q, "node") {
+        .Some(raw) => .Some(read_node(st, c.eff.scope, node_key(raw)?)?),
+        .None => .None,
+    }
+    let stream: drip.domain.StreamKey = match value_of(q, "stream") {
+        .Some(raw) => read_stream(st, c.eff.scope, stream_key(raw)?)?.key,
+        .None => match node_opt {
+            .Some(n) => n.key.stream(),
+            .None => fail ApiError.bad("pass ?stream=STREAM or ?node=KEY"),
+        },
+    }
+    let role = value_of(q, "role")
+    let source = st.policy_source(stream)
+    let pol = st.effective_policy(s.engine.blobs(), stream)
+    let pd = pol.to_doc()
+    let guides: Vec<drip.policy.GuideDoc> = match role {
+        .Some(r) => [
+            drip.policy.GuideDoc { slug: g.slug.clone(), title: g.title.clone(), roles: g.roles.clone(), body: g.body.clone() }
+            for g in pol.guides_for_role(r)
+        ],
+        .None => pd.guides.clone(),
+    }
+    let budget: Option<PolicyBudgetDoc> = match role {
+        .Some(r) => {
+            let found: Option<PolicyBudgetDoc> = .None
+            for bd in budget_docs(pol) {
+                if bd.role == r { found = .Some(bd.clone()) }
+            }
+            found
+        },
+        .None => .None,
+    }
+    let node_doc: Option<ContextNodeDoc> = match node_opt {
+        .Some(n) => {
+            let lbls: Map<str, str> = Map.new()
+            for l in n.labels { lbls.insert(l.key.clone(), l.value.clone()) }
+            let schemas: Vec<str> = []
+            for blk in st.blocks_of(n.key) {
+                let tag = blk.schema.as_str()
+                if !schemas.contains(tag) { schemas.push(tag) }
+            }
+            let blockers: Vec<str> = []
+            for bk in st.dag().blockers(n.key) {
+                if st.node(bk) is .Some(m) && !m.is_closed() { blockers.push(bk.as_str()) }
+            }
+            let claimed_by: Option<str> = match st.live_claim(n.key, now) {
+                .Some(cl) => .Some(cl.holder.as_str()),
+                .None => .None,
+            }
+            .Some(ContextNodeDoc {
+                key: n.key.as_str(),
+                title: n.title.clone(),
+                status: n.status(),
+                labels: lbls,
+                schemas,
+                open_blockers: blockers,
+                claimed_by,
+            })
+        },
+        .None => .None,
+    }
+    json<ContextPacketDoc>(200, ContextPacketDoc {
+        stream: stream.as_str(),
+        source: source.name(),
+        role,
+        budget,
+        statuses: pol.board_columns(),
+        on_create: pd.on_create,
+        guards: pd.guards,
+        reopen_on_schema: pd.reopen_on_schema,
+        guides,
+        node: node_doc,
+    })
+}
+
+/// `POST /s/{stream}/policy`: browser form for saving, resetting, loading preset, deleting, or
+/// proposing a stream's workflow policy.
+pub fn ServerState.policy_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    same_origin(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    let k = stream_key(segment(req, 0))?
+    let action = value_of(form, "action") ?? "save"
+    match action {
+        "clear" => {
+            let _ = s.apply(c, retry_of(req)?, .ClearPolicy { stream: k.clone() })?
+            redirect("${drip.web.policy_path(k)}?notice=Policy+deleted")
+        },
+        "preset_default" => {
+            let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: drip.policy.default_workflow_policy() })?
+            redirect("${drip.web.policy_path(k)}?notice=Starter+workflow+policy+applied")
+        },
+        "preset_review" => {
+            let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: drip.policy.pr_review_preset_policy() })?
+            redirect("${drip.web.policy_path(k)}?notice=PR+Review+Queue+preset+applied")
+        },
+        "propose" => {
+            let raw = http.Form.get_cloned(form, "policy_json") ?? ""
+            let pol = drip.policy.WorkflowPolicy.parse_json(raw) catch { e => fail from_policy(e) }
+            let summary = http.Form.get_cloned(form, "summary") ?? ""
+            let done = s.apply(c, retry_of(req)?, .ProposePolicy { stream: k.clone(), policy: pol, summary })?
+            match done.node {
+                .Some(gk) => redirect("/n/${gk}"),
+                .None => redirect("${drip.web.policy_path(k)}?notice=Proposal+gate+created"),
+            }
+        },
+        _ => {
+            let raw = http.Form.get_cloned(form, "policy_json") ?? ""
+            let pol = drip.policy.WorkflowPolicy.parse_json(raw) catch { e => fail from_policy(e) }
+            let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: pol })?
+            redirect("${drip.web.policy_path(k)}?notice=Workflow+policy+saved")
+        },
+    }
+}
+
+/// `POST /n/{key}/policy-apply`: browser 1-click button on an approved `policy-proposal@1` Gate.
+pub fn ServerState.policy_apply_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    same_origin(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    let gate = node_key(segment(req, 0))?
+    s.reach(c, gate)?
+    let _ = s.apply(c, retry_of(req)?, .ApplyPolicyGate { gate: gate.clone() })?
+    redirect("${drip.web.policy_path(gate.stream())}?notice=Approved+policy+applied")
+}
+
+/// `POST /n/{key}/feedback`: browser form attaching a line-anchored `feedback@1` block on a Gate.
+pub fn ServerState.feedback_form(mut s: ServerState, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    same_origin(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    let k = node_key(segment(req, 0))?
+    s.reach(c, k)?
+    let comment = (http.Form.get_cloned(form, "comment") ?? "").trim()
+    if comment.is_empty() { fail ApiError.bad("feedback comment must not be empty") }
+    let target_ref = (http.Form.get_cloned(form, "ref") ?? "").trim()
+    let body: str = if target_ref.is_empty() { comment } else { "[${target_ref}] ${comment}" }
+    let schema = drip.domain.SchemaTag.parse(drip.policy.FEEDBACK_SCHEMA) catch { e => fail from_domain(e) }
+    let _ = s.apply(c, retry_of(req)?, .AppendBlock { node: k.clone(), schema, body })?
+    redirect(drip.web.node_path(k))
+}

@@ -1,0 +1,285 @@
+/// drip.engine — Workflow policy mutations, proposal gates, and engine guards.
+///
+/// Mirrors `gates.blood` and `verdicts.blood`:
+/// - `Engine.save_policy` and `Engine.clear_policy` consume a compiler-sealed linear `PolicyProof`.
+/// - `Engine.propose_policy` validates hard role budgets upfront and opens a `kind=gate` node
+///   carrying a `policy-proposal@1` block (canonical JSON, BLAKE3 digest, unified old-vs-new diff).
+/// - `guard_policy_create`, `guard_policy_transition`, `guard_policy_block`, and
+///   `policy_reopen_step` enforce active stream policies atomically on every kernel mutation.
+namespace drip.engine
+
+/// An initial typed schema block supplied atomically at node creation.
+@derive(Eq, Show)
+pub struct InitialBlock {
+    pub schema: drip.domain.SchemaTag
+    pub body: str
+}
+
+/// Converts a `PolicyError` into an `EngineError`, preserving `Auth` refusals.
+pub fn policy_err(e: drip.policy.PolicyError) -> EngineError {
+    match e {
+        .Auth(why) => auth_err(why),
+        _ => EngineError.Policy(e.clone()),
+    }
+}
+
+/// Reads the latest `policy-proposal@1` block on `gate`, returning `(proposal_doc, parsed_policy, digest)`.
+pub fn read_policy_proposal(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    gate: drip.domain.NodeKey,
+) -> (drip.policy.PolicyProposalDoc, drip.policy.WorkflowPolicy, merkle.Digest) fails { EngineError } {
+    let blocks = st.blocks_of(gate)
+    let latest: Option<str> = .None
+    for b in blocks {
+        if b.schema.as_str() == drip.policy.POLICY_PROPOSAL_SCHEMA {
+            if blobs.text(b.payload) is .Some(t) { latest = .Some(t) }
+        }
+    }
+    let .Some(raw) = latest else {
+        fail policy_err(.DigestMismatch { gate: gate.as_str() })
+    }
+    let doc = drip.policy.parse_proposal(raw) catch { e => fail policy_err(e) }
+    let policy = drip.policy.WorkflowPolicy.from_doc(doc.policy) catch { e => fail policy_err(e) }
+    let expected = merkle.Digest.from_hex(doc.digest) catch {
+        _ => fail policy_err(.DigestMismatch { gate: gate.as_str() }),
+    }
+    if policy.digest() != expected {
+        fail policy_err(.DigestMismatch { gate: gate.as_str() })
+    }
+    (doc, policy, expected)
+}
+
+/// Saves `policy` on `stream`, consuming a linear `PolicyProof`. When the proof was minted from a
+/// standing approved proposal gate (`proof.gate is .Some(gate)`), atomically spends `GateUsed`
+/// and emits `PolicySaved` in one batch.
+pub fn Engine.save_policy(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move proof: drip.proofs.PolicyProof,
+    policy: drip.policy.WorkflowPolicy,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let p = drip.proofs.consume_policy(move proof)
+    check_fresh(eng, g.seq, g.head)?
+    check_fresh(eng, p.seq, p.head)?
+    if p.clear { fail EngineError.Forbidden { why: "save_policy needs a non-clear PolicyProof" } }
+    if p.actor != g.actor { fail EngineError.Forbidden { why: "policy proof belongs to another principal" } }
+    need(g, .Write, .Stream(p.stream.clone()))?
+    if eng.state.stream(p.stream) is .None { fail EngineError.NotFound { what: "stream ${p.stream.as_str()}" } }
+    policy.check_budgets() catch { e => fail policy_err(e) }
+    let digest = policy.digest()
+    if p.digest != .Some(digest) {
+        fail EngineError.Forbidden { why: "policy proof digest does not match candidate policy" }
+    }
+    let json = policy.to_json()
+    if json.len() > drip.policy.MAX_POLICY_BYTES {
+        fail policy_err(.Bad { why: "policy JSON over ${drip.policy.MAX_POLICY_BYTES} bytes" })
+    }
+    let steps: Vec<Step> = []
+    if p.gate is .Some(gate) {
+        if !drip.ocap.covers(eng.state, g.effective.scope, .Node(gate.clone())) {
+            fail auth_err(.OutOfScope { why: drip.ocap.OUTSIDE_SCOPE })
+        }
+        steps.push(Step { kind: .GateUsed { gate: gate.clone(), digest }, text: "" })
+    }
+    steps.push(Step { kind: .PolicySaved { stream: p.stream.clone() }, text: json })
+    append_steps(mut eng, g, steps)?
+}
+
+/// Deletes/clears the workflow policy on `stream` (returning it to open/unguarded mode). Consumes
+/// a human-only linear `PolicyProof`.
+pub fn Engine.clear_policy(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move proof: drip.proofs.PolicyProof,
+) needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let p = drip.proofs.consume_policy(move proof)
+    check_fresh(eng, g.seq, g.head)?
+    check_fresh(eng, p.seq, p.head)?
+    if !p.clear { fail EngineError.Forbidden { why: "clear_policy needs a clear PolicyProof" } }
+    if p.actor != g.actor { fail EngineError.Forbidden { why: "policy proof belongs to another principal" } }
+    need(g, .Write, .Stream(p.stream.clone()))?
+    if eng.state.stream(p.stream) is .None { fail EngineError.NotFound { what: "stream ${p.stream.as_str()}" } }
+    append_steps(mut eng, g, [Step { kind: .PolicyCleared { stream: p.stream.clone() }, text: "" }])?
+}
+
+/// Proposes a candidate `WorkflowPolicy` for `stream` by opening a `kind=gate` node carrying a
+/// `policy-proposal@1` block (canonical JSON, BLAKE3 digest, unified old-vs-new diff). Hard role
+/// budgets are enforced immediately so over-budget proposals are refused before creating a gate.
+pub fn Engine.propose_policy(
+    mut eng: Engine,
+    move auth: drip.proofs.AuthProof,
+    move place: drip.proofs.AcyclicEdgeProof,
+    policy: drip.policy.WorkflowPolicy,
+    summary: str,
+) -> drip.domain.NodeKey needs { EventStore, Clock } fails { EngineError } {
+    let g = drip.proofs.consume_auth(move auth)
+    let p = drip.proofs.consume_acyclic(move place)
+    check_fresh(eng, g.seq, g.head)?
+    check_fresh(eng, p.seq, p.head)?
+    if !p.fresh || p.from is .Some(_) {
+        fail EngineError.Forbidden { why: "propose_policy needs a root fresh-node placement proof" }
+    }
+    let stream = p.to.stream()
+    need(g, .SpawnIssue, .Stream(stream.clone()))?
+    if !g.effective.rights.has(.Write) {
+        fail auth_err(.MissingRight { right: drip.ocap.Right.Write.name() })
+    }
+    policy.check_budgets() catch { e => fail policy_err(e) }
+    let before = eng.state.effective_policy(eng.blobs, stream).to_pretty_json()
+    let after = policy.to_pretty_json()
+    let diff = drip.policy.line_diff(before, after)
+    let clean_summary = summary.trim()
+    let title_text = if clean_summary.is_empty() { "Policy proposal for ${stream.as_str()}" } else { "Policy proposal: ${clean_summary}" }
+    let doc = drip.policy.PolicyProposalDoc {
+        stream: stream.as_str(),
+        digest: policy.digest().to_hex(),
+        summary: clean_summary,
+        diff,
+        policy: policy.to_doc(),
+    }
+    let body = drip.policy.encode_proposal(doc)
+    if body.len() > MAX_BLOCK_BYTES {
+        fail EngineError.Invalid { why: "policy proposal block over ${MAX_BLOCK_BYTES} bytes" }
+    }
+    let schema = drip.domain.SchemaTag.parse(drip.policy.POLICY_PROPOSAL_SCHEMA) catch { e => fail domain_err(e) }
+    let labels: Vec<drip.event.Label> = [
+        drip.event.Label.of("kind", drip.state.GATE_KIND),
+        drip.event.Label.of("policy", "proposal"),
+    ]
+    let steps: Vec<Step> = [
+        Step { kind: .NodeCreated { node: p.to.clone(), parent: .None, labels }, text: title_text },
+        Step { kind: .BlockAppended { node: p.to.clone(), schema }, text: body },
+    ]
+    append_steps(mut eng, g, steps)?
+    p.to
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine policy guards (invoked by create_node, write_node, complete_node, write_block)
+// ---------------------------------------------------------------------------------------------
+
+/// Refuses direct forging of `policy-override@1` via `append_block`.
+priv fn guard_policy_block(node: drip.domain.NodeKey, schema: drip.domain.SchemaTag) fails { EngineError } {
+    if schema.as_str() == drip.policy.POLICY_OVERRIDE_SCHEMA {
+        fail policy_err(.Bad { why: "cannot forge ${drip.policy.POLICY_OVERRIDE_SCHEMA} on ${node.as_str()}; human overrides are recorded automatically" })
+    }
+}
+
+/// Evaluates stream `on_create` rules: auto-applies defaults and checks required initial schemas.
+/// Humans may supply a non-empty `override_reason`, which produces an atomic `policy-override@1` step.
+priv fn guard_policy_create(
+    eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    labels: Vec<drip.event.Label>,
+    supplied_schemas: Vec<drip.domain.SchemaTag>,
+    override_reason: Option<str>,
+) -> (Vec<drip.event.Label>, Option<Step>) fails { EngineError } {
+    let stream = node.stream()
+    let pol = eng.state.effective_policy(eng.blobs, stream)
+    let (merged, missing) = pol.eval_create(labels, supplied_schemas)
+    if missing.is_empty() { return (merged, .None) }
+    let action = "create_node(${stream.as_str()})"
+    let step = check_override_or_fail(eng, g, node, action, missing, override_reason)?
+    (merged, .Some(step))
+}
+
+/// Checks whether `node` has a satisfied human gate (either `node` itself is approved or a
+/// linked blocking/child `kind=gate` node is approved and no open gate is holding `node`).
+priv fn has_approved_gate(st: drip.state.WorldState, node: drip.domain.NodeKey) -> bool {
+    if st.is_gate(node) && st.gate_standing(node) is .Approved { .. } { return true }
+    if holding_gate(st, node) is .Some(_) { return false }
+    for list in [st.dag().blockers(node), st.dag().children(node)] {
+        for k in list {
+            if st.is_gate(k) && st.gate_standing(k) is .Approved { .. } { return true }
+        }
+    }
+    false
+}
+
+/// Evaluates stream `guards` when `node` transitions to a new status.
+priv fn guard_policy_transition(
+    eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    set: Vec<drip.event.Label>,
+    clear: Vec<str>,
+    claimed_by_actor: bool,
+    override_reason: Option<str>,
+) -> Option<Step> needs { Clock } fails { EngineError } {
+    let .Some(cur) = eng.state.node(node) else { return .None }
+    let after = drip.state.merge_labels(cur.labels, set, clear)
+    let next_status = status_in(after)
+    if next_status == cur.status() { return .None }
+    let pol = eng.state.effective_policy(eng.blobs, node.stream())
+    if pol.guards.is_empty() { return .None }
+    let schemas: Vec<str> = []
+    for b in eng.state.blocks_of(node) {
+        let tag = b.schema.as_str()
+        if !schemas.contains(tag) { schemas.push(tag) }
+    }
+    let at = engine_stamp(eng)
+    let has_claim = claimed_by_actor || (eng.state.live_claim(node, at) is .Some(c) && c.holder == g.actor)
+    let pass_verdicts = eng.state.verdict_standing(node, at).passed.len()
+    let gate_ok = has_approved_gate(eng.state, node)
+    let missing = pol.eval_transition(after, next_status, schemas, drip.policy.TransitionCheck {
+        claimed_by_actor: has_claim,
+        pass_verdicts,
+        gate_approved: gate_ok,
+    })
+    if missing.is_empty() { return .None }
+    let action = "transition(${node.as_str()} -> status=${next_status})"
+    let step = check_override_or_fail(eng, g, node, action, missing, override_reason)?
+    .Some(step)
+}
+
+priv fn check_override_or_fail(
+    eng: Engine,
+    g: drip.proofs.AuthGrant,
+    node: drip.domain.NodeKey,
+    action: str,
+    missing: Vec<str>,
+    override_reason: Option<str>,
+) -> Step fails { EngineError } {
+    let human = is_person(eng, g.actor)
+    if human {
+        if override_reason is .Some(raw) {
+            let reason = raw.trim()
+            if !reason.is_empty() {
+                let schema = drip.domain.SchemaTag.parse(drip.policy.POLICY_OVERRIDE_SCHEMA) catch { e => fail domain_err(e) }
+                let doc = drip.policy.PolicyOverrideDoc {
+                    actor: g.actor.as_str(),
+                    action: action.clone(),
+                    reason,
+                    bypassed: missing.clone(),
+                }
+                return Step { kind: .BlockAppended { node: node.clone(), schema }, text: drip.policy.encode_override(doc) }
+            }
+        }
+        fail policy_err(.Violation {
+            action: action.clone(),
+            missing: missing.clone(),
+            hint: "satisfy the policy requirements, or re-run as a person with --force --reason \"...\"",
+        })
+    }
+    fail policy_err(.Violation {
+        action: action.clone(),
+        missing: missing.clone(),
+        hint: "satisfy all missing workflow policy requirements before retrying (bots cannot override policy)",
+    })
+}
+
+/// If a matching `reopen_on_schema` rule triggers on appending `schema` to `node`, returns the
+/// `NodeUpdated` step to move `node` to `to_status` atomically.
+priv fn policy_reopen_step(eng: Engine, node: drip.domain.NodeKey, schema: drip.domain.SchemaTag) -> Option<Step> {
+    let .Some(cur) = eng.state.node(node) else { return .None }
+    let pol = eng.state.effective_policy(eng.blobs, node.stream())
+    let .Some(target) = pol.reopen_target(cur.labels, cur.status(), schema) else { return .None }
+    .Some(Step {
+        kind: .NodeUpdated { node: node.clone(), set: [drip.event.Label.of("status", target)], clear: [], retitled: false },
+        text: "",
+    })
+}

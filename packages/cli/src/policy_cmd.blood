@@ -1,0 +1,263 @@
+/// drip.cli — `drip policy` and `drip context`: workflow policy management & agent boot packets.
+namespace drip.cli
+
+priv const POLICY_HELP: str = """
+    Inspect, edit, delete, propose, or apply per-stream workflow policies (policy@1).
+    Every stream starts with the editable, deletable default workflow (backlog -> todo ->
+    in-progress -> in-review -> done -> cancelled). Only people may save or delete a stream's
+    policy directly; bots propose changes into a kind=gate diff for human approval.
+    Hard per-role character budgets on guides are enforced for both bots and people.
+
+    Examples:
+      drip policy DRIP
+      drip policy set DRIP --file policy.json
+      drip policy delete DRIP
+      drip policy propose REV --file policy.json --summary "Require security@1"
+      drip policy apply REV-19
+    """
+
+priv const CONTEXT_HELP: str = """
+    Emit a harness-agnostic boot packet for a stream/role (and optional issue KEY): active
+    policy statuses, create/transition guards, role-scoped guides + char budget, and node state.
+
+    Examples:
+      drip context --stream REV --role reviewer --json
+      drip context REV-10 --role reviewer
+    """
+
+priv enum PolicyAct {
+    Show(Option<drip.domain.StreamKey>)
+    Set { stream: Option<drip.domain.StreamKey>, file: str }
+    Delete(Option<drip.domain.StreamKey>)
+    Propose { stream: Option<drip.domain.StreamKey>, file: str, summary: str }
+    Apply(drip.domain.NodeKey)
+}
+
+priv fn policy_act(inv: Invocation) -> PolicyAct fails { CliError } {
+    let ops = inv.operands
+    if ops.is_empty() {
+        only(inv, "policy", 0, [])?
+        return .Show(.None)
+    }
+    match ops[0] {
+        "show" => {
+            only(inv, "policy show", 2, [])?
+            let st: Option<drip.domain.StreamKey> = match ops.get_view(1) {
+                .Some(raw) => .Some(stream_named(raw)?),
+                .None => .None,
+            }
+            .Show(st)
+        },
+        "set" => {
+            only(inv, "policy set", 2, ["--file", "--idem"])?
+            let .Some(file) = inv.value("--file") else { fail CliError.usage("missing --file PATH (or - for stdin); usage: drip policy set [STREAM] --file PATH") }
+            let st: Option<drip.domain.StreamKey> = match ops.get_view(1) {
+                .Some(raw) => .Some(stream_named(raw)?),
+                .None => .None,
+            }
+            .Set { stream: st, file }
+        },
+        "delete" | "clear" => {
+            only(inv, "policy delete", 2, ["--idem"])?
+            let st: Option<drip.domain.StreamKey> = match ops.get_view(1) {
+                .Some(raw) => .Some(stream_named(raw)?),
+                .None => .None,
+            }
+            .Delete(st)
+        },
+        "propose" => {
+            only(inv, "policy propose", 2, ["--file", "--summary", "--idem"])?
+            let .Some(file) = inv.value("--file") else { fail CliError.usage("missing --file PATH (or - for stdin); usage: drip policy propose [STREAM] --file PATH") }
+            let st: Option<drip.domain.StreamKey> = match ops.get_view(1) {
+                .Some(raw) => .Some(stream_named(raw)?),
+                .None => .None,
+            }
+            .Propose { stream: st, file, summary: inv.value("--summary") ?? "" }
+        },
+        "apply" => {
+            only(inv, "policy apply", 2, ["--idem"])?
+            let .Some(raw) = ops.get_view(1) else { fail CliError.usage("missing GATE key; usage: drip policy apply GATE") }
+            .Apply(node_key(raw)?)
+        },
+        raw => {
+            only(inv, "policy", 1, [])?
+            .Show(.Some(stream_named(raw)?))
+        },
+    }
+}
+
+priv fn read_policy_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if path == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(drip.policy.MAX_POLICY_BYTES + 1) catch {
+            std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "io_error", "cannot read policy from stdin: ${kind}"),
+        }
+        return bytes.to_str() catch { _ => fail CliError.usage("policy on stdin is not UTF-8 text") }
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "io_error", "cannot read '${path}': ${kind}"),
+        std.Malformed => fail CliError.usage("'${path}' is not valid UTF-8 text"),
+    }
+}
+
+priv fn policy_text(doc: drip.server.StreamPolicyDoc) -> str {
+    let out = "stream      ${doc.stream}  (${doc.source})\n"
+    out.push("statuses    ${std.text.join(doc.policy.statuses, " -> ")}\n")
+    out.push("rules       ${doc.policy.on_create.len()} create, ${doc.policy.guards.len()} guards, ${doc.policy.reopen_on_schema.len()} reopen\n")
+    for b in doc.budgets {
+        out.push("budget      ${b.role}: ${b.used_chars}/${b.max_chars} chars${if b.over { " [OVER]" } else { "" }}\n")
+    }
+    for g in doc.policy.guides {
+        out.push("guide       ${g.slug}  (${std.text.join(g.roles, ",")}, ${g.body.len()} chars)  ${g.title}\n")
+    }
+    out
+}
+
+priv fn policy_command(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    match policy_act(inv)? {
+        .Show(st) => {
+            let k = stream_or_default(s, st)?
+            let doc = decoded<drip.server.StreamPolicyDoc>(s.get("/streams/${k.as_str()}/policy")?)?
+            either<drip.server.StreamPolicyDoc>(as_json, doc, policy_text(doc))
+        },
+        .Set { stream, file } => {
+            let k = stream_or_default(s, stream)?
+            let raw = read_policy_file(file)?
+            let pol = drip.policy.WorkflowPolicy.parse_json(raw) catch {
+                e => fail CliError.usage(e.message()),
+            }
+            let text = s.send(.Put, "/streams/${k.as_str()}/policy", pol.to_json(), idem)?
+            let doc = decoded<drip.server.StreamPolicyDoc>(text)?
+            either<drip.server.StreamPolicyDoc>(as_json, doc, "saved workflow policy on ${doc.stream}\n${policy_text(doc)}")
+        },
+        .Delete(st) => {
+            let k = stream_or_default(s, st)?
+            let text = s.send(.Delete, "/streams/${k.as_str()}/policy", "", idem)?
+            let doc = decoded<drip.server.StreamPolicyDoc>(text)?
+            either<drip.server.StreamPolicyDoc>(as_json, doc, "deleted workflow policy on ${doc.stream} (now ${doc.source})\n")
+        },
+        .Propose { stream, file, summary } => {
+            let k = stream_or_default(s, stream)?
+            let raw = read_policy_file(file)?
+            let pol = drip.policy.WorkflowPolicy.parse_json(raw) catch {
+                e => fail CliError.usage(e.message()),
+            }
+            let body = std.json.encode<drip.server.PolicyProposeBody>(drip.server.PolicyProposeBody {
+                policy: pol.to_doc(),
+                summary: if summary.trim().is_empty() { .None } else { .Some(summary.trim()) },
+            })
+            let text = s.send(.Post, "/streams/${k.as_str()}/policy/proposals", body, idem)?
+            let doc = decoded<drip.server.PolicyProposedDoc>(text)?
+            either<drip.server.PolicyProposedDoc>(as_json, doc, "proposed policy gate ${doc.gate} on ${doc.stream}\nnext: drip gate ${doc.gate}\n")
+        },
+        .Apply(gate) => {
+            let body = std.json.encode<drip.server.PolicyApplyBody>(drip.server.PolicyApplyBody { gate: gate.as_str() })
+            let text = s.send(.Post, "/streams/${gate.stream().as_str()}/policy/apply", body, idem)?
+            let doc = decoded<drip.server.StreamPolicyDoc>(text)?
+            either<drip.server.StreamPolicyDoc>(as_json, doc, "applied approved policy gate ${gate.as_str()} to ${doc.stream}\n${policy_text(doc)}")
+        },
+    }
+}
+
+priv fn context_command(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    only(inv, "context", 1, ["--stream", "--role"])?
+    let node_opt: Option<drip.domain.NodeKey> = match inv.operands.get_view(0) {
+        .Some(raw) => .Some(node_key(raw)?),
+        .None => .None,
+    }
+    let named = named_stream(inv.value("--stream"), "KEY", node_opt)?
+    let st = stream_or_default(s, named)?
+    let q: Vec<str> = ["stream=${st.as_str()}"]
+    if inv.value("--role") is .Some(role) { q.push("role=${role}") }
+    if node_opt is .Some(k) { q.push("node=${k.as_str()}") }
+    let doc = decoded<drip.server.ContextPacketDoc>(s.get("/context?${std.text.join(q, "&")}")?)?
+    let out = "stream      ${doc.stream}  (${doc.source})\n"
+    if doc.role is .Some(r) { out.push("role        ${r}\n") }
+    if doc.budget is .Some(b) { out.push("budget      ${b.used_chars}/${b.max_chars} chars\n") }
+    out.push("statuses    ${std.text.join(doc.statuses, " -> ")}\n")
+    if doc.node is .Some(n) {
+        out.push("node        ${n.key}  [${n.status}]  ${terminal_text(n.title)}\n")
+        if !n.schemas.is_empty() { out.push("schemas     ${std.text.join(n.schemas, ", ")}\n") }
+    }
+    for g in doc.guides {
+        out.push("\n## ${g.title} (${g.slug})\n${g.body}\n")
+    }
+    either<drip.server.ContextPacketDoc>(as_json, doc, out)
+}
+
+/// Parses `--block SCHEMA=BODY` flags on `drip new` (supports `SCHEMA=@PATH` to read from a file).
+priv fn initial_blocks_of(inv: Invocation) -> Vec<drip.server.InitialBlockBody> needs { std.sys.Fs } fails { CliError } {
+    let out: Vec<drip.server.InitialBlockBody> = []
+    for raw in inv.values("--block") {
+        let eq = raw.find("=") catch {
+            _ => fail CliError.usage("--block must be SCHEMA=BODY (or SCHEMA=@PATH), not '${raw}'"),
+        }
+        let schema_str = raw[0..eq].trim()
+        let tag = drip.domain.SchemaTag.parse(schema_str) catch { e => fail bad_value(e) }
+        let rhs = raw[eq + 1..]
+        let body: str = if rhs.starts_with("@") && rhs.len() > 1 {
+            let p = rhs[1..].clone()
+            std.sys.Fs.read_text(p) catch {
+                std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "io_error", "cannot read block file '${p}': ${kind}"),
+                std.Malformed => fail CliError.usage("block file '${p}' is not valid UTF-8"),
+            }
+        } else {
+            rhs.clone()
+        }
+        if body.trim().is_empty() { fail CliError.usage("--block ${tag.as_str()} body must not be empty") }
+        check_block(body)?
+        out.push(drip.server.InitialBlockBody { schema: tag.as_str(), body })
+    }
+    out
+}
+
+/// Reads optional human-only policy override reason (`--reason TEXT`, optionally paired with `--force`).
+priv fn override_reason_of(inv: Invocation) -> Option<str> fails { CliError } {
+    let reason = inv.value("--reason")
+    if inv.has("--force") && reason is .None {
+        fail CliError.usage("--force requires --reason TEXT so the override is audited as policy-override@1")
+    }
+    if reason is .Some(r) && r.trim().is_empty() {
+        fail CliError.usage("--reason must not be empty")
+    }
+    reason
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP tools
+// ---------------------------------------------------------------------------------------------
+
+priv fn tool_context(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let node_opt: Option<drip.domain.NodeKey> = match text_of(g, "node") {
+        .Some(raw) => .Some(node_key(raw)?),
+        .None => .None,
+    }
+    let named = named_stream(text_of(g, "stream"), "node", node_opt)?
+    let st = stream_or_default(s, named)?
+    let q: Vec<str> = ["stream=${st.as_str()}"]
+    if text_of(g, "role") is .Some(role) { q.push("role=${role}") }
+    if node_opt is .Some(k) { q.push("node=${k.as_str()}") }
+    let doc = decoded<drip.server.ContextPacketDoc>(s.get("/context?${std.text.join(q, "&")}")?)?
+    tool_answer<drip.server.ContextPacketDoc>("Loaded context for ${doc.stream} (${doc.guides.len()} guides, ${doc.guards.len()} guards).", doc)
+}
+
+priv fn tool_policy_show(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let st = stream_named(needed_text(g, "stream")?)?
+    let doc = decoded<drip.server.StreamPolicyDoc>(s.get("/streams/${st.as_str()}/policy")?)?
+    tool_answer<drip.server.StreamPolicyDoc>("Policy for ${doc.stream} (${doc.source}): ${doc.policy.statuses.len()} statuses, ${doc.policy.guards.len()} guards.", doc)
+}
+
+priv fn tool_policy_propose(s: Server, g: Given) -> ToolAnswer needs { http.Call } fails { CliError } {
+    let st = stream_named(needed_text(g, "stream")?)?
+    let raw = needed_text(g, "policy_json")?
+    let pol = drip.policy.WorkflowPolicy.parse_json(raw) catch {
+        e => fail CliError.usage(e.message()),
+    }
+    let body = std.json.encode<drip.server.PolicyProposeBody>(drip.server.PolicyProposeBody {
+        policy: pol.to_doc(),
+        summary: text_of(g, "summary"),
+    })
+    let text = s.send(.Post, "/streams/${st.as_str()}/policy/proposals", body, given_idem(g)?)?
+    let doc = decoded<drip.server.PolicyProposedDoc>(text)?
+    tool_answer<drip.server.PolicyProposedDoc>("Proposed policy gate ${doc.gate} on ${doc.stream}. Waiting for human approval.", doc)
+}

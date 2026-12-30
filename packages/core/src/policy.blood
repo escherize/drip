@@ -1,0 +1,831 @@
+/// drip.policy — Declarative per-stream workflow policies (`policy@1`).
+///
+/// The kernel remains minimal and physical: no Kanban state machine is welded in. A stream may
+/// carry an event-logged `WorkflowPolicy` (`PolicySaved` / `PolicyCleared`) that declares:
+/// - custom board status columns (default starter: `backlog`, `todo`, `in-progress`, `in-review`,
+///   `done`, `cancelled`; editable and deletable by humans),
+/// - `on_create` producer defaults and required initial blocks (`pr@1`, ...),
+/// - `guards` enforced on status transitions (`require_schemas`, `require_claim`, `require_verify`,
+///   `require_gate`),
+/// - `reopen_on_schema` triggers (e.g. fresh `pr@1` block moves a review back to `queued`),
+/// - `roles` with hard character budgets (`max_chars`) enforced on both bots and humans, and
+/// - `guides` scoped to roles, editable by humans directly or proposed by bots into a `kind=gate`
+///   node (`policy-proposal@1`).
+namespace drip.policy
+
+/// Current workflow policy schema version.
+pub const POLICY_VERSION: u64 = 1
+
+/// Domain separator for canonical policy digests.
+pub const POLICY_DOMAIN: str = "drip.policy.v1"
+
+/// Schema tag of a bot- or human-submitted policy proposal attached to a `kind=gate` node.
+pub const POLICY_PROPOSAL_SCHEMA: str = "policy-proposal@1"
+
+/// Schema tag of an audit block written atomically when a human overrides a create/transition guard.
+pub const POLICY_OVERRIDE_SCHEMA: str = "policy-override@1"
+
+/// Schema tag of line-anchored review feedback left on a gate or review block.
+pub const FEEDBACK_SCHEMA: str = "feedback@1"
+
+/// Largest serialized policy JSON payload, in bytes (256 KiB).
+pub const MAX_POLICY_BYTES: u64 = 262_144
+
+/// Bounds for per-role character budgets.
+pub const MIN_ROLE_BUDGET: u64 = 100
+pub const MAX_ROLE_BUDGET: u64 = 100_000
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+/// Why a workflow policy operation or guarded mutation was refused.
+@derive(Eq, Show)
+pub enum PolicyError {
+    /// Auth proof failed or mismatched target/right.
+    Auth(drip.ocap.AuthError)
+    /// Malformed policy field or invalid rule.
+    Bad { why: str }
+    /// Invalid JSON syntax or structure.
+    Json { why: str }
+    /// One or more roles exceed their hard `max_chars` cap (refused for both bots and humans).
+    BudgetExceeded { role: str, used: u64, max: u64 }
+    /// Only a person may save, clear, or override workflow policy directly.
+    NotAPerson { stream: str, what: str }
+    /// Applying a proposal gate requires a standing approved gate matching the policy digest.
+    GateNotApproved { gate: str, standing: str }
+    /// Proposal gate's `policy-proposal@1` digest did not match the candidate policy.
+    DigestMismatch { gate: str }
+    /// A node creation or status transition violated one or more active policy rules.
+    Violation { action: str, missing: Vec<str>, hint: str }
+}
+
+pub fn PolicyError.message(e: PolicyError) -> str {
+    match e {
+        .Auth(a) => "unauthorized: ${std.text.show(a)}",
+        .Bad { why } => "bad workflow policy: ${why}",
+        .Json { why } => "invalid policy JSON: ${why}",
+        .BudgetExceeded { role, used, max } => "role '${role}' guide budget exceeded (${used} > ${max} chars); trim guides or raise max_chars",
+        .NotAPerson { stream, what } => "only a person may ${what} workflow policy on ${stream}; bots may propose changes into a gate",
+        .GateNotApproved { gate, standing } => "policy proposal gate ${gate} is not approved (standing: ${standing})",
+        .DigestMismatch { gate } => "policy proposal on ${gate} is missing or its digest does not match",
+        .Violation { action, missing, hint } => {
+            let joined = std.text.join(missing, "; ")
+            if hint.is_empty() { "policy violation on ${action}: missing ${joined}" } else { "policy violation on ${action}: missing ${joined} — ${hint}" }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source status
+// ---------------------------------------------------------------------------------------------
+
+/// Where a stream's active policy comes from.
+@derive(Copy, Eq, Show)
+pub enum PolicySource {
+    /// No `PolicySaved` or `PolicyCleared` event yet: starter `backlog..cancelled` workflow.
+    Default
+    /// Explicitly saved via `PolicySaved`.
+    Custom
+    /// Explicitly deleted/cleared by a human via `PolicyCleared`.
+    Cleared
+}
+
+pub fn PolicySource.name(s: PolicySource) -> str {
+    match s {
+        .Default => "default",
+        .Custom => "custom",
+        .Cleared => "cleared",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domain types
+// ---------------------------------------------------------------------------------------------
+
+/// Producer defaults and required initial blocks when creating a matching node.
+@derive(Eq, Show)
+pub struct CreateRule {
+    pub when: Vec<drip.views.LabelFilter>
+    pub defaults: Vec<drip.event.Label> = []
+    pub require_schemas: Vec<drip.domain.SchemaTag> = []
+}
+
+/// Declarative guard checked when a matching node enters `on_status` (or any closed status for
+/// `"@closed"`).
+@derive(Eq, Show)
+pub struct TransitionGuard {
+    pub when: Vec<drip.views.LabelFilter>
+    pub on_status: str
+    pub require_schemas: Vec<drip.domain.SchemaTag> = []
+    pub require_claim: bool = false
+    pub require_verify: Option<u64> = .None
+    pub require_gate: bool = false
+    pub note: str = ""
+}
+
+/// Moves matching nodes to `to_status` automatically whenever a fresh block of `schema` lands.
+@derive(Eq, Show)
+pub struct ReopenRule {
+    pub when: Vec<drip.views.LabelFilter>
+    pub schema: drip.domain.SchemaTag
+    pub to_status: str
+}
+
+/// Hard character budget for one role's concatenated boot guides.
+@derive(Eq, Show)
+pub struct RoleBudget {
+    pub role: str
+    pub max_chars: u64
+    pub description: str = ""
+}
+
+/// One versioned, role-scoped boot guide living inside a stream's policy.
+@derive(Eq, Show)
+pub struct Guide {
+    pub slug: str
+    pub title: str
+    pub roles: Vec<str>
+    pub body: str
+}
+
+/// Per-role budget measurement.
+@derive(Eq, Show)
+pub struct BudgetUsage {
+    pub role: str
+    pub description: str
+    pub used: u64
+    pub max_chars: u64
+    pub over: bool
+}
+
+/// A parsed, validated `policy@1` stream workflow policy.
+@derive(Eq, Show)
+pub struct WorkflowPolicy {
+    pub version: u64 = POLICY_VERSION
+    pub statuses: Vec<str> = []
+    pub on_create: Vec<CreateRule> = []
+    pub guards: Vec<TransitionGuard> = []
+    pub reopen_on_schema: Vec<ReopenRule> = []
+    pub roles: Vec<RoleBudget> = []
+    pub guides: Vec<Guide> = []
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starter defaults & presets
+// ---------------------------------------------------------------------------------------------
+
+/// The starter workflow policy every stream begins with: standard `backlog..cancelled` board
+/// columns, zero blocking guards, and starter `builder` / `verifier` role budgets. Editable and
+/// deletable by humans.
+pub fn default_workflow_policy() -> WorkflowPolicy {
+    WorkflowPolicy {
+        version: POLICY_VERSION,
+        statuses: drip.views.board_columns(),
+        on_create: [],
+        guards: [],
+        reopen_on_schema: [],
+        roles: [
+            RoleBudget { role: "builder", max_chars: 12_000, description: "Claims ready issues and implements changes" },
+            RoleBudget { role: "verifier", max_chars: 8_000, description: "Independently verifies completed work" },
+        ],
+        guides: [],
+    }
+}
+
+/// An empty cleared policy (no guards, no guides, standard fallback columns when rendered).
+pub fn empty_policy() -> WorkflowPolicy {
+    WorkflowPolicy {
+        version: POLICY_VERSION,
+        statuses: [],
+        on_create: [],
+        guards: [],
+        reopen_on_schema: [],
+        roles: [],
+        guides: [],
+    }
+}
+
+/// Built-in PR review queue preset (`queued -> reviewing -> ready-to-post -> done -> cancelled`)
+/// for producer/consumer review streams.
+pub fn pr_review_preset_policy() -> WorkflowPolicy {
+    let pr_tag = (try drip.domain.SchemaTag.parse("pr@1")).ok() ?? return default_workflow_policy()
+    let ev_tag = (try drip.domain.SchemaTag.parse("evidence@1")).ok() ?? return default_workflow_policy()
+    let rev_tag = (try drip.domain.SchemaTag.parse("review@1")).ok() ?? return default_workflow_policy()
+    let when_pr: Vec<drip.views.LabelFilter> = [drip.views.LabelFilter.Is { key: "kind", value: "pr-review" }]
+    WorkflowPolicy {
+        version: POLICY_VERSION,
+        statuses: ["queued", "reviewing", "ready-to-post", "done", "cancelled"],
+        on_create: [
+            CreateRule {
+                when: when_pr.clone(),
+                defaults: [drip.event.Label.of("status", "queued"), drip.event.Label.of("verify", "1")],
+                require_schemas: [pr_tag.clone()],
+            },
+        ],
+        guards: [
+            TransitionGuard {
+                when: when_pr.clone(),
+                on_status: "reviewing",
+                require_claim: true,
+                note: "Consumer must hold an active claim lease before reviewing",
+            },
+            TransitionGuard {
+                when: when_pr.clone(),
+                on_status: "ready-to-post",
+                require_schemas: [ev_tag.clone(), rev_tag.clone()],
+                require_claim: true,
+                note: "Attach evidence@1 and review@1 before requesting approval",
+            },
+            TransitionGuard {
+                when: when_pr.clone(),
+                on_status: "done",
+                require_schemas: [ev_tag, rev_tag],
+                require_verify: .Some(1),
+                require_gate: true,
+                note: "Requires independent PASS verdict and human Gate approval before posting",
+            },
+        ],
+        reopen_on_schema: [
+            ReopenRule { when: when_pr, schema: pr_tag, to_status: "queued" },
+        ],
+        roles: [
+            RoleBudget { role: "scanner", max_chars: 4_000, description: "Ingests incoming PRs and appends pr@1" },
+            RoleBudget { role: "reviewer", max_chars: 12_000, description: "Claims queued PRs and produces evidence@1 + review@1" },
+            RoleBudget { role: "verifier", max_chars: 6_000, description: "Independently verifies findings before human gate" },
+        ],
+        guides: [
+            Guide {
+                slug: "review-standards",
+                title: "PR Review Standards",
+                roles: ["reviewer", "verifier"],
+                body: "Cite concrete command/test output in evidence@1 and line-anchored findings in review@1. Move to ready-to-post and wait for the human Gate before posting externally.",
+            },
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON DTOs & Boundary Parsing (Parse, Don't Validate)
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct CreateRuleDoc {
+    pub when: Vec<str> = []
+    pub defaults: Vec<str> = []
+    pub require_schemas: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct TransitionGuardDoc {
+    pub when: Vec<str> = []
+    pub on_status: str
+    pub require_schemas: Vec<str> = []
+    pub require_claim: bool = false
+    pub require_verify: Option<u64> = .None
+    pub require_gate: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct ReopenRuleDoc {
+    pub when: Vec<str> = []
+    pub schema: str
+    pub to_status: str
+}
+
+@derive(std.Json, Eq)
+pub struct RoleBudgetDoc {
+    pub role: str
+    pub max_chars: u64
+    pub description: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct GuideDoc {
+    pub slug: str
+    pub title: str
+    pub roles: Vec<str> = []
+    pub body: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct PolicyDoc {
+    pub version: u64 = POLICY_VERSION
+    pub statuses: Vec<str> = []
+    pub on_create: Vec<CreateRuleDoc> = []
+    pub guards: Vec<TransitionGuardDoc> = []
+    pub reopen_on_schema: Vec<ReopenRuleDoc> = []
+    pub roles: Vec<RoleBudgetDoc> = []
+    pub guides: Vec<GuideDoc> = []
+}
+
+/// JSON payload stored in a `policy-proposal@1` block on a `kind=gate` node.
+@derive(std.Json, Eq)
+pub struct PolicyProposalDoc {
+    pub stream: str
+    pub digest: str
+    pub summary: str = ""
+    pub diff: str = ""
+    pub policy: PolicyDoc
+}
+
+/// JSON payload stored in a `policy-override@1` block when a human overrides a guard.
+@derive(std.Json, Eq)
+pub struct PolicyOverrideDoc {
+    pub actor: str
+    pub action: str
+    pub reason: str
+    pub bypassed: Vec<str> = []
+}
+
+/// Validates a lowercase identifier (`[a-z][a-z0-9_-]{0,31}`).
+priv fn valid_ident(s: str, what: str) -> str fails { PolicyError } {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 32 {
+        fail PolicyError.Bad { why: "${what} '${s}' must be 1..=32 characters" }
+    }
+    let first = t.byte(0)
+    if !(first >= 'a' && first <= 'z') {
+        fail PolicyError.Bad { why: "${what} '${t}' must start with a lowercase ASCII letter" }
+    }
+    for i in 1..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            fail PolicyError.Bad { why: "${what} '${t}' may only contain a-z, 0-9, '-' or '_'" }
+        }
+    }
+    t
+}
+
+priv fn parse_filters(raw: Vec<str>) -> Vec<drip.views.LabelFilter> fails { PolicyError } {
+    let out: Vec<drip.views.LabelFilter> = []
+    for f in raw {
+        let parsed = drip.views.LabelFilter.parse(f) catch {
+            e => fail PolicyError.Bad { why: "invalid label filter '${f}': ${std.text.show(e)}" },
+        }
+        out.push(parsed)
+    }
+    out
+}
+
+priv fn parse_schemas(raw: Vec<str>) -> Vec<drip.domain.SchemaTag> fails { PolicyError } {
+    let out: Vec<drip.domain.SchemaTag> = []
+    for s in raw {
+        let tag = drip.domain.SchemaTag.parse(s) catch {
+            e => fail PolicyError.Bad { why: "invalid schema tag '${s}': ${std.text.show(e)}" },
+        }
+        out.push(tag)
+    }
+    out
+}
+
+priv fn parse_default_labels(raw: Vec<str>) -> Vec<drip.event.Label> fails { PolicyError } {
+    let out: Vec<drip.event.Label> = []
+    for item in raw {
+        let eq = item.find("=") catch {
+            _ => fail PolicyError.Bad { why: "default label '${item}' must be key=value" },
+        }
+        let k = item[0..eq].trim()
+        let v = item[eq + 1..].trim()
+        if k.is_empty() || v.is_empty() {
+            fail PolicyError.Bad { why: "default label '${item}' must have non-empty key and value" }
+        }
+        out.push(drip.event.Label.of(k, v))
+    }
+    out
+}
+
+/// Parses and validates a `PolicyDoc` into a `WorkflowPolicy`, enforcing hard role char budgets.
+pub fn WorkflowPolicy.from_doc(doc: PolicyDoc) -> WorkflowPolicy fails { PolicyError } {
+    if doc.version != POLICY_VERSION {
+        fail PolicyError.Bad { why: "unsupported policy version ${doc.version}; expected ${POLICY_VERSION}" }
+    }
+    let statuses: Vec<str> = []
+    let seen_statuses: Set<str> = Set.new()
+    for s in doc.statuses {
+        let clean = valid_ident(s, "status")?
+        if !seen_statuses.insert(clean.clone()) {
+            fail PolicyError.Bad { why: "duplicate status '${clean}'" }
+        }
+        statuses.push(clean)
+    }
+    if !statuses.is_empty() && statuses.len() < 2 {
+        fail PolicyError.Bad { why: "statuses must list at least 2 columns when non-empty" }
+    }
+    let on_create: Vec<CreateRule> = []
+    for r in doc.on_create {
+        let when = parse_filters(r.when)?
+        let defaults = parse_default_labels(r.defaults)?
+        let require_schemas = parse_schemas(r.require_schemas)?
+        on_create.push(CreateRule { when, defaults, require_schemas })
+    }
+    let guards: Vec<TransitionGuard> = []
+    for g in doc.guards {
+        let when = parse_filters(g.when)?
+        let on_status: str = if g.on_status.trim() == "@closed" { "@closed" } else { valid_ident(g.on_status, "on_status")? }
+        let require_schemas = parse_schemas(g.require_schemas)?
+        if g.require_verify is .Some(n) && (n == 0 || n > 64) {
+            fail PolicyError.Bad { why: "require_verify must be 1..=64" }
+        }
+        guards.push(TransitionGuard {
+            when,
+            on_status,
+            require_schemas,
+            require_claim: g.require_claim,
+            require_verify: g.require_verify,
+            require_gate: g.require_gate,
+            note: g.note.trim(),
+        })
+    }
+    let reopen_on_schema: Vec<ReopenRule> = []
+    for r in doc.reopen_on_schema {
+        let when = parse_filters(r.when)?
+        let schema = drip.domain.SchemaTag.parse(r.schema) catch {
+            e => fail PolicyError.Bad { why: "invalid reopen schema '${r.schema}': ${std.text.show(e)}" },
+        }
+        let to_status = valid_ident(r.to_status, "to_status")?
+        reopen_on_schema.push(ReopenRule { when, schema, to_status })
+    }
+    let roles: Vec<RoleBudget> = []
+    let seen_roles: Set<str> = Set.new()
+    for rb in doc.roles {
+        let name = valid_ident(rb.role, "role")?
+        if !seen_roles.insert(name.clone()) {
+            fail PolicyError.Bad { why: "duplicate role '${name}'" }
+        }
+        if rb.max_chars < MIN_ROLE_BUDGET || rb.max_chars > MAX_ROLE_BUDGET {
+            fail PolicyError.Bad { why: "role '${name}' max_chars must be ${MIN_ROLE_BUDGET}..=${MAX_ROLE_BUDGET}" }
+        }
+        roles.push(RoleBudget { role: name, max_chars: rb.max_chars, description: rb.description.trim() })
+    }
+    let guides: Vec<Guide> = []
+    let seen_guides: Set<str> = Set.new()
+    for g in doc.guides {
+        let slug = valid_ident(g.slug, "guide slug")?
+        if !seen_guides.insert(slug.clone()) {
+            fail PolicyError.Bad { why: "duplicate guide slug '${slug}'" }
+        }
+        let title = g.title.trim()
+        if title.is_empty() { fail PolicyError.Bad { why: "guide '${slug}' needs a title" } }
+        if g.roles.is_empty() { fail PolicyError.Bad { why: "guide '${slug}' must name at least one role or '*'" } }
+        let g_roles: Vec<str> = []
+        for r in g.roles {
+            let trimmed = r.trim()
+            if trimmed == "*" {
+                g_roles.push("*")
+            } else {
+                let name = valid_ident(trimmed, "guide role")?
+                g_roles.push(name)
+            }
+        }
+        guides.push(Guide { slug, title, roles: g_roles, body: g.body.clone() })
+    }
+    let policy = WorkflowPolicy { version: POLICY_VERSION, statuses, on_create, guards, reopen_on_schema, roles, guides }
+    policy.check_budgets()?
+    policy
+}
+
+/// Parses canonical `policy@1` JSON text.
+pub fn WorkflowPolicy.parse_json(text: str) -> WorkflowPolicy fails { PolicyError } {
+    if text.len() > MAX_POLICY_BYTES {
+        fail PolicyError.Bad { why: "policy JSON over ${MAX_POLICY_BYTES} bytes" }
+    }
+    let doc = std.json.decode<PolicyDoc>(text) catch {
+        e => fail PolicyError.Json { why: std.text.show(e) },
+    }
+    WorkflowPolicy.from_doc(doc)?
+}
+
+pub fn WorkflowPolicy.to_doc(p: WorkflowPolicy) -> PolicyDoc {
+    let on_create: Vec<CreateRuleDoc> = []
+    for r in p.on_create {
+        let when: Vec<str> = [f.text() for f in r.when]
+        let defaults: Vec<str> = ["${l.key}=${l.value}" for l in r.defaults]
+        let require_schemas: Vec<str> = [s.as_str() for s in r.require_schemas]
+        on_create.push(CreateRuleDoc { when, defaults, require_schemas })
+    }
+    let guards: Vec<TransitionGuardDoc> = []
+    for g in p.guards {
+        let when: Vec<str> = [f.text() for f in g.when]
+        let require_schemas: Vec<str> = [s.as_str() for s in g.require_schemas]
+        guards.push(TransitionGuardDoc {
+            when,
+            on_status: g.on_status.clone(),
+            require_schemas,
+            require_claim: g.require_claim,
+            require_verify: g.require_verify,
+            require_gate: g.require_gate,
+            note: g.note.clone(),
+        })
+    }
+    let reopen_on_schema: Vec<ReopenRuleDoc> = []
+    for r in p.reopen_on_schema {
+        let when: Vec<str> = [f.text() for f in r.when]
+        reopen_on_schema.push(ReopenRuleDoc { when, schema: r.schema.as_str(), to_status: r.to_status.clone() })
+    }
+    let roles: Vec<RoleBudgetDoc> = [
+        RoleBudgetDoc { role: rb.role.clone(), max_chars: rb.max_chars, description: rb.description.clone() }
+        for rb in p.roles
+    ]
+    let guides: Vec<GuideDoc> = [
+        GuideDoc { slug: g.slug.clone(), title: g.title.clone(), roles: g.roles.clone(), body: g.body.clone() }
+        for g in p.guides
+    ]
+    PolicyDoc {
+        version: p.version,
+        statuses: p.statuses.clone(),
+        on_create,
+        guards,
+        reopen_on_schema,
+        roles,
+        guides,
+    }
+}
+
+/// Canonical compact JSON stored in the event blob store.
+pub fn WorkflowPolicy.to_json(p: WorkflowPolicy) -> str { std.json.encode<PolicyDoc>(p.to_doc()) }
+
+/// Human-readable pretty JSON for CLI/UI display and diffs.
+pub fn WorkflowPolicy.to_pretty_json(p: WorkflowPolicy) -> str {
+    let raw = p.to_json()
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Deterministic BLAKE3 digest over the canonical JSON (domain-separated).
+pub fn WorkflowPolicy.digest(p: WorkflowPolicy) -> merkle.Digest {
+    let b = std.bytes.Bytes.with_capacity(256)
+    drip.event.field(mut b, POLICY_DOMAIN)
+    drip.event.field(mut b, p.to_json())
+    drip.event.digest_of(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Budgets & Role Context
+// ---------------------------------------------------------------------------------------------
+
+/// Whether guide `g` applies to `role`.
+pub fn Guide.applies_to(g: Guide, role: str) -> bool {
+    for r in g.roles {
+        if r == "*" || r == role { return true }
+    }
+    false
+}
+
+/// Computes per-role character usage against configured `max_chars` budgets.
+pub fn WorkflowPolicy.budget_usages(p: WorkflowPolicy) -> Vec<BudgetUsage> {
+    let out: Vec<BudgetUsage> = []
+    for rb in p.roles {
+        let used: u64 = 0
+        for g in p.guides {
+            if g.applies_to(rb.role) { used += g.body.len() }
+        }
+        out.push(BudgetUsage {
+            role: rb.role.clone(),
+            description: rb.description.clone(),
+            used,
+            max_chars: rb.max_chars,
+            over: used > rb.max_chars,
+        })
+    }
+    out
+}
+
+/// Enforces hard character budgets for every configured role. Fails on the first exceeded role.
+pub fn WorkflowPolicy.check_budgets(p: WorkflowPolicy) fails { PolicyError } {
+    for u in p.budget_usages() {
+        if u.over {
+            fail PolicyError.BudgetExceeded { role: u.role.clone(), used: u.used, max: u.max_chars }
+        }
+    }
+}
+
+/// Returns all guides targeting `role`.
+pub fn WorkflowPolicy.guides_for_role(p: WorkflowPolicy, role: str) -> Vec<Guide> {
+    let out: Vec<Guide> = []
+    for g in p.guides {
+        if g.applies_to(role) { out.push(g.clone()) }
+    }
+    out
+}
+
+/// Effective board status columns for a stream with this policy.
+pub fn WorkflowPolicy.board_columns(p: WorkflowPolicy) -> Vec<str> {
+    if p.statuses.is_empty() { drip.views.board_columns() } else { p.statuses.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filter matching against raw label lists & guard evaluation
+// ---------------------------------------------------------------------------------------------
+
+/// Matches `f` against an arbitrary `Vec<Label>` (for `on_create` before a `Node` exists, or
+/// post-update label sets).
+pub fn filter_matches_labels(f: drip.views.LabelFilter, labels: Vec<drip.event.Label>) -> bool {
+    let val: Option<str> = .None
+    for l in labels {
+        if l.key == filter_key(f) { val = .Some(l.value.clone()) }
+    }
+    let effective: Option<str> = if filter_key(f) == "status" && val is .None { .Some("backlog") } else { val }
+    match f {
+        .Is { value, .. } => effective is .Some(v) && any_alt(value, v),
+        .IsNot { value, .. } => !(effective is .Some(v) && any_alt(value, v)),
+        .Has { .. } => effective is .Some(_),
+        .Missing { .. } => effective is .None,
+    }
+}
+
+priv fn filter_key(f: drip.views.LabelFilter) -> str {
+    match f {
+        .Is { key, .. } | .IsNot { key, .. } | .Has { key } | .Missing { key } => key.clone(),
+    }
+}
+
+priv fn any_alt(spec: str, value: str) -> bool {
+    for part in spec.split("|") {
+        if part.trim() == value { return true }
+    }
+    false
+}
+
+pub fn filters_match_labels(when: Vec<drip.views.LabelFilter>, labels: Vec<drip.event.Label>) -> bool {
+    for f in when {
+        if !filter_matches_labels(f, labels) { return false }
+    }
+    true
+}
+
+/// Applies matching `on_create` default labels (without overwriting labels already supplied by the
+/// caller) and returns the merged label set plus any missing required initial schemas.
+pub fn WorkflowPolicy.eval_create(
+    p: WorkflowPolicy,
+    labels: Vec<drip.event.Label>,
+    supplied_schemas: Vec<drip.domain.SchemaTag>,
+) -> (Vec<drip.event.Label>, Vec<str>) {
+    let merged: Vec<drip.event.Label> = labels.clone()
+    let missing: Vec<str> = []
+    for r in p.on_create {
+        if !filters_match_labels(r.when, merged) { continue }
+        for d in r.defaults {
+            if !has_label_key(merged, d.key) { merged.push(d.clone()) }
+        }
+        for req in r.require_schemas {
+            let tag = req.as_str()
+            if !has_schema(supplied_schemas, tag) && !missing.contains("initial block ${tag}") {
+                missing.push("initial block ${tag}")
+            }
+        }
+    }
+    (merged, missing)
+}
+
+/// Context passed to `WorkflowPolicy.eval_transition`.
+@derive(Copy, Eq, Show)
+pub struct TransitionCheck {
+    pub claimed_by_actor: bool
+    pub pass_verdicts: u64
+    pub gate_approved: bool
+}
+
+/// Evaluates all matching `guards` when a node transitions to `target_status`.
+/// Returns a list of human-readable missing requirements (empty means allowed).
+pub fn WorkflowPolicy.eval_transition(
+    p: WorkflowPolicy,
+    after_labels: Vec<drip.event.Label>,
+    target_status: str,
+    existing_schemas: Vec<str>,
+    chk: TransitionCheck,
+) -> Vec<str> {
+    let missing: Vec<str> = []
+    let is_closed = drip.state.is_closed_status(target_status)
+    for g in p.guards {
+        let hits_status = g.on_status == target_status || (g.on_status == "@closed" && is_closed)
+        if !hits_status || !filters_match_labels(g.when, after_labels) { continue }
+        for req in g.require_schemas {
+            let tag = req.as_str()
+            let item = "block ${tag}"
+            if !existing_schemas.contains(tag) && !missing.contains(item) { missing.push(item) }
+        }
+        if g.require_claim && !chk.claimed_by_actor {
+            let item = "active claim lease"
+            if !missing.contains(item) { missing.push(item) }
+        }
+        if g.require_verify is .Some(n) && chk.pass_verdicts < n {
+            let item = "${n} independent PASS verdicts (have ${chk.pass_verdicts})"
+            if !missing.contains(item) { missing.push(item) }
+        }
+        if g.require_gate && !chk.gate_approved {
+            let item = "standing human Gate approval"
+            if !missing.contains(item) { missing.push(item) }
+        }
+    }
+    missing
+}
+
+/// Returns the `to_status` to move a node to when `schema` is appended, if any `reopen_on_schema`
+/// rule matches the node's current labels and it is not already in `to_status`.
+pub fn WorkflowPolicy.reopen_target(
+    p: WorkflowPolicy,
+    labels: Vec<drip.event.Label>,
+    current_status: str,
+    schema: drip.domain.SchemaTag,
+) -> Option<str> {
+    let tag = schema.as_str()
+    for r in p.reopen_on_schema {
+        if r.schema.as_str() == tag && filters_match_labels(r.when, labels) && current_status != r.to_status {
+            return .Some(r.to_status.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_label_key(labels: Vec<drip.event.Label>, key: str) -> bool {
+    for l in labels {
+        if l.key == key { return true }
+    }
+    false
+}
+
+priv fn has_schema(tags: Vec<drip.domain.SchemaTag>, want: str) -> bool {
+    for t in tags {
+        if t.as_str() == want { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Line diff for `policy-proposal@1`
+// ---------------------------------------------------------------------------------------------
+
+/// Builds a readable line-by-line unified diff between `old_text` and `new_text` for Gate review.
+pub fn line_diff(old_text: str, new_text: str) -> str {
+    let a = old_text.lines()
+    let b = new_text.lines()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            out.push("  ${a[i]}")
+            i += 1
+            j += 1
+            continue
+        }
+        // Look ahead up to 8 lines to resync after small insertions or deletions.
+        let found_b: Option<u64> = .None
+        if i < a.len() {
+            let k: u64 = j + 1
+            while k < b.len() && k <= j + 8 {
+                if a[i] == b[k] { found_b = .Some(k); break }
+                k += 1
+            }
+        }
+        let found_a: Option<u64> = .None
+        if j < b.len() {
+            let k: u64 = i + 1
+            while k < a.len() && k <= i + 8 {
+                if a[k] == b[j] { found_a = .Some(k); break }
+                k += 1
+            }
+        }
+        match (found_a, found_b) {
+            (.Some(ka), .Some(kb)) => {
+                if ka - i <= kb - j {
+                    while i < ka { out.push("- ${a[i]}"); i += 1 }
+                } else {
+                    while j < kb { out.push("+ ${b[j]}"); j += 1 }
+                }
+            },
+            (.Some(ka), .None) => {
+                while i < ka { out.push("- ${a[i]}"); i += 1 }
+            },
+            (.None, .Some(kb)) => {
+                while j < kb { out.push("+ ${b[j]}"); j += 1 }
+            },
+            (.None, .None) => {
+                if i < a.len() { out.push("- ${a[i]}"); i += 1 }
+                if j < b.len() { out.push("+ ${b[j]}"); j += 1 }
+            },
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Parses a `policy-proposal@1` block body.
+pub fn parse_proposal(body: str) -> PolicyProposalDoc fails { PolicyError } {
+    std.json.decode<PolicyProposalDoc>(body) catch {
+        e => fail PolicyError.Json { why: std.text.show(e) },
+    }
+}
+
+/// Encodes a `policy-proposal@1` block body.
+pub fn encode_proposal(doc: PolicyProposalDoc) -> str {
+    let raw = std.json.encode<PolicyProposalDoc>(doc)
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// Encodes a `policy-override@1` audit block body.
+pub fn encode_override(doc: PolicyOverrideDoc) -> str {
+    let raw = std.json.encode<PolicyOverrideDoc>(doc)
+    std.json.format_pretty(raw) ?? raw
+}
