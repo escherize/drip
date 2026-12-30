@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 //
-// Measures every page at five window sizes in a real browser, against a compiled drip binary with a
+// Measures every page at six window sizes in a real browser, against a compiled drip binary with a
 // database of its own in a temporary directory, filled with long names, URLs, leases and gates.
 //
 //   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/verify-layout.mjs --bin ./drip
 //
 //   --port N      the port of the scratch server (default 14803)
+//   --sizes LIST  only these sizes, such as 1280x800,390x844; several runs can share the work
 //   --shots DIR   also save a full-page screenshot of every page at every size
 //
 // It reports, for each page and size:
@@ -31,7 +32,7 @@ if (!bin) { console.error('verify-layout: --bin is needed'); process.exit(2); }
 if (shots) mkdirSync(shots, { recursive: true });
 const { chromium } = await import(process.env.PLAYWRIGHT ?? 'playwright');
 
-const SIZES = [[768, 900], [822, 1040], [960, 900], [1440, 900], [390, 844]];
+const SIZES = option('--sizes')?.split(',').map(s => s.split('x').map(Number)) ?? [[768, 1024], [822, 1040], [960, 900], [1280, 800], [1440, 900], [390, 844]];
 // Boxes made to scroll sideways, or that a reader pans.
 const SCROLLERS = '.board,.ms-row,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.rail,.rail *,input,textarea,select';
 
@@ -84,6 +85,7 @@ const seed = async root => {
   const write = (key, schema, body) => api(`/nodes/${key}/blocks`, { schema, body });
   const wait = (key, from) => api(`/nodes/${key}/edges`, { kind: 'blocks', from });
 
+  for (const kind of ['decision', 'finding']) await make(TITLE, { kind: 'doc', doc_kind: kind, slug: `a-doc-with-a-long-slug-about-${kind}s-in-the-layout`, area: 'web', confidence: 'confirmed', paths: `${WORD},packages/web/**,docs/**` });
   const mile = await make(`Milestone: ${TITLE}`, { kind: 'milestone', area: 'web' });
   for (const n of [2, 3, 4]) await make(`Release ${n} with a long name for a small card`, { kind: 'milestone' });
   const epic = await make('Delegation and leases', { area: 'web', priority: '2' }, mile);
@@ -123,7 +125,10 @@ const seed = async root => {
   }
   const { seq } = await api(`/verify-log`, undefined, 'GET').then(x => ({ seq: x.seq ?? x.events ?? 40 }));
   const at = Math.max(2, seq - 6);
-  const opened = async p => { for (const d of await p.locator('main details:not([open])').all()) if (await d.isVisible()) await d.evaluate(e => { e.open = true; }); };
+  // All at once, and again for those inside: a list of the closed ones changes as they open.
+  const opened = p => p.evaluate(() => {
+    for (let depth = 0; depth < 4; depth++) for (const d of [...document.querySelectorAll('main details:not([open])')]) if (d.checkVisibility()) d.open = true;
+  });
   return [
     ['home', '/'], ['streams', '/s'], ['board', '/s/ENG/board'], ['list', '/s/ENG/list'], ['dag', '/s/ENG/dag'], ['dag-milestone', `/s/ENG/dag/${mile}`],
     ['dag-chosen', '/s/ENG/dag', async p => { await p.locator(`.dag-link[data-key="${main}"]`).dispatchEvent('click'); await p.waitForTimeout(150); }],
@@ -133,14 +138,14 @@ const seed = async root => {
     ['dag-replay', `/s/ENG/dag?at=${at}`], ['agents-replay', `/v/agents?at=${at}`],
     ['issue', `/n/${main}`, opened], ['milestone', `/n/${mile}`], ['subtree-tree', `/n/${mile}`, p => p.locator('.subtree input[value="tree"]').evaluate(e => { e.click(); })],
     ['gate', `/n/${gates[0]}`, opened], ['gate-word', `/n/${gates[1]}`], ['gate-shut', `/n/${shut}`],
-    ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['views', '/views'],
+    ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['docs', '/s/ENG/docs'], ['views', '/views'],
     ...['board', 'list', 'dag', 'agents', 'log'].map(l => [`view-${l}`, `/v/every-${l}-with-a-long-slug`]),
     ['list-filtered', `/s/ENG/list?filter=area!%3Dnothing-at-all-like-this&filter=owner!%3D${WORD}&updated=6h`],
     ['key-board', '/s/INFRASTRUC/board'], ['key-list', '/s/INFRASTRUC/list'], ['key-dag', '/s/INFRASTRUC/dag'], ['key-issue', `/n/${wide}`],
     ['dag-full', '/s/ENG/dag', p => p.getByRole('button', { name: 'Full view' }).click()],
     ['palette', '/s/ENG/list', async p => { await p.locator('[data-palette-open]').click(); await p.locator('.palette-item').first().waitFor(); }],
     ['shortcuts', '/control', async p => { await p.keyboard.press('?'); await p.locator('#shortcuts[open]').waitFor(); }],
-    ['spawned', '/agents', async p => { await p.fill('#spawn-name', 'another-bot-with-a-rather-long-name'); await Promise.all([p.waitForEvent('framenavigated'), p.getByRole('button', { name: 'Spawn bot' }).click()]); await p.waitForLoadState(); }],
+    ['spawned', '/agents', async p => { await opened(p); await p.fill('#spawn-name', 'another-bot-with-a-rather-long-name'); await Promise.all([p.waitForEvent('framenavigated'), p.locator('form:has(#spawn-name) button[type=submit]').click()]); await p.waitForLoadState(); }],
   ];
 };
 
