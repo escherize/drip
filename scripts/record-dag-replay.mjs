@@ -217,9 +217,10 @@ try {
 
 // CRF 21, not 17: the moving grain that hides banding costs 19 MB at 17, and text looks the same at 21.
 // Playwright records in BT.601 without saying so, and browsers take untagged HD video for BT.709.
+// The scaler's default rounding, and noise of an even strength, each make the dark theme darker than the page.
 run('ffmpeg', ['-v', 'error', '-y', '-ss', skip.toFixed(3), '-i', raw, '-t', length.toFixed(3),
   '-c:v', 'libx264', '-crf', '21', '-preset', 'slow', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
-  '-x264-params', 'aq-mode=3:chroma_qp_offset=-2:no-dct-decimate=1:deblock=-1,-1', '-vf', 'scale=in_color_matrix=bt601:out_color_matrix=bt709,noise=alls=2:allf=t+u',
+  '-x264-params', 'aq-mode=3:chroma_qp_offset=-2:no-dct-decimate=1:deblock=-1,-1', '-vf', 'scale=in_color_matrix=bt601:out_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,noise=alls=3:allf=t+u',
   '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-an', mp4]);
 
 /// The names of the top-level boxes of an MP4, in order. Faststart means moov comes before mdat.
