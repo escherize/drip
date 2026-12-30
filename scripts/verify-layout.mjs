@@ -33,7 +33,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? 'playwright');
 
 const SIZES = [[768, 900], [822, 1040], [960, 900], [1440, 900], [390, 844]];
 // Boxes made to scroll sideways, or that a reader pans.
-const SCROLLERS = '.board,.ms-row,.table-wrap,.md-code pre,.dag-wrap,.rail,.rail *,input,textarea,select';
+const SCROLLERS = '.board,.ms-row,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.rail,.rail *,input,textarea,select';
 
 const work = mkdtempSync(join(tmpdir(), 'verify-layout.')), base = `http://127.0.0.1:${port}`;
 const server = spawn(resolve(bin), ['up', '--db', join(work, 'drip.db'), '--port', port], { env: { HOME: work, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -57,6 +57,15 @@ See ${URL_LONG} and \`${WORD}\` for the details.
 
 \`\`\`sh
 drip block DRIP-103 --schema proof@1 --body-file ./proof.md --idempotency-key 9f3c1a7be2d84c60b1f59f3c1a7be2d84c60b1f5 && echo a very long line that has to scroll inside its own box
+\`\`\`
+
+\`\`\`diff
+--- a/${WORD}
++++ b/${WORD}
+@@ -118,2 +118,2 @@
+ let held = holding_lines(world, principal)
+-let label = "a very long line that has to scroll inside its own box, before the change to \${held.len()} leases"
++let label = "a very long line that has to scroll inside its own box, after the change to \${held.len()} leases"
 \`\`\``;
 
 /// Fills the workspace. Answers the pages to measure, as `[name, path, what to do there first]`.
