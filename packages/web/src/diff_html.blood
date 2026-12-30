@@ -1,0 +1,146 @@
+namespace drip.web
+
+@derive(Copy)
+priv struct DiffCursor {
+    numbered: bool
+    old: u64
+    new_line: u64
+    old_left: u64
+}
+
+priv fn diff_blank() -> DiffCursor {
+    DiffCursor { numbered: false, old: 0, new_line: 0, old_left: 0 }
+}
+
+priv fn diff_hunk(line: str) -> DiffCursor {
+    let fields = line.split(" ")
+    if fields.len() < 4 || fields[0] != "@@" || fields[3] != "@@" ||
+        !fields[1].starts_with("-") || !fields[2].starts_with("+") { return diff_blank() }
+    let left = fields[1][1..].clone().split(",")
+    let right = fields[2][1..].clone().split(",")
+    if left.is_empty() || right.is_empty() { return diff_blank() }
+    try {
+        let old = std.num.parse_u64(left[0])?
+        let new_line = std.num.parse_u64(right[0])?
+        let count = if left.len() > 1 { std.num.parse_u64(left[1])? } else { 1 }
+        DiffCursor { numbered: true, old, new_line, old_left: count }
+    } catch {
+        std.Malformed { .. } => diff_blank(),
+        std.Overflow { .. } => diff_blank(),
+    }
+}
+
+// Shared bytes can stop inside a scalar at either end. Round inward on the
+// shared regions and never let the suffix overlap the prefix.
+priv fn diff_code(mut b: HtmlBuf, line: str, peer: str) {
+    let limit = std.num.min(line.len(), peer.len())
+    let start: u64 = 0
+    while start < limit && line.byte(start) == peer.byte(start) { start += 1 }
+    start = line.floor_char_boundary(start)
+    let tail: u64 = 0
+    while tail < limit - start && line.byte(line.len() - tail - 1) == peer.byte(peer.len() - tail - 1) {
+        tail += 1
+    }
+    while tail > 0 && !line.is_char_boundary(line.len() - tail) { tail -= 1 }
+    let end = line.len() - tail
+    if start == end || (start == 0 && tail == 0) {
+        b.text(line)
+        return
+    }
+    b.text(line[..start])
+    b.elem("mark", "diff-chg", line[start..end])
+    b.text(line[end..])
+}
+
+priv fn diff_row(mut b: HtmlBuf, mut cursor: DiffCursor, line: str, peer: str) {
+    let add = line.starts_with("+")
+    let del = line.starts_with("-")
+    let marker = line == "\\ No newline at end of file"
+    let sign = if add { "+" } else if del { "-" } else { " " }
+    let offset: u64 = if add || del || line.starts_with(" ") { 1 } else { 0 }
+    let old = cursor.old
+    let new_line = cursor.new_line
+    let numbered = cursor.numbered && !marker
+    b.open("div")
+    b.attr("class", if add { "diff-row diff-row--add" } else if del { "diff-row diff-row--del" } else { "diff-row diff-row--ctx" })
+    b.elem("span", "diff-ln", if numbered && !add { "$old" } else { "" })
+    b.elem("span", "diff-ln", if numbered && !del { "$new_line" } else { "" })
+    b.elem("span", "diff-sign", sign)
+    b.open("span")
+    b.attr("class", "diff-code")
+    diff_code(mut b, line[offset..], peer)
+    b.close("span")
+    b.close("div")
+    if numbered && !add {
+        if cursor.old_left > 0 { cursor.old_left -= 1 }
+        if old < std.u64.MAX { cursor.old += 1 }
+    }
+    if numbered && !del && new_line < std.u64.MAX { cursor.new_line += 1 }
+}
+
+// Inside a hunk, deleted content beginning with "-- " looks like a file bar.
+priv fn diff_file(line: str, cursor: DiffCursor) -> bool {
+    line.starts_with("diff --git ") || line.starts_with("index ") ||
+        (cursor.old_left == 0 && line.starts_with("--- ")) ||
+        (!cursor.numbered && line.starts_with("+++ "))
+}
+
+priv fn diff_replacement(mut b: HtmlBuf, mut cursor: DiffCursor, lines: Vec<str>, start: u64) -> u64 {
+    let mid = start
+    while mid < lines.len() && lines[mid].starts_with("-") {
+        if mid - start >= cursor.old_left && lines[mid].starts_with("--- ") { break }
+        mid += 1
+    }
+    let end = mid
+    while end < lines.len() && lines[end].starts_with("+") { end += 1 }
+    let paired = mid - start == end - mid
+    for j in start..mid {
+        let peer = if paired { lines[mid + (j - start)][1..] } else { "" }
+        diff_row(mut b, mut cursor, lines[j], peer)
+    }
+    for j in mid..end {
+        let peer = if paired { lines[start + (j - mid)][1..] } else { "" }
+        diff_row(mut b, mut cursor, lines[j], peer)
+    }
+    end
+}
+
+/// Render a fenced unified patch, including snippets with no file or hunk headers.
+pub fn render_diff(mut b: HtmlBuf, code: str) {
+    b.open("div")
+    b.attr("class", "diff-view")
+    b.attr("tabindex", "0")
+    b.attr("role", "group")
+    b.attr("aria-label", "Diff")
+    let lines = code.lines()
+    let cursor = diff_blank()
+    let table = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let hunk = line.starts_with("@@")
+        if hunk || diff_file(line, cursor) {
+            if table {
+                b.close("div")
+                table = false
+            }
+            cursor = if hunk { diff_hunk(line) } else { diff_blank() }
+            b.elem("div", if hunk { "diff-hunk" } else { "diff-file" }, line)
+            i += 1
+            continue
+        }
+        if !table {
+            b.open("div")
+            b.attr("class", "diff-table")
+            table = true
+        }
+        if line.starts_with("-") {
+            i = diff_replacement(mut b, mut cursor, lines, i)
+        } else {
+            diff_row(mut b, mut cursor, line, "")
+            i += 1
+        }
+    }
+    if table { b.close("div") }
+    b.close("div")
+}
