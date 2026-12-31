@@ -1,0 +1,313 @@
+/// Focused unit and loopback HTTP/SSE tests for DRIP-250 hardening:
+/// - default-deny `check_csrf` (`Sec-Fetch-Site` + `Origin`)
+/// - duplicate `Authorization` header rejection with Bearer-before-cookie precedence
+/// - `__Host-drip_session` HTTPS session cookie prefix (set, read priority, dual-clear sign-out)
+/// - named 15s `event: ping\ndata: {}\n\n` SSE heartbeats on `/pulse/stream` and `/api/v1/wait`
+namespace drip.server
+
+/// Parses a raw HTTP/1.1 request head into an `http.Request` for direct boundary tests.
+priv fn raw_req(raw: str) -> http.Request fails { http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let head = http.parse_head(rx.view_of(), rx.len())?
+    http.Request { head, body_span: std.bytes.Span { off: 0, len: 0 }, rx }
+}
+
+/// Parses raw bytes (which may include non-UTF-8 header values) into an `http.Request`.
+priv fn raw_bytes_req(move rx: std.bytes.Bytes) -> http.Request fails { http.Rejected } {
+    let head = http.parse_head(rx.view_of(), rx.len())?
+    http.Request { head, body_span: std.bytes.Span { off: 0, len: 0 }, rx }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Default-deny CSRF (`check_csrf`)
+// ---------------------------------------------------------------------------------------------
+
+test "check_csrf enforces default-deny Sec-Fetch-Site and Origin matching" {
+    // Safe methods are exempt even with cross-site headers.
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        let req = raw_req("${method} /api/v1/streams HTTP/1.1\r\nHost: local\r\nSec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n\r\n")?
+        assert (try check_csrf(req)).is_ok()
+    }
+
+    // Allowed Sec-Fetch-Site values on state-changing requests.
+    for site in ["same-origin", "none", "Same-Origin", "NONE"] {
+        let req = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: local\r\nSec-Fetch-Site: ${site}\r\nOrigin: http://local\r\n\r\n")?
+        assert (try check_csrf(req)).is_ok()
+    }
+
+    // Default-deny rejects same-site (subdomain), cross-site, empty, and unknown values.
+    for bad_site in ["same-site", "cross-site", "", "null", "unknown", "same-origin, cross-site"] {
+        let req = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: local\r\nSec-Fetch-Site: ${bad_site}\r\n\r\n")?
+        assert (try check_csrf(req)) is .Err(ApiError { status: 403, code: "csrf", .. })
+    }
+
+    // Duplicate Sec-Fetch-Site or Origin headers are refused even when the first is benign.
+    let dup_site = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: local\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n\r\n")?
+    assert (try check_csrf(dup_site)) is .Err(ApiError { status: 403, code: "csrf", .. })
+
+    let dup_origin = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: local\r\nOrigin: http://local\r\nOrigin: https://evil.example\r\n\r\n")?
+    assert (try check_csrf(dup_origin)) is .Err(ApiError { status: 403, code: "csrf", .. })
+
+    // Non-UTF-8 Sec-Fetch-Site or Origin header is refused rather than silently ignored.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("POST /api/v1/streams HTTP/1.1\r\nHost: local\r\nSec-Fetch-Site: ")
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_str("\r\n\r\n")
+    assert (try check_csrf(raw_bytes_req(move bad_utf8)?)) is .Err(ApiError { status: 403, code: "csrf", .. })
+
+    // Valid Origins matching Host (case-insensitive, with port).
+    for pair in [
+        ("local", "http://local", false),
+        ("local", "http://LOCAL", false),
+        ("app.example.com", "https://app.example.com", true),
+        ("app.example.com:8443", "https://app.example.com:8443", true),
+    ] {
+        let (host, origin, https) = pair
+        let proto = if https { "X-Forwarded-Proto: https\r\n" } else { "" }
+        let req = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: ${host}\r\n${proto}Origin: ${origin}\r\n\r\n")?
+        assert (try check_csrf(req)).is_ok()
+    }
+
+    // Bad Origins: mismatched host/port/subdomain, null, non-http scheme, path/userinfo, HTTPS downgrade.
+    for bad_origin in [
+        "https://evil.example",
+        "http://sub.local",
+        "http://local.evil.example",
+        "http://local:8080",
+        "null",
+        "local",
+        "",
+        "javascript://local",
+        "http://local/",
+        "http://user@local",
+    ] {
+        let req = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: local\r\nOrigin: ${bad_origin}\r\n\r\n")?
+        assert (try check_csrf(req)) is .Err(ApiError { status: 403, code: "csrf", .. })
+    }
+    let downgrade = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: app.example.com\r\nX-Forwarded-Proto: https\r\nOrigin: http://app.example.com\r\n\r\n")?
+    assert (try check_csrf(downgrade)) is .Err(ApiError { status: 403, code: "csrf", .. })
+
+    // Explicit allowed_origin override.
+    let explicit_ok = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: internal:8080\r\nOrigin: https://drip.example.com\r\n\r\n")?
+    assert (try check_csrf_with_origin(explicit_ok, .Some("https://drip.example.com"))).is_ok()
+    let explicit_bad = raw_req("POST /api/v1/streams HTTP/1.1\r\nHost: internal:8080\r\nOrigin: https://sub.drip.example.com\r\n\r\n")?
+    assert (try check_csrf_with_origin(explicit_bad, .Some("https://drip.example.com"))) is .Err(ApiError { status: 403, code: "csrf", .. })
+}
+
+test "loopback cookie API writes and invite redemption enforce check_csrf alongside X-CSRF-Token" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/s", cookie)?)
+            let body = "{\"key\":\"SEC\",\"title\":\"Security\"}"
+
+            // Even with a valid X-CSRF-Token, same-site and cross-origin cookie writes are refused.
+            let same_site = http.ClientRequest.post("http://local/api/v1/streams")
+                .with_header("Cookie", cookie)?
+                .with_header("X-CSRF-Token", csrf)?
+                .with_header("Sec-Fetch-Site", "same-site")?
+                .with_json_body(body)
+            let r1 = Reply.of(http.Call.execute(same_site)?)?
+            assert r1.status == 403 && r1.code() == "csrf"
+
+            let bad_origin = http.ClientRequest.post("http://local/api/v1/streams")
+                .with_header("Cookie", cookie)?
+                .with_header("X-CSRF-Token", csrf)?
+                .with_header("Sec-Fetch-Site", "same-origin")?
+                .with_header("Origin", "https://sub.local")?
+                .with_json_body(body)
+            let r2 = Reply.of(http.Call.execute(bad_origin)?)?
+            assert r2.status == 403 && r2.code() == "csrf"
+
+            // Same-origin + valid X-CSRF-Token succeeds.
+            let good = http.ClientRequest.post("http://local/api/v1/streams")
+                .with_header("Cookie", cookie)?
+                .with_header("X-CSRF-Token", csrf)?
+                .with_header("Sec-Fetch-Site", "same-origin")?
+                .with_header("Origin", "http://local")?
+                .with_json_body(body)
+            assert Reply.of(http.Call.execute(good)?)?.status == 201
+
+            // Unauthenticated POST /api/v1/invites/redeem refuses same-site CSRF without spending the invite.
+            let code = api(.Post, "/invites", root, "{\"display\":\"Grace\",\"rights\":[\"read\"]}")?.applied()?.invite ?? ""
+            let forged_redeem = http.ClientRequest.post("http://local/api/v1/invites/redeem")
+                .with_header("Sec-Fetch-Site", "same-site")?
+                .with_json_body("{\"code\":\"${code}\"}")
+            let r3 = Reply.of(http.Call.execute(forged_redeem)?)?
+            assert r3.status == 403 && r3.code() == "csrf"
+
+            let legit_redeem = http.ClientRequest.post("http://local/api/v1/invites/redeem")
+                .with_header("Sec-Fetch-Site", "same-origin")?
+                .with_header("Origin", "http://local")?
+                .with_json_body("{\"code\":\"${code}\"}")
+            assert Reply.of(http.Call.execute(legit_redeem)?)?.status == 200
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Duplicate Authorization rejection
+// ---------------------------------------------------------------------------------------------
+
+test "duplicate Authorization headers are rejected without falling back to cookie" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let other = bot(root, "other", "*", "\"read\"", 0)?.token ?? ""
+            let cookie = signed_in(root)?
+
+            // Two Authorization headers (even both valid, and even with a valid Cookie) -> 400 malformed_authorization.
+            let dup = http.ClientRequest.get("http://local/api/v1/whoami")
+                .with_added_header("Authorization", "Bearer ${root}")?
+                .with_added_header("Authorization", "Bearer ${other}")?
+                .with_header("Cookie", cookie)?
+            let r = Reply.of(http.Call.execute(dup)?)?
+            assert r.status == 400 && r.code() == "malformed_authorization"
+
+            // Mixed header casing is also caught.
+            let mixed = http.ClientRequest.get("http://local/api/v1/whoami")
+                .with_added_header("Authorization", "Bearer ${root}")?
+                .with_added_header("authorization", "Basic dXNlcjpwYXNz")?
+            let r_mixed = Reply.of(http.Call.execute(mixed)?)?
+            assert r_mixed.status == 400 && r_mixed.code() == "malformed_authorization"
+
+            // Single invalid Authorization + valid Cookie still returns 401 (strict Bearer-before-cookie precedence).
+            let bad_bearer = http.ClientRequest.get("http://local/api/v1/whoami")
+                .with_header("Authorization", "Basic dXNlcjpwYXNz")?
+                .with_header("Cookie", cookie)?
+            let r_bad = Reply.of(http.Call.execute(bad_bearer)?)?
+            assert r_bad.status == 401 && r_bad.code() == "bad_token"
+
+            // Single valid Bearer still works.
+            assert api(.Get, "/whoami", root, "")?.status == 200
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// __Host- HTTPS session cookie prefix
+// ---------------------------------------------------------------------------------------------
+
+test "__Host-drip_session formatting, HTTPS preference, and dual-clear sign-out" {
+    // Name selection follows HTTPS.
+    assert session_cookie_name(true) == HOST_SESSION_COOKIE
+    assert session_cookie_name(false) == SESSION_COOKIE
+
+    // __Host- prefix refuses non-HTTPS formatting (RFC 6265bis).
+    assert format_session_cookie(HOST_SESSION_COOKIE, "s_abc", false, 3600) is .None
+    let .Some(https_cookie) = format_session_cookie(HOST_SESSION_COOKIE, "s_abc", true, 3600) else { fail ApiError.bad("missing host cookie") }
+    assert https_cookie.starts_with("__Host-drip_session=s_abc;")
+    assert https_cookie.contains("Path=/") && https_cookie.contains("Secure") && https_cookie.contains("HttpOnly") && https_cookie.contains("SameSite=Lax")
+    assert !https_cookie.contains("Domain=")
+
+    let .Some(http_cookie) = format_session_cookie(SESSION_COOKIE, "s_abc", false, 3600) else { fail ApiError.bad("missing plain cookie") }
+    assert http_cookie.starts_with("drip_session=s_abc;") && !http_cookie.contains("Secure") && http_cookie.contains("HttpOnly")
+
+    // apply_session_cookie issues __Host-drip_session on HTTPS, drip_session on plain HTTP, and clears both on sign-out.
+    let https_req = raw_req("POST /session HTTP/1.1\r\nHost: drip.example.com\r\nX-Forwarded-Proto: https\r\n\r\n")?
+    let http_req = raw_req("POST /session HTTP/1.1\r\nHost: localhost:8080\r\n\r\n")?
+
+    let set_https = apply_session_cookie(http.Response.status(303), https_req, .Some("s_tls"))
+    assert set_https.headers.contains("Set-Cookie: __Host-drip_session=s_tls;")
+    assert set_https.headers.contains("; Secure; HttpOnly")
+    assert !set_https.headers.contains("Set-Cookie: drip_session=")
+
+    let set_http = apply_session_cookie(http.Response.status(303), http_req, .Some("s_local"))
+    assert set_http.headers.contains("Set-Cookie: drip_session=s_local;")
+    assert !set_http.headers.contains("__Host-drip_session")
+
+    let cleared_https = apply_session_cookie(http.Response.status(303), https_req, .None)
+    let ch = cleared_https.headers
+    assert ch.contains("Set-Cookie: __Host-drip_session=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+    assert ch.contains("Set-Cookie: drip_session=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+
+    let cleared_http = apply_session_cookie(http.Response.status(303), http_req, .None)
+    let cl = cleared_http.headers
+    assert cl.contains("Set-Cookie: __Host-drip_session=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+    assert cl.contains("Set-Cookie: drip_session=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly")
+
+    // Loopback authentication: accepts both cookie names and prefers __Host-drip_session on HTTPS.
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let other = bot(root, "viewer", "*", "\"read\"", 0)?.token ?? ""
+            let root_sid = std.text.splitn(signed_in(root)?, "=", 2).get_cloned(1) ?? ""
+            let other_sid = std.text.splitn(signed_in(other)?, "=", 2).get_cloned(1) ?? ""
+            assert !root_sid.is_empty() && !other_sid.is_empty()
+
+            // __Host-drip_session alone authenticates over HTTPS (and plain HTTP fallback).
+            let host_only = http.ClientRequest.get("http://local/api/v1/whoami")
+                .with_header("X-Forwarded-Proto", "https")?
+                .with_header("Cookie", "${HOST_SESSION_COOKIE}=${root_sid}")?
+            let r_host = Reply.of(http.Call.execute(host_only)?)?
+            assert r_host.status == 200 && std.json.decode<WhoamiDoc>(r_host.text)?.display == "Ada (@ada)"
+
+            // On HTTPS, __Host-drip_session wins over a shadowed drip_session even when drip_session appears first.
+            let shadowed = http.ClientRequest.get("http://local/api/v1/whoami")
+                .with_header("X-Forwarded-Proto", "https")?
+                .with_header("Cookie", "${SESSION_COOKIE}=${other_sid}; ${HOST_SESSION_COOKIE}=${root_sid}")?
+            let r_shadow = Reply.of(http.Call.execute(shadowed)?)?
+            assert r_shadow.status == 200 && std.json.decode<WhoamiDoc>(r_shadow.text)?.display == "Ada (@ada)"
+
+            // On plain HTTP, drip_session wins when both are present.
+            let plain_both = http.ClientRequest.get("http://local/api/v1/whoami")
+                .with_header("Cookie", "${HOST_SESSION_COOKIE}=${root_sid}; ${SESSION_COOKIE}=${other_sid}")?
+            let r_plain = Reply.of(http.Call.execute(plain_both)?)?
+            assert r_plain.status == 200 && std.json.decode<WhoamiDoc>(r_plain.text)?.display == "viewer"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Named 15s SSE `event: ping` heartbeats
+// ---------------------------------------------------------------------------------------------
+
+test "pulse stream and wait emit named event: ping heartbeats every 15s without overwriting Last-Event-ID" {
+    provide { std.sys.Net.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        let (bound, running) = http.BoundServer.bind(http.ServerConfig {})?
+        defer running.release()
+        defer bound.close()
+        provide { DripApp(h), DripExchange(h, running) } {
+            let meta = http.RequestMeta { request_id: 42 }
+            let flight = http.FlightId.new(42)
+            let req = raw_req("GET /pulse/stream HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer ${root}\r\n\r\n")?
+            let opened = h.open_pulse(meta, req)
+            assert opened is .Some(.Pull { .. })
+
+            let first = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, flight, mut first) == .Wait
+            assert first.to_str()?.contains("event: snapshot\n")
+
+            // Quiet before 15s.
+            drip.engine.ClockControl.advance(14)
+            let quiet = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, flight, mut quiet) == .Wait && quiet.is_empty()
+
+            // At 15s: emits named `event: ping` with `{}` data and no `id:` line.
+            drip.engine.ClockControl.advance(1)
+            let ping = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, flight, mut ping) == .Wait
+            let ping_text = ping.to_str()?
+            assert ping_text == "event: ping\ndata: {}\n\n"
+            assert !ping_text.contains("id:")
+
+            // Quiet again until the next 15s interval, then emits another ping.
+            drip.engine.ClockControl.advance(14)
+            let quiet2 = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, flight, mut quiet2) == .Wait && quiet2.is_empty()
+            drip.engine.ClockControl.advance(1)
+            let ping2 = std.bytes.Bytes.new()
+            assert http.Exchange.pull(meta, flight, mut ping2) == .Wait
+            assert ping2.to_str()? == "event: ping\ndata: {}\n\n"
+
+            http.Exchange.on_close(meta, .PeerClosed)
+        }
+    }
+}
