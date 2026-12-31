@@ -1,0 +1,113 @@
+/// Static files, gzip and the content security policy over HTTP.
+namespace drip.server
+
+/// A GET (or `HEAD`) with `cookie` and the headers `extra`.
+priv fn ask(method: http.Method, path: str, cookie: str, extra: Vec<(str, str)>) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, "http://local${path}")
+    if !cookie.is_empty() { req = req.with_header("Cookie", cookie)? }
+    for h in extra { req = req.with_header(h.0, h.1)? }
+    http.Call.execute(req)?
+}
+
+priv fn asset_paths() -> Vec<str> { ["${drip.web.ASSETS_PATH}/${file}" for file in drip.web.asset_files()] }
+
+test "Accept-Encoding takes gzip by name or by star, and a zero weight refuses it" {
+    for yes in ["gzip", "GZIP", "x-gzip", "br, gzip", "gzip;q=1.0", "gzip; q=0.001", "gzip ; Q=0.5, br;q=1", "*", "br;q=0, *;q=0.1", "identity;q=0, gzip;q=1.000", "deflate,gzip,"] { assert takes_gzip(yes) }
+    for no in ["", "br", "identity", "gzip;q=0", "gzip;q=0.0", "gzip;q=0.000", "GZip ; Q=0", "*;q=0", "*, gzip;q=0", "gzip;q=0, *", "br, *;q=0", "gzipped", "gzip;q=", "gzip;q=x", "gzip;q=2", "gzip;q=1.5", "gzip;q=0.0001", "gzip;q", "gzip;q=-1"] { assert !takes_gzip(no) }
+}
+
+test "static files are immutable, tagged, compressed and revalidated" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for file in drip.web.asset_files() {
+                let a = drip.web.asset(file).get()?
+                let path = "${drip.web.ASSETS_PATH}/${a.file}"
+                let plain = ask(.Get, path, "", [("Accept-Encoding", "gzip;q=0")])?
+                assert plain.status == 200 && plain.header("content-encoding") is .None && plain.text()? == a.body
+                assert plain.header("etag") == .Some("\"${a.hash}\"") && plain.header("content-type") == .Some(a.content_type.clone())
+                let zip = ask(.Get, path, "", [("Accept-Encoding", "br, gzip")])?
+                assert zip.status == 200 && zip.header("content-encoding") == .Some("gzip") && zip.header("etag") == .Some("\"${a.hash}-gz\"")
+                assert zip.header("content-type") == .Some(a.content_type.clone())
+                let packed = std.compress.gzip.compress_level(std.bytes.of_str(a.body), 9)
+                assert zip.header("content-length") == .Some("${packed.len()}") && packed.len() < a.body.len()
+                for r in [plain, zip] {
+                    assert r.header("cache-control") == .Some("public, max-age=31536000, immutable")
+                    assert r.header("vary") == .Some("Accept-Encoding") && r.header("x-content-type-options") == .Some("nosniff")
+                }
+            }
+        }
+    }
+}
+
+test "a known ETag answers 304 with no body, and HEAD answers what GET would without one" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let path = asset_paths()[0].clone()
+            for encoding in ["gzip", "identity"] {
+                let got = ask(.Get, path, "", [("Accept-Encoding", encoding.clone())])?
+                let tag = got.header("etag") ?? ""
+                for known in [tag.clone(), "W/${tag}", "\"other\", ${tag}", "*"] {
+                    for method in [http.Method.Get, http.Method.Head] {
+                        let r = ask(method, path, "", [("Accept-Encoding", encoding.clone()), ("If-None-Match", known.clone())])?
+                        assert r.status == 304 && r.body.is_empty() && r.header("etag") == .Some(tag.clone())
+                        assert r.header("cache-control") == .Some("public, max-age=31536000, immutable") && r.header("vary") == .Some("Accept-Encoding")
+                    }
+                }
+                for stale in ["\"other\"", "other", ""] { assert ask(.Get, path, "", [("Accept-Encoding", encoding.clone()), ("If-None-Match", stale.clone())])?.status == 200 }
+                let head = ask(.Head, path, "", [("Accept-Encoding", encoding.clone())])?
+                assert head.status == 200 && head.body.is_empty()
+                for name in ["content-length", "content-type", "content-encoding", "etag", "cache-control", "vary"] { assert head.header(name) == got.header(name) }
+            }
+        }
+    }
+}
+
+test "only the current names are served, and only for reading" {
+    provide { drip.engine.TestKernel } {
+        let (h, _root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            for path in ["/assets/app.js", "/assets/app.0000000000000000.js", "/assets/x"] {
+                let r = ask(.Get, path, "", [])?
+                assert r.status == 404 && r.header("cache-control") == .Some("no-store")
+            }
+            assert ask(.Post, asset_paths()[0], "", [])?.status == 405
+        }
+    }
+}
+
+test "every page has the strict policy, loads only files that exist, and is compressed on request" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let files = asset_paths()
+            for path in [
+                "/", "/signin", "/invite", "/nope", "/s", "/s/ENG/board", "/s/ENG/list", "/s/ENG/dag", "/s/ENG/dag/ENG-2", "/s/ENG/docs", "/s/ENG/policy",
+                "/n/ENG-1", "/n/NOPE-1", "/agents", "/views", "/v/board", "/v/log", "/log", "/control", "/s/ENG/dag?at=3", "/agents?at=3",
+            ] {
+                let plain = ask(.Get, path, cookie, [("Accept-Encoding", "gzip;q=0, *;q=0")])?
+                assert plain.header("content-security-policy") == .Some(PAGE_CSP) && plain.header("cache-control") == .Some("no-store")
+                assert plain.header("vary") == .Some("Accept-Encoding") && plain.header("content-encoding") is .None
+                let text = plain.text()?
+                for bad in ["<script>", "<style", " style=\""] { assert !text.contains(bad) }
+                for part in text.split("\"/assets/")[1..] { assert files.contains("/assets/${part.split("\"")[0]}") }
+                let zip = ask(.Get, path, cookie, [("Accept-Encoding", "gzip")])?
+                assert zip.status == plain.status && zip.header("vary") == .Some("Accept-Encoding")
+                assert (zip.header("content-encoding") == .Some("gzip")) == (text.len() > 1024)
+                if text.len() > 1024 { assert (std.num.parse_u64(zip.header("content-length") ?? "") ?? 0) < text.len() }
+            }
+        }
+    }
+}
+
+test "the policy names exactly what a page may load" {
+    for part in ["default-src 'none'", "style-src 'self' https://fonts.googleapis.com", "font-src 'self' https://fonts.gstatic.com", "script-src 'self'", "img-src 'self' data:", "connect-src 'self'", "form-action 'self'", "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'"] { assert PAGE_CSP.split("; ").contains(part) }
+    assert PAGE_CSP.split("; ").len() == 10 && !PAGE_CSP.contains("unsafe")
+}

@@ -1,0 +1,106 @@
+/// The static files of `drip.web` over HTTP, and gzip.
+///
+/// An address under `/assets/` names the hash of what it answers with, so browsers may keep it for
+/// good. Each file is compressed once, when it is first asked for. HTML is compressed per answer.
+namespace drip.server
+
+/// What a browser may do on a page: load styles, scripts and data from this server and fonts from
+/// Google, and nothing else. No inline script or style runs, so markup that slipped into a page
+/// would do nothing.
+pub const PAGE_CSP: str = "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'"
+
+priv const ASSET_CACHE: str = "public, max-age=31536000, immutable"
+
+/// An HTML answer longer than this is compressed.
+priv const GZIP_OVER: u64 = 1024
+/// HTML is made anew for each request; the files, compressed once, get the most the format has.
+priv const HTML_LEVEL: u8 = 4
+priv const ASSET_LEVEL: u8 = 9
+
+/// The compressed form of each static file that somebody has asked for, by name. Only names that
+/// `drip.web.asset` knows get in.
+pub linear struct AssetBook {
+    priv packed: Shared<Mutex<Map<str, Vec<u8>>>>
+}
+
+pub fn AssetBook.new() -> AssetBook { AssetBook { packed: Shared.new_mutex<Map<str, Vec<u8>>>(Map.new()) } }
+
+pub fn AssetBook.release(move book: AssetBook) {
+    let AssetBook { packed } = book
+    Shared.release_mutex(move packed)
+}
+
+/// `a` as gzip, compressed the first time and kept.
+priv fn AssetBook.gzipped(book: view AssetBook, a: drip.web.Asset) -> Vec<u8> {
+    Shared.with_mutex<Map<str, Vec<u8>>, Vec<u8>>(book.packed, { mut packed: Map<str, Vec<u8>> =>
+        if packed.get_cloned(a.file) is .Some(done) { return done }
+        let made = std.compress.gzip.compress_level(std.bytes.of_str(a.body), ASSET_LEVEL)
+        packed.insert(a.file.clone(), made.clone())
+        made
+    })
+}
+
+/// `GET` or `HEAD /assets/{file}`. The two encodings of a file are different bytes, so each has an
+/// `ETag` of its own.
+pub fn AssetBook.answer(book: view AssetBook, req: http.Request) -> http.Response {
+    let .Some(a) = drip.web.asset(req.param(0) ?? "") else { return guarded(error_page(ApiError.not_found("page"))) }
+    let zip = accepts_gzip(req)
+    let etag = if zip { "\"${a.hash}-gz\"" } else { "\"${a.hash}\"" }
+    let r = match http.check_conditions(req.wire(), req.rx, .None, .Some(etag.clone())) {
+        .NotModified => http.Response.empty(304),
+        .PreconditionFailed => http.Response.empty(412),
+        .Proceed => if zip { http.Response.bytes(200, book.gzipped(a)).with_header("Content-Encoding", "gzip") } else { http.Response.text(200, a.body.clone()) }.with_content_type(a.content_type),
+    }
+    guarded(r).with_header("Cache-Control", ASSET_CACHE).with_header("ETag", etag).with_header("Vary", "Accept-Encoding")
+}
+
+/// `r`, compressed if it is an HTML page worth it and `req` takes gzip.
+pub fn zipped(req: http.Request, move r: http.Response) -> http.Response {
+    if !r.content_type.starts_with("text/html") || r.header("content-encoding") is .Some(_) { return r }
+    let small = r.body.len() <= GZIP_OVER
+    let out = r.with_header("Vary", "Accept-Encoding")
+    if small || !accepts_gzip(req) { return out }
+    let packed = std.compress.gzip.compress_level(out.body.as_bytes(), HTML_LEVEL)
+    out.body = .Bytes(packed)
+    out.with_header("Content-Encoding", "gzip")
+}
+
+priv fn accepts_gzip(req: http.Request) -> bool {
+    match req.header("accept-encoding") {
+        .Some(asked) => takes_gzip(asked),
+        .None => false,
+    }
+}
+
+/// Whether an `Accept-Encoding` value takes gzip: by name, or by `*` when gzip is not named. A
+/// weight of zero refuses, and so does one that cannot be read.
+pub fn takes_gzip(asked: str) -> bool {
+    let (named, any): (Option<bool>, bool) = (.None, false)
+    for item in asked.split(",") {
+        let parts = item.split(";")
+        let coding = parts[0].trim()
+        let wanted = true
+        for p in parts[1..] {
+            let kv = std.text.splitn(p, "=", 2)
+            if kv[0].trim().eq_ignore_ascii_case("q") { wanted = kv.len() == 2 && is_positive_weight(kv[1].trim()) }
+        }
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            named = .Some(wanted && (named ?? true))
+        } else if coding == "*" { any = wanted }
+    }
+    named ?? any
+}
+
+/// Whether `q` is a weight of RFC 9110 (`0` to `1` with at most three decimals) above zero.
+priv fn is_positive_weight(q: str) -> bool {
+    if q.is_empty() || q.len() > 5 || (q.len() > 1 && q.byte(1) != '.') { return false }
+    let first = q.byte(0)
+    if first != '0' && first != '1' { return false }
+    let some = false
+    for i in 2..std.num.max(q.len(), 2) {
+        let c = q.byte(i)
+        if c < '0' || c > '9' { return false }
+        if c != '0' { some = true }
+    }
+    if first == '1' { !some } else { some }
+}
