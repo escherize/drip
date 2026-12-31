@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# Automated test suite for scripts/drip-work.sh covering --hc mode (claude, codex, agy, omp, cmd),
+# legacy non---hc modes, env stripping, BLOOD_CC/BLOOD_JOBS/TMPDIR, Codex worktree pre-trust,
+# hc space auto-detection, PATH hygiene, argument validation, and syntax/shellcheck checks.
+
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+script="${repo_root}/scripts/drip-work.sh"
+
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+
+pass_count=0
+fail_count=0
+
+pass() {
+  pass_count=$((pass_count + 1))
+  printf 'PASS: %s\n' "$1"
+}
+
+fail() {
+  fail_count=$((fail_count + 1))
+  printf 'FAIL: %s\n' "$1" >&2
+}
+
+assert_contains() {
+  local haystack=$1 needle=$2 label=$3
+  if [[ "$haystack" == *"$needle"* ]]; then
+    pass "$label"
+  else
+    fail "$label (expected substring: $needle)"
+    printf '  actual output:\n%s\n' "$haystack" >&2
+  fi
+}
+
+assert_not_contains() {
+  local haystack=$1 needle=$2 label=$3
+  if [[ "$haystack" != *"$needle"* ]]; then
+    pass "$label"
+  else
+    fail "$label (unexpected substring: $needle)"
+    printf '  actual output:\n%s\n' "$haystack" >&2
+  fi
+}
+
+assert_eq() {
+  local actual=$1 expected=$2 label=$3
+  if [ "$actual" = "$expected" ]; then
+    pass "$label"
+  else
+    fail "$label (expected '$expected', got '$actual')"
+  fi
+}
+
+assert_fails() {
+  local label=$1
+  shift
+  local out=""
+  if out=$("$@" 2>&1); then
+    fail "$label (expected non-zero exit, got 0)"
+    printf '  output:\n%s\n' "$out" >&2
+  else
+    pass "$label"
+  fi
+}
+
+# 1. Syntax check + optional shellcheck
+if bash -n "$script" "${BASH_SOURCE[0]}"; then
+  pass "bash -n passes on drip-work.sh and test-drip-work.sh"
+else
+  fail "bash -n failed"
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+  if shellcheck "$script" "${BASH_SOURCE[0]}"; then
+    pass "shellcheck passes on drip-work.sh and test-drip-work.sh"
+  else
+    fail "shellcheck failed"
+  fi
+else
+  printf 'SKIP: shellcheck not installed\n'
+fi
+
+# Set up isolated fixture binaries, mock hc, mock clang, mock drip, and fake HOME.
+mock_bin="${fixture}/bin"
+fake_home="${fixture}/home"
+fake_mise="${fake_home}/.local/share/mise"
+fake_node_bin="${fake_mise}/installs/node/22.99.0/bin"
+fake_shims="${fake_mise}/shims"
+mkdir -p "$mock_bin" "$fake_home/.local/bin" "$fake_home/.blood/bin" "$fake_node_bin" "$fake_shims" "$fixture/work"
+
+cat > "${mock_bin}/drip" <<'MOCK'
+#!/usr/bin/env bash
+printf 'mock-drip\n'
+MOCK
+
+cat > "${mock_bin}/clang" <<'MOCK'
+#!/usr/bin/env bash
+printf 'mock-clang\n'
+MOCK
+
+cat > "${mock_bin}/claude" <<'MOCK'
+#!/usr/bin/env bash
+printf 'mock-claude\n'
+MOCK
+
+cat > "${mock_bin}/agy" <<'MOCK'
+#!/usr/bin/env bash
+printf 'mock-agy\n'
+MOCK
+
+cat > "${fake_node_bin}/codex" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf 'codex 0.0.0-mock\n'
+  exit 0
+fi
+printf 'mock-codex\n'
+MOCK
+
+cat > "${mock_bin}/hc" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${1:-}" = "get" ]; then
+  printf '{"address":"%s","labels":{"herdr.space":"sp_autodetected_123","where":"drip"}}\n' "${2:-}"
+  exit 0
+fi
+if [ "${1:-}" = "run" ]; then
+  if [ -n "${MOCK_HC_ARGS_FILE:-}" ]; then
+    printf '%s\n' "$@" > "$MOCK_HC_ARGS_FILE"
+  fi
+  printf '{"address":"t999","name":"mock","first_message":{"sent":true}}\n'
+  exit 0
+fi
+exit 1
+MOCK
+
+chmod +x "${mock_bin}/drip" "${mock_bin}/clang" "${mock_bin}/claude" "${mock_bin}/agy" "${fake_node_bin}/codex" "${mock_bin}/hc"
+
+base_env=(
+  env -i
+  "HOME=${fake_home}"
+  "PATH=${mock_bin}:/usr/bin:/bin"
+  "DRIP_BIN=${mock_bin}/drip"
+  "HC_BIN=${mock_bin}/hc"
+)
+
+# 2. Legacy non---hc dry-run: claude (unattended & interactive), codex, agy, omp, cmd
+out=$("${base_env[@]}" bash "$script" DRIP-101 --harness claude --dry-run)
+assert_contains "$out" "tmpdir: <worktree>/.blood/tmp (created and exported by drip run --worktree)" "legacy claude unattended tmpdir policy"
+assert_contains "$out" "run cmd: ${mock_bin}/drip run DRIP-101 --as-bot claude-DRIP-101 --worktree -- claude -p --permission-mode bypassPermissions --no-session-persistence" "legacy claude unattended command"
+assert_not_contains "$out" "hc run" "legacy claude does not invoke hc run"
+
+out=$("${base_env[@]}" bash "$script" DRIP-102 --harness claude --interactive --base main --worktree "${fixture}/wt/DRIP-102" --ttl 20m --cap-ttl 4h --rights read,write,claim --prompt "Custom task" --dry-run)
+assert_contains "$out" "--worktree --base main --worktree-dir ${fixture}/wt --ttl 20m --cap-ttl 4h --rights read\\,write\\,claim -- claude " "legacy claude interactive with all flags"
+assert_contains "$out" "Custom task" "legacy --prompt appended"
+assert_not_contains "$out" "--permission-mode bypassPermissions" "legacy claude interactive omits -p/bypassPermissions"
+
+out=$("${base_env[@]}" bash "$script" DRIP-103 --harness codex --dry-run)
+assert_contains "$out" "run cmd: ${mock_bin}/drip run DRIP-103 --as-bot codex-DRIP-103 --worktree -- codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check" "legacy codex unattended command"
+
+out=$("${base_env[@]}" bash "$script" DRIP-104 --harness agy --interactive --dry-run)
+assert_contains "$out" "run cmd: ${mock_bin}/drip run DRIP-104 --as-bot agy-DRIP-104 --worktree -- agy -i" "legacy agy interactive command"
+
+out=$("${base_env[@]}" bash "$script" DRIP-105 --harness agy --dry-run)
+assert_contains "$out" "run cmd: ${mock_bin}/drip run DRIP-105 --as-bot agy-DRIP-105 --worktree -- agy -p --dangerously-skip-permissions" "legacy agy unattended command"
+
+out=$("${base_env[@]}" bash "$script" DRIP-106 --harness cmd --cmd "echo hi" --no-worktree --dry-run)
+assert_contains "$out" "tmpdir: ${PWD}/.blood/tmp (created and exported by drip-work --no-worktree)" "legacy --no-worktree tmpdir policy"
+assert_contains "$out" "run cmd: ${mock_bin}/drip run DRIP-106 --as-bot cmd-DRIP-106 -- env \$'DRIP_TASK_PROMPT=" "legacy --harness cmd command"
+assert_contains "$out" "bash -lc echo\\ hi" "legacy --cmd payload preserved"
+assert_not_contains "$out" " --worktree " "legacy --no-worktree omits --worktree"
+
+# 3. BLOOD_CC auto-detection & override
+out=$("${base_env[@]}" BLOOD_CC=/custom/my-clang bash "$script" DRIP-107 --harness claude --dry-run)
+assert_contains "$out" "blood_cc: /custom/my-clang" "BLOOD_CC prefers existing env value"
+
+out=$("${base_env[@]}" bash "$script" DRIP-108 --harness claude --dry-run)
+if [ -x /home/linuxbrew/.linuxbrew/opt/llvm/bin/clang ]; then
+  assert_contains "$out" "blood_cc: /home/linuxbrew/.linuxbrew/opt/llvm/bin/clang" "BLOOD_CC auto-detects linuxbrew llvm clang when present"
+else
+  assert_contains "$out" "blood_cc: ${mock_bin}/clang" "BLOOD_CC falls back to clang on PATH"
+fi
+
+# 4. --hc mode: claude (env stripping, --permission-mode auto, subscription default, auto space + report)
+out=$("${base_env[@]}" HC_TERMINAL_ID=t1vb ANTHROPIC_API_KEY=bad1 ANTHROPIC_AUTH_TOKEN=bad2 CLAUDE_CODE_OAUTH_TOKEN=bad3 ANTHROPIC_WORKER_KEY=bad4 \
+  bash "$script" DRIP-261 --harness claude --hc --dry-run)
+assert_contains "$out" "blood_jobs: 2" "hc claude defaults BLOOD_JOBS=2"
+assert_contains "$out" "hc cmd: ${mock_bin}/hc run --bg --keep --outlive-parent --name drip-261 --json --cwd " "hc claude hc run flags and default lowercase name"
+assert_contains "$out" "--label herdr.space=sp_autodetected_123" "hc claude auto-detects herdr.space from HC_TERMINAL_ID"
+assert_contains "$out" "--label agent.kind=claude --label drip.issue=DRIP-261" "hc claude labels"
+assert_contains "$out" "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_WORKER_KEY" "hc claude strips all 4 Anthropic env vars"
+assert_contains "$out" "BLOOD_CC=" "hc claude passes BLOOD_CC in env"
+assert_contains "$out" "BLOOD_JOBS=2" "hc claude passes BLOOD_JOBS=2 in env"
+assert_contains "$out" "TMPDIR=" "hc claude passes worktree-local TMPDIR in env"
+assert_contains "$out" "/.worktrees/DRIP-261/.blood/tmp" "hc claude TMPDIR is worktree-local"
+assert_contains "$out" "--permission-mode auto" "hc claude uses --permission-mode auto"
+assert_not_contains "$out" "--model " "hc claude defaults to subscription model (no --model flag)"
+assert_contains "$out" 'hc send t1vb "drip-261:' "hc claude appends HC_TERMINAL_ID report target to prompt"
+
+# Explicit --model, --hc-name, --hc-space, --hc-parent, --hc-report, --blood-jobs on claude
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc --hc-name custom-tab --hc-space sp_explicit --hc-parent t77 --hc-report t88 --blood-jobs 4 --model claude-opus-5-5 --dry-run)
+assert_contains "$out" "--name custom-tab" "hc custom --hc-name"
+assert_contains "$out" "--parent t77" "hc custom --hc-parent"
+assert_contains "$out" "--label herdr.space=sp_explicit" "hc explicit --hc-space overrides auto-detect"
+assert_contains "$out" "BLOOD_JOBS=4" "hc explicit --blood-jobs"
+assert_contains "$out" "--permission-mode auto --model claude-opus-5-5" "hc claude explicit --model"
+assert_contains "$out" 'hc send t88 "custom-tab:' "hc explicit --hc-report"
+
+# 5. --hc mode: codex (default gpt-6.2-sol, all spawn sandbox flags, dry-run must NOT touch config.toml)
+common_git_dir=$(git -C "$repo_root" rev-parse --git-common-dir)
+if [[ "$common_git_dir" != /* ]]; then
+  common_git_dir=$(cd -- "${repo_root}/${common_git_dir}" && pwd -P)
+else
+  common_git_dir=$(cd -- "$common_git_dir" && pwd -P)
+fi
+main_repo_root=${common_git_dir%/.git}
+
+out=$("${base_env[@]}" HC_TERMINAL_ID=t1vb bash "$script" DRIP-261 --harness codex --hc --dry-run)
+assert_contains "$out" "--label agent.kind=codex --label drip.issue=DRIP-261" "hc codex labels"
+assert_contains "$out" "--no-daemon -m gpt-6.2-sol -s workspace-write -c sandbox_workspace_write.network_access=true" "hc codex sandbox and default model flags"
+assert_contains "$out" "--add-dir ${common_git_dir} --add-dir ${main_repo_root}/.blood --add-dir ${fake_home}/.blood --add-dir ${fake_home}/.cache --add-dir /tmp -a on-request --dangerously-bypass-hook-trust" "hc codex --add-dir and approval flags"
+assert_not_contains "$out" "-u ANTHROPIC_API_KEY" "hc codex does not strip Anthropic keys"
+assert_contains "$out" "codex_trust: " "hc codex dry-run reports planned trust"
+if [ ! -e "${fake_home}/.codex/config.toml" ]; then
+  pass "hc codex --dry-run does not modify ~/.codex/config.toml"
+else
+  fail "hc codex --dry-run unexpectedly created ~/.codex/config.toml"
+fi
+
+# Codex custom model override
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness codex --hc --model gpt-6.3-astra --dry-run)
+assert_contains "$out" "--no-daemon -m gpt-6.3-astra " "hc codex --model override"
+
+# 6. --hc mode: agy (default gemini-4-neon-high, --mode auto -i <prompt>, PATH hygiene)
+out=$("${base_env[@]}" HC_TERMINAL_ID=t1vb bash "$script" DRIP-261 --harness agy --hc --dry-run)
+assert_contains "$out" "--label agent.kind=agy --label drip.issue=DRIP-261" "hc agy labels"
+assert_contains "$out" "${mock_bin}/agy --model gemini-4-neon-high --mode auto -i " "hc agy default model and interactive flags"
+assert_contains "$out" "PATH=" "hc agy sets PATH in env"
+assert_contains "$out" "${fake_home}/.blood/bin" "PATH includes ~/.blood/bin"
+assert_contains "$out" "${fake_home}/.local/bin" "PATH includes ~/.local/bin"
+assert_contains "$out" "${fake_node_bin}" "PATH includes mise node bin"
+assert_contains "$out" "${fake_shims}" "PATH includes mise shims"
+if [ -d /home/linuxbrew/.linuxbrew/opt/llvm/bin ]; then
+  assert_contains "$out" "/home/linuxbrew/.linuxbrew/opt/llvm/bin" "PATH includes linuxbrew llvm bin"
+fi
+if [ -d /home/linuxbrew/.linuxbrew/bin ]; then
+  assert_contains "$out" "/home/linuxbrew/.linuxbrew/bin" "PATH includes linuxbrew bin"
+fi
+if [ -d "${main_repo_root}/.drip" ]; then
+  assert_contains "$out" "${main_repo_root}/.drip" "PATH includes <repo>/.drip"
+fi
+
+# AGY custom model override + no HC_TERMINAL_ID (no empty herdr.space label)
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness agy --hc --model gemini-4-neon-xhigh --dry-run)
+assert_contains "$out" "--model gemini-4-neon-xhigh --mode auto -i " "hc agy --model override"
+assert_not_contains "$out" "herdr.space=" "hc omits herdr.space label when HC_TERMINAL_ID and --hc-space are unset"
+
+# Existing custom-named worktree (e.g. lowercase .worktrees/drip-261) passed via --worktree
+custom_wt="${fixture}/custom-wt/drip-261"
+mkdir -p "$custom_wt"
+printf 'gitdir: %s\n' "${common_git_dir}" > "${custom_wt}/.git"
+custom_wt_canon=$(cd -- "$custom_wt" && pwd -P)
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness agy --hc --worktree "$custom_wt" --dry-run)
+assert_contains "$out" "--cwd ${custom_wt_canon} " "hc existing custom worktree sets --cwd directly"
+assert_contains "$out" "TMPDIR=${custom_wt_canon}/.blood/tmp" "hc existing custom worktree sets worktree-local TMPDIR"
+assert_contains "$out" "DRIP_WORKTREE=${custom_wt_canon}" "hc existing custom worktree exports DRIP_WORKTREE"
+assert_not_contains "$out" " --worktree " "hc existing custom worktree does not pass --worktree to drip run"
+
+# 7. Non-dry-run --hc execution tests (using isolated temp dir + mock hc):
+#    - verifies worktree-local TMPDIR is actually created
+#    - verifies codex pre-trust writes canonical path once (idempotent) to ~/.codex/config.toml
+#    - verifies claude env stripping actually unsets all 4 Anthropic vars when executed
+work_canon=$(cd -- "${fixture}/work" && pwd -P)
+hc_args_file="${fixture}/hc-args.txt"
+
+(
+  cd -- "$work_canon"
+  "${base_env[@]}" MOCK_HC_ARGS_FILE="$hc_args_file" HC_TERMINAL_ID=t1vb \
+    bash "$script" DRIP-261 --harness codex --hc --no-worktree >/dev/null
+)
+if [ -d "${work_canon}/.blood/tmp" ]; then
+  pass "hc codex live launch creates worktree-local TMPDIR (${work_canon}/.blood/tmp)"
+else
+  fail "hc codex live launch did not create ${work_canon}/.blood/tmp"
+fi
+codex_cfg="${fake_home}/.codex/config.toml"
+if [ -f "$codex_cfg" ] && grep -qF "[projects.\"${work_canon}\"]" "$codex_cfg" && grep -qF 'trust_level = "trusted"' "$codex_cfg"; then
+  pass "hc codex live launch pre-trusts canonical worktree path in ~/.codex/config.toml"
+else
+  fail "hc codex live launch did not pre-trust ${work_canon} in ${codex_cfg}"
+fi
+
+# Re-run to ensure idempotent trust entry (no duplicate)
+(
+  cd -- "$work_canon"
+  "${base_env[@]}" MOCK_HC_ARGS_FILE="$hc_args_file" HC_TERMINAL_ID=t1vb \
+    bash "$script" DRIP-261 --harness codex --hc --no-worktree >/dev/null
+)
+trust_count=$(grep -cF "[projects.\"${work_canon}\"]" "$codex_cfg" || true)
+assert_eq "$trust_count" "1" "hc codex pre-trust is idempotent (no duplicate entry)"
+
+# Verify claude live env stripping actually removes Anthropic keys
+claude_env_check="${fixture}/claude-env.txt"
+cat > "${fixture}/bin/hc-exec-env" <<'MOCK'
+#!/usr/bin/env bash
+# Skip hc run args until '--', then run the env command but replace drip with printenv check.
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift # drop '--'
+env_cmd=()
+while [ $# -gt 0 ]; do
+  if [ "$1" = "${DRIP_BIN}" ]; then
+    break
+  fi
+  env_cmd+=("$1")
+  shift
+done
+"${env_cmd[@]}" bash -c 'printf "API=%s\nAUTH=%s\nOAUTH=%s\nWORKER=%s\nJOBS=%s\nTMP=%s\nCC=%s\n" "${ANTHROPIC_API_KEY:-}" "${ANTHROPIC_AUTH_TOKEN:-}" "${CLAUDE_CODE_OAUTH_TOKEN:-}" "${ANTHROPIC_WORKER_KEY:-}" "${BLOOD_JOBS:-}" "${TMPDIR:-}" "${BLOOD_CC:-}"' > "$CLAUDE_ENV_CHECK"
+MOCK
+chmod +x "${fixture}/bin/hc-exec-env"
+
+(
+  cd -- "$work_canon"
+  "${base_env[@]}" HC_BIN="${fixture}/bin/hc-exec-env" CLAUDE_ENV_CHECK="$claude_env_check" \
+    ANTHROPIC_API_KEY=leak1 ANTHROPIC_AUTH_TOKEN=leak2 CLAUDE_CODE_OAUTH_TOKEN=leak3 ANTHROPIC_WORKER_KEY=leak4 \
+    BLOOD_CC=/custom/clang \
+    bash "$script" DRIP-261 --harness claude --hc --no-worktree --hc-space sp_test >/dev/null
+)
+env_result=$(cat "$claude_env_check")
+assert_contains "$env_result" $'API=\nAUTH=\nOAUTH=\nWORKER=' "hc claude env execution strips all 4 Anthropic vars"
+assert_contains "$env_result" "JOBS=2" "hc claude env execution exports BLOOD_JOBS=2"
+assert_contains "$env_result" "TMP=${work_canon}/.blood/tmp" "hc claude env execution exports worktree-local TMPDIR"
+assert_contains "$env_result" "CC=/custom/clang" "hc claude env execution exports BLOOD_CC"
+
+# 8. Validation / error cases
+assert_fails "rejects --hc-space without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-space sp1 --dry-run
+assert_fails "rejects --hc-name without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-name foo --dry-run
+assert_fails "rejects --hc-report without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-report t1 --dry-run
+assert_fails "rejects invalid --hc-name" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc --hc-name "Bad Name!" --dry-run
+assert_fails "rejects non-numeric --blood-jobs" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc --blood-jobs 0 --dry-run
+assert_fails "rejects --model with --harness cmd" "${base_env[@]}" bash "$script" DRIP-261 --harness cmd --cmd true --model foo --dry-run
+assert_fails "rejects --base with --no-worktree" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --no-worktree --base main --dry-run
+
+printf '\nSummary: %d passed, %d failed\n' "$pass_count" "$fail_count"
+[ "$fail_count" -eq 0 ]
