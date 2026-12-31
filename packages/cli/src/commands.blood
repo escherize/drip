@@ -1063,6 +1063,48 @@ priv fn Server.annotate(s: Server, mut g: Graph) needs { http.Call } fails { Cli
 // People, bots and capabilities
 // ---------------------------------------------------------------------------------------------
 
+/// Streams named by repeatable `--stream S` and/or comma-separated `--streams S1,S2`.
+priv fn grant_streams(inv: Invocation) -> Vec<drip.domain.StreamKey> fails { CliError } {
+    let out: Vec<drip.domain.StreamKey> = []
+    for raw in inv.values("--stream") { out.push(stream_named(raw)?) }
+    if inv.value("--streams") is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { fail CliError.usage("--streams must name at least one stream, such as ENG,OPS") }
+        for part in std.text.split(trimmed, ",") {
+            let p = part.trim()
+            if p.is_empty() { fail CliError.usage("--streams has an empty stream key in ${echoed(raw)}") }
+            out.push(stream_named(p)?)
+        }
+    }
+    out
+}
+
+/// The scope for `spawn` or `invite` from `--stream`, `--streams` and `--under`.
+priv fn grant_scope(inv: Invocation) -> Option<str> fails { CliError } {
+    let under = node_option(inv, "--under")?
+    let streams = grant_streams(inv)?
+    if under is .Some(k) {
+        if !streams.is_empty() {
+            let scope = drip.ocap.CapScope.streams_of(streams) catch { e => fail bad_value(e) }
+            if scope.only_stream() != .Some(k.stream()) {
+                fail CliError.usage("--under ${k.as_str()} cannot be combined with streams outside ${k.stream().as_str()}")
+            }
+        }
+        return .Some("subtree:${k.as_str()}")
+    }
+    if streams.is_empty() { return .None }
+    let scope = drip.ocap.CapScope.streams_of(streams) catch { e => fail bad_value(e) }
+    .Some(scope.label())
+}
+
+/// The expiry for `spawn` or `invite`: `(ttl_seconds, never_expires)`.
+priv fn grant_ttl(inv: Invocation) -> (Option<u64>, bool) fails { CliError } {
+    match inv.value("--ttl") {
+        .None => (.None, false),
+        .Some(raw) => if raw.trim().eq_ignore_ascii_case("never") { (.None, true) } else { (.Some(seconds("--ttl", raw)?), false) },
+    }
+}
+
 /// The body of a spawn or an invite.
 priv fn grant_body(inv: Invocation) -> str fails { CliError } {
     let handle = inv.operands[0].trim()
@@ -1074,15 +1116,7 @@ priv fn grant_body(inv: Invocation) -> str fails { CliError } {
     }
     let name = (inv.value("--name") ?? "").trim()
     let display = title_of(if name.is_empty() { handle } else { "${name} (@${handle})" })?
-    let under = node_option(inv, "--under")?
-    let named = named_stream(inv.value("--stream"), "--under", under)?
-    let scope: Option<str> = match under {
-        .Some(k) => .Some("subtree:${k.as_str()}"),
-        .None => match named {
-            .Some(x) => .Some("stream:${x.as_str()}"),
-            .None => .None,
-        },
-    }
+    let scope = grant_scope(inv)?
     let rights: Vec<str> = []
     for r in std.text.split(inv.value("--rights") ?? DEFAULT_RIGHTS, ",") {
         if !r.trim().is_empty() { rights.push(r.trim()) }
@@ -1090,7 +1124,8 @@ priv fn grant_body(inv: Invocation) -> str fails { CliError } {
     let _ = drip.server.rights_of(rights) catch { e => fail bad_input(e) }
     let depth = number_option(inv, "--depth")? ?? 0
     if depth > 255 { fail CliError.usage("--depth must be at most 255") }
-    std.json.encode<drip.server.GrantBody>(drip.server.GrantBody { display: display.as_str(), scope, rights, max_bot_depth: depth.to_u8(), ttl: duration_option(inv, "--ttl")? })
+    let (ttl, never_expires) = grant_ttl(inv)?
+    std.json.encode<drip.server.GrantBody>(drip.server.GrantBody { display: display.as_str(), scope, rights, max_bot_depth: depth.to_u8(), ttl, never_expires })
 }
 
 /// `text` as one shell word.
@@ -1113,9 +1148,11 @@ priv fn spawn_saved(inv: Invocation, raw: str, as_json: bool) -> Reply needs { h
     let name = ProfileName.parse(raw)?.as_str()
     if inv.has("--env") { fail CliError.usage("--env prints the token and --save-profile keeps it from view; give one") }
     let body = grant_body(inv)?
-    let stream: Option<drip.domain.StreamKey> = match inv.value("--stream") {
-        .Some(k) => .Some(stream_named(k)?),
-        .None => .None,
+    let streams = grant_streams(inv)?
+    let stream: Option<drip.domain.StreamKey> = if streams.is_empty() {
+        .None
+    } else {
+        (drip.ocap.CapScope.streams_of(streams) catch { e => fail bad_value(e) }).only_stream()
     }
     // Whatever can fail locally fails before there is a bot.
     let path = need_config_path()?

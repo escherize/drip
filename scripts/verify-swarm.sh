@@ -576,7 +576,7 @@ class Wrong(Exception):
 
 
 def hide(text):
-    return re.sub(r"drip_[0-9a-f]{16,}", "drip_(hidden)", str(text))
+    return re.sub(r"drip_(?:bot_)?[0-9a-f]{16,}", "drip_(hidden)", str(text))
 
 
 def section(title):

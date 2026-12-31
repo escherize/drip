@@ -696,7 +696,7 @@ priv fn ServerState.accept_invite(mut s: ServerState, req: http.Request) -> http
 priv fn ServerState.enter_demo(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let .Some(token) = s.demo.clone() else { fail ApiError.of(404, "not_found", "This server does not run a demo.") }
     let eff = s.grant(token)?
-    let home = match eff.scope.stream {
+    let home = match eff.scope.only_stream() {
         .Some(k) => drip.web.board_path(k),
         .None => drip.web.WORKSPACE_PATH,
     }
@@ -775,7 +775,7 @@ priv fn show_on(
     op: PageOp,
     req: http.Request,
 ) -> http.Response fails { ApiError } {
-    let whole = scope.subtree is .None
+    let whole = scope.subtree() is .None
     let body: drip.web.SafeHtml = match op {
         .Workspace => drip.web.render_workspace_index(st, v, now),
         .Stream => return redirect(drip.web.board_path(read_stream(st, scope, stream_key(segment(req, 0))?)?.key)),
@@ -805,8 +805,8 @@ priv fn show_on(
         },
         .Dag => {
             let k = read_stream(st, scope, stream_key(segment(req, 0))?)?.key
-            let w = drip.web.Viewer { about: drip.web.graph_notes(st, blobs, .Some(k.clone()), scope.subtree), ..v.clone() }
-            drip.web.render_dag_view_with(st, w, k, scope.subtree, lens_of(query_of(req)?), now)
+            let w = drip.web.Viewer { about: drip.web.graph_notes(st, blobs, .Some(k.clone()), scope.subtree()), ..v.clone() }
+            drip.web.render_dag_view_with(st, w, k, scope.subtree(), lens_of(query_of(req)?), now)
         },
         .DagFocus => {
             let k = read_stream(st, scope, stream_key(segment(req, 0))?)?.key
@@ -886,16 +886,48 @@ priv fn small(what: str, s: str) -> u8 fails { ApiError } {
     n.to_u8()
 }
 
-/// The grant fields of the invite and bot forms. The forms preset an expiry; one that would
-/// outlive the caller's own is shortened to it.
-priv fn typed_grant(form: [(str, str)], c: Caller, now: u64) -> GrantAsk fails { ApiError } {
-    let ttl: Option<u64> = .None
-    if value_of(form, "ttl_hours") is .Some(t) {
-        let hours = number("expiry", t)?
-        if hours == 0 || hours > MAX_CAP_TTL / 3600 { fail ApiError.bad("expiry must be from 1 to ${MAX_CAP_TTL / 3600} hours") }
-        ttl = .Some(hours * 3600)
-        if c.eff.expires_at is .Some(end) && now + hours * 3600 > end { ttl = .None }
+/// Parses the scope picker fields (`scope_mode`, `scope_stream`, `scope_subtree`) or falls back
+/// to the legacy single `scope` field when `scope_mode` is absent.
+priv fn typed_scope(form: [(str, str)]) -> Option<drip.ocap.CapScope> fails { ApiError } {
+    match value_of(form, "scope_mode") {
+        .Some("all") => .Some(drip.ocap.CapScope.everywhere()),
+        .Some("streams") => {
+            let keys: Vec<drip.domain.StreamKey> = []
+            for raw in values_of(form, "scope_stream") {
+                let t = raw.trim()
+                if !t.is_empty() { keys.push(stream_key(t)?) }
+            }
+            if keys.is_empty() { fail ApiError.bad("select at least one stream") }
+            .Some(drip.ocap.CapScope.streams_of(keys) catch { e => fail from_domain(e) })
+        },
+        .Some("subtree") => {
+            let .Some(raw) = value_of(form, "scope_subtree") else { fail ApiError.bad("enter an issue key for the subtree scope") }
+            .Some(drip.ocap.CapScope.subtree_of(node_key(raw)?))
+        },
+        .Some(other) => fail ApiError.bad("scope_mode must be 'all', 'streams' or 'subtree', not '${other}'"),
+        .None => match value_of(form, "scope") {
+            .Some(x) => .Some(scope_of(x)?),
+            .None => .None,
+        },
     }
+}
+
+/// Parses `ttl_hours` from a grant form: `"never"` asks for no expiry (strictly refused by kernel
+/// attenuation if the caller expires), `"parent"` or empty inherits the caller's expiry, and a
+/// positive integer gives hours (shortened to the caller's expiry when a preset outlives it).
+priv fn typed_ttl(form: [(str, str)], c: Caller, now: u64) -> TtlAsk fails { ApiError } {
+    let .Some(t) = value_of(form, "ttl_hours") else { return .Inherit }
+    if t.eq_ignore_ascii_case("never") { return .Never }
+    if t == "parent" { return .Inherit }
+    let hours = number("expiry", t)?
+    if hours == 0 || hours > MAX_CAP_TTL / 3600 { fail ApiError.bad("expiry must be from 1 to ${MAX_CAP_TTL / 3600} hours") }
+    if c.eff.expires_at is .Some(end) && now + hours * 3600 > end { return .Inherit }
+    .Seconds(hours * 3600)
+}
+
+/// The grant fields of the invite and bot forms.
+priv fn typed_grant(form: [(str, str)], c: Caller, now: u64) -> GrantAsk fails { ApiError } {
+    let ttl = typed_ttl(form, c, now)?
     let raw_display = (value_of(form, "display") ?? "").trim()
     let combined = match value_of(form, "handle") {
         .Some(raw_h) => {
@@ -910,10 +942,7 @@ priv fn typed_grant(form: [(str, str)], c: Caller, now: u64) -> GrantAsk fails {
     }
     GrantAsk {
         display: title_of(combined)?,
-        scope: match value_of(form, "scope") {
-            .Some(x) => .Some(scope_of(x)?),
-            .None => .None,
-        },
+        scope: typed_scope(form)?,
         rights: rights_of(values_of(form, "rights"))?,
         max_bot_depth: small("bot depth", value_of(form, "max_bot_depth") ?? "0")?,
         ttl,

@@ -1040,6 +1040,8 @@ pub enum ScopedFlaw {
     Sound
     /// Mints without `check_attenuation`.
     Unattenuated
+    /// Takes scopes that share a place for one inside the other.
+    Overlapping
     /// Never learns that a principal was revoked.
     AlwaysLive
     /// Checks expiry against the time it started at.
@@ -1049,23 +1051,28 @@ pub enum ScopedFlaw {
 pub const SCOPED_HORIZON: u8 = 2
 
 /// The places a scope can reach, one bit each: the workspace, stream AAA, AAA-1, its child AAA-2,
-/// stream BBB and BBB-1.
-pub const PLACES: u8 = 6
+/// stream BBB, BBB-1 and stream CCC.
+pub const PLACES: u8 = 7
+
+/// How many scopes the model hands out.
+priv const SCOPES: u8 = 8
 
 /// What each scope reaches, written out by hand: everywhere, stream AAA, subtree AAA-1, subtree
-/// AAA-2, stream BBB.
-priv const REACH: [u8; 5] = [63, 14, 12, 8, 48]
+/// AAA-2, stream BBB, streams AAA and BBB, streams BBB and CCC, and all three streams.
+priv const REACH: [u8; 8] = [127, 14, 12, 8, 48, 62, 112, 126]
 
-/// The model's two streams, once their names have parsed.
+/// The model's three streams, once their names have parsed.
 priv struct Places {
     a: drip.domain.StreamKey
     b: drip.domain.StreamKey
+    c: drip.domain.StreamKey
 }
 
 priv fn places() -> Option<Places> {
     let .Some(a) = (try drip.domain.StreamKey.parse("AAA")).ok() else { return .None }
     let .Some(b) = (try drip.domain.StreamKey.parse("BBB")).ok() else { return .None }
-    .Some(Places { a, b })
+    let .Some(c) = (try drip.domain.StreamKey.parse("CCC")).ok() else { return .None }
+    .Some(Places { a, b, c })
 }
 
 priv fn scope_at(at: Places, i: u8) -> drip.ocap.CapScope {
@@ -1074,9 +1081,15 @@ priv fn scope_at(at: Places, i: u8) -> drip.ocap.CapScope {
         1 => drip.ocap.CapScope.stream_only(at.a),
         2 => drip.ocap.CapScope.subtree_of(dag_key(at.a, 0)),
         3 => drip.ocap.CapScope.subtree_of(dag_key(at.a, 1)),
-        _ => drip.ocap.CapScope.stream_only(at.b),
+        4 => drip.ocap.CapScope.stream_only(at.b),
+        5 => some_streams([at.b.clone(), at.a.clone()]),
+        6 => some_streams([at.b.clone(), at.c.clone(), at.b.clone()]),
+        _ => some_streams([at.c.clone(), at.a.clone(), at.b.clone()]),
     }
 }
+
+/// A set that cannot be built stands for everywhere, which the hand-written table refutes.
+priv fn some_streams(list: Vec<drip.domain.StreamKey>) -> drip.ocap.CapScope { drip.ocap.CapScope.streams_of(list) ?? drip.ocap.CapScope.everywhere() }
 
 priv fn place_at(at: Places, i: u8) -> drip.ocap.Target {
     match i {
@@ -1085,7 +1098,8 @@ priv fn place_at(at: Places, i: u8) -> drip.ocap.Target {
         2 => .Node(dag_key(at.a, 0)),
         3 => .Node(dag_key(at.a, 1)),
         4 => .Stream(at.b.clone()),
-        _ => .Node(dag_key(at.b, 0)),
+        5 => .Node(dag_key(at.b, 0)),
+        _ => .Stream(at.c.clone()),
     }
 }
 
@@ -1118,7 +1132,7 @@ priv fn scoped_seed() -> Option<ScopedSeed> {
         let .Some(id) = cap_id(i) else { return .None }
         cap_ids.push(id)
     }
-    let scopes: Vec<drip.ocap.CapScope> = [scope_at(at, i) for i in 0u8..5]
+    let scopes: Vec<drip.ocap.CapScope> = [scope_at(at, i) for i in 0..SCOPES]
     let targets: Vec<drip.ocap.Target> = [place_at(at, i) for i in 0..PLACES]
     let dag = drip.state.Dag.new()
     for k in [dag_key(at.a, 0), dag_key(at.a, 1), dag_key(at.b, 0)] { dag.insert_node(k) }
@@ -1197,6 +1211,7 @@ priv fn kernel_mints(seed: ScopedSeed, s: ScopedState, from: u8, scope: u8, unti
     let now = told_time(s, flaw)
     let .Some(eff) = (try drip.ocap.resolve(w, seed.cap_ids[from.to_u64()], now)).ok() else { return false }
     if flaw == ScopedFlaw.Unattenuated { return true }
+    if flaw == ScopedFlaw.Overlapping { return (REACH[scope.to_u64()] & REACH[nib(s.scope, from).to_u64()]) != 0 }
     let req = drip.ocap.CapRequest { scope: seed.scopes[scope.to_u64()].clone(), rights: rights_of(7), max_bot_depth: 0, expires_at: expiry_of(until), kind: .Delegate }
     (try drip.ocap.check_attenuation(w, eff, req, now)).is_ok()
 }
@@ -1205,7 +1220,7 @@ priv fn scoped_actions(s: ScopedState, mut out: Vec<ScopedAct>) {
     if s.wrong { return }
     if s.n < MAX_CAPS {
         for from in 0..s.n {
-            for scope in 0u8..5 {
+            for scope in 0..SCOPES {
                 for until in 0u8..SCOPED_HORIZON + 1 {
                     // Bot 3 depends on the most people, so it stands for both bots.
                     for holder in [1u8, 3] { out.push(ScopedAct.Mint { from, scope, until, holder }) }
@@ -1305,7 +1320,7 @@ test "model: scoped, expiring delegation never escalates and dies with time or a
     let sp = verify.spec<ScopedModel, ScopedState, ScopedAct>(ScopedModel { seed, flaw: .Sound })
     let found = sp.try_explore(.{ name: "scoped-delegation" })
     if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } {
-        assert states == 29_256 && edges == 79_468 && depth == 7
+        assert states == 73_176 && edges == 199_080 && depth == 7
     } else {
         assert false
     }
@@ -1313,6 +1328,10 @@ test "model: scoped, expiring delegation never escalates and dies with time or a
 
 test "model: a mint that skips attenuation is caught widening a scope" {
     assert scoped_verdict(.Unattenuated) == "escalation"
+}
+
+test "model: a kernel that takes an overlap of streams for a subset is caught widening a scope" {
+    assert scoped_verdict(.Overlapping) == "escalation"
 }
 
 test "model: an authority that calls every principal live is caught honoring a revoked one" {

@@ -335,12 +335,14 @@ pub struct ClaimReadyBody {
 @std.Json(deny_unknown_fields)
 pub struct GrantBody {
     pub display: str
-    /// `*`, `stream:KEY` or `subtree:KEY-1`; the caller's own scope when absent.
+    /// `*`, `stream:KEY`, `streams:KEY,KEY` or `subtree:KEY-1`; the caller's own scope when absent.
     pub scope: Option<str>
     pub rights: Vec<str>
     pub max_bot_depth: u8 = 0
     /// Seconds to live; the caller's own expiry when absent.
     pub ttl: Option<u64>
+    /// Request no expiry (`expires_at: null`); strictly rejected by attenuation if the caller expires.
+    pub never_expires: bool = false
 }
 
 @derive(std.Json)
@@ -490,13 +492,25 @@ pub fn rights_of(names: Vec<str>) -> drip.ocap.CapRights fails { ApiError } {
     out
 }
 
-/// Parses `*`, `stream:KEY` or `subtree:KEY-1`.
+/// Parses `*`, `stream:KEY`, `streams:KEY,KEY` or `subtree:KEY-1`.
 pub fn scope_of(s: str) -> drip.ocap.CapScope fails { ApiError } {
     let t = s.trim()
     if t == "*" { return drip.ocap.CapScope.everywhere() }
     if t.starts_with("stream:") { return drip.ocap.CapScope.stream_only(stream_key(t[7..])?) }
+    if t.starts_with("streams:") { return drip.ocap.CapScope.parse(t) catch { e => fail from_domain(e) } }
     if t.starts_with("subtree:") { return drip.ocap.CapScope.subtree_of(node_key(t[8..])?) }
-    fail ApiError.bad("scope must be '*', 'stream:KEY' or 'subtree:KEY-1'")
+    fail ApiError.bad("scope must be '*', 'stream:KEY', 'streams:KEY,KEY' or 'subtree:KEY-1'")
+}
+
+/// What expiry a grant request asks for.
+@derive(Copy, Eq, Show)
+pub enum TtlAsk {
+    /// Inherit the caller's own expiry.
+    Inherit
+    /// Explicitly request no expiry (rejected by attenuation if the caller expires).
+    Never
+    /// Live for this many seconds from `now`.
+    Seconds(u64)
 }
 
 /// A grant to hand to someone else, parsed but not yet proven to attenuate the caller's.
@@ -505,22 +519,32 @@ pub struct GrantAsk {
     pub scope: Option<drip.ocap.CapScope>
     pub rights: drip.ocap.CapRights
     pub max_bot_depth: u8
-    pub ttl: Option<u64>
+    pub ttl: TtlAsk
 }
 
 pub fn GrantAsk.request(a: GrantAsk, eff: drip.ocap.Effective, kind: drip.ocap.MintKind, now: u64) -> drip.ocap.CapRequest fails { ApiError } {
     let expires_at: Option<u64> = match a.ttl {
-        .Some(t) => {
+        .Seconds(t) => {
             if t == 0 || t > MAX_CAP_TTL { fail ApiError.bad("ttl must be from 1 to ${MAX_CAP_TTL} seconds") }
             .Some(now + t)
         },
-        .None => eff.expires_at,
+        .Never => .None,
+        .Inherit => eff.expires_at,
     }
     drip.ocap.CapRequest { scope: a.scope.clone() ?? eff.scope.clone(), rights: a.rights, max_bot_depth: a.max_bot_depth, expires_at, kind }
 }
 
 priv fn grant_ask(req: http.Request) -> GrantAsk fails { ApiError } {
     let b = body_of<GrantBody>(req)?
+    let ttl: TtlAsk = if b.never_expires {
+        if b.ttl is .Some(_) { fail ApiError.bad("cannot set both ttl and never_expires") }
+        .Never
+    } else {
+        match b.ttl {
+            .Some(t) => .Seconds(t),
+            .None => .Inherit,
+        }
+    }
     GrantAsk {
         display: title_of(b.display)?,
         scope: match b.scope {
@@ -529,7 +553,7 @@ priv fn grant_ask(req: http.Request) -> GrantAsk fails { ApiError } {
         },
         rights: rights_of(b.rights)?,
         max_bot_depth: b.max_bot_depth,
-        ttl: b.ttl,
+        ttl,
     }
 }
 
@@ -769,8 +793,8 @@ priv fn read_agent_docs(st: drip.state.WorldState, now: u64, all: bool) -> Vec<A
 
 /// `spec`, narrowed to `scope` when it does not already name a place.
 pub fn read_narrow(scope: drip.ocap.CapScope, move spec: drip.views.ViewSpec) -> drip.views.ViewSpec {
-    if spec.stream is .None { spec.stream = scope.stream.clone() }
-    if spec.under_node is .None { spec.under_node = scope.subtree.clone() }
+    if spec.stream is .None { spec.stream = scope.only_stream() }
+    if spec.under_node is .None { spec.under_node = scope.subtree() }
     spec
 }
 
@@ -1219,19 +1243,19 @@ priv fn ServerState.command(s: ServerState, op: ApiOp, req: http.Request, c: Cal
 /// checks the right itself.
 pub fn ServerState.reach(s: ServerState, c: Caller, k: drip.domain.NodeKey) fails { ApiError } {
     if drip.ocap.covers(s.engine.state(), c.eff.scope, .Node(k.clone())) { return }
-    if c.eff.scope.stream is .None && c.eff.scope.subtree is .None { fail ApiError.not_found("node ${k.as_str()}") }
+    if c.eff.scope.is_everywhere() { fail ApiError.not_found("node ${k.as_str()}") }
     fail ApiError.outside(c.eff.scope, k.as_str())
 }
 
 /// Tells a caller who may read everything that `k` does not exist. The kernel answers for any other,
 /// and says the same whether or not it does.
 priv fn ServerState.known(s: ServerState, c: Caller, k: Option<drip.domain.NodeKey>) fails { ApiError } {
-    if c.eff.scope.stream is .Some(_) || c.eff.scope.subtree is .Some(_) || !c.eff.rights.has(.Read) { return }
+    if !c.eff.scope.is_everywhere() || !c.eff.rights.has(.Read) { return }
     if k is .Some(n) && s.engine.node(n) is .None { fail ApiError.not_found("node ${n.as_str()}") }
 }
 
 priv fn ServerState.known_scope(s: ServerState, c: Caller, scope: Option<drip.ocap.CapScope>) fails { ApiError } {
-    if scope is .Some(x) { s.known(c, x.subtree)? }
+    if scope is .Some(x) { s.known(c, x.subtree())? }
 }
 
 /// A part of the workspace the caller asked about, known to be in reach.
@@ -1245,7 +1269,7 @@ pub fn ServerState.place(s: ServerState, c: Caller, stream: Option<str>, under: 
     let out = Place { stream: .None, under: .None }
     if stream is .Some(t) {
         let k = stream_key(std.text.ascii_upper_str(t))?
-        if c.eff.scope.stream is .Some(mine) && mine != k { fail ApiError.outside(c.eff.scope, k.as_str()) }
+        if !c.eff.scope.allows_stream(k) { fail ApiError.outside(c.eff.scope, k.as_str()) }
         if s.engine.state().stream(k) is .None { fail s.no_stream(c, k) }
         out.stream = .Some(k)
     }
