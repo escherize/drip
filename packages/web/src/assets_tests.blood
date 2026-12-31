@@ -1,0 +1,117 @@
+namespace drip.web
+
+// `externalize` over real pages: nothing inline is left, every address it writes is a file of
+// `asset`, and what those files hold is what stood inline.
+
+//// Every page of the app, live and replayed, with forms, a gate and the control room.
+priv fn all_pages(move fx: WebFx) -> Vec<str> needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError, drip.views.ViewError } {
+    let gate = wmk(mut fx.eng, fx.root, .Some("DRIP-1"), "Ship it?", gate_label())?
+    let _ = wmk(mut fx.eng, fx.root, .None, "Ship v1", [drip.event.Label.of("kind", "milestone")])?
+    let out: Vec<str> = []
+    let now = drip.engine.Clock.now()
+    let live = founder_viewer(fx)
+    let past = founder_viewer(fx)
+    past.replay = .Some(ReplayStamp { seq: 3, last: fx.eng.state().seq(), at: now, root: "00", base: AGENTS_PATH })
+    for v in [live, past] {
+        out.append_move(replayable_pages(fx, v)?)
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        out.push(render_workspace_index(st, v, now).as_str())
+        out.push(render_board_view(st, v, fx.stream, now).as_str())
+        out.push(render_list_view(st, v, fx.stream, [], false, now).as_str())
+        out.push(render_event_log_view(st, events, v, now).as_str())
+        out.push(render_views_index(st, fx.eng.blobs(), v).as_str())
+        out.push(render_docs_view(st, v, fx.stream, .None, now).as_str())
+        out.push(render_policy_view(st, fx.eng.blobs(), v, fx.stream, .None, .None, now).as_str())
+        out.push(render_control(st, fx.eng.blobs(), events, v, .None, .None, now).as_str())
+        out.push(render_node_detail(st, fx.eng.blobs(), events, v, gate, now).as_str())
+        out.push(render_node_detail(st, fx.eng.blobs(), events, v, wk("DRIP-1")?, now).as_str())
+        out.push(render_invite_page(st, fx.invite.token.reveal(), now).as_str())
+    }
+    out.push(landing_page().as_str())
+    out.push(render_signin_page(.None, .None).as_str())
+    out
+}
+
+priv fn all_files() -> Vec<Asset> fails { NotFound } { [asset(file).get()? for file in asset_files()] }
+
+priv fn file_at(url: str) -> Asset fails { NotFound } { asset(std.text.replace(url, "${ASSETS_PATH}/", "")).get()? }
+
+/// The addresses in `html` that follow `before`.
+priv fn addresses(html: str, before: str) -> Vec<str> { [part.split("\"")[0].clone() for part in html.split(before)[1..]] }
+
+test "a served page holds no inline script or style, and links only files that exist" {
+    provide { drip.engine.TestKernel } {
+        let used: Set<str> = Set.new()
+        for inline in all_pages(web_setup()?)? {
+            let page = externalize(trusted_static(inline)).into_str()
+            for bad in ["<script>", "<style", " style=\"", "@import"] { assert !page.contains(bad) }
+            assert hits(page, "</script>") == hits(page, "<script src=\"")
+            for url in addresses(page, "<script src=\"") {
+                assert file_at(url)?.content_type.starts_with("text/javascript")
+                let _ = used.insert(url.clone())
+            }
+            let sheets = addresses(page, "<link rel=\"stylesheet\" href=\"")
+            assert sheets.len() == 1 || sheets.len() == 2
+            for url in sheets {
+                assert file_at(url)?.content_type.starts_with("text/css")
+                let _ = used.insert(url.clone())
+            }
+            // The scripts of the page are the ones it had, after the one that prepares it.
+            let had = hits(inline, "<script>")
+            assert hits(page, "<script src=\"") == if had == 0 && !inline.contains(" style=\"") { 0 } else { had + 1 }
+        }
+        // Each file is there for some page.
+        let idle: Vec<str> = [url.clone() for url in asset_urls() if !used.contains(url)]
+        assert std.text.join(idle, " ") == ""
+    }
+}
+
+test "a page with nothing of its own taken out is the page that was rendered" {
+    provide { drip.engine.TestKernel } {
+        for inline in all_pages(web_setup()?)? {
+            let page = externalize(trusted_static(inline)).into_str()
+            // Past the stylesheet, only the scripts and the name of `style` differ.
+            let want = std.text.replace(without_scripts(inline[inline.find("</style>")? + 8..]), " style=\"", " data-style=\"")
+            let rest = page[page.find("</head>")?..].clone()
+            for a in all_files()? { rest = std.text.replace(rest, "<script src=\"${ASSETS_PATH}/${a.file}\">", "") }
+            assert rest == want
+        }
+    }
+}
+
+test "a script that is not one of ours stays inline, where the policy stops it" {
+    let page = standalone_page("x", SafeHtml.empty(), trusted_static(LANDING_CSS), trusted_static("<p style=\"top:0\">a</p><script>alert(1)</script><script>${DAG_JS} </script>"))
+    let out = externalize(page).into_str()
+    assert out.contains("<p data-style=\"top:0\">a</p><script>alert(1)</script><script>${DAG_JS} </script></body>")
+    let foreign = standalone_page("x", SafeHtml.empty(), trusted_static("p{top:0}"), SafeHtml.empty())
+    assert externalize(foreign).as_str() == foreign.as_str()
+}
+
+test "each file is named after its content and keeps what stood inline" {
+    let files = all_files()?
+    let names: Set<str> = Set.new()
+    for a in files {
+        let parts = a.file.split(".")
+        assert parts.len() == 3 && parts[1] == a.hash && a.hash.len() == 16 && a.hash == content_hash(a.body)
+        assert names.insert(parts[0].clone()) || parts[0] == "landing"
+        assert !a.body.contains("textContent=old.textContent")
+    }
+    assert asset("app.js") is .None && asset("") is .None && asset("app.0000000000000000.js") is .None
+    assert file_at(BASE_CSS_URL)?.body == "${stylesheet()}${app_css()}"
+    // An `@import` counts only at the very start of a file.
+    assert hits(BASE_CSS, "@import") == 1 && BASE_CSS.starts_with("@import") && hits(LANDING_CSS, "@import") == 1 && LANDING_CSS.starts_with("@import") && !WORK_CSS.contains("@import")
+    assert file_at(DAG_JS_URL)?.body == "window.__drip.page(function(){\n${dag_script()}});\n"
+}
+
+test "the scrubber runs the scripts it swaps in from their files" {
+    // If this fails, `run` in `scrubber_script` has changed: `RERUN_INLINE` has to follow it.
+    assert hits(SCRUBBER_JS, RERUN_INLINE) == 1
+    let js = scrubber_file()
+    assert js.contains("window.__drip.again(old);") && js.contains(DAG_JS_URL) && js.contains(WINDOW_JS_URL)
+}
+
+test "the exported landing page keeps everything inline" {
+    let page = static_landing_page("https://example.org/r", "https://example.org/").as_str()
+    assert !page.contains(ASSETS_PATH) && !page.contains("data-style") && page.contains(LANDING_CSS) && page.contains("<script>${DAG_JS}</script>") && page.contains("<script>${LANDING_JS}</script>")
+}
