@@ -1,0 +1,399 @@
+namespace drip.tests
+
+test "stream access reports conceal whether an outside node exists" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Hidden")?
+        let scope = drip.ocap.CapScope.stream_only(sk("OTHER")?)
+        let st = fx.eng.state()
+        let eff = fx.eng.whoami(fx.root)?
+        let scoped = drip.ocap.Effective { scope, ..eff.clone() }
+        for key in [n, nk("DRIP-999")?] {
+            let report = drip.ocap.explain_access(st, scoped, .Node(key.clone()), 0)
+            assert report.summary == "denied: target ${key.as_str()} is outside scope stream:OTHER"
+            assert report.allowed_rights.is_empty()
+        }
+    }
+}
+
+test "subtree scopes require an existing root and its own stream" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let n = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Root")?
+        let st = fx.eng.state()
+        let all = drip.ocap.CapScope.everywhere()
+        assert drip.ocap.scope_within(st, drip.ocap.CapScope.subtree_of(n), all)
+        assert !drip.ocap.scope_within(st, drip.ocap.CapScope.subtree_of(nk("DRIP-999")?), all)
+        assert !drip.ocap.scope_within(st, drip.ocap.CapScope { subtree: .Some(n.clone()) }, all)
+        assert !drip.ocap.scope_within(st, drip.ocap.CapScope { stream: .Some(sk("OTHER")?), subtree: .Some(n) }, all)
+    }
+}
+
+priv fn broken_link(parent: drip.ocap.Capability, child: drip.ocap.Capability) -> str {
+    let world = drip.verify_tests.MiniWorld {
+        caps: [parent.clone(), child.clone()],
+        principals: [drip.ocap.Principal { id: parent.holder.clone(), kind: .Person, display: "Ada", revoked: false }],
+        dag: drip.state.Dag.new(),
+    }
+    match try drip.ocap.resolve(world, child.id, 10) {
+        .Err(.BrokenChain { why }) => why,
+        _ => "expected a broken chain",
+    }
+}
+
+test "resolution rejects each independently widened grant even if intersection would mask it" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let .Some(root) = fx.eng.state().capability(fx.root_cap) else { fail drip.engine.EngineError.Invalid { why: "missing root" } }
+        assert root.self_live(10)
+        let revoked = drip.ocap.Capability { revoked: true, ..root.clone() }
+        assert !revoked.self_live(10)
+        let parent = drip.ocap.Capability {
+            rights: worker_rights(), max_bot_depth: 2, expires_at: .Some(20),
+            scope: drip.ocap.CapScope.stream_only(fx.stream), ..root.clone()
+        }
+        assert parent.self_live(19)
+        assert !parent.self_live(20)
+        assert !parent.self_live(21)
+        let child = drip.ocap.Capability {
+            id: drip.domain.CapId.parse("cap_child")?, parent_cap: .Some(root.id.clone()), ..parent.clone()
+        }
+        assert broken_link(parent, drip.ocap.Capability { rights: root.rights, ..child.clone() }) == "cap_child widens rights"
+        assert broken_link(parent, drip.ocap.Capability { max_bot_depth: 3, ..child.clone() }) == "cap_child widens bot depth"
+        assert broken_link(parent, drip.ocap.Capability { expires_at: .None, ..child.clone() }) == "cap_child outlives its parent"
+        assert broken_link(parent, drip.ocap.Capability { expires_at: .Some(21), ..child.clone() }) == "cap_child outlives its parent"
+        assert broken_link(parent, drip.ocap.Capability { scope: root.scope.clone(), ..child.clone() }) == "cap_child escapes its parent scope"
+    }
+}
+
+test "resolution accepts MAX_CHAIN links with equal bounds and refuses one more" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let .Some(root) = fx.eng.state().capability(fx.root_cap) else { fail drip.engine.EngineError.Invalid { why: "missing root" } }
+        let world = drip.verify_tests.MiniWorld {
+            caps: [], principals: fx.eng.state().principals(), dag: drip.state.Dag.new(),
+        }
+        let parent: Option<drip.domain.CapId> = .None
+        for i in 0..=drip.ocap.MAX_CHAIN {
+            let id = drip.domain.CapId.parse("cap_link${i}")?
+            world.caps.push(drip.ocap.Capability { id: id.clone(), parent_cap: parent.clone(), expires_at: .Some(20), ..root.clone() })
+            if i + 1 == drip.ocap.MAX_CHAIN {
+                assert drip.ocap.resolve(world, id, 10)?.chain.len() == drip.ocap.MAX_CHAIN
+            }
+            if i == drip.ocap.MAX_CHAIN {
+                assert (try drip.ocap.resolve(world, id, 10)) is .Err(.BrokenChain { .. })
+            }
+            parent = .Some(id)
+        }
+    }
+}
+
+test "closed tasks can carry kind=task and unrelated labels with value gate" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let _ = fx.eng.run(fx.root, .CreateNode {
+            stream: fx.stream.clone(), parent: .None, title: etitle("Historical work")?,
+            labels: [label("kind", "task"), label("area", "gate"), label("status", "done")],
+        })?
+    }
+}
+
+test "approval limit counts the decision header and both newlines" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let subject = subject_of(fx.eng, fx.gate)
+        let exact = "x".repeat(drip.engine.MAX_BLOCK_BYTES - "approved (subject ${subject})\n\n".len())
+        let before = fx.eng.head()
+        assert (try decide(mut fx, fx.root, true, "${exact}x")) is .Err(.Invalid { .. })
+        assert fx.eng.head() == before
+        decide(mut fx, fx.root, true, exact)?
+    }
+}
+
+test "verify=1 protects creation, removal and direct closure by a bot" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("1")?
+        let bot = fx.coord.token
+        let closed = drip.engine.Command.CreateNode {
+            stream: fx.stream.clone(), parent: .None, title: etitle("Bypass")?,
+            labels: [label("verify", "1"), label("status", "done")],
+        }
+        assert verdict_refusal(try fx.eng.run(bot, closed)) == "guarded"
+        assert verdict_refusal(try fx.eng.run(bot, relabel(fx.task, [], ["verify"]))) == "guarded"
+        assert verdict_refusal(try fx.eng.run(bot, relabel(fx.task, [label("status", "done")], []))) == "guarded"
+
+        // A person can override quorum. Editing metadata on that closed version is still legal.
+        set_status(mut fx.eng, fx.root, fx.task, "done")?
+        let _ = fx.eng.run(bot, relabel(fx.task, [label("priority", "1")], []))?
+        assert verdict_refusal(try fx.eng.run(bot, relabel(fx.task, [label("verify", "2")], []))) == "guarded"
+    }
+}
+
+test "verdict limit counts the subject header and both newlines" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("1")?
+        let subject = fx.eng.state().verify_subject_seq(fx.task)
+        let exact = "x".repeat(drip.engine.MAX_BLOCK_BYTES - "PASS (subject ${subject})\n\n".len())
+        let before = fx.eng.head()
+        let oversized = try fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, comment: "${exact}x" })
+        assert oversized is .Err(.Invalid { .. })
+        assert fx.eng.head() == before
+        let _ = fx.eng.run(fx.v1.token, .RecordVerdict { node: fx.task.clone(), passed: true, comment: exact })?
+        assert node_of(fx.eng, fx.task)?.is_closed()
+    }
+}
+
+test "verdict authority must match both the verifier and the particular capability" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("1")?
+        let ask = request(drip.ocap.CapScope.stream_only(fx.stream), verify_rights(), 0, .Delegate)
+        let .Minted(second) = fx.eng.run(fx.root, .MintCapability { holder: fx.v1.bot.clone(), request: ask })? else {
+            fail drip.engine.EngineError.Invalid { why: "expected a second grant" }
+        }
+        let before = fx.eng.head()
+        let target = drip.ocap.Target.Node(fx.task.clone())
+        for token in [fx.v2.token, second.token] {
+            let other = fx.eng.authorize(token, .Verify, target)?
+            let auth = match move (try fx.eng.authorize(fx.v1.token, .Verify, target)) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    let _ = drip.proofs.consume_auth(move other)
+                    fail e
+                },
+            }
+            let proof = match move (try fx.eng.prove_verdict(auth, fx.task, .None, true)) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    let _ = drip.proofs.consume_auth(move auth)
+                    let _ = drip.proofs.consume_auth(move other)
+                    fail e
+                },
+            }
+            let _ = drip.proofs.consume_auth(move auth)
+            assert (try fx.eng.record_verdict(move other, move proof, "")) is .Err(.Forbidden { .. })
+            assert fx.eng.head() == before
+        }
+    }
+}
+
+priv fn policy_error(move r: Result<drip.proofs.PolicyProof, drip.policy.PolicyError>) -> Option<drip.policy.PolicyError> {
+    match move r {
+        .Ok(p) => {
+            let _ = drip.proofs.consume_policy(move p)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn proof_verdict_error(move r: Result<drip.proofs.VerdictProof, drip.proofs.VerdictError>) -> Option<drip.proofs.VerdictError> {
+    match move r {
+        .Ok(p) => {
+            let _ = drip.proofs.consume_verdict(move p)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn attenuation_error(move r: Result<drip.proofs.AttenuationProof, drip.ocap.AuthError>) -> Option<drip.ocap.AuthError> {
+    match move r {
+        .Ok(p) => {
+            let _ = drip.proofs.consume_attenuation(move p)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+test "approved proposal binds the exact policy digest at proof minting" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let proposed = drip.policy.pr_review_preset_policy()
+        let .Node(gate) = fx.eng.run(fx.root, .ProposePolicy {
+            stream: fx.stream.clone(), policy: proposed.clone(), summary: "Review changes",
+        })? else { fail drip.engine.EngineError.Invalid { why: "expected proposal gate" } }
+        let _ = fx.eng.run(fx.root, .DecideGate {
+            gate: gate.clone(), approved: true, subject_seq: subject_of(fx.eng, gate), comment: "",
+        })?
+        let auth = fx.eng.authorize(fx.root, .Write, .Stream(fx.stream.clone()))?
+        let now = drip.engine.Clock.now()
+        let changed = drip.policy.empty_policy()
+        let refused = policy_error(try drip.proofs.prove_policy_from_gate(fx.eng.state(), auth, fx.stream, gate, changed, proposed.digest(), now))
+        let accepted = policy_error(try drip.proofs.prove_policy_from_gate(fx.eng.state(), auth, fx.stream, gate, proposed, proposed.digest(), now))
+        let _ = drip.proofs.consume_auth(move auth)
+        assert refused is .Some(.DigestMismatch { .. })
+        assert accepted.is_none()
+    }
+}
+
+test "policy save, clear and gate application each need write on the exact stream" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let now = drip.engine.Clock.now()
+        let policy = drip.policy.default_workflow_policy()
+        for wrong_right in [true, false] {
+            let right = if wrong_right { drip.ocap.Right.Read } else { drip.ocap.Right.Write }
+            let target = if wrong_right { drip.ocap.Target.Stream(fx.stream.clone()) } else { drip.ocap.Target.Node(fx.gate.clone()) }
+            let auth = fx.eng.authorize(fx.root, right, target)?
+            let save = policy_error(try drip.proofs.prove_policy_human(fx.eng.state(), auth, fx.stream, policy, now))
+            let clear = policy_error(try drip.proofs.prove_policy_clear(fx.eng.state(), auth, fx.stream, now))
+            let apply = policy_error(try drip.proofs.prove_policy_from_gate(fx.eng.state(), auth, fx.stream, fx.gate, policy, policy.digest(), now))
+            let _ = drip.proofs.consume_auth(move auth)
+            assert save is .Some(.Auth(.Mismatch { .. }))
+            assert clear is .Some(.Auth(.Mismatch { .. }))
+            assert apply is .Some(.Auth(.Mismatch { .. }))
+        }
+    }
+}
+
+test "attenuation needs grant for delegation and spawn-bot for a bot" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let scope = drip.ocap.CapScope.stream_only(fx.stream)
+        let now = drip.engine.Clock.now()
+        for delegate in [true, false] {
+            let right = if delegate { drip.ocap.Right.SpawnBot } else { drip.ocap.Right.Grant }
+            let kind = if delegate { drip.ocap.MintKind.Delegate } else { drip.ocap.MintKind.BotSpawn }
+            let auth = fx.eng.authorize(fx.root, right, .Stream(fx.stream.clone()))?
+            let refused = attenuation_error(try drip.proofs.prove_attenuation(fx.eng.state(), auth, request(scope, worker_rights(), 0, kind), now))
+            let _ = drip.proofs.consume_auth(move auth)
+            assert refused is .Some(.MissingRight { .. })
+        }
+    }
+}
+
+test "verdict minting needs verify on the exact node" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("1")?
+        let now = drip.engine.Clock.now()
+        let other = mk_verified(mut fx.eng, fx.root, fx.stream, .None, "Other", "1")?
+        for wrong_right in [true, false] {
+            let right = if wrong_right { drip.ocap.Right.Read } else { drip.ocap.Right.Verify }
+            let key = if wrong_right { fx.task.clone() } else { other.clone() }
+            let auth = fx.eng.authorize(fx.v1.token, right, .Node(key))?
+            let refused = proof_verdict_error(try drip.proofs.prove_verdict(fx.eng.state(), auth, fx.task, .None, true, now))
+            let _ = drip.proofs.consume_auth(move auth)
+            assert refused is .Some(.Auth(.Mismatch { .. }))
+        }
+    }
+}
+
+test "a closed verified task and an open gate with verify=1 both refuse verdicts" {
+    provide { drip.engine.TestKernel } {
+        let fx = verify_setup("1")?
+        let gate = mk_gate(mut fx.eng, fx.root, fx.stream, .None)?
+        let _ = fx.eng.run(fx.root, relabel(gate, [label("verify", "1")], []))?
+        set_status(mut fx.eng, fx.root, fx.task, "done")?
+        assert node_of(fx.eng, gate)?.is_gate() && !node_of(fx.eng, gate)?.is_closed()
+        for node in [gate, fx.task] {
+            assert node_of(fx.eng, node)?.verify_required() == 1
+            let auth = fx.eng.authorize(fx.v1.token, .Verify, .Node(node.clone()))?
+            let refused = proof_verdict_error(try drip.proofs.prove_verdict(fx.eng.state(), auth, node, .None, true, drip.engine.Clock.now()))
+            let _ = drip.proofs.consume_auth(move auth)
+            assert refused is .Some(.NotVerifiable { .. })
+        }
+    }
+}
+
+priv fn proof_branch(name: str) -> Fx fails { drip.engine.EngineError, drip.domain.DomainError } {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let _ = mk_gate(mut fx.eng, fx.root, fx.stream, .None)?
+        let _ = mk_verified(mut fx.eng, fx.root, fx.stream, .None, name, "1")?
+        fx
+    }
+}
+
+test "authorization cannot cross log forks at equal sequence numbers" {
+    let left = proof_branch("Left")?
+    let right = proof_branch("Right")?
+    assert left.eng.seq() == right.eng.seq() && left.eng.head() != right.eng.head()
+    let st = right.eng.state()
+    let stream = left.stream
+    let gate = nk("DRIP-1")?
+    let task = nk("DRIP-2")?
+    let now = drip.engine.MANUAL_EPOCH
+    let policy = drip.policy.default_workflow_policy()
+    let req = request(drip.ocap.CapScope.stream_only(stream), worker_rights(), 0, .Delegate)
+
+    let grant = drip.proofs.authorize(left.eng.state(), left.root, .Grant, .Workspace, now)?
+    let delegation = attenuation_error(try drip.proofs.prove_attenuation(st, grant, req, now))
+    let _ = drip.proofs.consume_auth(move grant)
+    assert delegation is .Some(.StaleProof { .. })
+
+    let write = drip.proofs.authorize(left.eng.state(), left.root, .Write, .Stream(stream.clone()), now)?
+    let save = policy_error(try drip.proofs.prove_policy_human(st, write, stream, policy, now))
+    let clear = policy_error(try drip.proofs.prove_policy_clear(st, write, stream, now))
+    let apply = policy_error(try drip.proofs.prove_policy_from_gate(st, write, stream, gate, policy, policy.digest(), now))
+    let _ = drip.proofs.consume_auth(move write)
+    assert save is .Some(.Auth(.StaleProof { .. }))
+    assert clear is .Some(.Auth(.StaleProof { .. }))
+    assert apply is .Some(.Auth(.StaleProof { .. }))
+
+    let decide = drip.proofs.authorize(left.eng.state(), left.root, .Write, .Node(gate.clone()), now)?
+    let approval = approval_refusal(try drip.proofs.prove_approval(st, decide, gate, subject_of(right.eng, gate), now))
+    let _ = drip.proofs.consume_auth(move decide)
+    assert approval is .Some(.Auth(.StaleProof { .. }))
+
+    let verify = drip.proofs.authorize(left.eng.state(), left.root, .Verify, .Node(task.clone()), now)?
+    let verdict = proof_verdict_error(try drip.proofs.prove_verdict(st, verify, task, .None, true, now))
+    let _ = drip.proofs.consume_auth(move verify)
+    assert verdict is .Some(.Auth(.StaleProof { .. }))
+}
+
+test "a claim proof binds the holder even when another writer knows the live fence" {
+    provide { drip.engine.TestKernel } {
+        let fx = gate_setup()?
+        let _ = fx.eng.run(fx.root, .AcquireClaim { node: fx.task.clone(), ttl: 60 })?
+        let now = drip.engine.Clock.now()
+        let .Some(c) = fx.eng.state().live_claim(fx.task, now) else {
+            fail drip.engine.EngineError.Invalid { why: "expected a live claim" }
+        }
+        let auth = fx.eng.authorize(fx.ann, .Write, .Node(fx.task.clone()))?
+        let result = try drip.proofs.prove_claim_held_fenced(fx.eng.state(), auth, fx.task, .Some(c.fence), now)
+        let _ = drip.proofs.consume_auth(move auth)
+        match move result {
+            .Ok(p) => {
+                let _ = drip.proofs.consume_claim(move p)
+                assert false
+            },
+            .Err(e) => { assert e is .NotHolder { .. } },
+        }
+    }
+}
+
+test "a fresh child needs a real parent in its own stream" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let st = fx.eng.state()
+        let missing = dag_refusal(try drip.proofs.prove_fresh_node(st, fx.stream, .Some(nk("DRIP-999")?)))
+        let foreign = dag_refusal(try drip.proofs.prove_fresh_node(st, fx.stream, .Some(nk("OTHER-1")?)))
+        assert missing is .Some(.UnknownNode { .. })
+        assert foreign is .Some(.CrossStreamParent { .. })
+    }
+}
+
+test "a missing parent revokes a chain even when the leaf is live" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let .Some(root) = fx.eng.state().capability(fx.root_cap) else { fail drip.engine.EngineError.Invalid { why: "missing root" } }
+        let orphan = drip.ocap.Capability { parent_cap: .Some(drip.domain.CapId.parse("cap_missing")?), ..root.clone() }
+        let world = drip.verify_tests.MiniWorld {
+            caps: [orphan], principals: fx.eng.state().principals(), dag: drip.state.Dag.new(),
+        }
+        assert drip.ocap.chain_unrevoked(fx.eng.state(), fx.root_cap)
+        assert !drip.ocap.chain_unrevoked(world, fx.root_cap)
+    }
+}
+
+test "zero spawn depth reports exhausted authority even for a leaf request" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let eff = fx.eng.whoami(fx.root)?
+        let exhausted = drip.ocap.Effective { max_bot_depth: 0, ..eff.clone() }
+        let req = request(eff.scope, worker_rights(), 0, .BotSpawn)
+        let result = try drip.ocap.check_attenuation(fx.eng.state(), exhausted, req, drip.engine.Clock.now())
+        assert result is .Err(.Escalation { why }) && why == "parent has no bot depth left"
+    }
+}
