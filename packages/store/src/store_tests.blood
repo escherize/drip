@@ -786,3 +786,54 @@ test "stream archive and unarchive roundtrip through SQLite and preserve Merkle 
         }
     }
 }
+
+test "headers of old scopes decode as before, and those of several streams only when canonical" {
+    let hasher = drip.event.new_hasher()
+    let actor = drip.domain.PrincipalId.parse("p_ada")?
+    // What v0.10 wrote for the two scope fields, and what several streams add to that.
+    for (label, spelled) in [
+        ("*", "4:none;4:none;"), ("stream:DRIP", "4:some;4:DRIP;4:none;"),
+        ("subtree:DRIP-1", "4:some;4:DRIP;4:some;6:DRIP-1;"), ("streams:DRIP,OPS", "4:some;8:DRIP,OPS;4:none;"),
+    ] {
+        let kind = drip.event.EventKind.CapabilityMinted {
+            cap: drip.domain.CapId.parse("cap_1")?, holder: actor.clone(), parent: .None, scope: drip.ocap.CapScope.parse(label)?,
+            rights: drip.ocap.CapRights { read: true }, max_bot_depth: 0, expires_at: .None,
+            token_hash: drip.domain.RawToken.parse("drip_testtokentesttokentesttokentest1")?.hash(),
+        }
+        let draft = drip.event.Draft { at: 1, actor: actor.clone(), cap: .None, kind, payload_hash: drip.event.empty_payload() }
+        let e = drip.event.seal(0, move draft, drip.event.genesis_prev(), mut hasher)
+        let text = encode_header(e)?
+        assert text.contains("5:p_ada;4:none;${spelled}1:1;")
+        let row = EventRow { seq: ordinal(0), header: text.clone(), event_hash: e.hash.to_hex(), merkle_root: e.root.to_hex() }
+        assert decode_event(row)? == e
+        for wrong in ["4:some;8:OPS,DRIP;4:none;", "4:some;9:DRIP,DRIP;4:none;", "4:some;0:;4:none;", "4:some;3:OPS;4:some;6:DRIP-1;", "4:none;4:some;6:DRIP-1;", "4:some;8:DRIP,OPS;4:some;6:DRIP-1;"] {
+            assert (try decode_event(EventRow { header: text.replace(spelled, wrong), ..row.clone() })).is_err()
+        }
+    }
+}
+
+test "a grant over several streams survives a reopen and a verified replay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let dir = std.r#test.TempDir.with_prefix("drip-streams-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "events.db")
+        let reach = drip.ocap.CapScope.parse("streams:OPS,DRIP")?
+        let (token, root) = provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            let boot = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("Ada")?)?
+            let request = drip.ocap.CapRequest {
+                scope: reach.clone(), rights: drip.ocap.CapRights { read: true }, max_bot_depth: 0,
+                expires_at: .Some(drip.engine.MANUAL_EPOCH + 60), kind: .BotSpawn,
+            }
+            let .Spawned(bot) = eng.run(boot.token, .SpawnBot { display: drip.domain.NonEmptyTitle.parse("Bot")?, request })? else {
+                fail drip.engine.EngineError.Invalid { why: "missing bot" }
+            }
+            (bot.token, eng.root())
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let eng = drip.engine.Engine.open()?
+            assert eng.root() == root && eng.whoami(token)?.scope == reach
+            assert verify_full_replay()?.root == root
+        }
+    }
+}

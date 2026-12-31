@@ -32,7 +32,7 @@ Every actor is a `Principal`:
 
 A `Capability` carries:
 - `id: CapId`, `holder: PrincipalId`, `parent_cap: Option<CapId>`
-- `scope: CapScope { stream: Option<StreamKey>, subtree: Option<NodeKey> }`
+- `scope: CapScope`: `Everywhere` (`*`), `Streams(set)` (`stream:A`, or `streams:A,B` sorted and without repeats; never empty) or `Subtree(root)` (`subtree:A-1`, whose key implies its stream)
 - `rights: CapRights { read, write, claim, spawn_issue, spawn_bot, grant, redact, manage_views }`
 - `max_bot_depth: u8`: maximum remaining delegation hops (`0` means leaf worker; cannot spawn child bots)
 - `expires_at: Option<u64>`: optional Unix epoch seconds expiration
@@ -42,12 +42,19 @@ A `Capability` carries:
 Minting a child capability (for an invited person, a personal bot, or a bot spawning a child-bot) is legal **if and only if**:
 1. `parent` is live (not revoked, not expired, and every ancestor capability and holder up to the root is live).
 2. Scope narrows monotonically:
-   - If `parent.scope.stream == Some(s)`, `child.scope.stream` MUST be `Some(s)`.
-   - If `parent.scope.subtree == Some(root)`, `child.scope.subtree` MUST be `Some(node)` where `node == root` or `node` is a live descendant of `root` in the current DAG.
-   - If `parent.scope.subtree == None`, `child.scope.subtree` MAY be `None` or `Some(any_node_in_stream)`.
+   - Under `Everywhere`, any scope is legal.
+   - Under `Streams(S)`, `child` MUST be `Streams(S')` with `S'` a non-empty subset of `S`, or `Subtree(node)` with the stream of `node` in `S`.
+   - Under `Subtree(root)`, `child` MUST be `Subtree(node)` where `node == root` or `node` is a live descendant of `root` in the current DAG.
+   - The root of a `Subtree` MUST exist.
 3. Rights narrow monotonically: for every right bit `r`, `child.rights[r] => parent.rights[r]`.
 4. Delegation depth strictly decreases when spawning a bot: `parent.max_bot_depth > 0` and `child.max_bot_depth < parent.max_bot_depth`.
 5. Expiration narrows monotonically: if `parent.expires_at == Some(t_p)`, `child.expires_at` MUST be `Some(t_c)` with `t_c <= t_p`.
+
+A parent may hold more streams than its child. What the child reads never names them: the scope of a capability above its own is cut to the child's streams, and the event that minted such a capability stays out of its log.
+
+In an event header, a set of streams takes the field that one stream always had, joined by commas (`A,B`). A scope of at most one stream therefore keeps its old bytes and hash. Versions up to v0.10 cannot open a log that holds a grant over several streams.
+
+**Token prefix:** the token of a bot whose scope is not `*` and which expires begins with `drip_bot_`, every other one with `drip_` alone. The prefix is a hint for people and secret scanners. No authority follows from it.
 
 ### Transitive Live Revocation
 Every authorization check resolves the full chain `cap -> parent_cap -> ... -> root`:

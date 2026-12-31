@@ -1,0 +1,268 @@
+/// Tests for capabilities that reach several streams, and for the `drip_bot_` mark on the tokens of
+/// bots that are scoped and expire.
+namespace drip.tests
+
+priv fn streams(names: Vec<str>) -> Vec<drip.domain.StreamKey> fails { drip.domain.DomainError } {
+    let out: Vec<drip.domain.StreamKey> = []
+    for n in names { out.push(sk(n)?) }
+    out
+}
+
+priv fn scope_of(text: str) -> drip.ocap.CapScope fails { drip.domain.DomainError } { drip.ocap.CapScope.parse(text)? }
+
+/// Three streams with one issue each: `DRIP-1`, `OPS-1` and `SEC-1`.
+priv fn three_streams() -> Fx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError, drip.domain.DomainError } {
+    let fx = setup()?
+    for name in ["OPS", "SEC"] {
+        let _ = fx.eng.run(fx.root, .CreateStream { key: sk(name)?, title: title("Stream ${name}")? })?
+    }
+    for name in ["DRIP", "OPS", "SEC"] { let _ = mk_node(mut fx.eng, fx.root, sk(name)?, .None, "First of ${name}")? }
+    fx
+}
+
+// ---------------------------------------------------------------------------------------------
+// The set itself
+// ---------------------------------------------------------------------------------------------
+
+test "scopes parse to one canonical form, which their label spells" {
+    for (given, want) in [
+        ("*", "*"), (" * ", "*"), ("stream:DRIP", "stream:DRIP"), ("subtree:DRIP-42", "subtree:DRIP-42"),
+        ("streams:DRIP", "stream:DRIP"), ("streams:DRIP,DRIP", "stream:DRIP"),
+        ("streams:OPS,DRIP", "streams:DRIP,OPS"), ("streams:SEC, DRIP ,OPS,DRIP", "streams:DRIP,OPS,SEC"),
+    ] {
+        let s = scope_of(given)?
+        assert s.label() == want
+        assert scope_of(want)? == s
+    }
+    assert scope_of("streams:OPS,DRIP")? == drip.ocap.CapScope.streams_of(streams(["DRIP", "OPS", "DRIP"])?)?
+    for bad in ["", "DRIP", "stream:", "streams:", "streams: ", "streams:,", "streams:DRIP,", "streams:DRIP,,OPS", "streams:drip", "stream:DRIP,OPS", "subtree:DRIP", "streams:DRIP-1"] {
+        assert (try scope_of(bad)).is_err()
+    }
+    assert (try drip.ocap.CapScope.streams_of([])).is_err()
+}
+
+test "a scope says which streams it reaches" {
+    let both = scope_of("streams:OPS,DRIP")?
+    assert both.streams() == streams(["DRIP", "OPS"])? && both.only_stream() is .None && both.subtree() is .None && !both.is_everywhere()
+    assert both.allows_stream(sk("DRIP")?) && both.allows_stream(sk("OPS")?) && !both.allows_stream(sk("SEC")?)
+    let one = scope_of("subtree:OPS-1")?
+    assert one.only_stream() == .Some(sk("OPS")?) && one.subtree() == .Some(nk("OPS-1")?) && !one.allows_stream(sk("DRIP")?)
+    let all = drip.ocap.CapScope.everywhere()
+    assert all.is_everywhere() && all.allows_stream(sk("SEC")?) && all.streams().is_empty() && all.only_stream() is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compatibility with logs that already exist
+// ---------------------------------------------------------------------------------------------
+
+/// The header bytes of a mint with scope `s`.
+priv fn minted_bytes(s: drip.ocap.CapScope) -> str fails { drip.domain.DomainError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    let kind = drip.event.EventKind.CapabilityMinted {
+        cap: drip.domain.CapId.parse("cap_1")?, holder: drip.domain.PrincipalId.parse("p_1")?, parent: .None, scope: s.clone(),
+        rights: drip.ocap.CapRights { read: true }, max_bot_depth: 0, expires_at: .None,
+        token_hash: drip.domain.TokenHash.parse(std.text.repeat("a", 64))?,
+    }
+    kind.encode_into(mut b)
+    b.to_str()?
+}
+
+test "scopes of at most one stream keep the bytes that old logs were hashed over" {
+    let digest = std.text.repeat("a", 64)
+    // Written out from the v0.10 encoding: a field for the stream, then one for the subtree.
+    for (label, spelled) in [
+        ("*", "4:none;4:none;"),
+        ("stream:DRIP", "4:some;4:DRIP;4:none;"),
+        ("subtree:DRIP-42", "4:some;4:DRIP;4:some;7:DRIP-42;"),
+        ("streams:OPS,DRIP", "4:some;8:DRIP,OPS;4:none;"),
+    ] {
+        assert minted_bytes(scope_of(label)?)? == "16:CapabilityMinted;5:cap_1;3:p_1;4:none;${spelled}1:1;1:0;4:none;64:${digest};"
+    }
+}
+
+test "the fields of a header read back as the scope that wrote them, and only in canonical form" {
+    for label in ["*", "stream:DRIP", "subtree:DRIP-42", "streams:DRIP,OPS", "streams:DRIP,OPS,SEC"] {
+        let s = scope_of(label)?
+        assert drip.ocap.CapScope.from_fields(s.stream_field(), s.subtree())? == s
+    }
+    assert drip.ocap.CapScope.from_fields(.Some("DRIP"), .None)? == drip.ocap.CapScope.streams_of(streams(["DRIP"])?)?
+    for bad in ["", "OPS,DRIP", "DRIP,DRIP", "DRIP, OPS", " DRIP", "DRIP,", "drip"] {
+        assert (try drip.ocap.CapScope.from_fields(.Some(bad.clone()), .None)).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attenuation
+// ---------------------------------------------------------------------------------------------
+
+test "scopes are ordered as sets of streams with subtrees below" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let _ = mk_node(mut fx.eng, fx.root, fx.stream, .Some(nk("DRIP-1")?), "Child")?
+        let st = fx.eng.state()
+        // Child, parent, and whether the child is within the parent.
+        for (child, parent, within) in [
+            ("streams:DRIP,OPS", "*", true), ("*", "streams:DRIP,OPS", false),
+            ("streams:DRIP,OPS", "streams:DRIP,OPS", true), ("stream:OPS", "streams:DRIP,OPS", true),
+            ("streams:DRIP,OPS", "streams:DRIP,OPS,SEC", true), ("streams:DRIP,OPS,SEC", "streams:DRIP,OPS", false),
+            ("streams:DRIP,OPS", "stream:DRIP", false), ("streams:DRIP,SEC", "streams:DRIP,OPS", false),
+            ("stream:SEC", "streams:DRIP,OPS", false),
+            ("subtree:OPS-1", "streams:DRIP,OPS", true), ("subtree:SEC-1", "streams:DRIP,OPS", false),
+            ("subtree:OPS-99", "streams:DRIP,OPS", false), ("subtree:OPS-99", "*", false),
+            ("subtree:DRIP-2", "subtree:DRIP-1", true), ("subtree:DRIP-1", "subtree:DRIP-2", false),
+            ("streams:DRIP,OPS", "subtree:DRIP-1", false), ("stream:DRIP", "subtree:DRIP-1", false),
+        ] {
+            assert drip.ocap.scope_within(st, scope_of(child)?, scope_of(parent)?) == within
+        }
+    }
+}
+
+test "a bot over two streams hands on any part of them and nothing else" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let lead = spawn(mut fx.eng, fx.root, "lead", scope_of("streams:DRIP,OPS")?, worker_rights().with(.SpawnBot), 2)?
+        for ok in ["streams:OPS,DRIP", "stream:OPS", "subtree:DRIP-1"] {
+            let child = spawn(mut fx.eng, lead.token, "ok-${ok}", scope_of(ok)?, worker_rights(), 0)?
+            assert fx.eng.whoami(child.token)?.scope == scope_of(ok)?
+        }
+        for no in ["*", "streams:DRIP,OPS,SEC", "streams:DRIP,SEC", "stream:SEC", "subtree:SEC-1", "subtree:SEC-99", "subtree:OPS-99"] {
+            let r = try spawn(mut fx.eng, lead.token, "no-${no}", scope_of(no)?, worker_rights(), 0)
+            assert r is .Err(.Auth(.OutOfScope { why })) && why == drip.ocap.OUTSIDE_SCOPE
+        }
+        // The same through the lattice check itself, past the authorization before it.
+        let eff = fx.eng.whoami(lead.token)?
+        for (asked, fits) in [("stream:DRIP", true), ("subtree:OPS-1", true), ("streams:DRIP,SEC", false), ("subtree:SEC-1", false)] {
+            let r = try drip.ocap.check_attenuation(fx.eng.state(), eff, request(scope_of(asked)?, worker_rights(), 0, .BotSpawn), 0)
+            if fits { assert r.is_ok() } else { assert r is .Err(.Escalation { .. }) }
+        }
+    }
+}
+
+test "a capability over two streams acts in both, not in the third, and dies with its parent" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let lead = spawn(mut fx.eng, fx.root, "lead", scope_of("streams:DRIP,OPS")?, worker_rights().with(.SpawnBot), 2)?
+        let child = spawn(mut fx.eng, lead.token, "child", scope_of("streams:DRIP,OPS")?, worker_rights(), 0)?
+        for name in ["DRIP", "OPS"] { let _ = mk_node(mut fx.eng, child.token, sk(name)?, .None, "More")? }
+        assert (try mk_node(mut fx.eng, child.token, sk("SEC")?, .None, "More")) is .Err(.Auth(.OutOfScope { .. }))
+        // Ready work is taken from either stream, and never from the third.
+        for done in ["DRIP-1", "DRIP-2", "OPS-2"] { set_status(mut fx.eng, fx.root, nk(done)?, "done")? }
+        let grab = drip.engine.Command.ClaimReady { stream: .None, under: .None, labels: [], ttl: 60 }
+        assert fx.eng.run(child.token, grab)? is .Claimed(c) && c.node == nk("OPS-1")?
+        assert (try fx.eng.run(child.token, grab)) is .Err(.NotFound { .. })
+        let _ = fx.eng.run(fx.root, .RevokeCapability { cap: lead.cap })?
+        assert (try fx.eng.whoami(child.token)).is_err()
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a reader of some streams learns
+// ---------------------------------------------------------------------------------------------
+
+test "explaining access says the same of a hidden target as of one that does not exist" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let bot = spawn(mut fx.eng, fx.root, "bot", scope_of("streams:DRIP,OPS")?, worker_rights(), 0)?
+        let eff = fx.eng.whoami(bot.token)?
+        for seen in ["DRIP", "OPS", "DRIP-1", "OPS-1"] {
+            let r = drip.ocap.explain_access(fx.eng.state(), eff, drip.ocap.AccessTarget.parse(seen)?, 0)
+            assert r.in_scope && r.allowed_rights == ["read", "write", "claim", "spawn_issue"] && r.scope == "streams:DRIP,OPS"
+        }
+        // SEC and SEC-1 exist. The others do not, in a stream of the set or out of it.
+        for hidden in ["SEC", "GHOST", "SEC-1", "SEC-99", "GHOST-1", "OPS-99"] {
+            let r = drip.ocap.explain_access(fx.eng.state(), eff, drip.ocap.AccessTarget.parse(hidden)?, 0)
+            assert !r.in_scope && r.allowed_rights.is_empty() && r.claim_note is .None
+            assert r.summary == "denied: target ${hidden} is outside scope streams:DRIP,OPS"
+        }
+    }
+}
+
+test "a reader of two of three streams sees those two alone" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let viewer = spawn(mut fx.eng, fx.root, "viewer", scope_of("streams:DRIP,OPS")?, drip.ocap.CapRights { read: true }, 0)?
+        let _ = spawn(mut fx.eng, fx.root, "stranger", scope_of("streams:OPS,SEC")?, worker_rights(), 0)?
+        let peer = spawn(mut fx.eng, fx.root, "peer", scope_of("stream:OPS")?, worker_rights(), 0)?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: nk("DRIP-1")?, to: nk("OPS-1")?, kind: .Blocks })?
+        assert agrees(fx.eng, viewer.token)? is .None
+        let eff = fx.eng.whoami(viewer.token)?
+        let seen = fx.eng.state().project(fx.eng.blobs(), drip.state.Reach.of(fx.eng.state(), eff), eff.holder, STUB)
+        assert [s.key.as_str() for s in seen.streams()] == ["DRIP", "OPS"]
+        assert [n.title.clone() for n in seen.nodes()] == ["First of DRIP", "First of OPS"]
+        assert seen.dag().blockers(nk("OPS-1")?) == [nk("DRIP-1")?]
+        assert [c.scope.label() for c in seen.capabilities()] == ["*", "streams:DRIP,OPS", "stream:OPS"]
+        assert seen.principal(peer.bot) is .Some(_)
+
+        // A link into the third stream brings a stub without a title, which no view lists.
+        let _ = fx.eng.run(fx.root, .AddEdge { from: nk("SEC-1")?, to: nk("DRIP-1")?, kind: .Blocks })?
+        assert agrees(fx.eng, viewer.token)? is .None
+        let linked = fx.eng.state().project(fx.eng.blobs(), drip.state.Reach.of(fx.eng.state(), eff), eff.holder, STUB)
+        assert linked.node(nk("SEC-1")?) is .Some(n) && n.title == STUB && n.is_stub()
+        assert !linked.is_ready(nk("DRIP-1")?, 0)
+        let .Some(spec) = drip.views.builtin("list") else { fail drip.engine.EngineError.NotFound { what: "list" } }
+        let .Nodes { groups, .. } = drip.views.eval_nodes(linked, spec, 0) else { fail drip.engine.EngineError.NotFound { what: "nodes" } }
+        let listed: Vec<str> = []
+        for g in groups {
+            for row in g.rows { listed.push(row.key.as_str()) }
+        }
+        listed.sort()
+        assert listed == ["DRIP-1", "OPS-1"]
+    }
+}
+
+test "a reader is not told of the streams that the capabilities above theirs also reach" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let lead = spawn(mut fx.eng, fx.root, "lead", scope_of("streams:DRIP,OPS,SEC")?, worker_rights().with(.SpawnBot), 2)?
+        for (confined, shown) in [("streams:DRIP,OPS", "streams:DRIP,OPS"), ("stream:OPS", "stream:OPS"), ("subtree:DRIP-1", "stream:DRIP")] {
+            let child = spawn(mut fx.eng, lead.token, "child-${confined}", scope_of(confined)?, worker_rights(), 0)?
+            assert agrees(fx.eng, child.token)? is .None
+            let eff = fx.eng.whoami(child.token)?
+            let r = drip.state.Reach.of(fx.eng.state(), eff)
+            let seen = fx.eng.state().project(fx.eng.blobs(), r, eff.holder, STUB)
+            assert seen.capability(lead.cap) is .Some(c) && c.scope.label() == shown
+            // The cut chain still verifies, so the reader's pages show their own grant as live.
+            assert drip.ocap.resolve(seen, child.cap, 0)?.scope == eff.scope
+            for e in fx.eng.events()? {
+                let .CapabilityMinted { cap, .. } = e.kind else { continue }
+                if cap == lead.cap { assert !r.sees_event(fx.eng.state(), fx.eng.blobs(), e) }
+                if cap == child.cap { assert r.sees_event(fx.eng.state(), fx.eng.blobs(), e) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------------------------
+
+test "a bot that is scoped and expires gets a drip_bot_ token, and nobody else does" {
+    provide { drip.engine.TestKernel } {
+        let fx = three_streams()?
+        let soon: Option<u64> = .Some(drip.engine.MANUAL_EPOCH + 60)
+        let never: Option<u64> = .None
+        assert !fx.root.reveal().starts_with("drip_bot_")
+        for (reach, expires_at, marked) in [
+            ("streams:DRIP,OPS", soon, true), ("stream:DRIP", soon, true), ("subtree:DRIP-1", soon, true),
+            ("*", soon, false), ("streams:DRIP,OPS", never, false), ("*", never, false),
+        ] {
+            let asked = drip.ocap.CapRequest { expires_at, ..request(scope_of(reach)?, worker_rights(), 0, .BotSpawn) }
+            let .Spawned(s) = fx.eng.run(fx.root, .SpawnBot { display: title("bot")?, request: asked.clone() })? else {
+                fail drip.engine.EngineError.Invalid { why: "expected a bot" }
+            }
+            let text = s.token.reveal()
+            assert text.starts_with("drip_") && text.starts_with("drip_bot_") == marked
+            // The token opens its capability after a trip through text, as from a header.
+            assert fx.eng.whoami(drip.domain.RawToken.parse(text)?)?.cap == s.cap
+            // Another grant to the same bot is marked by the same rule. One to a person never is.
+            let more = drip.ocap.CapRequest { kind: .Delegate, ..asked }
+            for (holder, is_bot) in [(s.bot.clone(), true), (fx.founder.clone(), false)] {
+                let .Minted(m) = fx.eng.run(fx.root, .MintCapability { holder: holder.clone(), request: more.clone() })? else {
+                    fail drip.engine.EngineError.Invalid { why: "expected a grant" }
+                }
+                assert m.token.reveal().starts_with("drip_bot_") == (marked && is_bot)
+            }
+        }
+    }
+}

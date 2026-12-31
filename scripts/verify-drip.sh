@@ -123,7 +123,7 @@ ok() {
 }
 
 # Not the names of tools, which also start with drip_.
-hide_tokens() { sed -E 's/drip_[0-9a-f]{16,}/drip_(hidden)/g'; }
+hide_tokens() { sed -E 's/drip_(bot_)?[0-9a-f]{16,}/drip_(hidden)/g'; }
 
 fail() {
   {

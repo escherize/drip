@@ -171,28 +171,149 @@ pub fn CapRights.names(r: CapRights) -> str {
     std.text.join(names, ",")
 }
 
-/// Where a capability reaches: an optional stream and an optional subtree root.
+/// One or more streams, sorted and without repeats, so that equal sets are equal values with one
+/// spelling. The field is `priv`: an empty set, which would reach nothing, cannot be built.
 @derive(Eq, Hash, Show)
-pub struct CapScope {
-    pub stream: Option<drip.domain.StreamKey> = .None
-    pub subtree: Option<drip.domain.NodeKey> = .None
+pub struct StreamSet {
+    priv keys: Vec<drip.domain.StreamKey>
+}
+
+/// The set of `list`, in any order and with any repeats, which must name at least one stream.
+pub fn StreamSet.of(list: Vec<drip.domain.StreamKey>) -> StreamSet fails { drip.domain.DomainError } {
+    if list.is_empty() { fail bad_scope("must name at least one stream") }
+    let sorted = list.clone()
+    sorted.sort()
+    let keys: Vec<drip.domain.StreamKey> = []
+    for k in sorted {
+        if keys.is_empty() || keys[keys.len() - 1] != k { keys.push(k.clone()) }
+    }
+    StreamSet { keys }
+}
+
+pub fn StreamSet.contains(s: StreamSet, k: drip.domain.StreamKey) -> bool { s.keys.contains(k) }
+
+/// `child <= parent`: every stream of `child` is in `parent`.
+pub fn StreamSet.is_subset_of(child: StreamSet, parent: StreamSet) -> bool { !child.keys.any({ k => !parent.contains(k) }) }
+
+/// `stream:A` for one stream, `streams:A,B` for more.
+pub fn StreamSet.label(s: StreamSet) -> str {
+    let names = join_keys(s.keys)
+    if s.keys.len() == 1 { "stream:${names}" } else { "streams:${names}" }
+}
+
+priv fn join_keys(keys: Vec<drip.domain.StreamKey>) -> str { std.text.join([k.as_str() for k in keys], ",") }
+
+priv fn bad_scope(why: str) -> drip.domain.DomainError { drip.domain.DomainError { what: "scope", why: why.clone() } }
+
+/// Where a capability reaches. Scopes are ordered by `scope_within`: `Everywhere` is on top, a set
+/// of streams is above its non-empty subsets, and a set is above every subtree in its streams.
+@derive(Eq, Hash, Show)
+pub enum CapScope {
+    /// The whole workspace.
+    Everywhere
+    /// All of some streams.
+    Streams(StreamSet)
+    /// One node and what hangs under it. Its key implies the stream.
+    Subtree(drip.domain.NodeKey)
 }
 
 /// The whole workspace.
-pub fn CapScope.everywhere() -> CapScope { CapScope {} }
+pub fn CapScope.everywhere() -> CapScope { .Everywhere }
 
-pub fn CapScope.stream_only(s: drip.domain.StreamKey) -> CapScope { CapScope { stream: .Some(s.clone()) } }
+pub fn CapScope.stream_only(s: drip.domain.StreamKey) -> CapScope { .Streams(StreamSet { keys: [s.clone()] }) }
+
+/// All of the streams in `list`, in any order and with any repeats. An empty list is refused.
+pub fn CapScope.streams_of(list: Vec<drip.domain.StreamKey>) -> CapScope fails { drip.domain.DomainError } { .Streams(StreamSet.of(list)?) }
 
 /// The subtree rooted at `n` (its stream is implied by the key).
-pub fn CapScope.subtree_of(n: drip.domain.NodeKey) -> CapScope {
-    CapScope { stream: .Some(n.stream()), subtree: .Some(n.clone()) }
+pub fn CapScope.subtree_of(n: drip.domain.NodeKey) -> CapScope { .Subtree(n.clone()) }
+
+pub fn CapScope.is_everywhere(s: CapScope) -> bool { s is .Everywhere }
+
+/// Whether the scope reaches into stream `k` at all, possibly only into a subtree of it.
+pub fn CapScope.allows_stream(s: CapScope, k: drip.domain.StreamKey) -> bool {
+    match s {
+        .Everywhere => true,
+        .Streams(set) => set.contains(k),
+        .Subtree(n) => n.stream() == k,
+    }
 }
 
-/// Display form: `*`, `stream:DRIP` or `subtree:DRIP-42`.
+/// The streams the scope is confined to, sorted: the one of a subtree, and none for `Everywhere`,
+/// which is confined to no list. Ask `is_everywhere` before reading an empty answer as "nothing".
+pub fn CapScope.streams(s: CapScope) -> Vec<drip.domain.StreamKey> {
+    match s {
+        .Everywhere => [],
+        .Streams(set) => set.keys.clone(),
+        .Subtree(n) => [n.stream()],
+    }
+}
+
+/// The stream the scope lies in, when it lies in exactly one.
+pub fn CapScope.only_stream(s: CapScope) -> Option<drip.domain.StreamKey> {
+    let keys = s.streams()
+    if keys.len() == 1 { .Some(keys[0].clone()) } else { .None }
+}
+
+/// The root of a subtree scope.
+pub fn CapScope.subtree(s: CapScope) -> Option<drip.domain.NodeKey> { if s is .Subtree(n) { .Some(n.clone()) } else { .None } }
+
+/// Display form, which `parse` reads back: `*`, `stream:DRIP`, `streams:DRIP,OPS` or
+/// `subtree:DRIP-42`.
 pub fn CapScope.label(s: CapScope) -> str {
-    if s.subtree is .Some(n) { return "subtree:${n.as_str()}" }
-    if s.stream is .Some(k) { return "stream:${k.as_str()}" }
-    "*"
+    match s {
+        .Everywhere => "*",
+        .Streams(set) => set.label(),
+        .Subtree(n) => "subtree:${n.as_str()}",
+    }
+}
+
+/// Parses `*`, `stream:KEY`, `streams:KEY,KEY,...` (in any order, repeats allowed) or
+/// `subtree:KEY-N`.
+pub fn CapScope.parse(raw: str) -> CapScope fails { drip.domain.DomainError } {
+    let t = raw.trim()
+    if t == "*" { return .Everywhere }
+    if t.starts_with("stream:") { return CapScope.stream_only(drip.domain.StreamKey.parse(t["stream:".len()..].clone())?) }
+    if t.starts_with("streams:") { return CapScope.streams_of(split_keys(t["streams:".len()..].clone())?)? }
+    if t.starts_with("subtree:") { return CapScope.subtree_of(drip.domain.NodeKey.parse(t["subtree:".len()..].clone())?) }
+    fail bad_scope("must be '*', 'stream:KEY', 'streams:KEY,KEY' or 'subtree:KEY-1'")
+}
+
+priv fn split_keys(text: str) -> Vec<drip.domain.StreamKey> fails { drip.domain.DomainError } {
+    if text.trim().is_empty() { return [] }
+    let out: Vec<drip.domain.StreamKey> = []
+    for part in text.split(",") { out.push(drip.domain.StreamKey.parse(part)?) }
+    out
+}
+
+/// What an event header holds for the scope's streams: none, `A` or `A,B`. A header has had this
+/// field and one for the subtree since v0.1, so a scope of at most one stream keeps its bytes, and
+/// with them its hash. No key holds a comma, so a list is never mistaken for a key.
+pub fn CapScope.stream_field(s: CapScope) -> Option<str> {
+    let keys = s.streams()
+    if keys.is_empty() { .None } else { .Some(join_keys(keys)) }
+}
+
+/// The scope that an event header spells as `streams` and `subtree`. Only the exact spelling of
+/// `stream_field` is accepted, since the header has to encode to the same bytes again.
+pub fn CapScope.from_fields(streams: Option<str>, subtree: Option<drip.domain.NodeKey>) -> CapScope fails { drip.domain.DomainError } {
+    let scope = match (streams, subtree) {
+        (_, .Some(n)) => CapScope.subtree_of(n),
+        (.Some(text), .None) => CapScope.streams_of(split_keys(text)?)?,
+        (.None, .None) => CapScope.everywhere(),
+    }
+    if scope.stream_field() != streams { fail bad_scope("is not in canonical form") }
+    scope
+}
+
+/// `s` as a reader confined to `viewer` may be shown it. A capability above the reader's own may
+/// hold more streams than theirs; naming those would tell the reader that they exist. Cutting
+/// every scope to the same streams keeps their order, so chains still verify.
+pub fn CapScope.shown_to(s: CapScope, viewer: CapScope) -> CapScope {
+    let .Streams(set) = s else { return s.clone() }
+    let shared: Vec<drip.domain.StreamKey> = [k.clone() for k in set.keys if viewer.allows_stream(k)]
+    // Nothing shared leaves nothing to show but the reader's own scope.
+    CapScope.streams_of(shared) ?? viewer.clone()
 }
 
 /// A capability: an unforgeable, attenuable grant held by one principal.
@@ -310,20 +431,19 @@ priv fn min_expiry(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// `child` scope is inside `parent` scope in the live DAG.
+/// `child` scope is inside `parent` scope in the live DAG. A subtree is inside nothing unless its
+/// root exists.
 pub fn scope_within<A: Authority>(a: A, child: CapScope, parent: CapScope) -> bool {
-    if parent.stream is .Some(ps) {
-        if !(child.stream is .Some(cs) && cs == ps) { return false }
+    if child is .Subtree(n) && !Authority.node_exists(a, n) { return false }
+    match parent {
+        .Everywhere => true,
+        .Streams(theirs) => match child {
+            .Everywhere => false,
+            .Streams(mine) => mine.is_subset_of(theirs),
+            .Subtree(n) => theirs.contains(n.stream()),
+        },
+        .Subtree(root) => child is .Subtree(n) && Authority.within(a, n, root),
     }
-    if parent.subtree is .Some(root) {
-        let .Some(n) = child.subtree else { return false }
-        if !Authority.within(a, n, root) { return false }
-    }
-    if child.subtree is .Some(n) {
-        if !Authority.node_exists(a, n) { return false }
-        if !(child.stream is .Some(cs) && cs == n.stream()) { return false }
-    }
-    true
 }
 
 /// Legacy workspaces bootstrapped before `Right.Verify` existed store the root capability with
@@ -395,6 +515,8 @@ pub enum Target {
     Workspace
     /// A whole stream (root-level nodes): needs no subtree restriction.
     Stream(drip.domain.StreamKey)
+    /// All of several streams at once: needs a capability that reaches every one of them.
+    EveryStream(StreamSet)
     /// One node and what hangs under it.
     Node(drip.domain.NodeKey)
 }
@@ -403,6 +525,7 @@ pub fn Target.label(t: Target) -> str {
     match t {
         .Workspace => "*",
         .Stream(s) => "stream:${s.as_str()}",
+        .EveryStream(set) => set.label(),
         .Node(n) => "node:${n.as_str()}",
     }
 }
@@ -414,27 +537,31 @@ pub fn Target.of_scope(stream: Option<drip.domain.StreamKey>, under_node: Option
     .Workspace
 }
 
+/// The target that stands for everything `s` reaches.
+pub fn CapScope.target(s: CapScope) -> Target {
+    match s {
+        .Everywhere => .Workspace,
+        .Streams(set) => if s.only_stream() is .Some(k) { .Stream(k) } else { .EveryStream(set.clone()) },
+        .Subtree(n) => .Node(n.clone()),
+    }
+}
+
 /// Whether effective scope `s` reaches `target` in the live DAG.
 pub fn covers<A: Authority>(a: A, s: CapScope, target: Target) -> bool {
     match target {
-        .Workspace => s.stream is .None && s.subtree is .None,
-        .Stream(k) => {
-            let stream_ok = match s.stream {
-                .None => true,
-                .Some(ks) => ks == k,
-            }
-            stream_ok && s.subtree is .None
+        .Workspace => s.is_everywhere(),
+        .Stream(k) => s.allows_stream(k) && s.subtree() is .None,
+        .EveryStream(asked) => match s {
+            .Everywhere => true,
+            .Streams(mine) => asked.is_subset_of(mine),
+            .Subtree(_) => false,
         },
         .Node(n) => {
-            let stream_ok = match s.stream {
-                .None => true,
-                .Some(ks) => ks == n.stream(),
+            if !s.allows_stream(n.stream()) || !Authority.node_exists(a, n) { return false }
+            match s {
+                .Subtree(root) => Authority.within(a, n, root),
+                _ => true,
             }
-            let subtree_ok = match s.subtree {
-                .None => true,
-                .Some(root) => Authority.within(a, n, root),
-            }
-            stream_ok && subtree_ok && Authority.node_exists(a, n)
         },
     }
 }
@@ -545,7 +672,7 @@ pub fn explain_access<A: Authority + AccessContext>(st: A, eff: Effective, targe
     let allowed: Vec<str> = [r.name() for r in all_rights() if in_scope && eff.rights.has(r)]
     let denied: Vec<str> = [r.name() for r in all_rights() if !in_scope || !eff.rights.has(r)]
     let summary = if !in_scope {
-        if eff.scope.stream is .None && eff.scope.subtree is .None {
+        if eff.scope.is_everywhere() {
             "denied: target ${name} does not exist"
         } else {
             "denied: target ${name} is outside scope ${scope}"
