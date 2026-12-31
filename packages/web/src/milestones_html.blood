@@ -1,0 +1,298 @@
+namespace drip.web
+
+// Moving through nested work. The graph is the hierarchy: an issue with children is a container,
+// and so is one labelled `kind=milestone`, with or without children. On a focused graph the trail
+// goes up, the pills go sideways and the strip goes down; an issue's page names every issue over it
+// in its causal strip and lists the containers right below it.
+
+/// Whether `k` is worth opening as a level of its own.
+priv fn is_container(st: drip.state.WorldState, k: drip.domain.NodeKey) -> bool {
+    let .Some(n) = st.node(k) else { return false }
+    is_milestone(n.labels) || !st.dag().children(k).is_empty()
+}
+
+/// The containers right below `k`: open ones first, each group in creation order.
+priv fn child_containers(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let open: Vec<drip.domain.NodeKey> = []
+    let closed: Vec<drip.domain.NodeKey> = []
+    for c in st.dag().children(k) {
+        if !is_container(st, c) { continue }
+        if st.node(c) is .Some(n) && n.is_closed() { closed.push(c.clone()) } else { open.push(c.clone()) }
+    }
+    for c in closed { open.push(c.clone()) }
+    open
+}
+
+/// The milestones of `stream` that no other milestone of it holds, in the order of `stream_milestones`.
+priv fn top_milestones(st: drip.state.WorldState, stream: drip.domain.StreamKey) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for k in stream_milestones(st, stream) {
+        let held: bool = false
+        for a in st.dag().ancestors(k) {
+            if a.stream() == stream && st.node(a) is .Some(n) && is_milestone(n.labels) { held = true }
+        }
+        if !held { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Every issue over `k` that the viewer may read, the topmost first.
+priv fn lineage(st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let up = st.dag().ancestors(k)
+    let out: Vec<drip.domain.NodeKey> = []
+    let i: u64 = up.len()
+    while i > 0 {
+        i -= 1
+        if st.node(up[i]) is .Some(_) && viewer_covers(st, v, up[i]) { out.push(up[i].clone()) }
+    }
+    out
+}
+
+/// What to call `keys`: milestones if each is labelled so, groups otherwise.
+priv fn container_word(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>) -> str {
+    for k in keys {
+        if st.node(k) is .Some(n) && !is_milestone(n.labels) { return "group" }
+    }
+    "sub-milestone"
+}
+
+/// The heading over `keys`.
+priv fn container_heading(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>) -> str {
+    if container_word(st, keys) == "group" { "Groups" } else { "Sub-milestones" }
+}
+
+/// How many containers are right below `k`, in words; empty when there are none.
+priv fn container_count(st: drip.state.WorldState, k: drip.domain.NodeKey) -> str {
+    let kids = child_containers(st, k)
+    if kids.is_empty() { return "" }
+    "${kids.len()} ${container_word(st, kids)}${if kids.len() == 1 { "" } else { "s" }}"
+}
+
+// ---------------------------------------------------------------- up and sideways
+
+/// The way from the whole graph down to `focus`, each level a link to the graph focused on it.
+priv fn focus_trail(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, focus: drip.domain.NodeKey) {
+    b.open("nav")
+    b.attr("class", "trail")
+    b.attr("aria-label", "Hierarchy")
+    b.open("a")
+    b.attr("href", dag_path(focus.stream()))
+    b.text("Graph")
+    b.close("a")
+    for k in lineage(st, v, focus) {
+        trail_sep(mut b)
+        b.open("a")
+        b.attr("href", dag_focus_path(k))
+        trail_name(mut b, st, k)
+        b.close("a")
+    }
+    trail_sep(mut b)
+    b.open("b")
+    b.attr("aria-current", "page")
+    trail_name(mut b, st, focus)
+    b.close("b")
+    b.close("nav")
+}
+
+priv fn trail_sep(mut b: HtmlBuf) {
+    b.open("span")
+    b.attr("class", "trail-sep")
+    b.attr("aria-hidden", "true")
+    b.text("›")
+    b.close("span")
+}
+
+/// The key and title of `k`, inside a link that may cut the title short.
+priv fn trail_name(mut b: HtmlBuf, st: drip.state.WorldState, k: drip.domain.NodeKey) {
+    b.elem("span", "issue-key", k.as_str())
+    if st.node(k) is .Some(n) {
+        b.open("span")
+        b.attr("class", "trail-title")
+        b.attr("title", n.title)
+        b.text(n.title)
+        b.close("span")
+    }
+}
+
+/// The containers beside `focus` under the same parent, one click apart. Nothing when `focus` is
+/// no container or has none beside it.
+priv fn sibling_switcher(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, focus: drip.domain.NodeKey) {
+    let .Some(parent) = st.dag().parent_of(focus) else { return }
+    if !is_container(st, focus) { return }
+    let peers: Vec<drip.domain.NodeKey> = [k.clone() for k in child_containers(st, parent) if viewer_covers(st, v, k)]
+    if peers.len() < 2 { return }
+    b.open("nav")
+    b.attr("class", "ms-row ms-peers")
+    b.attr("aria-label", "Beside ${focus.as_str()}")
+    for k in peers {
+        b.open("a")
+        b.attr("class", if st.node(k) is .Some(n) && n.is_closed() { "ms-peer is-closed" } else { "ms-peer" })
+        b.attr("href", dag_focus_path(k))
+        if k == focus { b.attr("aria-current", "true") }
+        trail_name(mut b, st, k)
+        b.close("a")
+    }
+    b.close("nav")
+}
+
+// ---------------------------------------------------------------- down
+
+/// The level below: the containers right under `focus`, or the top milestones of `stream`, each
+/// with its rolled-up progress and a link that focuses the graph on it. Nothing when there are
+/// none. Finished ones stay out of sight until the reader asks for all; without scripts all are
+/// there, and so they are under a `focus` with nothing open.
+priv fn milestone_strip(mut b: HtmlBuf, st: drip.state.WorldState, stream: drip.domain.StreamKey, focus: Option<drip.domain.NodeKey>, rolls: Map<drip.domain.NodeKey, Rollup>) {
+    let keys: Vec<drip.domain.NodeKey> = match focus {
+        .Some(f) => child_containers(st, f),
+        .None => top_milestones(st, stream),
+    }
+    if keys.is_empty() { return }
+    let heading: str = if focus is .Some(_) { container_heading(st, keys) } else { "Milestones" }
+    let open: u64 = 0
+    for k in keys {
+        if st.node(k) is .Some(n) && !n.is_closed() { open += 1 }
+    }
+    let folds: bool = open < keys.len() && (open > 0 || focus is .None)
+    b.open("section")
+    b.attr("class", "ms-strip")
+    b.attr("aria-label", heading)
+    b.open("div")
+    b.attr("class", "ms-head")
+    b.open("h2")
+    b.text(heading)
+    b.elem("span", "count", "${if folds { open } else { keys.len() }}")
+    b.close("h2")
+    b.open("button")
+    b.attr("class", "ms-toggle")
+    b.attr("type", "button")
+    b.attr("aria-expanded", "false")
+    b.attr("aria-controls", "ms-row")
+    b.attr("data-all", "Show all (${keys.len()})")
+    if !folds { b.flag("hidden") }
+    b.text("Show all (${keys.len()})")
+    b.close("button")
+    b.close("div")
+    b.open("div")
+    b.attr("class", "ms-row")
+    b.attr("id", "ms-row")
+    for k in keys { milestone_card(mut b, st, k, rolls.get_cloned(k) ?? Rollup {}, folds) }
+    b.close("div")
+    b.open("script")
+    b.raw_trusted(milestone_script())
+    b.close("script")
+    b.close("section")
+}
+
+/// One card of the strip; with `folds`, a finished one is marked to be hidden.
+priv fn milestone_card(mut b: HtmlBuf, st: drip.state.WorldState, k: drip.domain.NodeKey, r: Rollup, folds: bool) {
+    let .Some(n) = st.node(k) else { return }
+    b.open("a")
+    b.attr("class", if folds && n.is_closed() { "ms-card is-finished" } else { "ms-card" })
+    b.attr("href", dag_focus_path(k))
+    b.attr("data-milestone-key", k.as_str())
+    b.open("span")
+    b.attr("class", "ms-top")
+    status_dot(mut b, n.status())
+    b.elem("span", "issue-key", k.as_str())
+    b.close("span")
+    b.open("span")
+    b.attr("class", "ms-title")
+    b.attr("title", n.title)
+    b.text(n.title)
+    b.close("span")
+    progress_bar(mut b, r)
+    progress_line(mut b, st, k, r)
+    b.close("a")
+}
+
+/// The progress of `k` in words. `pulse_script` writes `.stats` anew as issues move, so the count
+/// of what is nested stands beside it.
+priv fn progress_line(mut b: HtmlBuf, st: drip.state.WorldState, k: drip.domain.NodeKey, r: Rollup) {
+    b.open("span")
+    b.attr("class", "ms-foot")
+    b.open("span")
+    b.attr("class", "stats")
+    if r.total == 0 {
+        b.elem("span", "", "No linked issues")
+    } else {
+        b.elem("span", "", "${r.done}/${r.total} done")
+        if r.active > 0 { b.elem("span", "ms-active", "${r.active} active") }
+        if r.ready > 0 { b.elem("span", "frontier", "${r.ready} ready") }
+    }
+    b.close("span")
+    let nested: str = container_count(st, k)
+    if !nested.is_empty() { b.elem("span", "ms-nested", nested) }
+    b.close("span")
+}
+
+/// The containers right below `root` on its own page, each with its progress and a link to its page.
+priv fn child_container_list(mut b: HtmlBuf, st: drip.state.WorldState, root: drip.domain.NodeKey, now: u64) {
+    let keys = child_containers(st, root)
+    if keys.is_empty() { return }
+    let nodes: Vec<drip.state.Node> = []
+    for k in st.dag().subtree(root) {
+        if st.node(k) is .Some(n) { nodes.push(n.clone()) }
+    }
+    let rolls = rollups_from(st, nodes, now)
+    let heading: str = container_heading(st, keys)
+    b.open("section")
+    b.attr("aria-label", heading)
+    b.elem("h2", "section-title", "${heading} (${keys.len()})")
+    b.open("ul")
+    b.attr("class", "ms-list panel")
+    for k in keys {
+        let .Some(n) = st.node(k) else { continue }
+        let r: Rollup = rolls.get_cloned(k) ?? Rollup {}
+        b.open("li")
+        b.open("a")
+        b.attr("href", node_path(k))
+        status_dot(mut b, n.status())
+        b.elem("span", "issue-key", k.as_str())
+        b.open("span")
+        b.attr("class", "ms-title")
+        b.attr("title", n.title)
+        b.text(n.title)
+        b.close("span")
+        progress_bar(mut b, r)
+        progress_line(mut b, st, k, r)
+        b.close("a")
+        b.close("li")
+    }
+    b.close("ul")
+    b.close("section")
+}
+
+/// Shows and hides the finished milestones of the strip it stands in, and remembers which for the
+/// tab, since a board loads itself again on news. Runs before the strip is painted. `dag_script`
+/// may put newer cards in the strip, which changes nothing here. Static, authored here.
+priv fn milestone_script() -> str {
+    r##"(function(){
+var strip=document.currentScript.parentNode,btn=strip.querySelector('.ms-toggle'),KEY='drip.milestones';
+function show(all){
+  strip.classList.toggle('is-all',all);
+  btn.setAttribute('aria-expanded',all?'true':'false');
+  btn.textContent=all?'Hide done':btn.getAttribute('data-all');
+}
+btn.addEventListener('click',function(){
+  var all=!strip.classList.contains('is-all');
+  show(all);
+  try{if(all){window.sessionStorage.setItem(KEY,'all');}else{window.sessionStorage.removeItem(KEY);}}catch(x){}
+});
+try{if(window.sessionStorage.getItem(KEY)==='all'){show(true);}}catch(x){}
+})();
+"##
+}
+
+/// A thin bar filled to `r.done` out of `r.total`; the text beside it says the same.
+priv fn progress_bar(mut b: HtmlBuf, r: Rollup) {
+    b.open("svg")
+    b.attr("class", "ms-bar")
+    b.attr("viewBox", "0 0 100 4")
+    b.attr("preserveAspectRatio", "none")
+    b.attr("aria-hidden", "true")
+    b.open("rect")
+    b.attr("width", "${if r.total == 0 { 0 } else { r.done * 100 / r.total }}")
+    b.attr("height", "4")
+    b.close("rect")
+    b.close("svg")
+}
