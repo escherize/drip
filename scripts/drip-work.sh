@@ -4,7 +4,7 @@
 #
 # Delegates isolated git worktree creation/reuse (`--worktree`), ephemeral subtree-scoped leaf
 # capability minting (`--as-bot "<harness>-<KEY>"`), worktree-local TMPDIR, lease renewal, and
-# cleanup directly to `drip run`.
+# cleanup to `drip run`, and optionally launches interactive herdr (`hc`) worker tabs via `--hc`.
 
 set -euo pipefail
 
@@ -14,8 +14,12 @@ Usage: scripts/drip-work.sh KEY --harness claude|codex|agy|omp|cmd [OPTIONS]
 
 Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot --worktree`.
 By default harnesses run unattended inside the isolated worktree; pass --interactive to keep
-interactive prompts. PATH automatically prepends <repo-root>/.drip, ~/.blood/bin, and ~/.local/bin
-when present, so no inline PATH=... is needed.
+interactive prompts, or pass --hc to launch an interactive herdr (`hc`) worker tab with
+spawn-compliant flags, BLOOD_CC/BLOOD_JOBS, and worktree-local TMPDIR.
+
+PATH automatically prepends <repo-root>/.drip, ~/.blood/bin, ~/.local/bin, mise node/shims,
+/home/linuxbrew/.linuxbrew/opt/llvm/bin, and /home/linuxbrew/.linuxbrew/bin when present, so
+no inline PATH=... is needed.
 
 Arguments:
   KEY                   Drip issue key (e.g. ENG-42)
@@ -26,6 +30,13 @@ Required:
 Options:
   --cmd CMD             Shell command to execute when --harness cmd is selected
   --interactive         Run the harness interactively instead of unattended non-interactive mode
+  --hc                  Launch interactively in a new herdr (hc) tab (`hc run --bg --keep ...`)
+  --hc-name NAME        Custom hc tab name (default: lowercase KEY, e.g. drip-261)
+  --hc-space SPACE      Herdr space ID label (default: auto-detected from $HC_TERMINAL_ID)
+  --hc-parent TARGET    Optional hc parent terminal ID (`hc run --parent TARGET`)
+  --hc-report TARGET    HQ terminal ID appended to worker prompt (default: $HC_TERMINAL_ID)
+  --blood-jobs N        Set BLOOD_JOBS=N (default: 2 in --hc mode)
+  --model MODEL         Harness model override (in --hc: codex=gpt-6.2-sol, agy=gemini-4-neon-high)
   --base REF            Git ref to branch from when creating drip/<KEY> (default: HEAD)
   --worktree-dir DIR    Parent directory for worktrees (default: <repo-root>/.worktrees)
   --worktree DIR        Alias: worktree path (uses dirname if ending in /KEY, else DIR as parent)
@@ -39,7 +50,7 @@ Options:
   --bin PATH            Path to drip binary (default: $DRIP_BIN, <repo-root>/.drip/drip, or `drip`)
   --profile NAME        Drip profile for the parent `drip run` caller
   --url URL             Drip server URL override
-  --dry-run             Print the resolved `drip run` command and TMPDIR policy without executing
+  --dry-run             Print the resolved command and environment policy without executing
   -h, --help            Show this help
 USAGE
 }
@@ -69,25 +80,139 @@ prepend_path_if_missing() {
 prepend_path_front() {
   local dir=$1
   [ -n "$dir" ] && [ -d "$dir" ] || return 0
-  case ":${PATH:-}:" in
-    "${dir}:"*) return 0 ;;
-  esac
-  PATH="${dir}${PATH:+:${PATH}}"
+  local cleaned=":${PATH:-}:"
+  while [[ "$cleaned" == *":${dir}:"* ]]; do
+    cleaned=${cleaned/":${dir}:"/:}
+  done
+  cleaned=${cleaned#:}
+  cleaned=${cleaned%:}
+  PATH="${dir}${cleaned:+:${cleaned}}"
+}
+
+abs_path() {
+  local p=$1
+  if [[ "$p" != /* ]]; then
+    p="${PWD}/${p}"
+  fi
+  if [ -d "$p" ]; then
+    (cd -- "$p" && pwd -P)
+    return 0
+  fi
+  local parent base
+  parent=$(dirname -- "$p")
+  base=$(basename -- "$p")
+  if [ "$parent" = "$p" ]; then
+    printf '%s\n' "$p"
+  else
+    parent=$(abs_path "$parent")
+    printf '%s/%s\n' "${parent%/}" "$base"
+  fi
+}
+
+find_mise_node_bin() {
+  local mise_data=${MISE_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise}
+  local node_root="${mise_data}/installs/node"
+  [ -d "$node_root" ] || return 0
+
+  local best_codex="" best_any="" d ver
+  while IFS= read -r ver; do
+    [ -n "$ver" ] || continue
+    if [ -x "${node_root}/${ver}/bin/codex" ]; then
+      best_codex="${node_root}/${ver}/bin"
+    fi
+    if [ -d "${node_root}/${ver}/bin" ]; then
+      best_any="${node_root}/${ver}/bin"
+    fi
+  done < <(
+    for d in "${node_root}"/*; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      basename -- "$d"
+    done | sort -V
+  )
+
+  if [ -n "$best_codex" ]; then
+    printf '%s\n' "$best_codex"
+    return 0
+  fi
+  if [ -n "$best_any" ]; then
+    printf '%s\n' "$best_any"
+    return 0
+  fi
+  if [ -d "${node_root}/latest/bin" ]; then
+    printf '%s\n' "${node_root}/latest/bin"
+  fi
+}
+
+detect_blood_cc() {
+  if [ -n "${BLOOD_CC:-}" ]; then
+    printf '%s\n' "$BLOOD_CC"
+    return 0
+  fi
+  if [ -x /home/linuxbrew/.linuxbrew/opt/llvm/bin/clang ]; then
+    printf '%s\n' /home/linuxbrew/.linuxbrew/opt/llvm/bin/clang
+    return 0
+  fi
+  local clang_path=""
+  if clang_path=$(command -v clang 2>/dev/null); then
+    printf '%s\n' "$clang_path"
+  fi
+}
+
+detect_hc_space() {
+  local tid=${HC_TERMINAL_ID:-}
+  [ -n "$tid" ] || return 0
+  type -P "$hc_bin" >/dev/null 2>&1 || [ -x "$hc_bin" ] || return 0
+  local out=""
+  out=$("$hc_bin" get "$tid" --json 2>/dev/null || true)
+  [ -n "$out" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -r '.labels["herdr.space"] // empty' 2>/dev/null || true
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("labels") or {}).get("herdr.space") or "")' 2>/dev/null || true
+  else
+    if [[ "$out" =~ \"herdr\.space\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+  fi
+}
+
+trust_codex_worktree() {
+  local target=$1
+  local rd
+  rd=$(cd -- "$target" && pwd -P)
+  local codex_dir="${HOME}/.codex"
+  local codex_cfg="${codex_dir}/config.toml"
+  mkdir -p "$codex_dir"
+  if [ -f "$codex_cfg" ] && grep -qF "[projects.\"${rd}\"]" "$codex_cfg"; then
+    return 0
+  fi
+  printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$rd" >> "$codex_cfg"
 }
 
 # Resolve repository root relative to this script so invocation needs zero caller PATH setup.
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null || (cd -- "$script_dir/.." && pwd -P))
+common_git_dir=
 common_repo_root=
-if common_git_dir=$(git -C "$script_dir" rev-parse --git-common-dir 2>/dev/null); then
+if common_git_dir=$(git -C "$repo_root" rev-parse --git-common-dir 2>/dev/null); then
   if [[ "$common_git_dir" != /* ]]; then
-    common_git_dir=$(cd -- "$script_dir/$common_git_dir" 2>/dev/null && pwd -P || true)
+    common_git_dir=$(cd -- "$repo_root/$common_git_dir" 2>/dev/null && pwd -P || true)
+  else
+    common_git_dir=$(cd -- "$common_git_dir" 2>/dev/null && pwd -P || printf '%s' "$common_git_dir")
   fi
   if [[ "$common_git_dir" == */.git ]]; then
     common_repo_root=${common_git_dir%/.git}
   fi
 fi
+main_repo_root=${common_repo_root:-$repo_root}
 
+# Prepend toolchain and launcher paths cleanly (reverse priority order).
+mise_data=${MISE_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise}
+mise_node_bin=$(find_mise_node_bin || true)
+prepend_path_if_missing "/home/linuxbrew/.linuxbrew/bin"
+prepend_path_if_missing "/home/linuxbrew/.linuxbrew/opt/llvm/bin"
+prepend_path_if_missing "${mise_data}/shims"
+prepend_path_if_missing "$mise_node_bin"
 prepend_path_if_missing "${HOME:-}/.local/bin"
 prepend_path_front "${HOME:-}/.blood/bin"
 if [ -n "$common_repo_root" ] && [ "$common_repo_root" != "$repo_root" ]; then
@@ -96,16 +221,28 @@ fi
 prepend_path_front "${repo_root}/.drip"
 export PATH
 
+detected_blood_cc=$(detect_blood_cc || true)
+if [ -n "$detected_blood_cc" ]; then
+  BLOOD_CC=$detected_blood_cc
+  export BLOOD_CC
+fi
+
 resolve_codex_cmd() {
+  local want_abs=${1:-0}
   codex_cmd=(codex)
   local ver_out=""
-  if command -v codex >/dev/null 2>&1; then
-    if ver_out=$(codex --version 2>&1); then
+  local resolved=""
+  if resolved=$(command -v codex 2>/dev/null); then
+    if ver_out=$("$resolved" --version 2>&1); then
+      if [ "$want_abs" -eq 1 ]; then
+        codex_cmd=("$resolved")
+      else
+        codex_cmd=(codex)
+      fi
       return 0
     fi
   fi
   if command -v mise >/dev/null 2>&1; then
-    local mise_data=${MISE_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise}
     local node_root="${mise_data}/installs/node"
     local best_ver=""
     if [ -d "$node_root" ]; then
@@ -118,25 +255,36 @@ resolve_codex_cmd() {
       done < <(
         for d in "${node_root}"/*; do
           [ -d "$d" ] && [ ! -L "$d" ] || continue
-          basename "$d"
+          basename -- "$d"
         done | sort -V
       )
       if [ -z "$best_ver" ]; then
         for d in "${node_root}"/*; do
           [ -d "$d" ] && [ -x "${d}/bin/codex" ] || continue
-          best_ver=$(basename "$d")
+          best_ver=$(basename -- "$d")
           break
         done
       fi
     fi
     if [ -n "$best_ver" ]; then
-      codex_cmd=(mise x "node@${best_ver}" -- codex)
+      local mise_bin=mise
+      if [ "$want_abs" -eq 1 ]; then
+        mise_bin=$(command -v mise 2>/dev/null || printf 'mise')
+      fi
+      codex_cmd=("$mise_bin" x "node@${best_ver}" -- codex)
       return 0
     fi
     if [[ "$ver_out" =~ node@([0-9]+(\.[0-9]+)*) ]]; then
-      codex_cmd=(mise x "node@${BASH_REMATCH[1]}" -- codex)
+      local mise_bin=mise
+      if [ "$want_abs" -eq 1 ]; then
+        mise_bin=$(command -v mise 2>/dev/null || printf 'mise')
+      fi
+      codex_cmd=("$mise_bin" x "node@${BASH_REMATCH[1]}" -- codex)
       return 0
     fi
+  fi
+  if [ "$want_abs" -eq 1 ] && [ -n "$resolved" ]; then
+    codex_cmd=("$resolved")
   fi
 }
 
@@ -144,6 +292,13 @@ key=
 harness=
 custom_cmd=
 interactive=0
+hc_mode=0
+hc_name=
+hc_space=
+hc_parent=
+hc_report=
+blood_jobs=
+model=
 base_ref=
 worktree_dir=
 worktree_alias=
@@ -163,6 +318,7 @@ elif [ -n "$common_repo_root" ] && [ -x "${common_repo_root}/.drip/drip" ]; then
 else
   drip_bin=drip
 fi
+hc_bin=${HC_BIN:-hc}
 profile=
 url=
 dry_run=0
@@ -178,6 +334,31 @@ while [ $# -gt 0 ]; do
       custom_cmd=$2; shift 2 ;;
     --cmd=?*) custom_cmd=${1#*=}; shift ;;
     --interactive) interactive=1; shift ;;
+    --hc) hc_mode=1; shift ;;
+    --hc-name)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--hc-name needs a value"
+      hc_name=$2; shift 2 ;;
+    --hc-name=?*) hc_name=${1#*=}; shift ;;
+    --hc-space)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--hc-space needs a value"
+      hc_space=$2; shift 2 ;;
+    --hc-space=?*) hc_space=${1#*=}; shift ;;
+    --hc-parent)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--hc-parent needs a value"
+      hc_parent=$2; shift 2 ;;
+    --hc-parent=?*) hc_parent=${1#*=}; shift ;;
+    --hc-report)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--hc-report needs a value"
+      hc_report=$2; shift 2 ;;
+    --hc-report=?*) hc_report=${1#*=}; shift ;;
+    --blood-jobs)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--blood-jobs needs a value"
+      blood_jobs=$2; shift 2 ;;
+    --blood-jobs=?*) blood_jobs=${1#*=}; shift ;;
+    --model)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--model needs a value"
+      model=$2; shift 2 ;;
+    --model=?*) model=${1#*=}; shift ;;
     --base)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--base needs a value"
       base_ref=$2; shift 2 ;;
@@ -242,11 +423,29 @@ case "$harness" in
   cmd)
     [ -n "$custom_cmd" ] || die "--harness cmd requires --cmd CMD"
     if [ "$interactive" -eq 1 ]; then die "--interactive is not used with --harness cmd"; fi
+    if [ -n "$model" ]; then die "--model is not used with --harness cmd"; fi
     ;;
   *)
     die "unsupported harness '$harness'; expected one of: claude, codex, agy, omp, cmd"
     ;;
 esac
+
+if [ "$hc_mode" -eq 0 ]; then
+  if [ -n "$hc_name" ]; then die "--hc-name requires --hc"; fi
+  if [ -n "$hc_space" ]; then die "--hc-space requires --hc"; fi
+  if [ -n "$hc_parent" ]; then die "--hc-parent requires --hc"; fi
+  if [ -n "$hc_report" ]; then die "--hc-report requires --hc"; fi
+fi
+
+if [ -n "$blood_jobs" ]; then
+  [[ "$blood_jobs" =~ ^[1-9][0-9]*$ ]] || die "--blood-jobs must be a positive integer (got '$blood_jobs')"
+  BLOOD_JOBS=$blood_jobs
+  export BLOOD_JOBS
+elif [ "$hc_mode" -eq 1 ]; then
+  blood_jobs=2
+  BLOOD_JOBS=2
+  export BLOOD_JOBS
+fi
 
 if [ "$no_worktree" -eq 1 ]; then
   if [ -n "$base_ref" ]; then die "--base cannot be combined with --no-worktree"; fi
@@ -258,18 +457,70 @@ if [ -n "$worktree_alias" ] && [ -n "$worktree_dir" ]; then
   die "pass either --worktree-dir or --worktree, not both"
 fi
 
+# Resolve relative binary paths before exec.
+if [[ "$drip_bin" == */* ]] && [[ "$drip_bin" != /* ]]; then
+  drip_bin="$(pwd)/${drip_bin}"
+fi
+if [[ "$hc_bin" == */* ]] && [[ "$hc_bin" != /* ]]; then
+  hc_bin="$(pwd)/${hc_bin}"
+fi
+
+# Resolve worktree targeting.
+custom_existing_worktree=0
+hc_cwd=
 if [ -n "$worktree_alias" ]; then
   trimmed=${worktree_alias%/}
-  if [ "$(basename "$trimmed")" = "$key" ]; then
-    worktree_dir=$(dirname "$trimmed")
+  if [ "$hc_mode" -eq 1 ] && [ -e "${trimmed}/.git" ] && [ "$(basename -- "$trimmed")" != "$key" ]; then
+    custom_existing_worktree=1
+    hc_cwd=$(abs_path "$trimmed")
+  elif [ "$(basename -- "$trimmed")" = "$key" ]; then
+    worktree_dir=$(dirname -- "$trimmed")
   else
     worktree_dir=$trimmed
   fi
 fi
 
-# Resolve relative drip binary paths before exec.
-if [[ "$drip_bin" == */* ]] && [[ "$drip_bin" != /* ]]; then
-  drip_bin="$(pwd)/${drip_bin}"
+if [ "$hc_mode" -eq 1 ]; then
+  if [ -z "$hc_name" ]; then
+    hc_name=${key,,}
+  fi
+  [[ "$hc_name" =~ ^[a-z0-9_-]{1,32}$ ]] || die "--hc-name '$hc_name' is invalid (expected 1-32 chars of a-z, 0-9, -, _)"
+
+  if [ -z "$hc_space" ]; then
+    hc_space=$(detect_hc_space || true)
+  fi
+  if [ -z "$hc_report" ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
+    hc_report=$HC_TERMINAL_ID
+  fi
+
+  if [ "$no_worktree" -eq 1 ]; then
+    hc_cwd=$(pwd -P)
+  elif [ "$custom_existing_worktree" -eq 0 ]; then
+    if [ -z "$worktree_dir" ]; then
+      worktree_dir="${main_repo_root}/.worktrees"
+    else
+      worktree_dir=$(abs_path "$worktree_dir")
+    fi
+    hc_cwd="${worktree_dir}/${key}"
+  fi
+
+  # Default spawn-skill models in --hc mode.
+  if [ -z "$model" ]; then
+    case "$harness" in
+      codex) model="gpt-6.2-sol" ;;
+      agy) model="gemini-4-neon-high" ;;
+      claude) model="" ;;
+      omp) model="" ;;
+    esac
+  fi
+
+  # Resolve absolute drip binary for herdr-core (whose PATH may lack ~/.local/bin).
+  if [[ "$drip_bin" != */* ]]; then
+    resolved_drip=$(type -P "$drip_bin" 2>/dev/null || true)
+    if [ -n "$resolved_drip" ]; then
+      drip_bin=$resolved_drip
+    fi
+  fi
 fi
 
 if [ "$no_worktree" -eq 0 ]; then
@@ -293,49 +544,114 @@ Additional instructions:
 ${extra_prompt}"
 fi
 
+if [ "$hc_mode" -eq 1 ] && [ -n "$hc_report" ]; then
+  task_prompt="${task_prompt}
+
+Report when done or blocked: \`hc send ${hc_report} \"${hc_name}: <status and commit sha>\"\`."
+fi
+
 codex_cmd=()
 harness_argv=()
-case "$harness" in
-  claude)
-    if [ "$interactive" -eq 1 ]; then
-      harness_argv=(claude "$task_prompt")
-    else
-      harness_argv=(claude -p --permission-mode bypassPermissions --no-session-persistence "$task_prompt")
-    fi
-    ;;
-  codex)
-    resolve_codex_cmd
-    if [ "$interactive" -eq 1 ]; then
-      harness_argv=("${codex_cmd[@]}" "$task_prompt")
-    else
-      harness_argv=("${codex_cmd[@]}" exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check "$task_prompt")
-    fi
-    ;;
-  agy)
-    if [ "$interactive" -eq 1 ]; then
-      harness_argv=(agy -i "$task_prompt")
-    else
-      harness_argv=(agy -p --dangerously-skip-permissions "$task_prompt")
-    fi
-    ;;
-  omp)
-    if [ "$interactive" -eq 1 ]; then
-      harness_argv=(omp "$task_prompt")
-    else
-      harness_argv=(omp -p --auto-approve --no-session "$task_prompt")
-    fi
-    ;;
-  cmd)
-    harness_argv=(env "DRIP_TASK_PROMPT=${task_prompt}" bash -lc "$custom_cmd")
-    ;;
-esac
+if [ "$hc_mode" -eq 1 ]; then
+  case "$harness" in
+    claude)
+      claude_bin=$(command -v claude 2>/dev/null || printf 'claude')
+      harness_argv=("$claude_bin" --permission-mode auto)
+      if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+      harness_argv+=("$task_prompt")
+      ;;
+    codex)
+      resolve_codex_cmd 1
+      codex_git_dir=${common_git_dir:-${main_repo_root}/.git}
+      harness_argv=(
+        "${codex_cmd[@]}"
+        --no-daemon
+        -m "$model"
+        -s workspace-write
+        -c sandbox_workspace_write.network_access=true
+        --add-dir "$codex_git_dir"
+        --add-dir "${main_repo_root}/.blood"
+        --add-dir "${HOME}/.blood"
+        --add-dir "${HOME}/.cache"
+        --add-dir /tmp
+        -a on-request
+        --dangerously-bypass-hook-trust
+        "$task_prompt"
+      )
+      ;;
+    agy)
+      agy_bin=$(command -v agy 2>/dev/null || printf 'agy')
+      harness_argv=("$agy_bin" --model "$model" --mode auto -i "$task_prompt")
+      ;;
+    omp)
+      omp_bin=$(command -v omp 2>/dev/null || printf 'omp')
+      harness_argv=("$omp_bin")
+      if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+      harness_argv+=("$task_prompt")
+      ;;
+    cmd)
+      harness_argv=(env "DRIP_TASK_PROMPT=${task_prompt}" bash -lc "$custom_cmd")
+      ;;
+  esac
+else
+  case "$harness" in
+    claude)
+      if [ "$interactive" -eq 1 ]; then
+        harness_argv=(claude)
+        if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+        harness_argv+=("$task_prompt")
+      else
+        harness_argv=(claude -p --permission-mode bypassPermissions --no-session-persistence)
+        if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+        harness_argv+=("$task_prompt")
+      fi
+      ;;
+    codex)
+      resolve_codex_cmd 0
+      if [ "$interactive" -eq 1 ]; then
+        harness_argv=("${codex_cmd[@]}")
+        if [ -n "$model" ]; then harness_argv+=(-m "$model"); fi
+        harness_argv+=("$task_prompt")
+      else
+        harness_argv=("${codex_cmd[@]}" exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check)
+        if [ -n "$model" ]; then harness_argv+=(-m "$model"); fi
+        harness_argv+=("$task_prompt")
+      fi
+      ;;
+    agy)
+      if [ "$interactive" -eq 1 ]; then
+        harness_argv=(agy)
+        if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+        harness_argv+=(-i "$task_prompt")
+      else
+        harness_argv=(agy -p --dangerously-skip-permissions)
+        if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+        harness_argv+=("$task_prompt")
+      fi
+      ;;
+    omp)
+      if [ "$interactive" -eq 1 ]; then
+        harness_argv=(omp)
+        if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+        harness_argv+=("$task_prompt")
+      else
+        harness_argv=(omp -p --auto-approve --no-session)
+        if [ -n "$model" ]; then harness_argv+=(--model "$model"); fi
+        harness_argv+=("$task_prompt")
+      fi
+      ;;
+    cmd)
+      harness_argv=(env "DRIP_TASK_PROMPT=${task_prompt}" bash -lc "$custom_cmd")
+      ;;
+  esac
+fi
 
 bot_name="${harness}-${key}"
 run_argv=("$drip_bin")
 if [ -n "$url" ]; then run_argv+=(--url "$url"); fi
 if [ -n "$profile" ]; then run_argv+=(--profile "$profile"); fi
 run_argv+=(run "$key" --as-bot "$bot_name")
-if [ "$no_worktree" -eq 0 ]; then
+if [ "$no_worktree" -eq 0 ] && [ "$custom_existing_worktree" -eq 0 ]; then
   run_argv+=(--worktree)
   if [ -n "$base_ref" ]; then run_argv+=(--base "$base_ref"); fi
   if [ -n "$worktree_dir" ]; then run_argv+=(--worktree-dir "$worktree_dir"); fi
@@ -347,7 +663,100 @@ if [ -n "$rights" ]; then run_argv+=(--rights "$rights"); fi
 if [ "$keep_bot" -eq 1 ]; then run_argv+=(--keep-bot); fi
 run_argv+=(-- "${harness_argv[@]}")
 
+if [ "$hc_mode" -eq 1 ]; then
+  hc_tmpdir="${hc_cwd}/.blood/tmp"
+  if [ "$dry_run" -eq 0 ]; then
+    if [ "$no_worktree" -eq 0 ] && [ "$custom_existing_worktree" -eq 0 ]; then
+      if [ -e "$hc_cwd" ]; then
+        [ -d "$hc_cwd" ] && [ -e "${hc_cwd}/.git" ] || die "worktree path '${hc_cwd}' exists and is not a git worktree"
+      else
+        mkdir -p "$worktree_dir"
+        if git -C "$main_repo_root" show-ref --verify --quiet "refs/heads/drip/${key}"; then
+          git -C "$main_repo_root" worktree add "$hc_cwd" "drip/${key}" >&2
+        else
+          git -C "$main_repo_root" worktree add -b "drip/${key}" "$hc_cwd" "${base_ref:-HEAD}" >&2
+        fi
+      fi
+      hc_cwd=$(cd -- "$hc_cwd" && pwd -P)
+      hc_tmpdir="${hc_cwd}/.blood/tmp"
+    fi
+    mkdir -p "$hc_tmpdir"
+    export TMPDIR="$hc_tmpdir"
+    if [ "$harness" = "codex" ]; then
+      trust_codex_worktree "$hc_cwd"
+    fi
+  fi
+
+  env_argv=(env)
+  if [ "$harness" = "claude" ]; then
+    env_argv+=(
+      -u ANTHROPIC_API_KEY
+      -u ANTHROPIC_AUTH_TOKEN
+      -u CLAUDE_CODE_OAUTH_TOKEN
+      -u ANTHROPIC_WORKER_KEY
+    )
+  fi
+  if [ -n "${BLOOD_CC:-}" ]; then
+    env_argv+=("BLOOD_CC=${BLOOD_CC}")
+  fi
+  env_argv+=("BLOOD_JOBS=${blood_jobs}")
+  env_argv+=("TMPDIR=${hc_tmpdir}")
+  if [ "$custom_existing_worktree" -eq 1 ]; then
+    env_argv+=("DRIP_WORKTREE=${hc_cwd}")
+    custom_branch=$(git -C "$hc_cwd" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    if [ -n "$custom_branch" ] && [ "$custom_branch" != "HEAD" ]; then
+      env_argv+=("DRIP_BRANCH=${custom_branch}")
+    fi
+  fi
+  env_argv+=("PATH=${PATH}")
+
+  hc_argv=(
+    "$hc_bin" run
+    --bg
+    --keep
+    --outlive-parent
+    --name "$hc_name"
+    --json
+    --cwd "$hc_cwd"
+  )
+  if [ -n "$hc_parent" ]; then
+    hc_argv+=(--parent "$hc_parent")
+  fi
+  if [ -n "$hc_space" ]; then
+    hc_argv+=(--label "herdr.space=${hc_space}")
+  fi
+  hc_argv+=(
+    --label "agent.kind=${harness}"
+    --label "drip.issue=${key}"
+    --
+    "${env_argv[@]}"
+    "${run_argv[@]}"
+  )
+
+  if [ "$dry_run" -eq 1 ]; then
+    printf 'blood_cc: %s\n' "${BLOOD_CC:-<unset>}"
+    printf 'blood_jobs: %s\n' "$blood_jobs"
+    printf 'tmpdir: %s (created and exported for hc worktree)\n' "$hc_tmpdir"
+    if [ "$harness" = "codex" ]; then
+      printf 'codex_trust: %s (would ensure in ~/.codex/config.toml)\n' "$hc_cwd"
+    fi
+    printf 'hc cmd: %s\n' "$(quote_cmd "${hc_argv[@]}")"
+    exit 0
+  fi
+
+  type -P "$hc_bin" >/dev/null || [ -x "$hc_bin" ] || die "hc binary '$hc_bin' not found"
+  type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
+
+  exec "${hc_argv[@]}"
+fi
+
 if [ "$dry_run" -eq 1 ]; then
+  if [ -n "${BLOOD_CC:-}" ]; then
+    printf 'blood_cc: %s\n' "$BLOOD_CC"
+  fi
+  if [ -n "${BLOOD_JOBS:-}" ]; then
+    printf 'blood_jobs: %s\n' "$BLOOD_JOBS"
+  fi
   if [ -n "${TMPDIR:-}" ]; then
     printf 'tmpdir: %s (preserved from caller env)\n' "$TMPDIR"
   elif [ "$no_worktree" -eq 0 ]; then
