@@ -20,7 +20,7 @@ Check a drip binary end to end, in a temporary HOME, on a free localhost port.
 
 Options:
   --bin PATH    The drip binary (default: build one with 'blood build')
-  --pages DIR   Also save the web pages it rendered into DIR
+  --pages DIR   Also save the web pages it rendered, and their scripts, into DIR
   -h, --help    Show this help
 
 Needs bash, curl and python3; without --bin, also blood and clang.
@@ -225,9 +225,19 @@ finish() {
 
 page() {
   curl -fsS --max-time 10 -H "Authorization: Bearer $root" "$url$1" -o "$work/page.html" || fail "GET $1"
-  if [ -n "$pages" ]; then cp -- "$work/page.html" "$pages/$2.html"; fi
+  if [ -n "$pages" ]; then
+    cp -- "$work/page.html" "$pages/$2.html"
+    local file
+    # The scripts of a page are files of their own.
+    while IFS= read -r file; do
+      if [ ! -e "$pages/$file" ]; then asset "$file"; cp -- "$work/asset" "$pages/$file"; fi
+    done < <(grep -oE '<script src="/assets/[^"]+' "$work/page.html" | sed 's|.*/||')
+  fi
   out=$(<"$work/page.html")
 }
+
+# asset FILE: fetches /assets/FILE into $work/asset.
+asset() { curl -fsS --max-time 10 "$url/assets/$1" -o "$work/asset" || fail "GET /assets/$1"; }
 
 # ------------------------------------------------------------------------------------------------
 section "1. Start, sign in"
@@ -386,7 +396,9 @@ if [[ $out =~ data-live-seq=\"([0-9]+)\" ]]; then
 else
   fail "/n/$parser has no data-live-seq attribute"
 fi
-has "/n/$parser subscribes to the pulse" "$out" "new EventSource('/pulse/stream'"
+[[ $out =~ \<script\ src=\"/assets/(app\.[0-9a-f]+\.js)\"\> ]] || fail "/n/$parser does not load the app script"
+asset "${BASH_REMATCH[1]}"
+has "/n/$parser subscribes to the pulse" "$(<"$work/asset")" "new EventSource('/pulse/stream'"
 
 # The server ends each answer and the browser's EventSource asks again from the last event, as here.
 stream_from() { curl -fsS --max-time 10 -H "Authorization: Bearer $root" -H "Last-Event-ID: $1" "$url/log/stream"; }
