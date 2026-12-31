@@ -28,6 +28,14 @@ drip gives you hard primitives without forcing a rigid process. Your agent inspe
 Prebuilt binaries are published on the [GitHub releases page](https://github.com/escherize/drip/releases/latest) for **Linux x86_64** (**glibc ≥ 2.38**: Fedora 39+, Ubuntu 24.04+, Debian 13+, Arch) and **macOS Apple Silicon (`darwin-arm64`)**:
 
 ```sh
+# Install the latest release on either platform, checking SHA256SUMS.txt
+curl -fsSL https://raw.githubusercontent.com/escherize/drip/main/scripts/install.sh | bash
+~/.local/bin/drip up --demo
+```
+
+To pin a release, replace `| bash` with `| DRIP_VERSION=v0.10.0 bash`. Set `DRIP_INSTALL_DIR` the same way to change the destination. To run the demo from an extracted archive, choose your platform below.
+
+```sh
 # Linux x86_64 (glibc >= 2.38)
 ver=v0.10.1  # or the latest tag from https://github.com/escherize/drip/releases/latest
 curl -fsSL "https://github.com/escherize/drip/releases/download/$ver/drip-$ver-linux-x86_64.tar.gz" | tar -xz
