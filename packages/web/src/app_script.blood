@@ -2,51 +2,155 @@ namespace drip.web
 
 // The two scripts of the app: one for every page, and the live tail of the event log.
 
-/// What every app page but the event log does about news from `pulse_script`, which holds the one
-/// connection: it reloads the page shortly after something new, or offers a button when that would
-/// lose the reader's typing, focus, selection or drawing. A page whose `.app` has `data-live-patch`
-/// draws the news itself. That one gets the button, and only when a listener asks for it with
-/// `detail.refresh`, or did not say it `handled` a change to the capabilities; it reloads only if
-/// events were missed. Then the count of issues that need a person, beside the rail's link to the
-/// control room: asked of `/control?count=1` when the page opens, after any news and when time alone
+/// Shared by the control room header and live page fragments. Match keys within their
+/// parent so identical issue keys in different views cannot steal each other's nodes.
+priv fn morph_script() -> str {
+    r##"
+function copy(n){
+  if(n.nodeType===3)return document.createTextNode(n.nodeValue);
+  if(n.nodeType!==1||n.localName==='script')return document.createTextNode('');
+  var el=document.createElementNS(n.namespaceURI,n.localName);
+  Array.prototype.forEach.call(n.attributes,function(a){if(!/^on/i.test(a.name)){el.setAttribute(a.name,a.value);}});
+  Array.prototype.forEach.call(n.childNodes,function(c){el.appendChild(copy(c));});
+  return el;
+}
+function morphKey(n){
+  if(n.nodeType!==1)return '';
+  if(n.id)return '#'+n.id;
+  if(n.hasAttribute('data-morph-key'))return '@'+n.getAttribute('data-morph-key');
+  if(n.matches('form'))return 'form:'+n.getAttribute('action');
+  if(n.matches('details')){
+    var summary=n.querySelector('summary');
+    return 'details:'+n.className+':'+(summary?summary.textContent.split(' (')[0]:'');
+  }
+  if(n.matches('.board,.list,.streams,.split,.blocks,.policy-grid,.detail-top,.col-body'))return '.'+n.classList[0];
+  return '';
+}
+function morphAttributes(el,fresh){
+  function keep(name){return name==='open'&&el.localName==='details';}
+  Array.from(el.attributes).forEach(function(x){
+    if(!keep(x.name)&&!fresh.hasAttribute(x.name))el.removeAttribute(x.name);
+  });
+  Array.from(fresh.attributes).forEach(function(x){
+    if(!keep(x.name)&&!/^on/i.test(x.name)&&el.getAttribute(x.name)!==x.value)el.setAttribute(x.name,x.value);
+  });
+  if(el.localName==='input'){
+    if(el.value!==fresh.value)el.value=fresh.value;
+    if(el.checked!==fresh.checked)el.checked=fresh.checked;
+  }
+}
+function alike(el,fresh){
+  // The cursor marks the first old child we have yet to place. Insertions leave it
+  // intact, so a newly prepended issue or block never overwrites the next one.
+  var keyed=new Map(),cursor=el.firstChild;
+  Array.from(el.children).forEach(function(n){
+    var key=morphKey(n);
+    if(!key)return;
+    if(!keyed.has(key))keyed.set(key,[]);
+    keyed.get(key).push(n);
+  });
+  Array.from(fresh.childNodes).forEach(function(f){
+    if(f.localName==='script')return;
+    var key=morphKey(f),group=keyed.get(key),n=key?group&&group.shift():cursor;
+    if(!n||n.nodeName!==f.nodeName||morphKey(n)!==key){
+      el.insertBefore(copy(f),cursor);
+      return;
+    }
+    if(n!==cursor)el.insertBefore(n,cursor);
+    cursor=n.nextSibling;
+    if(n.nodeType!==1){if(n.nodeValue!==f.nodeValue)n.nodeValue=f.nodeValue;return;}
+    morphAttributes(n,f);
+    alike(n,f);
+    if(n.localName==='select'){
+      Array.from(n.options).forEach(function(o,i){o.selected=f.options[i].selected;});
+    }
+    if(n.localName==='textarea'&&n.value!==f.value)n.value=f.value;
+  });
+  while(cursor){var next=cursor.nextSibling;cursor.remove();cursor=next;}
+}
+"##
+}
+
+/// The five live views patch their main content after a burst of pulses. While editing or
+/// reading a selection, the reader can refresh explicitly. Specialized views own their pulses.
+/// The rail shows the count of issues that need a person in the control room, asked of `/control?count=1` when the page opens, after any news and when time alone
 /// may have changed it, at most every two seconds. Then the Milestone checkbox of the
 /// create form (it edits the labels field, which is what the server reads), and the keyboard layer of every app page: `g` chords, list and board cursor, quick actions, the
 /// command palette and the shortcut list. Static, authored here. It reads links and `data-*`
-/// attributes off the page and writes only through `textContent`, text nodes and `classList`, so a
-/// title or a snippet can never become markup.
+/// attributes off the page. The palette writes search results as text nodes.
 ///
 /// The palette lists what the page links to while it is empty, and after a `>`. Any other text is
 /// also searched for on the server, at the moment shown when the page is a replay. The hits of the
 /// text before stay until the new ones are there, so the list does not blink. Enter on one of those
 /// waits for the new list and opens its first row, unless the reader has moved to a row themselves.
 pub fn app_script() -> str {
-    r##"(function(){
+    let js: str = "(function(){"
+    js.push(morph_script())
+    js.push(r##"
 var app=document.querySelector('.app'),state=document.querySelector('[data-live-state]'),pill=document.querySelector('[data-live-refresh]');
 if(!app||!state||!pill||!window.EventSource)return;
 var SETTLE=600,PATIENCE=3000,MIN_AGE=4000;
-var timer=0,since=0,behind=false,touched=false,leaving=false;
+var timer=0,since=0,behind=false,touched=false,leaving=false,loading=false;
+var main=document.querySelector('main#content');
+var views='.board,.list-controls,.detail-top,.streams,#new-stream,[data-workspace-empty],.policy-grid';
+var morph=main&&!!main.querySelector(views);
+function replay(){return !app.hasAttribute('data-live-seq')||new URL(location.href).searchParams.has('at');}
 function say(name,label){state.hidden=false;state.className='live-state is-'+name;state.lastChild.textContent=label;}
 function edited(el){
-  if(el.type==='hidden'||el.closest('dialog'))return false;
+  if(el.type==='hidden'||el.closest('dialog:not([open])'))return false;
+  if(el.type==='file')return el.files.length>0;
   if(el.matches('select')){
     var first=Array.prototype.findIndex.call(el.options,function(o){return o.defaultSelected;});
-    return el.selectedIndex!==Math.max(first,0);
+    if(el.multiple)return Array.from(el.options).some(function(o){return o.selected!==o.defaultSelected;});
+    return el.selectedIndex!==(first<0&&el.size<=1&&el.options.length?0:first);
   }
   return el.type==='checkbox'||el.type==='radio'?el.checked!==el.defaultChecked:el.value!==el.defaultValue;
 }
 function busy(){
   var on=document.activeElement;
+  if(morph){
+    return (on&&on.matches('input,textarea,select,[contenteditable],button'))||
+      !!document.querySelector('dialog[open]')||String(window.getSelection())!==''||
+      Array.from(main.querySelectorAll('input,textarea,select')).some(edited);
+  }
   return touched||(!!on&&on!==document.body)||!!document.querySelector('dialog[open],.is-panning')||
     String(window.getSelection())!==''||Array.prototype.some.call(document.querySelectorAll('input,textarea,select'),edited);
 }
 function refresh(){
   leaving=true;
   if(window.location.hash){window.history.replaceState(null,'',window.location.pathname+window.location.search);}
-  window.location.reload();
+  window.location.assign(window.location.href);
+}
+function patchContent(){
+  var url=location.href;
+  loading=true;behind=false;
+  fetch(url,{credentials:'same-origin',cache:'no-store',headers:{'X-Drip-Fragment':'1'}}).then(function(r){
+    if(!r.ok||r.redirected)throw new Error('unavailable');
+    return r.text();
+  }).then(function(html){
+    var doc=new DOMParser().parseFromString(html,'text/html'),fresh=doc.querySelector('main#content');
+    if(leaving||url!==location.href||replay()||app.hasAttribute('data-live-patch'))return;
+    if(!fresh||busy()||document.hidden){pill.hidden=false;return;}
+    var x=window.scrollX,y=window.scrollY,on=document.activeElement;
+    alike(main,fresh);
+    if(doc.title)document.title=doc.title;
+    if(on.isConnected&&document.activeElement!==on)on.focus({preventScroll:true});
+    document.dispatchEvent(new Event('drip:morphed'));
+    window.scrollTo({left:x,top:y,behavior:'instant'});
+    pill.hidden=true;
+  }).catch(function(){pill.hidden=false;}).then(function(){
+    loading=false;
+    if(behind&&!timer)settle();
+  });
 }
 function settle(){
   timer=0;since=0;
-  if(!behind||leaving||document.hidden)return;
+  if(!behind||leaving||loading||document.hidden||replay())return;
+  if(app.hasAttribute('data-live-patch'))return;
+  if(morph){
+    if(busy()||!window.fetch||!window.DOMParser){pill.hidden=false;return;}
+    patchContent();return;
+  }
   if(busy()){pill.hidden=false;}else{refresh();}
 }
 function news(){
@@ -59,7 +163,7 @@ window.addEventListener('drip:pulse',function(ev){
   var d=ev.detail;
   // Only once every other listener has had its say.
   window.queueMicrotask(function(){
-    if(d.type==='snapshot'){if(d.gap){news();}return;}
+    if(d.type==='snapshot'){if(d.gap&&!app.hasAttribute('data-live-patch')){news();}return;}
     if(d.type!=='pulse')return;
     var patch=app.getAttribute('data-live-patch');
     if(!patch){if(d.id){news();}return;}
@@ -69,7 +173,7 @@ window.addEventListener('drip:pulse',function(ev){
 window.addEventListener('drip:pulse-link',function(ev){say(ev.detail.name,ev.detail.label);});
 function handle(e){if(e.type==='wheel'&&!e.ctrlKey&&!e.metaKey)return;if(e.target.closest&&e.target.closest('[data-dag]')){touched=true;}}
 ['pointerdown','wheel','keydown'].forEach(function(name){document.addEventListener(name,handle,{capture:true,passive:true});});
-document.addEventListener('click',function(e){if(e.target.closest&&e.target.closest('summary')){touched=true;}});
+document.addEventListener('click',function(e){if(!morph&&e.target.closest&&e.target.closest('summary')){touched=true;}});
 document.addEventListener('visibilitychange',function(){if(!timer){settle();}});
 window.addEventListener('beforeunload',function(){leaving=true;});
 window.addEventListener('pageshow',function(e){if(e.persisted){leaving=false;}});
@@ -110,20 +214,27 @@ document.addEventListener('visibilitychange',function(){if(!document.hidden&&sta
 if(document.hidden){stale=true;}else{ask();}
 })();
 (function(){
-document.querySelectorAll('[data-milestone-for]').forEach(function(box){
-  var field=document.getElementById(box.getAttribute('data-milestone-for'));if(!field)return;
-  function labels(){return field.value.split(',').map(function(x){return x.trim();}).filter(Boolean);}
-  function isKind(x){return /^kind\s*=/.test(x);}
-  function isMilestone(x){return /^kind\s*=\s*milestone$/.test(x);}
-  function sync(){box.checked=labels().some(isMilestone);}
-  box.addEventListener('change',function(){
-    var rest=labels().filter(function(x){return box.checked?!isKind(x):!isMilestone(x);});
-    if(box.checked){rest.push('kind=milestone');}
-    field.value=rest.join(', ');
+function milestones(){
+  document.querySelectorAll('[data-milestone-for]').forEach(function(box){
+    box.closest('label').hidden=false;
+    var field=document.getElementById(box.getAttribute('data-milestone-for'));if(!field)return;
+    if(box.dripField===field)return;
+    box.dripField=field;
+    function labels(){return field.value.split(',').map(function(x){return x.trim();}).filter(Boolean);}
+    function isKind(x){return /^kind\s*=/.test(x);}
+    function isMilestone(x){return /^kind\s*=\s*milestone$/.test(x);}
+    function sync(){box.checked=labels().some(isMilestone);}
+    box.addEventListener('change',function(){
+      var rest=labels().filter(function(x){return box.checked?!isKind(x):!isMilestone(x);});
+      if(box.checked){rest.push('kind=milestone');}
+      field.value=rest.join(', ');
+    });
+    field.addEventListener('input',sync);window.addEventListener('pageshow',sync);
+    sync();
   });
-  field.addEventListener('input',sync);window.addEventListener('pageshow',sync);
-  sync();box.closest('label').hidden=false;
-});
+}
+milestones();
+document.addEventListener('drip:morphed',milestones);
 })();
 (function(){
 var matrix=document.querySelector('[data-gate-matrix]');
@@ -491,16 +602,22 @@ else if(/^#(quick|dag-child)-title$/.test(window.location.hash)){newIssue();}
 })();
 (function(){
 // Policy flowchart click-to-filter, clickable inline diff lines, and live guide char counter.
-var stages=document.querySelectorAll('[data-policy-stage]'),rules=document.querySelectorAll('[data-policy-rule]'),clr=document.querySelector('[data-policy-clear]');
+
 var active=null;
 function applyStage(name){
-  active=(active===name)?null:name;
+  var stages=document.querySelectorAll('[data-policy-stage]'),rules=document.querySelectorAll('[data-policy-rule]'),clr=document.querySelector('[data-policy-clear]');
+  active=name;
   stages.forEach(function(g){g.classList.toggle('is-selected',active!==null&&g.getAttribute('data-policy-stage')===active);});
   rules.forEach(function(r){r.hidden=active!==null&&r.getAttribute('data-policy-rule')!==active;});
   if(clr){clr.hidden=active===null;}
 }
-stages.forEach(function(g){g.addEventListener('click',function(){applyStage(g.getAttribute('data-policy-stage'));});});
-if(clr){clr.addEventListener('click',function(){applyStage(null);});}
+document.addEventListener('drip:morphed',function(){if(active!==null)applyStage(active);});
+document.addEventListener('click',function(e){
+  var stage=e.target.closest&&e.target.closest('[data-policy-stage],[data-policy-clear]');
+  if(!stage)return;
+  var name=stage.getAttribute('data-policy-stage');
+  applyStage(active===name?null:name);
+});
 document.addEventListener('click',function(e){
   var hit=e.target&&e.target.closest?e.target.closest('[data-feedback-ref]'):null;
   if(!hit)return;
@@ -517,7 +634,8 @@ if(gb){
   gb.addEventListener('input',upd);upd();
 }
 })();
-"##
+"##)
+    js
 }
 
 /// The live tail: an `EventSource` on `[data-sse]` that prepends one row per `drip-event`
