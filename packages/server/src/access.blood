@@ -6,8 +6,11 @@
 /// can leak a title, label, block, principal or capability from outside.
 namespace drip.server
 
-/// The browser session cookie.
+/// The plain-HTTP browser session cookie (localhost / non-TLS).
 pub const SESSION_COOKIE: str = "drip_session"
+
+/// The HTTPS-only host-locked browser session cookie (`Secure; Path=/; HttpOnly; SameSite=Lax`, no `Domain`).
+pub const HOST_SESSION_COOKIE: str = "__Host-drip_session"
 
 /// The header a cookie-authenticated API write must echo the session's anti-forgery token in.
 pub const CSRF_HEADER: str = "x-csrf-token"
@@ -108,8 +111,8 @@ priv fn from_auth(e: drip.ocap.AuthError) -> ApiError {
         .MissingRight { right } => ApiError.of(403, "missing_right", "capability lacks the ${right} right").hinted(RIGHTS_HINT),
         .OutOfScope { why } => ApiError.of(403, "out_of_scope", why).hinted(SCOPE_HINT),
         .Escalation { why } => {
-            let e = ApiError.of(403, "escalation", why)
-            if why.starts_with("expiry") { e.hinted("Ask for a shorter ttl, one that ends before that") } else { e }
+            let err = ApiError.of(403, "escalation", why)
+            if why.starts_with("expiry") { err.hinted("Ask for a shorter ttl, one that ends before that") } else { err }
         },
         .StaleProof { .. } => ApiError.of(409, "stale_state", "the workspace moved on; retry"),
         .Mismatch { why } => ApiError.of(403, "forbidden", why),
@@ -239,16 +242,133 @@ pub fn ServerState.grant(s: ServerState, token: drip.domain.RawToken) -> drip.oc
     s.engine.whoami(token) catch { e => fail ApiError.from_engine(e) }
 }
 
-/// The session cookie of `req`, if it sent one.
+/// ASCII lowercase of one byte without altering non-letters.
+priv fn ascii_lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// ASCII case-insensitive equality on two byte slices.
+priv fn bytes_eq_ignore_ascii_case(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// How many header lines in `req` have field name `name` (ASCII case-insensitive), counting even
+/// malformed or non-UTF-8 values so smuggling cannot hide behind decode failures.
+pub fn count_header(req: http.Request, name: str) -> u64 {
+    if name.is_empty() { return 0 }
+    let rx = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let len = req.head.headers.len.to_u64()
+    if start > rx.len || len > rx.len - start { return 0 }
+    let end = start + len
+    let nb: [u8] = name
+    let count: u64 = 0
+    let at = start
+    while at < end {
+        let nl = at
+        while nl < end && rx[nl] != '\n' { nl += 1 }
+        let line_end = if nl > at && rx[nl - 1] == '\r' { nl - 1 } else { nl }
+        let colon = at
+        while colon < line_end && rx[colon] != ':' { colon += 1 }
+        if colon < line_end && bytes_eq_ignore_ascii_case(rx[at..colon], nb) { count += 1 }
+        at = if nl < end { nl + 1 } else { end }
+    }
+    count
+}
+
+/// Whether `req` carries more than one header named `name` (ASCII case-insensitive).
+pub fn has_duplicate_header(req: http.Request, name: str) -> bool { count_header(req, name) > 1 }
+
+/// OWS-trimmed UTF-8 values of every header line in `req` named `name` (ASCII case-insensitive).
+pub fn header_values(req: http.Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.is_empty() { return out }
+    let rx = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let len = req.head.headers.len.to_u64()
+    if start > rx.len || len > rx.len - start { return out }
+    let end = start + len
+    let nb: [u8] = name
+    let at = start
+    while at < end {
+        let nl = at
+        while nl < end && rx[nl] != '\n' { nl += 1 }
+        let line_end = if nl > at && rx[nl - 1] == '\r' { nl - 1 } else { nl }
+        let colon = at
+        while colon < line_end && rx[colon] != ':' { colon += 1 }
+        if colon < line_end && bytes_eq_ignore_ascii_case(rx[at..colon], nb) {
+            let v0 = colon + 1
+            while v0 < line_end && (rx[v0] == ' ' || rx[v0] == '\t') { v0 += 1 }
+            let v1 = line_end
+            while v1 > v0 && (rx[v1 - 1] == ' ' || rx[v1 - 1] == '\t') { v1 -= 1 }
+            if (try std.text.from_utf8_slice(rx[v0..v1])).ok() is .Some(val) { out.push(val) }
+        }
+        at = if nl < end { nl + 1 } else { end }
+    }
+    out
+}
+
+/// Which session cookie name to issue: `__Host-drip_session` over HTTPS, `drip_session` over HTTP.
+pub fn session_cookie_name(https: bool) -> str {
+    if https { HOST_SESSION_COOKIE } else { SESSION_COOKIE }
+}
+
+/// Formats a session cookie with `HttpOnly`, `SameSite=Lax`, `Path=/`, and no `Domain`. Refuses
+/// `__Host-` names unless `https` is true (RFC 6265bis §4.1.3.2).
+pub fn format_session_cookie(name: str, value: str, https: bool, max_age: u64) -> Option<str> {
+    if name.starts_with("__Host-") && !https { return .None }
+    let opts = http.CookieOptions { http_only: true, secure: https, same_site: http.SameSite.Lax, path: "/", max_age: .Some(max_age) }
+    http.Cookie.format(name, value, opts)
+}
+
+/// `r` with the session cookie set to `id` (`__Host-drip_session` on HTTPS, `drip_session` on
+/// plain HTTP), or with both cookies cleared on sign-out (`id` is `.None`).
+pub fn apply_session_cookie(move r: http.Response, req: http.Request, id: Option<str>) -> http.Response {
+    let https = is_https(req)
+    match id {
+        .Some(val) => match format_session_cookie(session_cookie_name(https), val, https, SESSION_TTL) {
+            .Some(cookie) => r.with_added_header("Set-Cookie", cookie),
+            .None => r,
+        },
+        .None => {
+            if format_session_cookie(HOST_SESSION_COOKIE, "", true, 0) is .Some(host_clear) {
+                r = r.with_added_header("Set-Cookie", host_clear)
+            }
+            if format_session_cookie(SESSION_COOKIE, "", https, 0) is .Some(plain_clear) {
+                r = r.with_added_header("Set-Cookie", plain_clear)
+            }
+            r
+        },
+    }
+}
+
+priv fn cookie_value(req: http.Request, name: str) -> Option<str> {
+    for jar in header_values(req, "cookie") {
+        if http.Cookie.get(jar, name) is .Some(val) && !val.is_empty() { return .Some(val) }
+    }
+    .None
+}
+
+/// The session cookie of `req`, if it sent one. Accepts both `__Host-drip_session` and
+/// `drip_session`, preferring `__Host-drip_session` on HTTPS.
 pub fn session_id(req: http.Request) -> Option<str> {
-    let .Some(jar) = req.header("cookie") else { return .None }
-    http.Cookie.get(jar, SESSION_COOKIE)
+    if is_https(req) {
+        if cookie_value(req, HOST_SESSION_COOKIE) is .Some(id) { return .Some(id) }
+        return cookie_value(req, SESSION_COOKIE)
+    }
+    if cookie_value(req, SESSION_COOKIE) is .Some(id) { return .Some(id) }
+    cookie_value(req, HOST_SESSION_COOKIE)
 }
 
 /// Who sent `req`: an `Authorization: Bearer` token, else a session cookie. A request that
-/// carries an `Authorization` header is judged on it alone.
+/// carries an `Authorization` header is judged on it alone, and multiple `Authorization` headers
+/// are rejected as malformed.
 pub fn ServerState.authenticate(s: ServerState, req: http.Request) -> Caller needs { drip.engine.Clock } fails { ApiError } {
-    if req.header("authorization") is .Some(_) {
+    let auth_count = count_header(req, "authorization")
+    if auth_count > 1 { fail ApiError.of(400, "malformed_authorization", "multiple Authorization headers are not allowed") }
+    if auth_count == 1 {
         let .Some(raw) = req.bearer() else { fail ApiError.of(401, "bad_token", "expected 'Authorization: Bearer <token>'") }
         let token = drip.domain.RawToken.parse(raw) catch {
             _ => fail ApiError.of(401, "bad_token", "malformed capability token"),
@@ -331,20 +451,9 @@ pub fn read_stream(st: drip.state.WorldState, scope: drip.ocap.CapScope, k: drip
     fail ApiError.outside(scope, k.as_str())
 }
 
-/// Whether the caller reaches the whole workspace.
-pub fn World.unscoped(w: World) -> bool { read_unscoped(w.scope) }
-
-/// Whether node `k` exists and is inside the caller's scope.
-pub fn World.sees(w: World, k: drip.domain.NodeKey) -> bool { read_sees(w.st, w.scope, k) }
-
-/// Whether the caller's scope reaches stream `k` at all (possibly only a subtree of it).
-pub fn World.sees_stream(w: World, k: drip.domain.StreamKey) -> bool { read_sees_stream(w.st, w.scope, k) }
-
 /// Node `k`, or the refusal for it. A scoped caller gets the same 403 whether or not the node
 /// exists, so keys outside its scope cannot be probed.
 pub fn World.node(w: World, k: drip.domain.NodeKey) -> drip.state.Node fails { ApiError } { read_node(w.st, w.scope, k)? }
-
-pub fn World.stream(w: World, k: drip.domain.StreamKey) -> drip.state.StreamInfo fails { ApiError } { read_stream(w.st, w.scope, k)? }
 
 /// What `c` may see now; needs the `read` right. Only `with_events` reads the log.
 pub fn ServerState.world(s: ServerState, c: Caller, with_events: bool) -> World

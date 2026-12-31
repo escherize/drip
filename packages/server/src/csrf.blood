@@ -1,0 +1,91 @@
+/// drip.server — Default-deny CSRF defense-in-depth (`Sec-Fetch-Site` + `Origin`).
+///
+/// Rejects state-changing requests whose `Sec-Fetch-Site` is anything other than `same-origin` or
+/// `none` (closing `same-site` subdomain attacks, not just `cross-site`), and verifies `Origin`
+/// against an explicit allowed origin or the request's `Host` (enforcing `https://` when the
+/// request arrived over HTTPS). Complements the per-session constant-time `_csrf` / `X-CSRF-Token`
+/// check in `access.blood`.
+///
+/// Integration hook for `app.blood` (DRIP-252):
+///   - Replace `same_origin(req)` / `not_cross_site(req)` bodies with `check_csrf(req)?`.
+///   - Replace `with_session(move r, req, id)` body with `apply_session_cookie(move r, req, id)`.
+namespace drip.server
+
+/// Whether `m` is an RFC 9110 safe (read-only) method exempt from CSRF checks.
+pub fn is_safe_method(m: http.Method) -> bool { m is .Get | .Head | .Options }
+
+/// Whether `site` is an explicitly allowed `Sec-Fetch-Site` value (`same-origin` or `none`).
+/// Anything else — including `same-site`, `cross-site`, empty or unknown values — is denied.
+pub fn is_allowed_fetch_site(site: str) -> bool {
+    let t = site.trim()
+    t.eq_ignore_ascii_case("same-origin") || t.eq_ignore_ascii_case("none")
+}
+
+/// Parses an HTTP/HTTPS origin into `(scheme, authority)`, rejecting paths, queries, fragments,
+/// userinfo, empty hosts, `null`, or non-http(s) schemes.
+priv fn split_http_origin(origin: str) -> Option<(str, str)> {
+    let parts = std.text.splitn(origin, "://", 2)
+    if parts.len() != 2 { return .None }
+    let scheme = parts[0].clone()
+    let authority = parts[1].clone()
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") { return .None }
+    if authority.is_empty() { return .None }
+    for i in 0..authority.len() {
+        let c: u8 = authority.byte(i)
+        if c <= ' ' || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' { return .None }
+    }
+    .Some((scheme, authority))
+}
+
+/// Whether `origin` is a valid HTTP(S) origin whose authority matches `host` (ASCII
+/// case-insensitive). When `https` is true, `http://` origins are refused to block scheme
+/// downgrades.
+pub fn origin_matches_host(origin: str, host: str, https: bool) -> bool {
+    let h = host.trim()
+    if h.is_empty() { return false }
+    let .Some((scheme, authority)) = split_http_origin(origin) else { return false }
+    if https && !scheme.eq_ignore_ascii_case("https") { return false }
+    authority.eq_ignore_ascii_case(h)
+}
+
+/// Whether `origin` is a valid HTTP(S) origin matching `allowed` (scheme and authority, ASCII
+/// case-insensitive).
+pub fn origins_equal(origin: str, allowed: str) -> bool {
+    let .Some((s1, a1)) = split_http_origin(origin) else { return false }
+    let .Some((s2, a2)) = split_http_origin(allowed.trim()) else { return false }
+    s1.eq_ignore_ascii_case(s2) && a1.eq_ignore_ascii_case(a2)
+}
+
+priv fn csrf_refused() -> ApiError { ApiError.of(403, "csrf", "cross-site request refused") }
+
+/// Default-deny CSRF check for state-changing cookie or unauthenticated requests.
+///
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`) pass unchanged. Otherwise:
+/// - Duplicate or non-UTF-8 `Sec-Fetch-Site` / `Origin` headers are refused.
+/// - Any `Sec-Fetch-Site` not in `{"same-origin", "none"}` is refused (blocking `same-site`
+///   subdomains as well as `cross-site`).
+/// - Any `Origin` must match `Host` (and use `https://` when `is_https(req)` is true).
+pub fn check_csrf(req: http.Request) fails { ApiError } { check_csrf_with_origin(req, .None)? }
+
+/// Like `check_csrf`, verifying `Origin` against an explicit `allowed_origin` when provided.
+pub fn check_csrf_with_origin(req: http.Request, allowed_origin: Option<str>) fails { ApiError } {
+    if is_safe_method(req.method()) { return }
+    let fetch_count = count_header(req, "sec-fetch-site")
+    if fetch_count > 1 { fail csrf_refused() }
+    if fetch_count == 1 {
+        let .Some(site) = req.header("sec-fetch-site") else { fail csrf_refused() }
+        if !is_allowed_fetch_site(site) { fail csrf_refused() }
+    }
+    let origin_count = count_header(req, "origin")
+    if origin_count > 1 { fail csrf_refused() }
+    if origin_count == 1 {
+        let .Some(origin) = req.header("origin") else { fail csrf_refused() }
+        match allowed_origin {
+            .Some(allowed) => if !origins_equal(origin, allowed) { fail csrf_refused() },
+            .None => {
+                let .Some(host) = req.header("host") else { fail csrf_refused() }
+                if !origin_matches_host(origin, host, is_https(req)) { fail csrf_refused() }
+            },
+        }
+    }
+}
