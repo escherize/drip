@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: packaging/homebrew/render.sh v0.10.7 SHA256SUMS.txt > Formula/drip.rb
+# Usage: packaging/homebrew/render.sh v0.10.8 SHA256SUMS.txt > Formula/drip.rb
 set -euo pipefail
 
 tag=${1:?expected release tag}
