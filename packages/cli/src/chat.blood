@@ -1,0 +1,132 @@
+namespace drip.cli
+
+priv fn chat_channel(raw: str) -> str fails { CliError } {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name.starts_with("#") { name = name[1..].clone() }
+    if name.len() > 48 { fail CliError.usage("channel names take at most 48 bytes") }
+    if name.is_empty() { fail CliError.usage("expected a channel name") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' {
+            fail CliError.usage("use letters, digits and dashes in a channel name")
+        }
+    }
+    name
+}
+
+priv fn chat_id(raw: str) -> u64 fails { CliError } {
+    std.num.parse_u64(raw) catch { _ => fail CliError.usage("expected a numeric message ID") }
+}
+
+priv fn chat_query(inv: Invocation, names: Vec<str>) -> str {
+    let out = ""
+    for name in names {
+        if inv.value("--${name}") is .Some(v) {
+            out.push(if out.is_empty() { "?" } else { "&" })
+            out.push("${name}=")
+            std.enc.push_percent(mut out, v, .Component)
+        }
+    }
+    out
+}
+
+priv fn chat_doc(text: str) -> std.json.Value fails { CliError } {
+    let v = std.json.Value.parse(text) catch { _ => fail CliError.of(.Failed, "bad_response", "expected JSON") }
+    if v.get_view("error").is_some() { fail refused(decoded<drip.server.ErrorDoc>(text)?) }
+    v
+}
+
+priv fn field_text(v: std.json.Value, name: str) -> str {
+    let .Some(x) = v.get_view(name) else { return "" }
+    if x.is_null() { return "" }
+    x.as_str() ?? x.encode()
+}
+
+priv fn chat_line(v: std.json.Value) -> str {
+    let ch = field_text(v, "channel")
+    let id = field_text(v, "id")
+    let line = if v.get_view("tool_name").is_some() {
+        "${id} #${ch} ${field_text(v, "status")} ${field_text(v, "requester_name")} ${field_text(v, "tool_name")} ${field_text(v, "command")} ${field_text(v, "decision_note")}"
+    } else if v.get_view("body").is_some() {
+        "${id} #${ch} ${field_text(v, "author_name")}: ${field_text(v, "body")} ${field_text(v, "issue_key")}"
+    } else if v.get_view("title").is_some() {
+        "#${ch} ${field_text(v, "title")} (${field_text(v, "message_count")} messages, ${field_text(v, "pending_permissions")} pending)"
+    } else {
+        "${field_text(v, "message_id")} #${ch} ${field_text(v, "issue_key")}"
+    }
+    terminal_text(line).trim()
+}
+
+priv fn chat_answer(v: std.json.Value, as_json: bool) -> Reply {
+    if as_json { return reply("${v.encode()}\n") }
+    if v.is_array() {
+        let out = ""
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(row) { out.push("${chat_line(row.to_owned())}\n") }
+        }
+        return reply(out)
+    }
+    if v.get_view("diff_text").is_some() { return reply(field_text(v, "diff_text")) }
+    reply("${chat_line(v)}\n")
+}
+
+priv fn chat(s: Server, inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Stdio, std.sys.Fs } fails { CliError } {
+    let fields: Map<str, str> = Map.new()
+    let path = "/chat/channels"
+    let method = http.Method.Post
+    let arg = inv.operands.get_cloned(0) ?? "hq"
+    match inv.op {
+        .Channels => method = .Get,
+        .ChannelNew => {
+            fields.insert("slug", chat_channel(arg)?)
+            if inv.value("--title") is .Some(t) { fields.insert("title", t.clone()) }
+            if inv.value("--stream") is .Some(k) { fields.insert("stream_key", k.clone()) }
+        },
+        .ChatList => {
+            for name in ["--thread", "--after", "--limit"] { let _ = number_option(inv, name)? }
+            method = .Get
+            path = "/chat/${chat_channel(arg)?}/messages${chat_query(inv, ["thread", "after", "limit"])}"
+        },
+        .Say | .Reply => {
+            path = "/chat/${chat_channel(arg)?}/messages"
+            let raw = inv.operands.get_cloned(if inv.op == .Reply { 2 } else { 1 }) ?? "-"
+            if raw != "-" {
+                let target = if inv.op == .Reply { "reply ${arg} ${inv.operands[1]}" } else { "say ${arg}" }
+                check_line_breaks("TEXT", raw, "drip chat ${target} -")?
+            }
+            fields.insert("body", if raw == "-" { body_from_stdin()? } else { raw.clone() })
+            if inv.value("--issue") is .Some(k) { fields.insert("issue_key", k.clone()) }
+        },
+        .Promote => {
+            path = "/chat/messages/${chat_id(arg)?}/promote"
+            if inv.value("--title") is .Some(t) { fields.insert("title", t.clone()) }
+            if inv.value("--stream") is .Some(k) { fields.insert("stream", k.clone()) }
+        },
+        .Diff => {
+            path = "/chat/threads/${chat_id(arg)?}/diff"
+            if inv.value("--file") is .Some(file) {
+                method = .Put
+                fields.insert("diff_text", if file == "-" { body_from_stdin()? } else { text_file("diff", file)? })
+                if inv.value("--summary") is .Some(t) { fields.insert("files_summary", t.clone()) }
+            } else {
+                if inv.has("--summary") { fail CliError.usage("--summary requires --file") }
+                method = .Get
+            }
+        },
+        _ => fail CliError.usage("expected a chat command"),
+    }
+    let body = if method == .Get { "" } else { chat_body(fields, inv)? }
+    chat_answer(chat_doc(s.send(method, path, body, .None)?)?, as_json)
+}
+
+/// The server expects numeric thread IDs even though flags are text.
+priv fn chat_body(fields: Map<str, str>, inv: Invocation) -> str fails { CliError } {
+    let id = if inv.op == .Reply { inv.operands.get_cloned(1) } else { inv.value("--thread") }
+    let data: Map<str, std.json.Value> = Map.new()
+    for key in fields.keys_view() {
+        data.insert(key.clone(), .Str { value: fields.get_cloned(key) ?? "" })
+    }
+    if id is .Some(raw) { data.insert("thread_id", std.json.Value.from_u64(chat_id(raw)?)) }
+    std.json.encode<Map<str, std.json.Value>>(data)
+}

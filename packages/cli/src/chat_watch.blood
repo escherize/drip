@@ -1,0 +1,84 @@
+namespace drip.cli
+
+priv struct ChatFeed {
+    channel: Option<str>
+    after: Option<u64>
+    left: u64
+    json: bool
+}
+
+priv fn chat_event(mut feed: ChatFeed, kind: str, data: str) -> Option<str> fails { CliError } {
+    if kind != "chat" && kind != "permission" { return .None }
+    let v = chat_doc(data)?
+    if feed.channel is .Some(ch) && field_text(v, "channel") != ch { return .None }
+    if kind == "chat" && feed.channel.is_some() {
+        let id = chat_id(field_text(v, "id"))?
+        if feed.after is .Some(cursor) && id <= cursor { return .None }
+        feed.after = .Some(id)
+    }
+    if feed.json { return .Some("{\"event\":\"${kind}\",\"data\":${v.encode()}}") }
+    .Some("${kind} ${chat_line(v)}")
+}
+
+priv fn emit_chat(mut feed: ChatFeed, kind: str, data: str) -> bool needs { std.sys.Stdio } fails { CliError } {
+    let .Some(line) = chat_event(mut feed, kind, data)? else { return false }
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${line}\n")) catch { _ => fail CliError.of(.Failed, "io_error", "cannot write event") }
+    feed.left -= 1
+    !ok || feed.left == 0
+}
+
+priv fn watch_chat(s: Server, inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let channel: Option<str> = match inv.operands.get_cloned(0) { .Some(raw) => .Some(chat_channel(raw)?), .None => .None }
+    let after = number_option(inv, "--after")?
+    if after.is_some() && channel.is_none() { fail CliError.usage("--after needs a channel") }
+    let feed = ChatFeed { channel, after, json: as_json, left: number_option(inv, "--limit")? ?? std.u64.MAX }
+    while feed.left > 0 {
+        match try chat_stream(s, mut feed) {
+            .Ok(done) => if done { break },
+            .Err(e) => if is_final(e) { fail e.clone() },
+        }
+        std.sys.Stdio.eprintln("drip chat watch: reconnecting")
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    reply("")
+}
+
+priv fn chat_stream(s: Server, mut feed: ChatFeed) -> bool needs { http.Call, std.sys.Stdio } fails { CliError } {
+    let patient = http.ClientTimeout { total_ms: 86_400_000, idle_ms: SILENCE_MS, ..http.ClientTimeout.default() }
+    let base = s.request(.Get, "", "", .None)?.with_timeout(patient)
+    let req = http.ClientRequest { url: "${s.url}/pulse/stream", max_response_bytes: MAX_ANSWER_BYTES, ..base }
+    let opened = http.Call.open(req) catch { e => fail unreachable(e, .Get) }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Call.close_body_quiet(move body)
+    let refused_with = std.bytes.Bytes.new()
+    let p = http.SseParser.new()
+    // Subscribe before paging history. The cursor drops live duplicates queued during catch-up.
+    if status == 200 && feed.channel is .Some(ch) && feed.after is .Some(_) {
+        loop {
+            let before = feed.after
+            let rows = chat_doc(s.get("/chat/${ch}/messages?flat=1&after=${feed.after ?? 0}&limit=200")?)?
+            for i in 0..rows.len() {
+                if rows.at_view(i) is .Some(row) && emit_chat(mut feed, "chat", row.encode())? { return true }
+            }
+            if rows.len() < 200 { break }
+            if feed.after == before { fail CliError.of(.Failed, "bad_response", "chat cursor did not advance") }
+        }
+    }
+    loop {
+        let .Ok(chunk) = try http.Call.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) else { return false }
+        if status != 200 {
+            refused_with.push_bytes(chunk.data)
+            if chunk.done { fail refusal_in(status, refused_with.to_str() ?? "", req.url) }
+            continue
+        }
+        let at: u64 = 0
+        loop {
+            let next = p.step(chunk.data, mut at) catch { _ => fail CliError.of(.Failed, "bad_response", "invalid event stream") }
+            let .Some(e) = next else { break }
+            if e.event == "refused" { fail refused(decoded<drip.server.ErrorDoc>(e.data)?) }
+            if emit_chat(mut feed, e.event, e.data)? { return true }
+        }
+        if chunk.done { return false }
+    }
+}
