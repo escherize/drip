@@ -48,7 +48,8 @@ for host in 'Linux x86_64' 'Darwin arm64'; do
   digest=$(awk -v file="drip-$DRIP_VERSION-$target.tar.gz" '$2 == file {print $1}' "$fixture/SHA256SUMS.txt")
   grep -Fq "sha256 \"$digest\"" "$fixture/drip.rb"
 done
-grep -Fq 'version "1.2.3"' "$fixture/drip.rb"
+grep -Fq "/v1.2.3/drip-v1.2.3-darwin-arm64.tar.gz" "$fixture/drip.rb"
+if grep -Eq '@[A-Z0-9_]+@' "$fixture/drip.rb"; then exit 1; fi
 
 export host='Linux x86_64'
 echo corrupt >> "$fixture/drip-$DRIP_VERSION-linux-x86_64.tar.gz"
