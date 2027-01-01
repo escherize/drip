@@ -3,16 +3,166 @@ namespace drip.web
 // The styles and the script of the landing page's replay (`dag_showcase`).
 //
 // The graph in it is the app's: `dag_stage` draws it, `dag_css` dresses it and `dag_script` lays it
-// out, moves it and repaints its cards. What is here puts the scrubber on it.
+// out, moves it and repaints its cards. What is here puts the scrubber on it, and beside it the app's
+// own timeline of the same log, which the same scrubber moves.
 
 /// `n` thousandths as a percentage.
 priv fn permille(n: u64) -> str { "${n / 10}.${n % 10}%" }
 
+/// A log of the whole build, as the timeline draws it.
+priv struct ReplayLog {
+    time: Timeline
+    /// What each block says, by the seq of the event that wrote it: the name of its schema and its text.
+    texts: Map<u64, (str, str)>
+    titles: Map<drip.domain.NodeKey, str>
+    /// The root of the last event.
+    root: str
+}
+
+/// Runs the build once more, as `replay_run` does, and keeps its log. Both take the same steps on the
+/// same clock, so every event has the same seq and the same root in both.
+priv fn replay_log() -> ReplayLog fails { drip.domain.DomainError, drip.engine.EngineError } {
+    provide { drip.engine.EventStore.Memory, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+        let eng = drip.engine.Engine.new()
+        let founder = eng.bootstrap_workspace(drip.domain.NonEmptyTitle.parse("You")?)?.token
+        let stream = drip.domain.StreamKey.parse(REPLAY_STREAM)?
+        let _ = eng.run(founder, .CreateStream { key: stream.clone(), title: drip.domain.NonEmptyTitle.parse("Native app")? })?
+        let issues = replay_issues()
+        for i in 0..issues.len() {
+            let x = issues[i]
+            let parent: Option<drip.domain.NodeKey> = if x.parent == 0 { .None } else { .Some(drip.domain.NodeKey.of(stream, x.parent)) }
+            let holds: bool = issues.any({ c => c.parent == i + 1 })
+            let labels: Vec<drip.event.Label> = [drip.event.Label.of("status", if holds { "in-progress" } else { "todo" })]
+            let _ = eng.run(founder, .CreateNode { stream: stream.clone(), parent, title: drip.domain.NonEmptyTitle.parse(x.title)?, labels })?
+            for n in x.blockers {
+                let _ = eng.run(founder, .AddEdge { from: drip.domain.NodeKey.of(stream, n), to: drip.domain.NodeKey.of(stream, i + 1), kind: .Blocks })?
+            }
+        }
+        let tokens: Map<str, drip.domain.RawToken> = Map.new()
+        for name in REPLAY_BOTS {
+            let request = drip.ocap.CapRequest {
+                scope: drip.ocap.CapScope.subtree_of(drip.domain.NodeKey.of(stream, 1)),
+                rights: drip.ocap.CapRights.none().with(.Read).with(.Write).with(.Claim),
+                max_bot_depth: 0,
+                expires_at: .None,
+                kind: .BotSpawn,
+            }
+            if eng.run(founder, .SpawnBot { display: drip.domain.NonEmptyTitle.parse(name)?, request })? is .Spawned(bot) { tokens.insert(name.clone(), bot.token.clone()) }
+        }
+        for beat in replay_beats() {
+            drip.engine.ClockControl.advance(beat.after * 60)
+            for i in 0..beat.on.len() {
+                let node = drip.domain.NodeKey.of(stream, beat.on[i])
+                if beat.who.is_empty() {
+                    replay_act(mut eng, founder, beat, node)?
+                    continue
+                }
+                let .Some(token) = tokens.get_view(beat.who[i]) else { fail drip.domain.DomainError { what: "actor", why: "${beat.who[i]} has no token" } }
+                replay_act(mut eng, token, beat, node)?
+            }
+        }
+        let (st, blobs, events) = (eng.state(), eng.blobs(), eng.events()?)
+        let time = timeline_of(st, blobs, events, .Stream(stream.clone()), .None, drip.engine.Clock.now())
+        let texts: Map<u64, (str, str)> = Map.new()
+        let titles: Map<drip.domain.NodeKey, str> = Map.new()
+        for n in st.stream_nodes(stream) {
+            titles.insert(n.key.clone(), n.title.clone())
+            for bl in st.blocks_of(n.key) { texts.insert(bl.seq, (bl.schema.name(), blobs.text(bl.payload) ?? "")) }
+        }
+        ReplayLog { time, texts, titles, root: events[events.len() - 1].root.to_hex() }
+    }
+}
+
+/// The timeline of the build, and the switch between it and the graph. Both stay hidden here:
+/// `replay_script` moves them into the window of the replay.
+pub fn replay_time(mut b: HtmlBuf) {
+    let log = replay_log() catch {
+        drip.domain.DomainError { what, why } => return b.elem("p", "rp-empty", "No timeline: ${what} ${why}"),
+        e => return b.elem("p", "rp-empty", "No timeline: ${e}"),
+    }
+    let t = log.time
+    let last: u64 = t.events[t.events.len() - 1].seq
+    tab_list(mut b, "rp-views", "View of the replay", [("rp-dag", "DAG"), ("rp-time", "Timeline")])
+    tab_panel_open(mut b, "div", "tl screen rp-time", "rp-time", false)
+    b.attr("data-tl", "replay")
+    timeline_figure(mut b, t, true)
+    b.open("div")
+    b.attr("class", "tl-panes")
+    b.open("div")
+    b.attr("class", "tl-pane")
+    timeline_tabs(mut b, t)
+    timeline_list(mut b, t, last)
+    b.close("div")
+    b.open("div")
+    b.attr("class", "tl-pane tl-pane--one")
+    for i in 0..t.events.len() { replay_event(mut b, log, i, t.events[i].seq == last) }
+    b.close("div")
+    b.close("div")
+    b.open("script")
+    b.raw_trusted(timeline_script())
+    b.close("script")
+    b.close("div")
+}
+
+/// What event `i` was, what led to it and what it led to, and what it wrote. It links only to other
+/// events, so it works on a static page.
+priv fn replay_event(mut b: HtmlBuf, log: ReplayLog, i: u64, on: bool) {
+    let t = log.time
+    let e = t.events[i]
+    b.open("article")
+    b.attr("class", if on { "tl-detail is-on" } else { "tl-detail" })
+    b.attr("id", "tl-e-${e.seq}")
+    b.attr("data-tl-detail", "${e.seq}")
+    b.open("div")
+    b.attr("class", "tl-detail-head")
+    b.elem("i", "tl-tone--${e.tone.name()}", "")
+    b.elem("h3", "", "${t.lanes[e.lane].name} ${e.what}")
+    b.elem("span", "tl-when", "${elapsed_text(e.at - t.events[0].at)} · seq ${e.seq}")
+    b.close("div")
+    if e.node is .Some(k) && log.titles.get_view(k) is .Some(title) { b.elem("p", "rp-issue", "${k.as_str()} · ${title}") }
+    if t.arcs.any({ a => a.to == i || a.from == i }) {
+        b.open("ul")
+        b.attr("class", "tl-causes")
+        for a in t.arcs {
+            if a.to == i { cause_line(mut b, t, "Because", t.events[a.from]) }
+            if a.from == i { cause_line(mut b, t, "Led to", t.events[a.to]) }
+        }
+        b.close("ul")
+    }
+    if log.texts.get_view(e.seq) is .Some(x) {
+        b.open("div")
+        b.attr("class", "rp-text")
+        schema_text_html(mut b, x.0, x.1, [])
+        b.close("div")
+    }
+    b.close("article")
+}
+
 /// The styles of the replay. They go after `dag_css`.
 pub fn replay_css() -> str {
     let opens = permille(1000 * (REPLAY_OPENS_AT - 1) / (replay_beats().len() - 1))
-    "${REPLAY_LOOK}.rp{--at:${opens}}\n@container rp (min-width:860px){\n${REPLAY_WIDE_LOOK}}\n${REPLAY_LAST}"
+    // The window of the replay is dark on a light page too, and so is the timeline in it.
+    let time = std.text.replace(timeline_css(), ":root[data-theme=\"light\"] .tl", ":root[data-theme=\"light\"] .tl:not(.screen)")
+    "${time}${REPLAY_TIME_LOOK}${REPLAY_LOOK}.rp{--at:${opens}}\n@container rp (min-width:860px){\n${REPLAY_WIDE_LOOK}}\n${REPLAY_LAST}"
 }
+
+/// What the timeline takes from the theme of the app, and how it sits in the window of the replay.
+/// The rail of the replay moves it, so its own player stays away.
+priv const REPLAY_TIME_LOOK: str = r##".rp-time,.rp-tip{--text:var(--ink);--text-2:var(--ink-2);--cyan-wash:#56CCF217;--fs-0:11px;--fs-1:12px;--fs-2:13px;--fs-3:15px;--r-2:6px;--r-3:8px;--s-2:8px;--s-3:12px;--s-4:16px;--hair:1px solid var(--line);--hair-2:1px solid var(--line-2)}
+.rp-views[hidden]{display:none}
+.rp .window-bar{flex-wrap:wrap;gap:.4rem 1rem}
+.rp-views{margin-left:auto}
+.rp-views .tab{min-height:1.75rem;padding:0 .75rem;font-size:.75rem}
+.rp .rp-time{border:0;border-radius:0;font-size:13px;line-height:1.45}
+.rp-time .tl-player{display:none}
+.rp-time .tl-pane{height:280px}
+.rp-time a{text-decoration:none}
+.rp-time .tl-causes a:hover{text-decoration:underline}
+.rp .rp-issue{margin-top:var(--s-2);color:var(--text-2)}
+.rp-text{margin-top:var(--s-3);padding:var(--s-3);border:var(--hair);border-radius:var(--r-2);background:var(--bg-1);color:var(--text-2);line-height:1.55}
+@media (max-width:900px){.rp-time .tl-pane{height:auto}.rp-time .tl-pane--one{min-height:170px}.rp-time .tl-list{max-height:210px}}
+@media (pointer:coarse){.rp-views .tab{min-height:2.5rem}}
+"##
 
 priv const REPLAY_LOOK: str = r##".rp{container:rp/inline-size;color:var(--ink);font:400 13px/1.45 var(--sans)}
 .rp :is(p,ol){margin:0;padding:0;list-style:none}
@@ -119,6 +269,9 @@ priv const REPLAY_LAST: str = r##"@media (scripting:none){.rp-controls{display:n
 /// Letting go snaps to it. The graph belongs to `dag_script`: this tells it, through `dripGraph`, how
 /// every issue stands, as a live change would. What only the replay knows, a failed run and the
 /// newest proof or checkpoint, it adds to the cards itself.
+///
+/// The timeline belongs to `timeline_script`. While it is the view shown, every step moves it to the
+/// last event of that step and opens its proof; `landing_script` switches the views and says so with `tabshow`.
 priv fn replay_script() -> str {
     r##"(function(){
 var root=document.querySelector('[data-rp]');if(!root)return;
@@ -128,6 +281,7 @@ function words(el,name){var text=el.getAttribute(name);return text?text.split(' 
 var rail=part('rail'),line=rail.firstElementChild,play=part('play'),back=part('back'),on=part('on'),speed=part('speed');
 var code=part('root'),tally=part('tally'),said=part('said'),detail=part('detail');
 var graph=root.querySelector('[data-dag]').dripGraph;if(!graph)return;
+var stage=root.querySelector('[data-dag]'),time=document.getElementById('rp-time'),views=document.querySelector('.rp-views');
 var ticks=list(rail,'.rp-tick'),thumb=rail.querySelector('.rp-thumb');
 // In the order of the keys, as the steps list them.
 var cards=graph.nodes.slice().sort(function(a,b){return a.key.split('-')[1]-b.key.split('-')[1];});
@@ -161,6 +315,27 @@ function pin(n,x){
   if(!pill){pill=document.createElement('span');box.appendChild(pill);}
   pill.className=x.badge.indexOf('checkpoint')===0?'rp-pill is-saved':'rp-pill';pill.textContent=x.badge;
 }
+// ---- the other view
+
+if(time){
+  stage.id='rp-dag';stage.setAttribute('role','tabpanel');stage.setAttribute('aria-labelledby','tab-rp-dag');
+  root.querySelector('.window-bar').insertBefore(views,tally);stage.after(time);
+  // Nothing may clip the bubble that follows the pointer, nor move it with the window.
+  var bubble=time.querySelector('[data-tl-bubble]');
+  bubble.classList.add('screen','rp-tip');root.parentNode.appendChild(bubble);
+  [stage,time].forEach(function(el){el.addEventListener('tabshow',function(){part('fit').hidden=timed();seek();describe();});});
+}
+function timed(){return Boolean(time)&&!time.hidden;}
+// Goes to the end of the step, and opens the proof or the checkpoint it wrote, if any.
+function seek(){
+  if(!timed())return;
+  var to=Number(steps[now].seq),from=now?Number(steps[now-1].seq):to;
+  time.dripTimeline.seek(to);
+  var told=list(time,'[data-tl-tone="proof"],[data-tl-tone="note"]').filter(function(row){
+    var seq=Number(row.getAttribute('data-tl-row'));return seq>from&&seq<=to;
+  }).pop();
+  if(told){told.querySelector('a').click();}
+}
 function paint(){
   var step=steps[now];
   cards.forEach(function(n,i){
@@ -186,7 +361,8 @@ function show(i){
   steps[was].el.classList.remove('is-now');step.el.classList.add('is-now');
   ticks.forEach(function(el,n){el.classList.toggle('is-past',n<=i);});
   thumb.className='rp-thumb rp-tone--'+step.tone;
-  paint();
+  paint();seek();
+  if(timed())return;
   step.on.forEach(graph.beat);
   if(held!==null)return;
   graph.follow(step.on);
@@ -273,8 +449,8 @@ function why(n,x){
   return 'Waits for '+n.needs.filter(function(m){return m.state!=='done';}).map(function(m){return m.key;}).join(' and ')+'.';
 }
 function describe(){
-  detail.hidden=picked<0;
-  if(picked<0)return;
+  detail.hidden=picked<0||timed();
+  if(detail.hidden)return;
   var n=cards[picked],past=detail.querySelector('ol');
   detail.querySelector('.rp-detail-name').textContent=n.key+' \u00b7 '+n.title;
   detail.querySelector('.rp-detail-why').textContent=why(n,at(picked));
