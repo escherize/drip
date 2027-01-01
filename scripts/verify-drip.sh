@@ -982,6 +982,17 @@ same "and the last root is the one drip log --verify reaches" "$out" "$newest_ro
 section "17. Shutdown"
 # ------------------------------------------------------------------------------------------------
 
+# A browser signs in, to come back in the next section.
+sessions=$db.sessions.json
+signin() { curl -fsS --max-time 10 -c "$work/jar" -o /dev/null --data-urlencode "token=$root" "$url/session"; }
+run 0 "sign in" signin
+same "the sessions file has mode 0600" "$(mode_of "$sessions")" 600
+session=$(json "$(<"$sessions")" sessions.0.id)
+same "the browser got that session" "$(awk '$6 == "drip_session" { print $7 }' "$work/jar")" "$session"
+check 0 "a backup with someone signed in" drip backup "$work/backup/signed-in.db" --db "$db"
+same "the backup holds neither the session nor its token" \
+  "$(occurrences "$session" "$work/backup/signed-in.db") $(occurrences "$root" "$work/backup/signed-in.db")" "0 0"
+
 run 0 "a last write" drip note "$outside" "last words"
 [ -s "$db-wal" ] || fail "the WAL is empty before shutdown, so this would prove nothing"
 run 0 "log --verify" drip log --verify --json
@@ -999,5 +1010,28 @@ same "drip.db alone holds the whole log" "$out" "$live"
 find_db_files
 same "the secret did not come back" "$(occurrences "$secret" "${db_files[@]}")" 0
 check 1 "drip health exits 1 once the server is gone" drip health
+
+# ------------------------------------------------------------------------------------------------
+section "18. A restart keeps browsers signed in"
+# ------------------------------------------------------------------------------------------------
+
+env -i DRIP_NO_REPO_CONFIG=1 HOME="$work/home" TMPDIR="$work/tmp" USER=founder \
+  "$bin" up --host 127.0.0.1 --port 0 --db "$db" >"$work/up.log" 2>&1 &
+server=$!
+until_true 15 listening || fail "drip up: not listening again after 15 s"
+running "$server" || fail "drip up: it exited on its second start"
+url=$(sed -n 's/^drip: listening on \(http:[^ ]*\)$/\1/p' "$work/up.log")
+# as_browser CURL_ARGUMENTS...: with the cookie of the last section. Prints the status.
+as_browser() { curl -sS --max-time 10 -b "$work/jar" -o "$work/page.html" -w '%{http_code}' "$@"; }
+same "the old cookie still opens the workspace" "$(as_browser "$url/s")" 200
+csrf=$(grep -oE 'name="_csrf"[^>]*' "$work/page.html" | head -n 1 | sed 's/.*value="\([^"]*\)".*/\1/')
+same "and signs out" "$(as_browser --data-urlencode "_csrf=$csrf" "$url/session/end")" 303
+same "the sessions file no longer holds the session" "$(occurrences "$session" "$sessions")" 0
+same "the cookie opens nothing any more" "$(as_browser "$url/s")" 303
+kill -TERM "$server"
+until_true 15 stopped "$server" || fail "drip up still runs 15 s after SIGTERM"
+finish "$server"
+server=
+same "the second run exits 0 on SIGTERM" "$status" 0
 
 printf '\nAll %d checks passed.\n' "$passed"

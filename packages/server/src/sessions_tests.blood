@@ -1,0 +1,290 @@
+/// Sessions that outlive the process: each test ends a server and opens another on the same database
+/// and the same sessions file, as a deploy does.
+namespace drip.server
+
+/// Opens the workspace in the store at hand, with the sessions that its file at `db` holds.
+priv fn started(db: str, demo: bool, demo_token: Option<str>) -> (ServerHandle, Option<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Stdio, drip.engine.EventStore, drip.store.Checkpoints, drip.engine.Clock, drip.engine.IdGen } fails { ServeError } {
+    let Opened { state, root_token } = open_workspace(ServerConfig { db_path: db.clone(), ..test_config(demo) }, demo_token)?
+    let root: Option<str> = match root_token {
+        .Some(t) => .Some(t.reveal()),
+        .None => .None,
+    }
+    let viewer: Option<str> = match state.demo {
+        .Some(t) => .Some(t.reveal()),
+        .None => .None,
+    }
+    let h = ServerHandle.new(move state)
+    h.restore_sessions(sessions_path(db))
+    (h, root, viewer)
+}
+
+/// The text of the sessions file, or `""` when there is none.
+priv fn kept_text(db: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(sessions_path(db)) ?? "" }
+
+priv fn kept_sessions(db: str) -> Vec<SessionDoc> needs { std.sys.Fs } fails { std.sys.IoError, Malformed, std.json.Bad } {
+    std.json.decode<SessionsDoc>(std.sys.Fs.read_text(sessions_path(db))?)?.sessions.clone()
+}
+
+priv fn id_in(cookie: str) -> str { std.text.splitn(cookie, "=", 2).get_cloned(1) ?? "" }
+
+/// Whether `cookie` opens the workspace; otherwise it must lead to the sign-in page.
+priv fn lets_in(cookie: str) -> bool needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let r = page("/s", cookie)?
+    assert r.status == 200 || r.location == "/signin?next=%2Fs"
+    r.status == 200
+}
+
+test "a browser stays signed in across a restart until it signs out, and no backup holds its session" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+        provide { sql.sqlite.Open(db, .{}), drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let (h1, founder, _) = started(db, false, .None)?
+            defer h1.release()
+            let root = founder ?? ""
+            let (cookie, csrf) = provide { http.Client.Stub(nobody()), DripApp(h1), DripApp.Settings(h1, db), DripApp.Sessions(h1, db), http.Call.Loopback } {
+                plant_tree(root)?
+                // Nobody has signed in, so there is nothing to keep.
+                assert !std.sys.Fs.exists(sessions_path(db))?
+                let cookie = signed_in(root)?
+                let csrf = csrf_in(page("/s/ENG/board", cookie)?)
+                assert std.sys.Fs.stat(sessions_path(db))?.mode & 0o777 == 0o600
+                assert !std.sys.Fs.exists("${sessions_path(db)}.tmp")?
+                let kept = kept_sessions(db)?
+                assert kept.len() == 1 && kept[0].id == id_in(cookie) && kept[0].token == root && kept[0].csrf == csrf
+                assert kept[0].expires_at == drip.engine.Clock.now() + SESSION_TTL
+
+                // None of it is in the log, nor in what a person downloads as a backup.
+                let bytes = http.Call.execute(http.ClientRequest.get("http://local${drip.web.BACKUP_PATH}").with_bearer(root)?.with_max_response_bytes(8_388_608))?.bytes()
+                assert bytes[..16] == b"SQLite format 3\x00" && holds(bytes, "Engineering")
+                let events = api(.Get, "/events", root, "")?.text
+                assert events.contains("ENG-4")
+                for secret in [id_in(cookie), csrf.clone(), root.clone()] {
+                    assert !holds(bytes, secret) && !events.contains(secret)
+                }
+                (cookie, csrf)
+            }
+
+            let (h2, again, _) = started(db, false, .None)?
+            defer h2.release()
+            assert again is .None
+            provide { DripApp(h2), DripApp.Sessions(h2, db), http.Call.Loopback } {
+                assert lets_in(cookie)? && csrf_in(page("/s/ENG/board", cookie)?) == csrf
+                assert form("/s/ENG/nodes", cookie, "title=Forged&_csrf=c_wrong")?.status == 403
+                assert form("/s/ENG/nodes", cookie, "title=After+the+deploy&_csrf=${csrf}")?.status == 303
+                // A second browser leaves the first alone, and the other way round.
+                let other = signed_in(root)?
+                assert kept_sessions(db)?.len() == 2
+                assert form("/session/end", cookie, "_csrf=${csrf}")?.status == 303
+                assert !kept_text(db).contains(id_in(cookie)) && kept_text(db).contains(id_in(other))
+                assert std.sys.Fs.stat(sessions_path(db))?.mode & 0o777 == 0o600
+            }
+
+            let (h3, _, _) = started(db, false, .None)?
+            defer h3.release()
+            provide { DripApp(h3), DripApp.Sessions(h3, db), http.Call.Loopback } { assert !lets_in(cookie)? }
+        }
+    }
+}
+
+test "revoking a capability or a person ends their kept sessions at once, whatever the file says" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+        provide { sql.sqlite.Open(db, .{}), drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let (h1, founder, _) = started(db, false, .None)?
+            defer h1.release()
+            let root = founder ?? ""
+            let (mine, hers, his, grace, alan) = provide { DripApp(h1), DripApp.Sessions(h1, db), http.Call.Loopback } {
+                let grace = invited(root, "Grace", "*", "\"read\",\"write\"")?
+                let alan = invited(root, "Alan", "*", "\"read\"")?
+                (signed_in(root)?, signed_in(grace.0)?, signed_in(alan.0)?, grace, alan)
+            }
+
+            let (h2, _, _) = started(db, false, .None)?
+            defer h2.release()
+            let before = kept_text(db)
+            provide { DripApp(h2), DripApp.Sessions(h2, db), http.Call.Loopback } {
+                assert lets_in(mine)? && lets_in(hers)? && lets_in(his)? && kept_sessions(db)?.len() == 3
+                let cap = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", grace.0, "")?.text)?.cap
+                // The request that revokes also takes the session out of the file.
+                assert api(.Post, "/caps/${cap}/revoke", root, "{}")?.status == 200
+                assert !kept_text(db).contains(id_in(hers)) && !kept_text(db).contains(grace.0) && kept_sessions(db)?.len() == 2
+                assert !lets_in(hers)? && lets_in(his)?
+                assert api(.Post, "/principals/${alan.1}/revoke", root, "{}")?.status == 200
+                assert !kept_text(db).contains(id_in(his)) && !lets_in(his)? && lets_in(mine)?
+            }
+
+            // An old copy of the file, put back, opens nothing that was revoked since.
+            std.sys.Fs.write(sessions_path(db), std.slice.to_vec(std.bytes.of_str(before)))?
+            let (h3, _, _) = started(db, false, .None)?
+            defer h3.release()
+            let left = kept_sessions(db)?
+            assert left.len() == 1 && left[0].id == id_in(mine)
+            provide { DripApp(h3), DripApp.Sessions(h3, db), http.Call.Loopback } { assert !lets_in(hers)? && !lets_in(his)? && lets_in(mine)? }
+        }
+    }
+}
+
+test "no cookie and no kept session outlasts its capability" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+        provide { sql.sqlite.Open(db, .{}), drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let (h1, founder, _) = started(db, false, .None)?
+            defer h1.release()
+            let root = founder ?? ""
+            let (long, short) = provide { DripApp(h1), DripApp.Sessions(h1, db), http.Call.Loopback } {
+                let long = form("/session", "", "token=${root}")?
+                assert SESSION_TTL == 2_592_000 && long.set_cookie.contains("; Max-Age=2592000;")
+                let worker = api(.Post, "/bots", root, "{\"display\":\"w\",\"scope\":\"*\",\"rights\":[\"read\"],\"ttl\":3600}")?.applied()?
+                let token = worker.token ?? ""
+                drip.engine.ClockControl.advance(600)
+                let short = form("/session", "", "token=${token}")?
+                assert short.status == 303 && short.set_cookie.contains("; Max-Age=3000;")
+                (cookie_of(long), cookie_of(short))
+            }
+
+            let (h2, _, _) = started(db, false, .None)?
+            defer h2.release()
+            provide { DripApp(h2), DripApp.Sessions(h2, db), http.Call.Loopback } {
+                drip.engine.ClockControl.advance(2999)
+                assert lets_in(short)? && kept_sessions(db)?.len() == 2
+                drip.engine.ClockControl.advance(1)
+                assert !lets_in(short)? && lets_in(long)?
+                // With nothing logged, it is out of the file within a minute.
+                drip.engine.ClockControl.advance(60)
+                assert lets_in(long)? && kept_sessions(db)?.len() == 1
+                drip.engine.ClockControl.advance(SESSION_TTL - 3661)
+                assert lets_in(long)?
+            }
+
+            // It runs out while no server is up. A restart does not start its time anew.
+            drip.engine.ClockControl.advance(1)
+            let (h3, _, _) = started(db, false, .None)?
+            defer h3.release()
+            assert kept_sessions(db)?.is_empty()
+            provide { DripApp(h3), DripApp.Sessions(h3, db), http.Call.Loopback } { assert !lets_in(long)? }
+        }
+    }
+}
+
+test "a kept identity session lasts a day at most and still ends with the grant it came from" {
+    provide { std.sys.Host } {
+        provide { drip.engine.TestKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let (h, root) = bridged({ mut a => a.tailscale_rules = [LoginRule { login: "grace@example.com", handle: "grace" }] })?
+            defer h.release()
+            provide { DripApp(h), DripApp.Sessions(h, db), http.Call.Loopback } {
+                let grace = invited(root, "Grace (@grace)", "*", "\"read\"")?
+                let own = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", grace.0, "")?.text)?.cap
+                let r = tailscale("grace@example.com")?
+                assert admitted(r) && r.set_cookie.contains("; Max-Age=${BRIDGE_TTL};")
+                let cookie = cookie_of(r)
+                assert kept_sessions(db)?.len() == 1 && kept_sessions(db)?[0].basis == .Some(own.clone())
+                // As after a restart: only what the file says.
+                Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.sessions = Map.new() })
+                assert !lets_in(cookie)?
+                h.restore_sessions(sessions_path(db))
+                assert lets_in(cookie)?
+                assert api(.Post, "/caps/${own}/revoke", root, "{}")?.status == 200
+                assert !lets_in(cookie)? && kept_sessions(db)?.is_empty()
+            }
+        }
+    }
+}
+
+test "the demo's sessions are never written down" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+        provide { sql.sqlite.Open(db, .{}), drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let (h, founder, viewer) = started(db, true, .None)?
+            defer h.release()
+            let public = viewer ?? ""
+            provide { DripApp(h), DripApp.Sessions(h, db), http.Call.Loopback } {
+                let visitor = cookie_of(page("/demo", "")?)
+                let pasted = signed_in(public)?
+                assert page("/s/DEMO/board", visitor)?.status == 200 && page("/s/DEMO/board", pasted)?.status == 200
+                assert form("/session/end", pasted, "_csrf=${csrf_in(page("/s/DEMO/board", pasted)?)}")?.status == 303
+                assert !std.sys.Fs.exists(sessions_path(db))?
+                let own = signed_in(founder ?? "")?
+                let kept = kept_sessions(db)?
+                assert kept.len() == 1 && kept[0].id == id_in(own)
+                assert !public.is_empty() && !kept_text(db).contains(public) && !kept_text(db).contains(id_in(visitor))
+            }
+        }
+    }
+}
+
+test "a sessions file that is broken, forged or open to others does no harm" {
+    provide { std.sys.Host } {
+        provide { drip.engine.TestKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let path = sessions_path(db)
+            let (h, root) = founded()?
+            defer h.release()
+            let far = drip.engine.Clock.now() + 10 * SESSION_TTL
+            let good = SessionDoc { id: "s_good", token: root.clone(), csrf: "c_good", expires_at: far }
+            provide { DripApp(h), DripApp.Sessions(h, db), http.Call.Loopback } {
+                std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str("{\"sessions\":[{\"id\":\"s_x\"")))?
+                h.restore_sessions(path)
+                assert kept_sessions(db)?.is_empty()
+                let forged: Vec<SessionDoc> = [
+                    SessionDoc { csrf: "", ..good.clone() }, SessionDoc { id: "", ..good.clone() }, SessionDoc { token: "no token", ..good.clone() },
+                    SessionDoc { token: "drip_000000000000000000000000", ..good.clone() }, SessionDoc { basis: .Some("nonsense"), ..good.clone() },
+                    SessionDoc { expires_at: drip.engine.Clock.now(), ..good.clone() },
+                ]
+                // `write_atomic` makes a file that everyone may read.
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode<SessionsDoc>(SessionsDoc { sessions: forged })))?
+                assert std.sys.Fs.stat(path)?.mode & 0o044 != 0
+                h.restore_sessions(path)
+                assert kept_sessions(db)?.is_empty() && !lets_in("${SESSION_COOKIE}=s_good")?
+                assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+                // A good one is taken, for no longer than a session may last.
+                std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(std.json.encode<SessionsDoc>(SessionsDoc { sessions: [good] }))))?
+                h.restore_sessions(path)
+                assert lets_in("${SESSION_COOKIE}=s_good")? && kept_sessions(db)?[0].expires_at == drip.engine.Clock.now() + SESSION_TTL
+            }
+        }
+    }
+}
+
+/// The file system at hand, on a disk where nothing new can be created.
+priv layer std.sys.Fs.FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 28 }, path: path.display_safe() }
+    }
+    ..
+}
+
+test "when the file cannot be written, an ended session does not survive in the old one" {
+    provide { std.sys.Host } {
+        provide { drip.engine.TestKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let (h, root) = founded()?
+            defer h.release()
+            let (gone, stays) = provide { DripApp(h), DripApp.Sessions(h, db), http.Call.Loopback } { (signed_in(root)?, signed_in(root)?) }
+            assert kept_sessions(db)?.len() == 2
+            provide { std.sys.Fs.FullDisk } {
+                provide { DripApp(h), DripApp.Sessions(h, db), http.Call.Loopback } {
+                    assert form("/session/end", gone, "_csrf=${csrf_in(page("/s", gone)?)}")?.status == 303
+                    // Whoever is signed in stays so, for as long as this server runs.
+                    assert !lets_in(gone)? && lets_in(stays)?
+                }
+            }
+            assert !std.sys.Fs.exists(sessions_path(db))?
+        }
+    }
+}

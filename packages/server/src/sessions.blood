@@ -1,0 +1,157 @@
+/// drip.server — Browser sessions that outlive the process.
+///
+/// A session holds a raw capability token, so like the settings it never enters the event log, which
+/// is append-only and read by others, nor the database, which a backup copies: the sessions stand in
+/// a JSON file of their own beside it, readable by its owner alone.
+///
+/// The file carries no authority of its own. It only says which token a cookie stands for, and every
+/// request still asks the kernel whether that token is live. What the kernel no longer honours is
+/// taken out of the file, by the same request that revoked it. The demo's sessions are never in it.
+namespace drip.server
+
+@derive(std.Json)
+pub struct SessionDoc {
+    pub id: str
+    pub token: str
+    pub csrf: str
+    pub expires_at: u64
+    pub basis: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SessionsDoc {
+    pub sessions: Vec<SessionDoc>
+}
+
+/// The longest that dead sessions stay in memory and in the file while nothing happens, in seconds.
+priv const SWEEP_EVERY: u64 = 60
+
+/// How far the file is behind the sessions in memory.
+@derive(Copy)
+pub struct SessionFile {
+    /// Whether a session that belongs in the file was opened or ended since the last save.
+    priv dirty: bool = false
+    /// How long the log was, and what time it was, when the dead sessions were last dropped.
+    priv swept_seq: u64 = 0
+    priv swept_at: u64 = 0
+}
+
+/// Where the sessions of the server on database `db_path` are.
+priv fn sessions_path(db_path: str) -> str { "${db_path}.sessions.json" }
+
+/// Whether `token` is the public one behind `/demo`.
+priv fn ServerState.is_demo_token(s: ServerState, token: drip.domain.RawToken) -> bool { s.demo is .Some(d) && d.reveal() == token.reveal() }
+
+/// Keeps `v` under cookie value `id`.
+pub fn ServerState.add_session(mut s: ServerState, id: str, v: Session) {
+    if !s.is_demo_token(v.token) { s.session_file.dirty = true }
+    s.sessions.insert(id.clone(), v.clone())
+}
+
+/// Ends the session under cookie value `id`.
+pub fn ServerState.end_session(mut s: ServerState, id: str) {
+    if s.sessions.remove(id) is .Some(v) && !s.is_demo_token(v.token) { s.session_file.dirty = true }
+}
+
+/// Ends every session that has expired, or whose capability or holder the kernel no longer honours.
+priv fn ServerState.sweep_sessions(mut s: ServerState) needs { drip.engine.Clock } {
+    for id in s.sessions.keys() {
+        if (try s.session_caller(id)) is .Err(e) && e.status == 401 { s.end_session(id) }
+    }
+    s.session_file.swept_seq = s.engine.seq()
+    s.session_file.swept_at = drip.engine.Clock.now()
+}
+
+/// What the file is to hold.
+priv fn ServerState.sessions_doc(s: ServerState) -> SessionsDoc {
+    let doc = SessionsDoc { sessions: [] }
+    s.sessions.for_each { k, v =>
+        if !s.is_demo_token(v.token) {
+            let basis: Option<str> = match v.basis {
+                .Some(c) => .Some(c.as_str()),
+                .None => .None,
+            }
+            doc.sessions.push(SessionDoc { id: k.clone(), token: v.token.reveal(), csrf: v.csrf.clone(), expires_at: v.expires_at, basis })
+        }
+    }
+    doc
+}
+
+/// The session `d` describes, unless something about it is not what this server writes.
+priv fn SessionDoc.parsed(d: SessionDoc, now: u64) -> Option<Session> {
+    // An empty anti-forgery token would be met by a form that carries none.
+    if !d.id.starts_with("s_") || !d.csrf.starts_with("c_") { return .None }
+    let .Some(token) = (try drip.domain.RawToken.parse(d.token)).ok() else { return .None }
+    let basis: Option<drip.domain.CapId> = .None
+    if d.basis is .Some(raw) {
+        let .Some(cap) = (try drip.domain.CapId.parse(raw)).ok() else { return .None }
+        basis = .Some(cap)
+    }
+    .Some(Session { token, csrf: d.csrf.clone(), expires_at: std.num.min(d.expires_at, now + SESSION_TTL), basis })
+}
+
+/// Replaces the file at `path` with `text` in one step. The new file is readable by its owner alone
+/// from the moment it exists, whatever the mode of the one it replaces: `Fs.write` would keep that.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "${path}.tmp"
+    // What a server that died while it wrote one left behind.
+    std.sys.Fs.remove_tree(fresh)?
+    defer std.sys.Fs.remove_tree(fresh) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, OWNER_ONLY)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.close(move fd)?
+    if wrote is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(fresh, path)?
+}
+
+/// Brings the file at `path` up to date, if it is behind. When it cannot be written it is deleted:
+/// then people sign in again after the next start, but no ended session comes back with it.
+priv fn ServerState.save_sessions(mut s: ServerState, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !s.session_file.dirty { return }
+    s.session_file.dirty = false
+    if (try write_private(path, std.json.encode<SessionsDoc>(s.sessions_doc()))) is .Err(e) {
+        std.sys.Stdio.eprintln("drip: the browser sessions could not be saved (${e.kind}); they end with this server")
+        std.sys.Fs.remove_tree(path) catch { x => std.sys.Stdio.eprintln("drip: ${path} is out of date and could not be deleted (${x.kind}); delete it before the next start") }
+    }
+}
+
+/// Takes up the live sessions that the file at `path` holds, and rewrites it without the others. A
+/// file that cannot be read costs people a sign-in, and is no reason not to start.
+pub fn ServerHandle.restore_sessions(h: view ServerHandle, path: str) needs { std.sys.Fs, std.sys.Stdio, drip.engine.Clock } {
+    if !(std.sys.Fs.exists(path) ?? true) { return }
+    let read: Option<SessionsDoc> = try { std.json.decode<SessionsDoc>(std.sys.Fs.read_text(path)?)? }
+    // What is wrong with it may quote a token.
+    if read is .None { std.sys.Stdio.eprintln("drip: ${path} does not hold browser sessions; starting without them") }
+    let doc = read ?? SessionsDoc { sessions: [] }
+    let now = drip.engine.Clock.now()
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        for d in doc.sessions { if d.parsed(now) is .Some(v) { s.sessions.insert(d.id.clone(), v) } }
+        s.sweep_sessions()
+        s.session_file.dirty = true
+        s.save_sessions(path)
+    })
+}
+
+/// Drops dead sessions if something happened that may have ended one, and saves what changed.
+priv fn ServerHandle.keep_sessions(h: view ServerHandle, path: str) needs { std.sys.Fs, std.sys.Stdio, drip.engine.Clock } {
+    let now = drip.engine.Clock.now()
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        // A revocation is an event, so it has made the log longer.
+        if s.engine.seq() != s.session_file.swept_seq || now >= s.session_file.swept_at + SWEEP_EVERY { s.sweep_sessions() }
+        s.save_sessions(path)
+    })
+}
+
+/// The app it wraps, with the sessions kept in the file of the server on `db_path`. It goes around
+/// every other layer that signs people in or out: the file is right before the answer leaves.
+pub layer DripApp.Sessions(h: view ServerHandle, db_path: str): http.App needs { http.App, std.sys.Fs, std.sys.Stdio, drip.engine.Clock } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let r = http.App.handle(mut req)
+        h.keep_sessions(sessions_path(db_path))
+        r
+    }
+    ..
+}
