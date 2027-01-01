@@ -16,6 +16,7 @@ priv enum Syn {
     Js
     Py
     Sql
+    Lisp
     Css
     Html
     Shell
@@ -71,7 +72,7 @@ priv struct SynState {
     /// Shell: where the word that ends the pending here-document is written.
     here: u64 = 0
     here_end: u64 = 0
-    /// HTML: between `<name` and `>`.
+    /// HTML: between `<name` and `>`. Lisp: a list just opened, so its first word is next.
     tag: bool = false
     embed: SynEmbed = .None
 }
@@ -136,6 +137,7 @@ priv fn syn_of(info: str) -> Option<Syn> {
         "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => .Some(.Js),
         "py" | "python" => .Some(.Py),
         "sql" => .Some(.Sql),
+        "clojure" | "clj" | "cljs" | "cljc" | "edn" | "lisp" | "scheme" | "elisp" => .Some(.Lisp),
         "css" => .Some(.Css),
         "html" | "xml" => .Some(.Html),
         "sh" | "bash" | "zsh" | "shell" | "console" => .Some(.Shell),
@@ -148,6 +150,7 @@ priv fn syn_of(info: str) -> Option<Syn> {
 
 priv fn syn_next(syn: Syn, code: str, i: u64, mut st: SynState) -> SynTok {
     match syn {
+        .Lisp => syn_lisp_next(code, i, mut st),
         .Css => syn_css_next(code, i, mut st),
         .Html => syn_html_next(code, i, mut st),
         .Shell => syn_shell_next(code, i, mut st),
@@ -514,6 +517,96 @@ priv fn syn_word(syn: Syn, code: str, i: u64, mut st: SynState) -> SynTok {
     if next == '(' && (!pascal || syn == .Go) { return syn_tok(end, .Fn) }
     if pascal { return syn_tok(end, .Ty) }
     syn_tok(end, if syn == .Js && syn_jsx_tag(code, i) { .Fn } else { .Plain })
+}
+
+// ---------------------------------------------------------------- clojure, edn, lisp, scheme
+
+/// Forms that define the name after them.
+priv const SYN_LISP_DEF: [str; 27] = [
+    "def", "defn", "defn-", "defmacro", "defmulti", "defmethod", "defonce", "defprotocol", "defrecord", "deftype", "defstruct",
+    "deftest", "definline", "definterface", "defspec", "defun", "defvar", "defparameter", "defconst", "defconstant",
+    "defcustom", "defclass", "defgeneric", "defsubst", "define", "define-syntax", "define-record-type",
+]
+
+priv const SYN_LISP_KW: [str; 60] = [
+    "fn", "fn*", "let", "let*", "letfn", "letrec", "if", "if-let", "if-not", "if-some", "when", "when-let", "when-not",
+    "when-some", "when-first", "unless", "cond", "condp", "cond->", "cond->>", "case", "else", "do", "doseq", "dotimes", "doto",
+    "loop", "recur", "for", "while", "try", "catch", "finally", "throw", "and", "or", "quote", "var", "ns", "in-ns", "require",
+    "use", "import", "binding", "declare", "comment", "new", "set!", "reify", "proxy", "extend-type", "extend-protocol",
+    "lambda", "progn", "begin", "setq", "setf", "unwind-protect", "condition-case", "provide",
+]
+
+/// Whether `c` can stand in a Lisp symbol, which takes most marks: `swap!`, `->x`, `a.b/c*`, `x'`.
+priv fn syn_lisp_atom(c: u8) -> bool {
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';' | '`' | ',' | '~' | '@' | '^' | '\\' => false,
+        _ => !syn_blank(c),
+    }
+}
+
+priv fn syn_lisp_end(code: str, i: u64) -> u64 {
+    let e: u64 = i
+    while e < code.len() && syn_lisp_atom(code.byte(e)) { e += 1 }
+    e
+}
+
+/// The end of the character literal whose `\` is at `i`: `\a`, `\newline`, `\(`.
+priv fn syn_lisp_char_end(code: str, i: u64) -> u64 {
+    if syn_ident(syn_byte(code, i + 1)) { syn_lisp_end(code, i + 1) } else { std.num.min(i + 2, code.len()) }
+}
+
+/// A word is a special form, or the function called, only where a list opens.
+priv fn syn_lisp_next(code: str, i: u64, mut st: SynState) -> SynTok {
+    let c: u8 = code.byte(i)
+    if syn_blank(c) { return syn_tok(i + 1, .Plain) }
+    if c == ';' { return syn_tok(syn_line_end(code, i), .Cmt) }
+    if syn_has(code, i, "#|") { return syn_tok(syn_past(code, i + 2, "|#"), .Cmt) }
+    if syn_has(code, i, "#_") || syn_has(code, i, "#;") { return syn_tok(i + 2, .Cmt) }
+    if syn_has(code, i, "#?") { return syn_tok(i + 2, .Op) }
+    let next: u8 = syn_byte(code, i + 1)
+    // What may stand before a name: quotes, derefs, metadata and the `#` of a reader macro.
+    let tagged: bool = c == '#' && is_letter(next)
+    if c == '\'' || c == '`' || c == ',' || c == '~' || c == '@' || c == '^' || (c == '#' && !tagged && next != '"' && next != '\\') {
+        return syn_tok(i + 1, .Op)
+    }
+    let head: bool = st.tag
+    let def: bool = st.def
+    // `(defn ^:private f`: a mark on the name is not the name.
+    if c == ':' && syn_before(code, i) == '^' { return syn_tok(syn_lisp_end(code, i), .Key) }
+    st.tag = false
+    st.def = false
+    if c == '"' { return syn_tok(syn_quoted_end(code, i, true, true), .Str) }
+    if c == '#' && next == '"' { return syn_tok(syn_quoted_end(code, i + 1, true, true), .Str) }
+    if c == '\\' { return syn_tok(syn_lisp_char_end(code, i), .Str) }
+    if (c == '#' || c == '?') && next == '\\' { return syn_tok(syn_lisp_char_end(code, i + 1), .Str) }
+    let end: u64 = syn_lisp_end(code, i)
+    if end == i {
+        // `'(a b)` is data.
+        st.tag = c == '(' && syn_before(code, i) != '\''
+        return syn_tok(i + 1, .Op)
+    }
+    let w: str = code[i..end].clone()
+    if c == ':' { return syn_tok(end, if w.len() > 1 { .Key } else { .Op }) }
+    let signed: bool = (c == '-' || c == '+') && is_digit(next)
+    // `1+` and `1-` are functions.
+    if (is_digit(c) || signed) && w != "1+" && w != "1-" { return syn_tok(end, .Num) }
+    match w {
+        "true" | "false" | "nil" | "#t" | "#f" | "#true" | "#false" => return syn_tok(end, .Num),
+        _ => {},
+    }
+    if tagged { return syn_tok(end, .Ty) }
+    if c == '&' { return syn_tok(end, if w.len() > 1 { .Kw } else { .Op }) }
+    let pascal: bool = syn_pascal(w)
+    if head {
+        // `mu/defn` and `clojure.core/let` read as the form they stand for.
+        let from: u64 = i
+        for k in i..end { if code.byte(k) == '/' && k + 1 < end { from = k + 1 } }
+        let form: view str = code[from..end]
+        st.def = syn_in(form, SYN_LISP_DEF)
+        if st.def || syn_in(form, SYN_LISP_KW) { return syn_tok(end, .Kw) }
+        return syn_tok(end, if pascal && w.ends_with(".") { .Ty } else { .Fn })
+    }
+    syn_tok(end, if pascal { .Ty } else if def { .Fn } else { .Plain })
 }
 
 // ---------------------------------------------------------------- json, toml, yaml
