@@ -58,6 +58,7 @@ const json = async (token, argv, input) => JSON.parse(await drip(token, [...argv
 
 const DIFF = '--- a/src/plan.txt\n+++ b/src/plan.txt\n@@ -1,2 +1,2 @@\n keep\n-the old plan\n+the new plan\n';
 const PUSH = 'git push origin main';
+const LAN = 'http://100.115.103.46:8765/bot-chat-architecture.html', WIKI = 'https://en.wikipedia.org/wiki/Blood_(language)';
 
 try {
   let root;
@@ -74,6 +75,7 @@ try {
   await drip(agent, ['chat', 'reply', 'product-strategy', String(top), 'Zanzibar should come first']);
   await drip(agent, ['chat', 'diff', String(top), '--file', '-', '--summary', 'The plan'], DIFF);
   await drip(root, ['chat', 'say', 'eng', 'Engines only']);
+  await drip(root, ['chat', 'say', 'hq', '-'], `Read ${LAN}\n(or ${WIKI}).\nThen ask #product-strategy, not #nowhere or \`#eng\``);
   const before = (await json(root, ['log', '--verify'])), made = await json(root, ['chat', 'promote', String(top), '--stream', 'ENG']);
   assert.match(made.issue_key, /^ENG-\d+$/);
   ok(`the CLI made a channel, a thread and a diff, and promoted it to ${made.issue_key}`);
@@ -192,6 +194,21 @@ try {
   await p.goForward(); await drawer.getByText('Zanzibar should come first').waitFor();
   assert(await p.evaluate(() => window.same), 'the page was loaded anew');
   ok('channels, the thread and its changes have addresses, and Back and Forward walk them in one page');
+
+  // URLs and channels in a message.
+  await p.goto(`${base}/chat/hq`); await p.evaluate(() => { window.same = true; });
+  const row = p.locator('.chat-feed .chat-row', { hasText: 'Read http' }), links = row.locator('.md a');
+  assert.deepEqual(await links.evaluateAll(all => all.map(a => [a.textContent, a.getAttribute('href'), a.target, a.rel])),
+    [[LAN, LAN, '_blank', 'noopener noreferrer'], [WIKI, WIKI, '_blank', 'noopener noreferrer'], ['#product-strategy', '/chat/product-strategy', '', '']]);
+  assert.equal((await row.locator('.md').innerText()).trim(), `Read ${LAN}\n(or ${WIKI}).\nThen ask #product-strategy, not #nowhere or #eng`);
+  await shot(p, 'links');
+  await p.context().route(LAN, r => r.fulfill({ contentType: 'text/html', body: '<title>there</title>' }));
+  const [tab] = await Promise.all([p.context().waitForEvent('page'), links.first().click()]);
+  await tab.waitForURL(LAN); assert.equal(await tab.evaluate(() => window.opener), null); await tab.close();
+  await links.last().click(); await title('#product-strategy');
+  assert(await p.evaluate(() => window.same), 'a channel link loaded the page anew');
+  ok('a bare URL opens in a tab of its own, a channel in the same page, and lines stay lines');
+  await p.goto(`${base}${thread}`); await drawer.getByText('Zanzibar should come first').waitFor();
 
   // Out to the issue and back.
   await drawer.locator(`a[href="/n/${made.issue_key}"]`).first().click(); await p.waitForURL(`**/n/${made.issue_key}`);

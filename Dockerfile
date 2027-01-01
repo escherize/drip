@@ -4,7 +4,7 @@
 # Debian 12 (bookworm) has 2.36. SQLite is linked in, so libc and libm are all it loads.
 
 FROM debian:trixie-slim AS fetch
-ARG DRIP_VERSION=0.12.1
+ARG DRIP_VERSION=0.12.2
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl
 WORKDIR /fetch
