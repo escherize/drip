@@ -34,7 +34,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? 'playwright');
 
 const SIZES = option('--sizes')?.split(',').map(s => s.split('x').map(Number)) ?? [[768, 1024], [822, 1040], [960, 900], [1280, 800], [1440, 900], [390, 844]];
 // Boxes made to scroll sideways, or that a reader pans.
-const SCROLLERS = '.board,.ms-row,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.tl-scroll,.tl-tabs,.rail,.rail *,input,textarea,select';
+const SCROLLERS = '.board,.ms-row,.chat-switch,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.tl-scroll,.tl-tabs,.rail,.rail *,input,textarea,select';
 
 const work = mkdtempSync(join(tmpdir(), 'verify-layout.')), base = `http://127.0.0.1:${port}`;
 const server = spawn(resolve(bin), ['up', '--db', join(work, 'drip.db'), '--port', port], { env: { HOME: work, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -132,6 +132,22 @@ const seed = async root => {
   for (const layout of ['board', 'list', 'dag', 'agents', 'log']) {
     await api('/views', { slug: `every-${layout}-with-a-long-slug`, title: `${TITLE} as ${layout}`, layout, stream: 'ENG', group_by: layout === 'board' ? 'status' : null, columns: ['area', 'component', 'owner', 'sprint'], filter: ['area!=nothing-at-all-like-this'], under_node: null, has_schema: null, sort: ['-number'], ready_only: false });
   }
+  // Chats: long names and words, both shapes of tool calls, a thread with a diff, and permissions.
+  const talk = 'a-channel-with-the-longest-name-there-can-be-here';
+  await api('/chat/channels', { slug: talk.slice(0, 48), title: TITLE });
+  await api('/chat/channels', { slug: 'nothing-said-yet' });
+  const post = (body, more = {}, channel = 'hq', token = root) => as(token)(`/chat/${channel}/messages`, { body, ...more });
+  const tools = [{ title: `Ran ${WORD}`, body: BODY }, { label: `Read ${URL_LONG}`, detail: '' }];
+  const head = await post(BODY, { tools, issue_key: main });
+  for (const t of [`${WORD} ${URL_LONG}`, BODY]) await post(t, { thread_id: head.id, tools });
+  await post(`See #${main} and #${gates[0]}`, { issue_key: gates[0] });
+  await post(BODY, { tools }, 'eng', b1.token);
+  await post(TITLE, {}, talk.slice(0, 48));
+  await api(`/chat/threads/${head.id}/diff`, { diff_text: BODY.split('```diff\n')[1].split('\n```')[0], files_summary: `1 file: ${WORD}` }, 'PUT');
+  const mayI = (more = {}) => as(b1.token)('/permissions', { channel: 'eng', tool_name: 'Bash', command: `cat ${WORD} && curl ${URL_LONG}\n${BODY}`, cwd: `/home/somebody/${WORD}`, reason: TITLE, ...more });
+  await api(`/permissions/${(await mayI()).id}/decide`, { decision: 'deny', note: BODY });
+  await mayI();
+  for (const thread_id of [undefined, head.id]) await api('/permissions', { channel: 'hq', tool_name: 'a_tool_with_quite_a_long_name', command: `git push ${URL_LONG}`, thread_id });
   const { seq } = await api(`/verify-log`, undefined, 'GET').then(x => ({ seq: x.seq ?? x.events ?? 40 }));
   const at = Math.max(2, seq - 6);
   // All at once, and again for those inside: a list of the closed ones changes as they open.
@@ -150,6 +166,8 @@ const seed = async root => {
     ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['docs', '/s/ENG/docs'], ['views', '/views'], ['settings', '/settings', opened],
     ...['board', 'list', 'dag', 'agents', 'log'].map(l => [`view-${l}`, `/v/every-${l}-with-a-long-slug`]),
     ['list-filtered', `/s/ENG/list?filter=area!%3Dnothing-at-all-like-this&filter=owner!%3D${WORD}&updated=6h`],
+    ['chat', '/chat'], ['chat-hq', '/chat/hq', opened], ['chat-thread', `/chat/hq?thread=${head.id}`, opened], ['chat-changes', `/chat/hq?thread=${head.id}&tab=changes`],
+    ['chat-stream', '/s/ENG/chat', opened], ['chat-long', `/chat/${talk.slice(0, 48)}`, opened], ['chat-empty', '/chat/nothing-said-yet'],
     ['key-board', '/s/INFRASTRUC/board'], ['key-list', '/s/INFRASTRUC/list'], ['key-dag', '/s/INFRASTRUC/dag'], ['key-issue', `/n/${wide}`],
     ['dag-full', '/s/ENG/dag', p => p.getByRole('button', { name: 'Full view' }).click()],
     ['palette', '/s/ENG/list', async p => { await p.locator('[data-palette-open]').click(); await p.locator('.palette-item').first().waitFor(); }],

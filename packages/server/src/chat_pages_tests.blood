@@ -1,0 +1,165 @@
+/// The chats as HTML over the real router and a real SQLite store: the addresses, who gets which
+/// page, and what only a person may press. They share the harness of `chat_http_tests.blood`.
+namespace drip.server
+
+/// A browser GET that asks for a page to take rows from, as `chat_script` does.
+priv fn fragment(path: str, cookie: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { Reply.of(ask(.Get, path, cookie, [("X-Drip-Fragment", "1")])?)? }
+
+/// The channels that the rail of a page names, in order.
+priv fn rail_of(r: Reply) -> Vec<str> { [std.text.splitn(part, "\"", 2)[0].clone() for part in std.text.split(between(r.text, "data-chat-part=\"rail\"", "</nav>"), "title=\"#")[1..]] }
+
+test "each chat address answers with its page, and none of them redirects" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"product-strategy\",\"title\":\"Where we go\"}")?.status == 201
+            let top = said(root, "hq", "the *plan* for #ENG-2", ",\"tools\":[{\"title\":\"Ran cargo test\",\"body\":\"42 passed\"}]")?
+            let re = said(root, "hq", "agreed entirely", ",\"thread_id\":${top.id}")?
+            let eng = said(root, "eng", "about engines", "")?
+            let cookie = signed_in(root)?
+            for path in ["/chat", "/chat/hq", "/chat/hq?thread=${top.id}", "/chat/hq?thread=${top.id}&tab=changes", "/chat/product-strategy", "/s/ENG/chat", "/s/ENG/chat?thread=${eng.id}", "/s/ENG/chat?thread=${eng.id}&tab=changes"] {
+                assert page(path, "")?.status == 303 && page(path, "")?.location == signin_to(path)
+                for r in [page(path, cookie)?, fragment(path, cookie)?] {
+                    assert r.status == 200 && r.location.is_empty() && r.kind.starts_with("text/html") && r.text.contains("data-chat=\"")
+                    assert r.text.contains("<script src=\"${drip.web.CHAT_ASSET_JS}\"></script>") && !r.text.contains("<script>") && !r.text.contains(" style=\"")
+                    assert rail_of(r) == ["hq", "product-strategy", "eng", "ops"]
+                }
+            }
+            assert page("/chat", cookie)?.text.contains("data-chat=\"hq\"") && page("/s/ENG/chat", cookie)?.text.contains("data-chat=\"eng\"")
+            let flat = page("/chat/hq", cookie)?.text
+            assert flat.contains("Ran cargo test") && flat.contains("42 passed") && flat.contains("href=\"/n/ENG-2\"") && flat.contains("1 reply") && !flat.contains("agreed entirely")
+            // A search may lead to a reply, which opens the thread it is in.
+            for id in [top.id, re.id] {
+                let open = page("/chat/hq?thread=${id}", cookie)?.text
+                assert open.contains("agreed entirely") && open.contains("data-chat-drawer=\"${top.id}\"")
+            }
+            assert page("/s/ENG/chat?thread=${eng.id}", cookie)?.text.contains("href=\"/s/ENG/chat?thread=${eng.id}&amp;tab=changes\"")
+            // The changes come with the page.
+            let tab = "/chat/hq?thread=${top.id}&tab=changes"
+            assert page(tab, cookie)?.text.contains("No changes yet.")
+            assert api(.Put, "/chat/threads/${top.id}/diff", root, "{\"diff_text\":\"--- a/x\\n+++ b/x\\n@@ -1 +1 @@\\n-old\\n+new\"}")?.status == 200
+            assert page(tab, cookie)?.text.contains("diff-row--add") && !page("/chat/hq?thread=${top.id}", cookie)?.text.contains("diff-row--add")
+            for path in ["/chat/nope", "/chat/hq?thread=99", "/chat/hq?thread=${eng.id}", "/s/NOPE/chat"] { assert page(path, cookie)?.status == 404 }
+            for path in ["/chat/hq?thread=x", "/chat/a_b", "/s/eng!/chat"] { assert page(path, cookie)?.status == 400 }
+            assert page("/chat/hq?at=3", cookie)?.status == 501
+
+            let js = ask(.Get, drip.web.CHAT_ASSET_JS, "", [])?
+            assert js.status == 200 && js.header("cache-control") == .Some("public, max-age=31536000, immutable")
+            assert (js.header("content-type") ?? "").contains("javascript") && js.text()?.contains("data-chat-compose")
+
+            // An archived stream leaves the lists, and its chat can still be read.
+            assert api(.Post, "/streams/ENG/archive", root, "{}")?.status == 200
+            assert rail_of(page("/chat/hq", cookie)?) == ["hq", "product-strategy", "ops"] && page("/chat/eng", cookie)?.text.contains("about engines")
+        }
+    }
+}
+
+test "a page shows a channel only to who reaches all of it, and so does every rail" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"product-strategy\"}")?.status == 201
+            let hq = said(root, "hq", "secret plan", "")?
+            let mine = said(root, "eng", "about the leaf", about("ENG-4"))?
+            let all = signed_in(bot(root, "all", "*", RW, 0)?.token ?? "")?
+            let eng = signed_in(bot(root, "eng", "stream:ENG", RW, 0)?.token ?? "")?
+            let leaf = signed_in(bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? "")?
+            // Every kind of page with a rail.
+            for path in ["/s", "/s/ENG/board", "/n/ENG-2", "/agents", "/log", "/control", "/settings"] {
+                let (a, b, c) = (page(path, all)?, page(path, eng)?, page(path, leaf)?)
+                assert a.status == 200 && b.status == 200 && c.status == 200
+                assert rail_of(a) == ["hq", "product-strategy", "eng", "ops"] && rail_of(b) == ["eng"] && rail_of(c).is_empty()
+            }
+            for path in ["/chat/hq", "/chat/hq?thread=${hq.id}", "/chat/product-strategy", "/chat/ops", "/s/OPS/chat", "/chat/nowhere"] {
+                let r = page(path, eng)?
+                assert r.status == 403 && !r.text.contains("secret plan") && page(path, leaf)?.status == 403
+            }
+            assert page("/chat/eng", eng)?.status == 200 && page("/s/ENG/chat", eng)?.status == 200 && page("/chat", eng)?.text.contains("data-chat=\"eng\"")
+            // A thread of another channel does not open through one in reach.
+            assert page("/chat/eng?thread=${hq.id}", eng)?.status == 404
+            // A subtree has threads over the API, but no page of a channel, not even beside one of them.
+            for path in ["/chat/eng", "/s/ENG/chat", "/chat/eng?thread=${mine.id}"] { assert page(path, leaf)?.status == 403 }
+            let none = page("/chat", leaf)?
+            assert none.status == 200 && none.text.contains("data-chat=\"\"") && rail_of(none).is_empty() && !none.text.contains("about the leaf")
+            // An issue out of reach is named neither by its title nor as a link of the message.
+            let _ = said(root, "eng", "see", about("ENG-3"))?
+            assert page("/chat/eng", eng)?.text.contains("href=\"/n/ENG-3\"")
+        }
+    }
+}
+
+test "a stream made after a channel of its name gets no page of that channel" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"ops\"}")?.status == 201
+            let _ = said(root, "ops", "before the stream", "")?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+            let (cookie, oncall) = (signed_in(root)?, signed_in(bot(root, "oncall", "stream:OPS", RW, 0)?.token ?? "")?)
+            assert page("/s/OPS/chat", cookie)?.status == 404 && page("/chat/ops", cookie)?.text.contains("before the stream")
+            assert page("/s/OPS/chat", oncall)?.status == 403 && page("/chat/ops", oncall)?.status == 403
+        }
+    }
+}
+
+test "only a person who may write gets buttons on a permission, and a bot cannot decide without them" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let agent = bot(root, "agent", "*", RW, 0)?.token ?? ""
+            let p = asked_for(agent, "hq")?
+            let action = "action=\"/api/v1/permissions/${p.id}/decide\""
+            let (ada, robot, reader) = (signed_in(root)?, signed_in(agent)?, signed_in(human(root, "Rae (@rae)", "*", "\"read\"")?)?)
+            let shown = page("/chat/hq", ada)?
+            assert shown.text.contains(action) && shown.text.contains("value=\"allow_once\"") && shown.text.contains("value=\"deny\"") && shown.text.contains("rm -rf build")
+            // It counts in the rail of other pages too.
+            assert page("/s", ada)?.text.contains("title=\"1 waiting for a decision\"")
+            for who in [robot.clone(), reader] {
+                let r = page("/chat/hq", who)?
+                assert r.status == 200 && r.text.contains("rm -rf build") && r.text.contains("Waiting for a person to decide.")
+                assert !r.text.contains("/decide") && !r.text.contains("value=\"allow_once\"")
+            }
+            // Neither as a client nor with the session and token of its own page.
+            assert decide(agent, p.id, "allow_once")?.status == 403 && decide(agent, p.id, "allow_once")?.code() == "person_only"
+            let url = "http://local/api/v1/permissions/${p.id}/decide"
+            let forged = http.ClientRequest.new(.Post, url).with_header("Cookie", robot)?.with_header(CSRF_HEADER, csrf_in(page("/chat/hq", robot)?))?.with_json_body("{\"decision\":\"allow_once\"}")
+            assert Reply.of(http.Call.execute(forged)?)?.code() == "person_only"
+            // The button sends the same as the page does for a person, and needs its token.
+            let bare = http.ClientRequest.new(.Post, url).with_header("Cookie", ada)?.with_json_body("{\"decision\":\"allow_once\"}")
+            assert Reply.of(http.Call.execute(bare)?)?.status == 403
+            let pressed = http.ClientRequest.new(.Post, url).with_header("Cookie", ada)?.with_header(CSRF_HEADER, csrf_in(shown))?.with_json_body("{\"decision\":\"allow_once\"}")
+            assert Reply.of(http.Call.execute(pressed)?)?.status == 200
+            let after = page("/chat/hq", ada)?.text
+            assert after.contains("Bash allowed once by Ada") && !after.contains(action) && !page("/s", ada)?.text.contains("waiting for a decision")
+        }
+    }
+}
+
+test "tool calls are read from either pair of names, and what is no tool call is left out" {
+    let found = chat_tools("[{\"title\":\"Ran tests\",\"body\":\"ok\"},{\"label\":\"Edited x\",\"detail\":\"+1\"},{\"label\":\"Read y\"},{\"label\":\" \"},{\"name\":\"Bash\"},{\"label\":7},\"text\",null,[1],{\"label\":\"Odd\",\"detail\":{}}]")
+    assert [t.label.clone() for t in found] == ["Ran tests", "Edited x", "Read y", "Odd"] && [t.detail.clone() for t in found] == ["ok", "+1", "", ""]
+    for raw in ["", "nope", "{}", "null", "[]"] { assert chat_tools(raw).is_empty() }
+}
+
+test "a long channel shows its newest messages, and says that there are older ones" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            for i in 1..=200u64 { let _ = said(root, "hq", "line-${i}.", "")? }
+            let full = page("/chat/hq", cookie)?.text
+            assert full.contains("line-1.") && full.contains("line-200.") && !full.contains("Older messages")
+            let _ = said(root, "hq", "line-201.", "")?
+            let more = page("/chat/hq", cookie)?.text
+            assert !more.contains("line-1.") && more.contains("line-2.") && more.contains("line-201.") && more.contains("Older messages")
+        }
+    }
+}

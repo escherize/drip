@@ -156,6 +156,17 @@ The server follows a new claim with an ordinary fenced update that sets `status=
 
 A server holds at most 200 pulse streams and 1000 waits (`GET /api/v1/wait`), and answers 503 past that. One capability gets at most 16 and 32 of them, and 429 past that, so that no single reader keeps the others out. All visitors of `/demo` share one capability.
 
+### Plane B: Chat & Tool Permissions
+
+One binary keeps two planes. Plane A is the event log above: what was decided and done, hash-chained and replayable. Plane B is talk: chat messages, permission requests and the latest diff of a thread. Its rows stand in side tables of the same database and no event mentions them, so the log, its Merkle root and every replay are the same with or without them, and they can be pruned at no cost to any proof.
+
+- **Channels.** `#hq` is always there, every stream has a channel of its name, and anybody who may write there can make more. A channel belongs to one stream or to the whole workspace, and that never changes. Threads have one level: a reply to a reply is refused.
+- **Reach.** The capabilities of Plane A decide, resolved again on every request and every pushed event, and each scope reaches strictly less than the one before. `All`: every channel. `Stream(S)`: the channels of S and all in them. `Subtree(K)`: in the channels of K's stream, only threads and permission requests about an issue in K. It gets no list of channels, no page and nothing in the rail. A refusal never tells whether the channel exists.
+- **Permissions.** `drip permit`, also as the `PreToolUse` hook of Claude Code, asks and waits. Only a `Person` with `write` on the whole channel decides, once; that the decider is a person is a fact about the principal, so no capability passes it to a bot. The command is shown whole, with characters that hide or reorder text spelled out. `allow_session` is for the caller to remember, since the server asks each time.
+- **Into the log.** The one way from Plane B to Plane A is to promote a thread to an issue: an ordinary `CreateNode` with the caller's own authority, and a transcript as its description.
+- **Loops.** After 12 messages in a row without a person, bots have to wait for one, and no bot may call `@here` or `@channel`.
+- **Pages.** `/chat`, `/chat/{channel}` and `/s/{stream}/chat`, with `?thread=ID` and `&tab=changes`. None of them redirects a reader who is signed in, and the script draws nothing itself: after a `chat` or `permission` event it asks for the same address again and takes over the rows that changed.
+
 ---
 
 ## 5. Baked-In Linear-Like Views & User-Written Views

@@ -16,6 +16,7 @@ A recipe takes one outcome and works it end to end. Each command in a recipe was
 | [Run parallel coding agents in isolated git worktrees](recipes/parallel-worktrees.md) | Per-issue worktrees (`drip run KEY --as-bot NAME --worktree`), `scripts/drip-work.sh` for Claude Code / Codex / AGY / omp, deterministic CI verification via `scripts/drip-verify-ci.sh`, and clean branch merge + `--cleanup`. |
 | [Start workers on a machine from the Run button](recipes/machine-runner.md) | `drip runner --stream ENG --target HOST` kept running by systemd or launchd with a stream-scoped bot (`--depth 1`), which starts `scripts/drip-work.sh` once for each `dispatch@1` that a person adds with **▶ Run**, and comments on the issue with what it launched. |
 | [Move a drip server to Fly.io](recipes/fly-deploy.md) | One always-on Fly machine serving drip over HTTPS with its database on a volume, a verified `drip backup` carried over with the same `head` and `root`, and CLI profiles switched with `drip login`. The container was run locally; the `fly` commands were not. |
+| [Discuss a change and ask a person before running a tool](recipes/chat-and-permissions.md) | A chat thread with replies, a diff and an issue made out of it, `drip chat watch` waking an agent on new activity, and `drip permit` holding a tool call until a person allows it, by hand or as a Claude Code `PreToolUse` hook. |
 
 ## Recover a worker after a crash
 
