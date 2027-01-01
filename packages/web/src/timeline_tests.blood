@@ -1,0 +1,259 @@
+namespace drip.web
+
+// The swimlane timeline: what it draws out of a log, and the page around it. How it is hovered,
+// clicked and played is checked in a browser against a running server.
+
+/// A run with every kind of handoff. The founder makes Ann, who builds DRIP-1 and proves it, and Bob,
+/// who waits 300 s for it, builds DRIP-2 and proves gate DRIP-3, which the founder approves 240 s later.
+priv struct TlFx {
+    eng: drip.engine.Engine
+    stream: drip.domain.StreamKey
+    v: Viewer
+    ann: drip.engine.Spawned
+    bob: drip.engine.Spawned
+    root: drip.domain.RawToken
+}
+
+priv fn tl_claim(mut eng: drip.engine.Engine, who: drip.domain.RawToken, node: str, ttl: u64) -> u64 needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = eng.run(who, .AcquireClaim { node: wnode(node)?, ttl })?
+    eng.state().seq() - 1
+}
+
+priv fn tl_close(mut eng: drip.engine.Engine, who: drip.domain.RawToken, node: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let _ = eng.run(who, .UpdateNode { node: wnode(node)?, title: .None, set: [drip.event.Label.of("status", "done")], clear: [], fence: tl_fence(eng, node)? })?
+}
+
+/// The fence of whoever holds `node`.
+priv fn tl_fence(eng: drip.engine.Engine, node: str) -> Option<u64> fails { drip.engine.EngineError } {
+    if eng.state().claim(wnode(node)?) is .Some(c) { .Some(c.fence) } else { .None }
+}
+
+/// Writes a block, as the holder of `node` if anyone holds it.
+priv fn tl_write(mut eng: drip.engine.Engine, who: drip.domain.RawToken, node: str, tag: str, body: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let schema = drip.domain.SchemaTag.parse(tag) catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(who, .AppendBlock { node: wnode(node)?, schema, body: body.clone(), fence: tl_fence(eng, node)? })?
+}
+
+priv fn tl_setup() -> TlFx needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let eng = drip.engine.Engine.new()
+    let boot = eng.bootstrap_workspace(wtitle("Ada (@ada)")?)?
+    let root = boot.token
+    let stream = drip.domain.StreamKey.parse("DRIP") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+    let _ = eng.run(root, .CreateStream { key: stream.clone(), title: wtitle("Work")? })?
+    for t in ["Build", "Use"] { let _ = wmk(mut eng, root, .None, t, [])? }
+    let _ = wmk(mut eng, root, .None, "Ship?", gate_label())?
+    wedge(mut eng, root, "DRIP-1", "DRIP-2")?
+    let ann = wspawn(mut eng, root, "ann (@ann)", "DRIP-1", 0)?
+    let bob = wspawn(mut eng, root, "bob", "DRIP-2", 0)?
+    TlFx { eng, stream, v: Viewer { principal: boot.founder.clone(), cap: boot.root_cap.clone(), csrf: "c" }, ann, bob, root }
+}
+
+priv fn tl_of(fx: TlFx, cut: Option<u64>) -> Timeline needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    timeline_of(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, .Stream(fx.stream.clone()), cut, drip.engine.Clock.now())
+}
+
+/// The arcs of `t`, each as `from > to: what`.
+priv fn arcs_of(t: Timeline) -> Vec<str> { ["${t.lanes[t.events[a.from].lane].name} > ${t.lanes[t.events[a.to].lane].name}: ${a.what}" for a in t.arcs] }
+
+priv fn lease_of(t: Timeline, node: str) -> Vec<str> { ["${l.end} ${l.to - l.from}" for l in t.leases if l.node.as_str() == node] }
+
+test "lanes, leases and arcs tell who worked when and who handed off to whom" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        drip.engine.ClockControl.advance(10)
+        let _ = tl_claim(mut fx.eng, fx.ann.token, "DRIP-1", 3600)?
+        drip.engine.ClockControl.advance(100)
+        tl_write(mut fx.eng, fx.ann.token, "DRIP-1", "comment@1", "half way")?
+        drip.engine.ClockControl.advance(200)
+        tl_write(mut fx.eng, fx.ann.token, "DRIP-1", "proof@1", "it works")?
+        tl_close(mut fx.eng, fx.ann.token, "DRIP-1")?
+        drip.engine.ClockControl.advance(20)
+        let _ = tl_claim(mut fx.eng, fx.bob.token, "DRIP-2", 3600)?
+        drip.engine.ClockControl.advance(60)
+        let t = tl_of(fx, .None)?
+        assert std.text.join(["${l.name} ${l.bot}" for l in t.lanes], ", ") == "Ada false, ann true, bob true"
+        assert arcs_of(t) == ["Ada > ann: spawned ann", "Ada > bob: spawned bob", "ann > bob: closed DRIP-1, which unblocked DRIP-2"]
+        assert lease_of(t, "DRIP-1") == ["done 300"] && lease_of(t, "DRIP-2") == ["held 60"]
+        // Time runs to the right, every event is on a lane, and nothing leaves the drawing.
+        for i in 1..t.events.len() { assert t.events[i].x > t.events[i - 1].x }
+        for e in t.events {
+            let l = t.lanes[e.lane]
+            assert e.x <= TL_SPAN && l.top < e.y && e.y < l.top + l.height && l.top + l.height <= t.height
+        }
+        for l in t.leases { assert l.x0 <= l.x1 && l.x1 <= TL_SPAN }
+        let n: u64 = 0
+        for l in t.lanes { n += l.events }
+        assert n == t.events.len() && t.total == n
+        assert t.summary().starts_with("2 agents + 1 human · 3 handoffs · 1 proof/gate · ")
+    }
+}
+
+test "a chain of bots is a chain of handoffs, though the ones between only made the next" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        let one = wspawn(mut fx.eng, fx.root, "one", "DRIP-1", 2)?
+        let two = wspawn(mut fx.eng, one.token, "two", "DRIP-1", 1)?
+        let three = wspawn(mut fx.eng, two.token, "three", "DRIP-1", 0)?
+        assert arcs_of(tl_of(fx, .None)?).is_empty()
+        let _ = tl_claim(mut fx.eng, three.token, "DRIP-1", 3600)?
+        assert arcs_of(tl_of(fx, .None)?) == ["Ada > one: spawned one", "one > two: spawned two", "two > three: spawned three"]
+    }
+}
+
+test "a proof and the decision on it are a handoff, and its author waited" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        let gatekeeper = wspawn(mut fx.eng, fx.root, "gil", "DRIP-3", 0)?
+        drip.engine.ClockControl.advance(10)
+        tl_write(mut fx.eng, gatekeeper.token, "DRIP-3", "proof@1", "ready to ship")?
+        drip.engine.ClockControl.advance(240)
+        tl_approve(mut fx)?
+        let t = tl_of(fx, .None)?
+        assert arcs_of(t).contains("gil > Ada: proof, then approved gate DRIP-3")
+        // The block that a decision writes is not drawn beside it.
+        assert [e.what.clone() for e in t.events if e.tone == .Gate] == ["approved gate DRIP-3"] && ![e.what.clone() for e in t.events].contains("posted approval@1 on DRIP-3")
+        let html: str = tl_page(fx, .None, .None)?
+        assert html.contains("looks right")
+    }
+}
+
+test "a stretch without a lease says what ended it" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        let bea = wspawn(mut fx.eng, fx.root, "bea", "DRIP-2", 0)?
+        let other = wmk(mut fx.eng, fx.root, .Some("DRIP-2"), "Side job", [])?
+        let _ = tl_claim(mut fx.eng, bea.token, other.as_str(), 3600)?
+        drip.engine.ClockControl.advance(30)
+        tl_close(mut fx.eng, bea.token, other.as_str())?
+        drip.engine.ClockControl.advance(240)
+        tl_close(mut fx.eng, fx.ann.token, "DRIP-1")?
+        let _ = tl_claim(mut fx.eng, bea.token, "DRIP-2", 3600)?
+        let gaps = tl_of(fx, .None)?.gaps
+        assert gaps.len() == 1 && gaps[0].label == "waiting · 4m" && gaps[0].blocked && gaps[0].x0 < gaps[0].x1
+    }
+}
+
+test "a lease that ran out ends when it did, and renewals only make it longer" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        let fence = tl_claim(mut fx.eng, fx.ann.token, "DRIP-1", 100)?
+        drip.engine.ClockControl.advance(50)
+        let before: u64 = tl_of(fx, .None)?.events.len()
+        let _ = fx.eng.run(fx.ann.token, .RenewClaim { node: wnode("DRIP-1")?, ttl: 100 })?
+        assert fence > 0 && tl_of(fx, .None)?.events.len() == before
+        drip.engine.ClockControl.advance(1000)
+        assert lease_of(tl_of(fx, .None)?, "DRIP-1") == ["expired 150"]
+    }
+}
+
+test "a replay shows nothing of what comes after its moment, on the axis it will end with" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        let claim = tl_claim(mut fx.eng, fx.ann.token, "DRIP-1", 3600)?
+        drip.engine.ClockControl.advance(50)
+        tl_write(mut fx.eng, fx.ann.token, "DRIP-1", "comment@1", "the sequel")?
+        tl_close(mut fx.eng, fx.ann.token, "DRIP-1")?
+        let whole = tl_of(fx, .None)?
+        let past = tl_of(fx, .Some(claim))?
+        assert past.events.len() + 2 == whole.events.len() && past.events[past.events.len() - 1].seq == claim
+        for i in 0..past.events.len() { assert past.events[i].seq == whole.events[i].seq }
+        assert lease_of(past, "DRIP-1")[0].starts_with("held") && lease_of(whole, "DRIP-1") == ["done 50"]
+        let html: str = tl_page(fx, .Some(claim), .None)?
+        assert !html.contains("the sequel") && tl_page(fx, .None, .None)?.contains("the sequel")
+        // A moment before anything happened here has an empty timeline, and no division by nothing.
+        assert tl_of(fx, .Some(0))?.events.is_empty()
+    }
+}
+
+test "a long log draws its newest events and says so" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        for i in 0..TL_EVENTS { tl_write(mut fx.eng, fx.root, "DRIP-2", "comment@1", "note ${i}")? }
+        let t = tl_of(fx, .None)?
+        assert t.events.len() == TL_EVENTS && t.total > TL_EVENTS
+        assert t.events[t.events.len() - 1].seq == fx.eng.state().seq() - 1
+        assert tl_page(fx, .None, .None)?.contains("Newest ${TL_EVENTS} of ${t.total} events")
+    }
+}
+
+test "the axis cuts quiet stretches and keeps true times" {
+    let axis = axis_of([100, 100, 110, 9110], 9120)
+    for i in 1..axis.len() { assert axis[i].x > axis[i - 1].x }
+    assert axis[0].x == TL_EDGE && axis[axis.len() - 1].x == TL_SPAN - TL_EDGE
+    let cut: Vec<str> = [m.1.clone() for m in axis_marks(axis) if m.2]
+    assert cut == ["2h 30m"]
+    assert x_at(axis, 0) == axis[0].x && x_at(axis, 110) == axis[2].x && x_at(axis, 99_999) == axis[4].x
+    assert at_x(axis, axis[3].x) == 9110 && at_x(axis, 0) == 100
+    // A clock that was set back.
+    let back = axis_of([100, 50, 60], 55)
+    for i in 1..back.len() { assert back[i].x > back[i - 1].x }
+    assert axis_of([], 5).is_empty() && elapsed_text(245) == "4:05" && tl_pct(1205) == "12.05%"
+}
+
+/// The page of the whole stream, or of the issues under `focus`, now or at `cut`.
+priv fn tl_page(fx: TlFx, cut: Option<u64>, focus: Option<drip.domain.NodeKey>) -> str needs { drip.engine.EventStore, drip.engine.Clock } fails { drip.engine.EngineError } {
+    let v = fx.v.clone()
+    let now = drip.engine.Clock.now()
+    if cut is .Some(seq) { v.replay = .Some(ReplayStamp { seq, last: fx.eng.state().seq() - 1, at: now, root: "00", base: timeline_path(fx.stream, focus) }) }
+    without_scripts(render_timeline_view(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, v, fx.stream, focus, Lens {}, now).as_str())
+}
+
+/// Approves gate DRIP-3 as the founder.
+priv fn tl_approve(mut fx: TlFx) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { drip.engine.EngineError } {
+    let gate = wnode("DRIP-3")?
+    let subject_seq: u64 = if fx.eng.state().gate(gate) is .Some(g) { g.subject_seq } else { 0 }
+    let _ = fx.eng.run(fx.root, .DecideGate { gate, approved: true, subject_seq, comment: "looks right" })?
+}
+
+test "the page has both panes, and writes only where it may" {
+    provide { drip.engine.TestKernel } {
+        let fx = tl_setup()?
+        let claim = tl_claim(mut fx.eng, fx.ann.token, "DRIP-1", 3600)?
+        tl_write(mut fx.eng, fx.ann.token, "DRIP-1", "comment@1", "**bold** move")?
+        let last: u64 = claim + 1
+        let live: str = tl_page(fx, .None, .None)?
+        assert live.contains("<strong>bold</strong> move") && hits(live, " data-tl-row=\"") == hits(live, " data-tl-detail=\"")
+        assert hits(live, "class=\"tl-detail is-on\"") == 1 && live.contains("class=\"tl-detail is-on\" id=\"tl-e-${last}\"")
+        // The note goes to the issue of the newest event and calls its author.
+        let form = cut_out(live, "data-tl-cut=\"1\"", "</form>")
+        assert form.contains("action=\"/n/DRIP-1/blocks\"") && form.contains("name=\"schema\" value=\"comment@1\"") && form.contains("name=\"_csrf\"") && form.contains(">@ann </textarea>")
+        assert !live.contains("scrub is-replay")
+        let past: str = tl_page(fx, .Some(claim), .None)?
+        assert past.contains("scrub is-replay") && !past.contains("<form") && !past.contains("<textarea") && !past.contains("data-tl-range")
+        assert past.contains("href=\"/s/DRIP/dag?view=timeline\" data-scrub-live=\"1\"") && past.contains("href=\"/s/DRIP/dag?view=timeline&amp;at=")
+        // A bot has the form too, and a viewer without a grant does not.
+        let (reader, cap) = (fx.ann.bot.clone(), fx.ann.cap.clone())
+        fx.v.principal = reader
+        fx.v.cap = cap
+        assert tl_page(fx, .None, .None)?.contains("data-tl-cut")
+        fx.v.cap = drip.domain.CapId.parse("cap_unknown") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }
+        assert !tl_page(fx, .None, .None)?.contains("data-tl-cut")
+    }
+}
+
+test "graph and timeline are one click apart, at the same moment" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let st = fx.eng.state()
+        let events = fx.eng.events()?
+        let v = founder_viewer(fx)
+        let now = drip.engine.Clock.now()
+        let k = wk("DRIP-3")?
+        for (at, more) in [(Option<ReplayStamp>.None, ""), (.Some(ReplayStamp { seq: 9, last: 20, at: now, root: "00", base: "/s/DRIP/dag" }), "9")] {
+            v.replay = at.clone()
+            for (focus, path) in [(Option<drip.domain.NodeKey>.None, "/s/DRIP/dag"), (.Some(k.clone()), "/s/DRIP/dag/DRIP-3")] {
+                let graph: str = render_dag_view(st, v, fx.stream, focus, now).as_str()
+                let time: str = render_timeline_view(st, fx.eng.blobs(), events, v, fx.stream, focus, Lens {}, now).as_str()
+                assert check_page(time)
+                for html in [graph, time] {
+                    let tabs = cut_out(html, "class=\"lens-bar view-tabs\"", "</nav>")
+                    let (g, t) = if more.is_empty() { ("${path}", "${path}?view=timeline") } else { ("${path}?at=9", "${path}?view=timeline&amp;at=9") }
+                    assert tabs.contains("href=\"${g}\"") && tabs.contains("href=\"${t}\"") && hits(tabs, "aria-current=\"true\"") == 1
+                    assert cut_out(html, "<nav class=\"rail\"", "</nav>").contains("href=\"/s/DRIP/dag?view=timeline\"")
+                }
+            }
+        }
+        v.replay = .None
+        assert render_node_detail(st, fx.eng.blobs(), events, v, k, now).contains("href=\"/s/DRIP/dag/DRIP-3?view=timeline\"")
+    }
+}

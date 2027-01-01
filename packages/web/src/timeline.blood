@@ -1,0 +1,603 @@
+namespace drip.web
+
+// The swimlane timeline: who worked when, on what, and who handed off to whom. A pure projection
+// of the event log onto lanes, leases, ticks and arcs. `timeline_svg` draws it and `timeline_html`
+// puts it on a page.
+//
+// Time runs from left to right in `TL_SPAN` units, whatever the width of the drawing. The axis is not linear
+// where that would say nothing: a stretch without any event is cut to `TL_QUIET` seconds, and two
+// events are never closer than `TL_STEP`. Every label on it is still a true time.
+
+/// The width of a drawing, in units: hundredths of a percent.
+pub const TL_SPAN: u64 = 10000
+
+/// The units left free at either end.
+priv const TL_EDGE: u64 = 150
+
+/// The most events one timeline draws: the newest ones.
+pub const TL_EVENTS: u64 = 300
+
+/// The most seconds a stretch without events takes up.
+priv const TL_QUIET: u64 = 300
+
+/// The fewest seconds between two events, so that those of one second stand side by side.
+priv const TL_STEP: u64 = 6
+
+/// Heights in px: the axis, a row of leases, the space around the rows of a lane, and the pill of a
+/// lease below the name of its issue.
+pub const TL_AXIS_H: u64 = 30
+priv const TL_ROW_H: u64 = 36
+priv const TL_PAD: u64 = 6
+pub const TL_PILL_TOP: u64 = 14
+pub const TL_PILL_H: u64 = 18
+
+/// The most rows a lane has for leases held at the same time. Any more share the last one.
+priv const TL_ROWS: u64 = 4
+
+/// What sort of thing an event is, which gives its tick a colour.
+@derive(Copy, Eq, Show)
+pub enum TimelineTone {
+    Claim
+    Note
+    Proof
+    Verdict
+    Gate
+    Spawn
+    Edit
+}
+
+pub fn TimelineTone.name(t: TimelineTone) -> str {
+    match t {
+        .Claim => "claim",
+        .Note => "note",
+        .Proof => "proof",
+        .Verdict => "verdict",
+        .Gate => "gate",
+        .Spawn => "spawn",
+        .Edit => "edit",
+    }
+}
+
+/// One principal who wrote events.
+pub struct TimelineLane {
+    pub who: drip.domain.PrincipalId
+    pub name: str
+    pub bot: bool
+    /// How many of its events are drawn.
+    pub events: u64
+    /// Where the lane begins, and its height, in px.
+    pub top: u64
+    pub height: u64
+}
+
+/// One event of the log, on the lane of its author.
+pub struct TimelineEvent {
+    pub seq: u64
+    pub at: u64
+    pub lane: u64
+    pub tone: TimelineTone
+    pub node: Option<drip.domain.NodeKey>
+    /// What its author did, such as `claimed DRIP-3`.
+    pub what: str
+    pub x: u64
+    /// The middle of its tick, in px.
+    pub y: u64
+}
+
+/// A lease, from its claim until it ended.
+pub struct TimelineLease {
+    pub lane: u64
+    pub node: drip.domain.NodeKey
+    /// The seq of its claim.
+    pub claim: u64
+    pub from: u64
+    pub to: u64
+    pub x0: u64
+    pub x1: u64
+    /// The top of its row, in px.
+    pub y: u64
+    /// `held`, `released`, `done`, `expired` or `revoked`.
+    pub end: str
+}
+
+/// A stretch between two leases of a lane.
+pub struct TimelineGap {
+    pub x0: u64
+    pub x1: u64
+    pub y: u64
+    /// `waiting · 4m`.
+    pub label: str
+    /// Whether something the lane waited for ended it, and not just the next claim.
+    pub blocked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimelineCause {
+    /// A principal made a bot, which went to work.
+    Spawn
+    /// Closing an issue let somebody else claim what waited for it.
+    Unblock
+    /// A proof was judged, by a gate's decision or a verdict.
+    Judge
+}
+
+/// One event that led to another on a different lane. `from` and `to` index `Timeline.events`.
+pub struct TimelineArc {
+    pub from: u64
+    pub to: u64
+    pub cause: TimelineCause
+    pub what: str
+}
+
+pub struct Timeline {
+    pub lanes: Vec<TimelineLane>
+    /// Oldest first.
+    pub events: Vec<TimelineEvent>
+    pub leases: Vec<TimelineLease>
+    pub gaps: Vec<TimelineGap>
+    pub arcs: Vec<TimelineArc>
+    /// The labels of the axis, as `(x, text)`, and whether each tells of a stretch that was cut.
+    pub marks: Vec<(u64, str, bool)>
+    /// The seconds from the first event drawn until now, or until the moment of a replay.
+    pub seconds: u64
+    /// In px.
+    pub height: u64
+    /// How many events the log has for this timeline, drawn or not.
+    pub total: u64
+}
+
+// ---------------------------------------------------------------- the axis
+
+/// A moment and where it stands.
+@derive(Copy)
+priv struct Knot {
+    at: u64
+    x: u64
+}
+
+/// The axis over the moments `at`, oldest first, up to `end`. Answers one knot for each, then `end`.
+/// A clock that was set back does not turn the axis round.
+priv fn axis_of(at: [u64], end: u64) -> Vec<Knot> {
+    let out: Vec<Knot> = []
+    if at.len() == 0 { return out }
+    let now: u64 = at[0]
+    let sum: u64 = 0
+    out.push(Knot { at: now, x: 0 })
+    for i in 1..at.len() + 1 {
+        let next = std.num.max(now, if i < at.len() { at[i] } else { end })
+        sum += std.num.max(TL_STEP, std.num.min(TL_QUIET, next - now))
+        out.push(Knot { at: next, x: sum })
+        now = next
+    }
+    for i in 0..out.len() { out[i].x = TL_EDGE + out[i].x * (TL_SPAN - 2 * TL_EDGE) / sum }
+    out
+}
+
+/// Where the moment `t` stands on `axis`.
+priv fn x_at(axis: [Knot], t: u64) -> u64 {
+    let i: u64 = 0
+    while i < axis.len() && axis[i].at <= t { i += 1 }
+    if i == 0 { return TL_EDGE }
+    let a = axis[i - 1]
+    if i == axis.len() { return a.x }
+    a.x + (axis[i].x - a.x) * (t - a.at) / (axis[i].at - a.at)
+}
+
+/// The moment at `x` on `axis`.
+priv fn at_x(axis: [Knot], x: u64) -> u64 {
+    let i: u64 = 1
+    while i + 1 < axis.len() && axis[i].x < x { i += 1 }
+    let a = axis[i - 1]
+    let z = axis[i]
+    if x <= a.x || z.x == a.x { return a.at }
+    a.at + (z.at - a.at) * (std.num.min(x, z.x) - a.x) / (z.x - a.x)
+}
+
+/// `4:05` after the start, or `2h 5m` from an hour on.
+pub fn elapsed_text(s: u64) -> str { if s < 3600 { "${s / 60}:${pad2(s % 60)}" } else { span_text(s) } }
+
+/// The labels of `axis`: both ends, every stretch that was cut to a third or less, and round
+/// places between them, as long as there is room.
+priv fn axis_marks(axis: [Knot]) -> Vec<(u64, str, bool)> {
+    let out: Vec<(u64, str, bool)> = []
+    if axis.len() == 0 { return out }
+    let first = axis[0]
+    let last = axis[axis.len() - 1]
+    out.push((first.x, elapsed_text(0), false))
+    add_mark(mut out, last.x, elapsed_text(last.at - first.at), false)
+    for i in 1..axis.len() {
+        let gone: u64 = axis[i].at - axis[i - 1].at
+        if gone > 3 * TL_QUIET { add_mark(mut out, (axis[i - 1].x + axis[i].x) / 2, span_text(gone), true) }
+    }
+    for i in 1..8 {
+        let x: u64 = TL_SPAN * i / 8
+        add_mark(mut out, x, elapsed_text(at_x(axis, x) - first.at), false)
+    }
+    out
+}
+
+priv fn add_mark(mut out: Vec<(u64, str, bool)>, x: u64, text: str, cut: bool) {
+    for m in out {
+        if m.2 == cut && m.1 == text || (if m.0 > x { m.0 - x } else { x - m.0 }) < 900 { return }
+    }
+    out.push((x, text.clone(), cut))
+}
+
+// ---------------------------------------------------------------- the events
+
+/// The tone of an event, or `.None` for one that is not drawn: renewals say only that a lease goes
+/// on, and the block that a decision or a verdict writes says the same as the event before it.
+priv fn tone_of(k: drip.event.EventKind) -> Option<TimelineTone> {
+    match k {
+        .ClaimRenewed { .. } => .None,
+        .ClaimAcquired { .. } | .ClaimReleased { .. } => .Some(.Claim),
+        .GateDecided { .. } | .GateUsed { .. } => .Some(.Gate),
+        .VerdictRecorded { .. } => .Some(.Verdict),
+        .CapabilityMinted { .. } => .Some(.Spawn),
+        .BlockAppended { schema, .. } => match schema.name() {
+            "approval" | "verdict" => .None,
+            "proof" => .Some(.Proof),
+            "body" => .Some(.Edit),
+            _ => .Some(.Note),
+        },
+        _ => .Some(.Edit),
+    }
+}
+
+priv fn set_status(set: [drip.event.Label]) -> Option<str> {
+    for l in set { if l.key == "status" { return .Some(l.value.clone()) } }
+    .None
+}
+
+/// What the author of an event did, without their name.
+priv fn deed_text(st: drip.state.WorldState, k: drip.event.EventKind) -> str {
+    match k {
+        .NodeCreated { node, .. } => "created ${node.as_str()}",
+        .NodeUpdated { node, set, retitled, .. } => match set_status(set) {
+            .Some("done") => "closed ${node.as_str()}",
+            .Some("cancelled") => "cancelled ${node.as_str()}",
+            .Some(s) => "moved ${node.as_str()} to ${s}",
+            .None => if retitled { "renamed ${node.as_str()}" } else { "updated ${node.as_str()}" },
+        },
+        .EdgeAdded { from, to, kind } => if kind is .Blocks { "made ${to.as_str()} wait for ${from.as_str()}" } else { "put ${to.as_str()} under ${from.as_str()}" },
+        .EdgeRemoved { from, to, .. } => "unlinked ${to.as_str()} from ${from.as_str()}",
+        .BlockAppended { node, schema } => if schema.name() == "body" { "described ${node.as_str()}" } else { "posted ${schema.as_str()} on ${node.as_str()}" },
+        .ClaimAcquired { node, .. } => "claimed ${node.as_str()}",
+        .ClaimReleased { node, .. } => "released ${node.as_str()}",
+        .GateDecided { gate, approved, .. } => "${if approved { "approved" } else { "rejected" }} gate ${gate.as_str()}",
+        .GateUsed { gate, .. } => "used the approval of ${gate.as_str()}",
+        .VerdictRecorded { node, passed, .. } => "${if passed { "passed" } else { "failed" }} ${node.as_str()}",
+        .CapabilityMinted { holder, .. } => "spawned ${principal_name(st, holder)}",
+        .PrincipalRevoked { principal } => "revoked ${principal_name(st, principal)}",
+        .CapabilityRevoked { .. } => "revoked a capability",
+        .PayloadRedacted { .. } => "redacted a text",
+        .StreamCreated { stream } => "created stream ${stream.as_str()}",
+        .StreamArchived { stream } => "archived stream ${stream.as_str()}",
+        .StreamUnarchived { stream } => "restored stream ${stream.as_str()}",
+        _ => k.name(),
+    }
+}
+
+/// The events of `events` that a timeline of `page` can draw, as indices, oldest first: the steps of
+/// the page, and the grants that made the bots which took them.
+priv fn drawable(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], page: drip.state.PageScope) -> Vec<u64> {
+    let steps: Set<u64> = []
+    let all = drip.state.Reach.bare(drip.ocap.CapScope.everywhere())
+    for s in drip.state.page_steps(events, st, blobs, all, page) { steps.insert(s.seq) }
+    let authors: Set<drip.domain.PrincipalId> = []
+    // Whoever made an author belongs here too, and whoever made them: a grant comes before all that
+    // its holder does, so one walk back finds the whole chain.
+    for i in 0..events.len() {
+        let e = events[events.len() - 1 - i]
+        if steps.contains(e.seq) || e.kind is .CapabilityMinted { holder, .. } && authors.contains(holder) { authors.insert(e.actor.clone()) }
+    }
+    let made: Set<drip.domain.PrincipalId> = []
+    let out: Vec<u64> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.kind is .CapabilityMinted { holder, .. } {
+            // The first grant makes the bot; a person is invited, not spawned.
+            let bot: bool = st.principal(holder) is .Some(p) && p.is_bot()
+            if bot && holder != e.actor && authors.contains(holder) && made.insert(holder.clone()) { out.push(i) }
+        } else if steps.contains(e.seq) && tone_of(e.kind) is .Some(_) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- leases and causes
+
+/// A lease while the log is read.
+priv struct Held {
+    node: drip.domain.NodeKey
+    who: drip.domain.PrincipalId
+    cap: drip.domain.CapId
+    lease: u64
+    claim: u64
+    from: u64
+    until: u64
+    /// When, by which event and how it ended.
+    over: Option<(u64, Option<u64>, str)>
+}
+
+/// A cause between two events, by seq.
+priv struct Link {
+    from: u64
+    to: u64
+    cause: TimelineCause
+    what: str
+}
+
+/// What a walk of the log finds.
+priv struct Walk {
+    held: Vec<Held> = []
+    /// The lease in force on an issue, in `held`.
+    open: Map<drip.domain.NodeKey, u64> = Map.new()
+    blockers: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>> = Map.new()
+    /// Who closed an issue that is still closed, with which event, and what they did.
+    closed: Map<drip.domain.NodeKey, (u64, drip.domain.PrincipalId, str)> = Map.new()
+    /// Every proof on an issue, and who wrote it.
+    proofs: Map<drip.domain.NodeKey, Vec<(u64, drip.domain.PrincipalId)>> = Map.new()
+    /// Bots that were made and have not done anything yet: by which event, and by whom.
+    born: Map<drip.domain.PrincipalId, (u64, drip.domain.PrincipalId)> = Map.new()
+    links: Vec<Link> = []
+}
+
+/// Ends the lease on `node` at `at`, or when it ran out, if that was before.
+priv fn Walk.finish(mut w: Walk, node: drip.domain.NodeKey, at: u64, by: Option<u64>, how: str) {
+    let .Some(i) = w.open.remove(node) else { return }
+    let late: bool = w.held[i].until < at
+    w.held[i].over = if late { .Some((w.held[i].until, .None, "expired")) } else { .Some((at, by, how.clone())) }
+}
+
+/// Ends the lease on `node` with its release. Closing an issue ends its lease too, and the release
+/// that follows is still a part of it.
+priv fn Walk.release(mut w: Walk, node: drip.domain.NodeKey, lease: u64, e: drip.event.LogEvent) {
+    if w.open.contains(node) {
+        w.finish(node, e.at, .Some(e.seq), "released")
+        return
+    }
+    for i in 0..w.held.len() {
+        if w.held[i].node == node && w.held[i].lease == lease && w.held[i].over is .Some(o) && o.2 == "done" { w.held[i].over = .Some((e.at, .Some(e.seq), "done")) }
+    }
+}
+
+/// Ends every lease that hangs from one of `caps`.
+priv fn Walk.revoke(mut w: Walk, st: drip.state.WorldState, e: drip.event.LogEvent, caps: [drip.domain.CapId]) {
+    let gone: Vec<drip.domain.NodeKey> = []
+    for h in w.held {
+        if h.over is .Some(_) { continue }
+        for c in caps { if st.cap_descends_from(h.cap, c) { gone.push(h.node.clone()) } }
+    }
+    for k in gone { w.finish(k, e.at, .Some(e.seq), "revoked") }
+}
+
+/// Notes what closed `node`. What closed it first is what let others go on.
+priv fn Walk.close(mut w: Walk, node: drip.domain.NodeKey, e: drip.event.LogEvent, what: str) {
+    if !w.closed.contains(node) { w.closed.insert(node.clone(), (e.seq, e.actor.clone(), what.clone())) }
+}
+
+/// The newest proof by somebody other than `judge` on `node`, or else on what `node` waits for.
+priv fn Walk.proof_for(w: Walk, node: drip.domain.NodeKey, judge: drip.domain.PrincipalId) -> Option<u64> {
+    let own = w.newest_proof(node, judge)
+    if own is .Some(_) { return own }
+    let best: Option<u64> = .None
+    for k in w.blockers.get_cloned(node) ?? [] {
+        if w.newest_proof(k, judge) is .Some(seq) && (best ?? 0) <= seq { best = .Some(seq) }
+    }
+    best
+}
+
+priv fn Walk.newest_proof(w: Walk, node: drip.domain.NodeKey, judge: drip.domain.PrincipalId) -> Option<u64> {
+    let best: Option<u64> = .None
+    for p in w.proofs.get_cloned(node) ?? [] { if p.1 != judge { best = .Some(p.0) } }
+    best
+}
+
+/// Links the event that judged `node` to the proof it judged.
+priv fn Walk.judge(mut w: Walk, node: drip.domain.NodeKey, e: drip.event.LogEvent, what: str) {
+    let .Some(from) = w.proof_for(node, e.actor) else { return }
+    w.links.push(Link { from, to: e.seq, cause: .Judge, what: "proof, then ${what}" })
+}
+
+/// Reads one more event, which is drawn if `shown`.
+priv fn Walk.step(mut w: Walk, st: drip.state.WorldState, e: drip.event.LogEvent, shown: bool) {
+    if shown && w.born.remove(e.actor) is .Some(b) {
+        w.links.push(Link { from: b.0, to: e.seq, cause: .Spawn, what: "spawned ${principal_name(st, e.actor)}" })
+    }
+    match e.kind {
+        .CapabilityMinted { holder, .. } => if holder != e.actor { w.born.insert(holder.clone(), (e.seq, e.actor.clone())) },
+        .EdgeAdded { from, to, kind } => if kind is .Blocks { w.blockers.push_entry(to.clone(), from.clone()) },
+        .EdgeRemoved { from, to, kind } => if kind is .Blocks {
+            let left: Vec<drip.domain.NodeKey> = [k.clone() for k in w.blockers.get_cloned(to) ?? [] if k != from]
+            w.blockers.insert(to.clone(), left)
+        },
+        .NodeCreated { node, labels, .. } => if drip.state.closes(labels) { w.close(node, e, "closed ${node.as_str()}") },
+        .NodeUpdated { node, set, .. } => {
+            if drip.state.closes(set) {
+                w.close(node, e, deed_text(st, e.kind))
+                w.finish(node, e.at, .Some(e.seq), "done")
+            } else if set_status(set) is .Some(_) {
+                let _ = w.closed.remove(node)
+            }
+        },
+        .BlockAppended { node, schema } => if schema.name() == "proof" { w.proofs.push_entry(node.clone(), (e.seq, e.actor.clone())) },
+        .ClaimAcquired { node, holder, cap, lease, expires_at } => {
+            w.finish(node, e.at, .Some(e.seq), "released")
+            w.open.insert(node.clone(), w.held.len())
+            w.held.push(Held { node: node.clone(), who: holder.clone(), cap: cap.clone(), lease, claim: e.seq, from: e.at, until: expires_at, over: .None })
+            // Of all that stood in the way, the last to go is what let this claim happen.
+            let last: Option<(u64, drip.domain.PrincipalId, str)> = .None
+            for k in w.blockers.get_cloned(node) ?? [] {
+                if w.closed.get_cloned(k) is .Some(c) && (last is .None || last is .Some(l) && l.0 < c.0) { last = .Some(c) }
+            }
+            if last is .Some(c) && c.1 != holder {
+                w.links.push(Link { from: c.0, to: e.seq, cause: .Unblock, what: "${c.2}, which unblocked ${node.as_str()}" })
+            }
+        },
+        .ClaimRenewed { node, expires_at, .. } => if w.open.get_cloned(node) is .Some(i) { w.held[i].until = expires_at },
+        .ClaimReleased { node, lease, .. } => w.release(node, lease, e),
+        .PrincipalRevoked { principal } => w.revoke(st, e, [c.id.clone() for c in st.caps_held_by(principal)]),
+        .CapabilityRevoked { cap } => w.revoke(st, e, [cap.clone()]),
+        .GateDecided { gate, approved, .. } => {
+            let what = deed_text(st, e.kind)
+            w.judge(gate, e, what)
+            if approved { w.close(gate, e, what) }
+        },
+        .VerdictRecorded { node, .. } => w.judge(node, e, deed_text(st, e.kind)),
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------- the projection
+
+/// The timeline of `page` after event `cut`, or of all of `events` without one. `events` holds the
+/// whole log as far as its reader may see it, later events too: they say how long the axis is, so
+/// that it stays as it is while a replay goes on, and nothing else of them is drawn.
+pub fn timeline_of(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    page: drip.state.PageScope,
+    cut: Option<u64>,
+    now: u64,
+) -> Timeline {
+    let every = drawable(st, blobs, events, page)
+    let past: u64 = every.len()
+    if cut is .Some(seq) {
+        past = 0
+        for i in every { if events[i].seq <= seq { past += 1 } }
+    }
+    let lo: u64 = past - std.num.min(past, TL_EVENTS)
+    let hi: u64 = std.num.min(every.len(), lo + TL_EVENTS)
+    let times: Vec<u64> = [events[every[i]].at for i in lo..hi]
+    // In a replay that has not reached the last event drawn, the axis ends there, and not at "now".
+    let end: u64 = if hi > past { times[times.len() - 1] } else { now }
+    let axis = axis_of(times, end)
+
+    let lanes: Vec<TimelineLane> = []
+    let lane_of: Map<drip.domain.PrincipalId, u64> = Map.new()
+    let drawn: Vec<TimelineEvent> = []
+    let index: Map<u64, u64> = Map.new()
+    for i in lo..past {
+        let e = events[every[i]]
+        let lane: u64 = lane_of.get_cloned(e.actor) ?? lanes.len()
+        if lane == lanes.len() {
+            lane_of.insert(e.actor.clone(), lane)
+            let bot: bool = st.principal(e.actor) is .Some(p) && p.is_bot()
+            lanes.push(TimelineLane { who: e.actor.clone(), name: principal_name(st, e.actor), bot, events: 0, top: 0, height: 0 })
+        }
+        lanes[lane].events += 1
+        index.insert(e.seq, drawn.len())
+        drawn.push(TimelineEvent { seq: e.seq, at: e.at, lane, tone: tone_of(e.kind) ?? .Edit, node: e.kind.node(), what: deed_text(st, e.kind), x: axis[i - lo].x, y: 0 })
+    }
+
+    let w = Walk {}
+    let shown: Set<u64> = []
+    for i in every { shown.insert(events[i].seq) }
+    for e in events {
+        if cut is .Some(seq) && e.seq > seq { break }
+        w.step(st, e, shown.contains(e.seq))
+    }
+    let arcs: Vec<TimelineArc> = []
+    for l in w.links {
+        let .Some(from) = index.get_cloned(l.from) else { continue }
+        let .Some(to) = index.get_cloned(l.to) else { continue }
+        if drawn[from].lane != drawn[to].lane { arcs.push(TimelineArc { from, to, cause: l.cause, what: l.what.clone() }) }
+    }
+
+    let leases: Vec<TimelineLease> = []
+    // Where each row of each lane is taken up to.
+    let rows: Vec<Vec<u64>> = [[0] for _ in lanes]
+    for h in w.held {
+        let .Some(lane) = lane_of.get_cloned(h.who) else { continue }
+        if !shown.contains(h.claim) { continue }
+        let (to, by, how): (u64, Option<u64>, str) = match h.over {
+            .Some(o) => o.clone(),
+            .None => if h.until <= now { (h.until, .None, "expired") } else { (now, .None, "held") },
+        }
+        let x0: u64 = match index.get_cloned(h.claim) {
+            .Some(i) => drawn[i].x,
+            .None => TL_EDGE,
+        }
+        let x1: u64 = x_at(axis, to)
+        if by is .Some(seq) && index.get_cloned(seq) is .Some(i) { x1 = drawn[i].x }
+        // All of it lies before the first event drawn.
+        if x1 <= TL_EDGE && !index.contains(h.claim) { continue }
+        x1 = std.num.max(x1, x0)
+        let row: u64 = 0
+        while row < rows[lane].len() && rows[lane][row] > x0 { row += 1 }
+        row = std.num.min(row, TL_ROWS - 1)
+        if row == rows[lane].len() { rows[lane].push(0) }
+        rows[lane][row] = std.num.max(rows[lane][row], x1)
+        leases.push(TimelineLease { lane, node: h.node.clone(), claim: h.claim, from: h.from, to: std.num.max(to, h.from), x0, x1, y: row * TL_ROW_H, end: how })
+    }
+
+    let top: u64 = TL_AXIS_H
+    for i in 0..lanes.len() {
+        lanes[i].top = top
+        lanes[i].height = 2 * TL_PAD + rows[i].len() * TL_ROW_H
+        top += lanes[i].height
+    }
+    for i in 0..leases.len() { leases[i].y += lanes[leases[i].lane].top + TL_PAD }
+    for i in 0..drawn.len() {
+        let e = drawn[i]
+        let y: u64 = lanes[e.lane].top + TL_PAD
+        if e.node is .Some(k) {
+            for l in leases { if l.lane == e.lane && l.node == k && l.x0 <= e.x && e.x <= l.x1 { y = l.y } }
+        }
+        drawn[i].y = y + TL_PILL_TOP + TL_PILL_H / 2
+    }
+    let gaps = gaps_of(st, lanes, leases, arcs, drawn)
+    Timeline {
+        gaps, lanes, leases, arcs,
+        marks: axis_marks(axis),
+        seconds: if drawn.is_empty() { 0 } else { std.num.max(now, drawn[0].at) - drawn[0].at },
+        events: drawn,
+        height: top,
+        total: past,
+    }
+}
+
+/// What lies between the leases of each lane, and after the last one while its work is in review.
+priv fn gaps_of(st: drip.state.WorldState, lanes: [TimelineLane], leases: [TimelineLease], arcs: [TimelineArc], events: [TimelineEvent]) -> Vec<TimelineGap> {
+    let out: Vec<TimelineGap> = []
+    for lane in 0..lanes.len() {
+        let y: u64 = lanes[lane].top + TL_PAD
+        // The lease of this lane that ended last so far.
+        let last: Option<TimelineLease> = .None
+        for l in leases {
+            if l.lane != lane { continue }
+            if last is .Some(p) && l.x0 > p.x1 {
+                let (why, blocked) = wait_reason(l.claim, lane, p.x1, l.x0, arcs, events)
+                out.push(TimelineGap { x0: p.x1, x1: l.x0, y, label: "${why} · ${span_text(l.from - std.num.min(l.from, p.to))}", blocked })
+            }
+            if last is .None || last is .Some(p) && p.x1 <= l.x1 { last = .Some(l.clone()) }
+        }
+        let .Some(p) = last else { continue }
+        // A proof that was judged after its author's last lease: they waited until then.
+        let judged: Option<TimelineEvent> = .None
+        for a in arcs {
+            if a.cause == .Judge && events[a.from].lane == lane && events[a.to].x > p.x1 && judged is .None { judged = .Some(events[a.to].clone()) }
+        }
+        if judged is .Some(e) {
+            let what: str = if e.tone == .Gate { "awaiting gate" } else { "awaiting verdict" }
+            out.push(TimelineGap { x0: p.x1, x1: e.x, y, label: "${what} · ${span_text(e.at - std.num.min(e.at, p.to))}", blocked: true })
+        } else if p.end != "held" && st.node(p.node) is .Some(n) && drip.state.is_review_status(n.status()) && p.x1 < TL_SPAN - TL_EDGE {
+            out.push(TimelineGap { x0: p.x1, x1: TL_SPAN - TL_EDGE, y, label: "awaiting review", blocked: true })
+        }
+    }
+    out
+}
+
+/// Why `lane` held nothing from `x0` until the claim of event `claim` at `x1`, and whether it had to.
+priv fn wait_reason(claim: u64, lane: u64, x0: u64, x1: u64, arcs: [TimelineArc], events: [TimelineEvent]) -> (str, bool) {
+    for a in arcs {
+        let from = events[a.from]
+        let to = events[a.to]
+        if a.cause == .Judge && from.lane == lane && to.x > x0 && to.x <= x1 { return (if to.tone == .Gate { "awaiting gate" } else { "awaiting verdict" }, true) }
+        if a.cause == .Unblock && to.seq == claim && from.x > x0 { return (if from.tone == .Gate { "awaiting gate" } else { "waiting" }, true) }
+    }
+    ("idle", false)
+}

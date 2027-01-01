@@ -34,7 +34,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? 'playwright');
 
 const SIZES = option('--sizes')?.split(',').map(s => s.split('x').map(Number)) ?? [[768, 1024], [822, 1040], [960, 900], [1280, 800], [1440, 900], [390, 844]];
 // Boxes made to scroll sideways, or that a reader pans.
-const SCROLLERS = '.board,.ms-row,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.rail,.rail *,input,textarea,select';
+const SCROLLERS = '.board,.ms-row,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.tl-scroll,.tl-tabs,.rail,.rail *,input,textarea,select';
 
 const work = mkdtempSync(join(tmpdir(), 'verify-layout.')), base = `http://127.0.0.1:${port}`;
 const server = spawn(resolve(bin), ['up', '--db', join(work, 'drip.db'), '--port', port], { env: { HOME: work, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -134,6 +134,7 @@ const seed = async root => {
     ['dag-chosen', '/s/ENG/dag', async p => { await p.locator(`.dag-link[data-key="${main}"]`).dispatchEvent('click'); await p.waitForTimeout(150); }],
     ['dag-menu', '/s/ENG/dag', p => p.locator('[data-dag-menu]').click()],
     ['dag-hidden', '/s/ENG/dag', async p => { await p.locator('[data-dag-menu]').click(); await p.getByRole('menuitem', { name: 'Hide this node' }).click(); await p.locator('[data-dag-unhide]').waitFor(); }],
+    ['timeline', '/s/ENG/dag?view=timeline'], ['timeline-issue', `/s/ENG/dag/${mile}?view=timeline`], ['timeline-replay', `/s/ENG/dag?view=timeline&at=${at}`],
     ['dag-replay', `/s/ENG/dag?at=${at}`], ['agents-replay', `/v/agents?at=${at}`],
     ['issue', `/n/${main}`, opened], ['milestone', `/n/${mile}`], ['subtree-tree', `/n/${mile}`, p => p.locator('.subtree input[value="tree"]').evaluate(e => { e.click(); })],
     ['gate', `/n/${gates[0]}`, opened], ['gate-word', `/n/${gates[1]}`], ['gate-shut', `/n/${shut}`],
