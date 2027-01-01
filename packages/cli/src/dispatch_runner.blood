@@ -1,0 +1,364 @@
+/// drip.cli — `drip runner`: starts a worker on this machine when a person presses Run on an issue.
+///
+/// The button adds a `dispatch@1` block. The runner holds `GET /pulse/stream` open to hear that
+/// something was added, and reads what it was from the log, after the last event it dealt with. It
+/// starts from the newest event there is, so nothing from before it ran is ever launched.
+///
+/// A dispatch makes this machine run a program, so whatever is in doubt is not launched. The ack
+/// goes up before the program starts: if the runner dies in between, the dispatch is lost rather
+/// than launched twice, and a worker that hears comments on its issue does not hear this one.
+namespace drip.cli
+
+priv const DISPATCH_SCHEMA: str = "dispatch@1"
+
+/// What starts a worker unless `--exec` names something else.
+priv const DEFAULT_EXEC: str = "scripts/drip-work.sh"
+
+/// How long one pulse stream is used before a new one is opened, in seconds.
+priv const DEFAULT_POLL_SECS: u64 = 300
+priv const SHORTEST_POLL: u64 = 10
+
+/// How long the program that starts a worker may take, in seconds.
+priv const LAUNCH_LIMIT_SECS: u64 = 300
+
+/// The start of the names of the variables that describe a dispatch.
+priv const DISPATCH_ENV: str = "DRIP_DISPATCH_"
+
+/// What `drip runner --help` says after its first line.
+priv const DISPATCH_HELP: str = """
+    It waits for dispatch@1 blocks, which the Run button of an issue's page adds, and for each one runs
+    'CMD KEY --hc --harness NAME', with '--prompt-file PATH' if the dispatch has a brief, and with the
+    --profile and --url given here. The environment has DRIP_DISPATCH_KEY, _HARNESS, _BRIEF, _SEQ and
+    _TARGET, and DRIP_URL and DRIP_TOKEN unless a profile is named. No shell reads any of it.
+    It launches only what a person wrote, never a bot, for this machine or for any, on an issue that is
+    open and unclaimed, and each dispatch once. What was there before it started is not launched.
+    A comment@1 on the issue says what was launched, or that it failed.
+    Workers started in an hc tab do not get this environment: name the bot they come from with --profile.
+    """
+
+priv fn dispatch_command() -> Command {
+    command(.Runner, .Hidden, "runner", "", "Start workers on this machine when a person presses Run on an issue\n${DISPATCH_HELP}", [
+        "--stream KEY  The stream whose issues to start workers on; required",
+        "--target NAME  The name people choose this machine by (default: its host name)",
+        "--exec CMD  The program that starts a worker, without arguments (default ${DEFAULT_EXEC})",
+        "--once  Stop after the first launch",
+        "--poll-secs N  Open a new connection this often, in case the old one died unnoticed (default ${DEFAULT_POLL_SECS}, at least ${SHORTEST_POLL})",
+    ])
+}
+
+/// Whether `args` ask for `drip runner`, which needs a transport that hands over an answer bit by bit.
+priv fn is_runner(args: Vec<str>) -> bool { (try parse(args)) is .Ok(.Run(inv)) && inv.op == Op.Runner }
+
+/// The policy of `transport`, for answers that are read while they arrive.
+priv fn streaming() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }
+
+/// What `drip runner` was asked to do.
+priv struct RunnerConfig {
+    stream: drip.domain.StreamKey
+    target: str
+    exec: str
+    once: bool
+    poll_secs: u64
+    /// The flags that have a launched `drip` act as the caller of this one.
+    identity: Vec<str>
+}
+
+/// How far the runner has come.
+priv struct RunnerState {
+    /// The last event it dealt with.
+    cursor: u64
+    /// The dispatches it launched, or failed to.
+    done: Set<u64>
+}
+
+/// This machine's name without its domain, or `any` when it has none.
+priv fn own_target() -> str needs { std.sys.Env, std.sys.Process } {
+    let name = checkpoint_host().split(".")[0].clone()
+    if name.is_empty() || name == "local" { drip.web.ANY_TARGET.clone() } else { name }
+}
+
+priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let .Some(raw) = inv.value("--stream") else { fail CliError.usage("missing --stream KEY; usage: drip runner --stream KEY [--target NAME]") }
+    let target = (inv.value("--target") ?? own_target()).trim()
+    if target.is_empty() { fail CliError.usage("--target must not be empty") }
+    check_no_ctrl("--target", target)?
+    let exec = inv.value("--exec") ?? DEFAULT_EXEC
+    if exec.trim().is_empty() { fail CliError.usage("--exec must not be empty") }
+    if exec.contains("/") && !(std.sys.Fs.exists(exec) ?? false) { fail CliError.usage("there is no ${exec} here; name the program that starts a worker with --exec, or run this from the repository") }
+    let poll_secs = number_option(inv, "--poll-secs")? ?? DEFAULT_POLL_SECS
+    if poll_secs < SHORTEST_POLL || poll_secs > LONGEST_WAIT { fail CliError.usage("--poll-secs must be from ${SHORTEST_POLL} to ${LONGEST_WAIT}") }
+    let identity: Vec<str> = []
+    if asked_profile(inv)? is .Some(name) {
+        identity = ["--profile", name.as_str()]
+        if inv.value("--url") is .Some(url) {
+            identity.push("--url")
+            identity.push(url)
+        }
+    }
+    RunnerConfig { stream: stream_named(raw)?, target, exec, once: inv.has("--once"), poll_secs, identity }
+}
+
+priv fn runner_entry(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    if as_json { fail CliError.usage("the runner prints plain text; run it without --json") }
+    let cfg = runner_config(inv)?
+    let s = connection(inv)?
+    let json_errors = inv.has("--json-errors")
+    let from_env: bool = inv.value("--token") is .Some(_) || std.sys.Env.var_non_empty("DRIP_TOKEN") is .Some(_)
+    if cfg.identity.is_empty() && from_env {
+        warn(Note.of("token_not_passed_on", "a worker in an hc tab does not get this token and would use the default profile; save the token as a profile and pass --profile"), json_errors)
+    }
+    let now = decoded<drip.server.PulseDoc>(s.get("/pulse?stream=${cfg.stream.as_str()}")?)?
+    let _ = write_job_line("watching ${cfg.stream.as_str()} for work for ${cfg.target}, after seq=${now.cursor}\n")?
+    watch_dispatches(s, cfg, RunnerState { cursor: now.cursor, done: [] }, json_errors)?
+    reply("")
+}
+
+/// Launches what is dispatched, until `--once` is satisfied or the server turns `s` away for good.
+priv fn watch_dispatches(s: Server, cfg: RunnerConfig, from: RunnerState, json_errors: bool)
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let st = RunnerState { cursor: from.cursor, done: from.done.clone() }
+    let retry: u64 = 1
+    loop {
+        match try listen(s, cfg, mut st, json_errors) {
+            .Ok(true) => return,
+            .Ok(false) => {
+                retry = 1
+                // A server that stops ends every stream, and so would a proxy that allows none.
+                std.sys.Clock.sleep(std.time.seconds(1))
+            },
+            .Err(e) => {
+                if is_final(e) { fail e.clone() }
+                // Once for each outage.
+                if retry == 1 { warn(Note.of("runner_interrupted", "cannot watch ${cfg.stream.as_str()}: ${e.message}; trying again"), json_errors) }
+                std.sys.Clock.sleep(std.time.seconds(retry.to_i64()))
+                retry = std.num.min(retry * 2, LONGEST_RETRY)
+            },
+        }
+    }
+}
+
+/// Holds one pulse stream open, and reads the log when it says that a block was added. Returns
+/// whether the runner is done; `false` when the stream ended.
+priv fn listen(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: bool) -> bool
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let patient = http.ClientTimeout { total_ms: cfg.poll_secs * 1000, idle_ms: SILENCE_MS, ..http.ClientTimeout.default() }
+    let base = s.request(.Get, "", "", .None)?.with_timeout(patient)
+    let req = http.ClientRequest { url: "${s.url}/pulse/stream?stream=${cfg.stream.as_str()}", max_response_bytes: MAX_ANSWER_BYTES, ..base }
+    let opened = http.Call.open(req) catch { e => fail unreachable(e, .Get) }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Call.close_body_quiet(move body)
+    let refused_with = std.bytes.Bytes.new()
+    let p = http.SseParser.new()
+    loop {
+        // However an open stream ends, the next one starts where this one left off.
+        let .Ok(chunk) = try http.Call.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) else { return false }
+        if status != 200 {
+            refused_with.push_bytes(chunk.data)
+            if chunk.done { fail refusal_in(status, refused_with.to_str() ?? "", req.url) }
+            continue
+        }
+        let news = false
+        let at: u64 = 0
+        loop {
+            let next = p.step(chunk.data, mut at) catch { _ => fail CliError.of(.Failed, "bad_response", "the server's answer is not an event stream") }
+            let .Some(e) = next else { break }
+            match e.event {
+                // Comes first on every stream. It covers what happened while none was open.
+                "snapshot" => news = true,
+                "pulse" => if decoded<drip.server.PulseFrame>(e.data)?.kind == .Some("BlockAppended") { news = true },
+                "refused" => fail refused(decoded<drip.server.ErrorDoc>(e.data)?),
+                _ => {},
+            }
+        }
+        if news && catch_up(s, cfg, mut st, json_errors)? { return true }
+        if chunk.done { return false }
+    }
+}
+
+/// Deals with every event after the last one dealt with. Returns whether the runner is done. When
+/// it fails, the event it failed at is the next to look at.
+priv fn catch_up(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: bool) -> bool
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    loop {
+        let page = decoded<drip.server.EventsDoc>(s.get("/events?after=${st.cursor}")?)?
+        for e in page.events {
+            let launched: bool = match try consider(s, cfg, mut st, e, json_errors) {
+                .Ok(x) => x,
+                .Err(why) => {
+                    // What the server will never answer must not hold up what comes after it.
+                    if !is_final(why) || why.exit is .Unauthenticated { fail why.clone() }
+                    warn(Note.of("dispatch_skipped", "skipped the dispatch at seq=${e.seq}: ${why.message}"), json_errors)
+                    false
+                },
+            }
+            st.cursor = std.num.max(st.cursor, e.seq)
+            if launched && cfg.once { return true }
+        }
+        let next = page.next_after ?? st.cursor
+        if page.events.is_empty() && next <= st.cursor { return false }
+        st.cursor = std.num.max(st.cursor, next)
+    }
+}
+
+/// Why `d`, which `author` wrote on `n`, is not for this runner to launch; `.None` when it is.
+priv fn refuses(cfg: RunnerConfig, d: drip.web.Dispatch, author: Option<drip.server.AgentDoc>, n: drip.server.NodeDoc) -> Option<str> {
+    let .Some(who) = author else { return .Some("its author is not known here") }
+    if who.is_bot { return .Some("a bot wrote it, and only a person may start a worker") }
+    if who.revoked { return .Some("its author has no access any more") }
+    if d.target != drip.web.ANY_TARGET && !std.text.eq_ignore_ascii_case(d.target, cfg.target) { return .Some("it is for ${terminal_text(d.target)}, not for ${cfg.target}") }
+    if drip.state.is_closed_status(n.status) { return .Some("${n.key} is closed") }
+    if n.labels.get_cloned("kind") == .Some("gate") { return .Some("${n.key} is a gate") }
+    if n.claim is .Some(_) { return .Some("${n.key} is claimed") }
+    .None
+}
+
+/// What every comment of a runner about dispatch `seq` holds.
+priv fn ack_mark(seq: u64) -> str { "(dispatch #${seq})" }
+
+/// The first of `blocks` that says dispatch `seq` was taken.
+priv fn first_ack(blocks: Vec<drip.server.BlockDoc>, seq: u64) -> Option<u64> {
+    for b in blocks {
+        if b.seq > seq && b.schema == COMMENT && b.body is .Some(text) && text.contains(ack_mark(seq)) { return .Some(b.seq) }
+    }
+    .None
+}
+
+/// Launches the dispatch that event `e` added, if it is one and this runner should. Returns whether
+/// it tried to.
+priv fn consider(s: Server, cfg: RunnerConfig, mut st: RunnerState, e: drip.server.EventDoc, json_errors: bool) -> bool
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    if e.kind != "BlockAppended" || e.about != .Some(DISPATCH_SCHEMA) || st.done.contains(e.seq) { return false }
+    let .Some(raw) = e.node else { return false }
+    let key = node_key(raw)?
+    if key.stream() != cfg.stream { return false }
+    let why: str = match judge(s, cfg, key, e.seq)? {
+        .Ok(d) => {
+            if take(s, cfg, mut st, key, e.seq, d, json_errors)? { return true }
+            "another runner was first"
+        },
+        .Err(x) => x.clone(),
+    }
+    warn(Note.of("dispatch_skipped", "skipped the dispatch at seq=${e.seq} on ${raw}: ${why}"), json_errors)
+    false
+}
+
+/// The dispatch at `seq` on `key` if this runner should launch it, or else why not.
+priv fn judge(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64) -> Result<drip.web.Dispatch, str> needs { http.Call } fails { CliError } {
+    let blocks = blocks_after(s, key, seq - 1)?
+    let found: Option<drip.server.BlockDoc> = .None
+    for b in blocks { if b.seq == seq && b.schema == DISPATCH_SCHEMA && !b.redacted { found = .Some(b.clone()) } }
+    let .Some(block) = found else { return .Err("it was redacted") }
+    let .Some(d) = drip.web.Dispatch.parse(block.body ?? "") else {
+        return .Err("it is malformed, or names a harness other than ${std.text.join([h.clone() for h in drip.web.HARNESSES], ", ")}")
+    }
+    let author: Option<drip.server.AgentDoc> = .None
+    for a in decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)? { if a.principal == block.author { author = .Some(a.clone()) } }
+    if refuses(cfg, d, author, node_doc_of(s, key.as_str())?) is .Some(why) { return .Err(why) }
+    if first_ack(blocks, seq) is .Some(_) { return .Err("it was launched already") }
+    .Ok(d)
+}
+
+/// Says on the issue that `d` is launched here and then does it. Returns whether it was this
+/// runner's to launch: another one may have been as quick, and the first ack in the log decides.
+priv fn take(s: Server, cfg: RunnerConfig, mut st: RunnerState, key: drip.domain.NodeKey, seq: u64, d: drip.web.Dispatch, json_errors: bool) -> bool
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let mine = tell(s, key, "Launched ${d.harness} on ${cfg.target} ${ack_mark(seq)}")?
+    // From here on it is never looked at again, whatever happens.
+    st.done.insert(seq)
+    if first_ack(blocks_after(s, key, seq)?, seq) != .Some(mine) {
+        let _ = tell(s, key, "Not launched on ${cfg.target}: another runner was first ${ack_mark(seq)}")?
+        return false
+    }
+    match launch(s, cfg, key, seq, d) {
+        .None => {
+            let _ = write_job_line("launched ${d.harness} on ${key.as_str()} for the dispatch at seq=${seq}\n")?
+        },
+        .Some(why) => {
+            warn(Note.of("dispatch_failed", "the dispatch at seq=${seq} on ${key.as_str()} failed: ${why}"), json_errors)
+            let _ = tell(s, key, "Could not launch ${d.harness} on ${cfg.target} ${ack_mark(seq)}: ${why}. The runner's log has more.")?
+        },
+    }
+    true
+}
+
+priv fn blocks_after(s: Server, key: drip.domain.NodeKey, seq: u64) -> Vec<drip.server.BlockDoc> needs { http.Call } fails { CliError } {
+    decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key.as_str()}/blocks?after=${seq}")?)?
+}
+
+/// Adds `text` to the issue as a comment, and returns its place in the log.
+priv fn tell(s: Server, key: drip.domain.NodeKey, text: str) -> u64 needs { http.Call } fails { CliError } {
+    s.write(.Post, "/nodes/${key.as_str()}/blocks", block_body(COMMENT, text, .None, .None), .None)?.seq
+}
+
+/// The environment of the program that starts a worker: this one's, without what belongs to another
+/// issue, and the dispatch. The brief is only ever data here: no shell reads it as code.
+priv fn dispatch_env(s: Server, cfg: RunnerConfig, key: str, seq: u64, d: drip.web.Dispatch) -> Vec<str> needs { std.sys.Env } {
+    let gone: Vec<str> = ["DRIP_NODE", "DRIP_FENCE", "DRIP_URL", "DRIP_TOKEN", "DRIP_PROFILE", "DRIP_WORKTREE", "DRIP_BRANCH", ON_MESSAGE_ENV]
+    let out: Vec<str> = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if !gone.contains(v.0) && !v.0.starts_with(DISPATCH_ENV)]
+    if cfg.identity.is_empty() {
+        out.push("DRIP_URL=${s.url}")
+        if s.token is .Some(t) { out.push("DRIP_TOKEN=${t.reveal()}") }
+    }
+    out.push("${DISPATCH_ENV}KEY=${key}")
+    out.push("${DISPATCH_ENV}HARNESS=${d.harness}")
+    // A variable cannot hold a NUL.
+    out.push("${DISPATCH_ENV}BRIEF=${std.text.replace(d.brief, "\0", "")}")
+    out.push("${DISPATCH_ENV}SEQ=${seq}")
+    out.push("${DISPATCH_ENV}TARGET=${cfg.target}")
+    out
+}
+
+/// Writes `brief` to a new file that only this user can read, and returns its path.
+priv fn brief_file(seq: u64, brief: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let path = std.path.join(dir, "drip-dispatch-${seq}-${std.enc.hex_str(std.sys.Random.bytes(8)?)}.md")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(brief))?
+    path
+}
+
+/// Runs `--exec` for dispatch `seq` and waits for it: it only starts the worker. Returns what went
+/// wrong, if anything.
+priv fn launch(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64, d: drip.web.Dispatch) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let argv: Vec<str> = [cfg.exec.clone(), key.as_str(), "--hc", "--harness", d.harness.clone()]
+    for x in cfg.identity { argv.push(x.clone()) }
+    let file: Option<str> = .None
+    if !d.brief.is_empty() {
+        let path = brief_file(seq, d.brief) catch {
+            std.sys.IoError { kind, .. } => return .Some("the brief could not be written to a temporary file: ${kind}"),
+            std.os.Errno { .. } => return .Some("there are no random bytes to name a temporary file with"),
+        }
+        argv.push("--prompt-file")
+        argv.push(path.clone())
+        file = .Some(path)
+    }
+    let out = run_launcher(argv, dispatch_env(s, cfg, key.as_str(), seq, d))
+    // It was read by the time the program ended.
+    if file is .Some(path) { std.sys.Fs.remove(path) ?? () }
+    out
+}
+
+priv fn run_launcher(argv: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = capture_command(argv)
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = LAUNCH_LIMIT_SECS * NANOS
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => return .Some("${argv[0]} did not start: ${e.kind}") }
+    loop {
+        match try child.wait_within(SLICE_NS) {
+            .Ok(.Some(_)) => {
+                let exit = child.close_exit() catch { e => return .Some("lost track of ${argv[0]}: ${e.kind}") }
+                let status = status_of(exit)
+                return if status == 0 { .None } else { .Some("${argv[0]} ended with status ${status}") }
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                child.abort()
+                return .Some(if e.kind is .TimedOut { "${argv[0]} took longer than ${LAUNCH_LIMIT_SECS}s" } else { "lost track of ${argv[0]}: ${e.kind}" })
+            },
+        }
+    }
+}

@@ -1,0 +1,281 @@
+/// Tests for `drip runner`: what it launches and what it must not, with a real program to launch
+/// and the real server application.
+namespace drip.cli
+
+/// The program the tests launch. It keeps its arguments, the brief it was given and its
+/// environment, and fails for codex.
+priv const LAUNCHER_SH: str = r##"#!/bin/sh
+dir=$(dirname "$0")
+n=$(( $(ls "$dir" | grep -c '[.]args$') + 1 ))
+printf '%s\n' "$DRIP_DISPATCH_KEY" "$DRIP_DISPATCH_HARNESS" "$DRIP_DISPATCH_SEQ" "$DRIP_DISPATCH_TARGET" "$DRIP_URL" "${DRIP_TOKEN:+token}" "${DRIP_PROFILE:-none}" "${DRIP_NODE:-none}" > "$dir/$n.env"
+printf %s "$DRIP_DISPATCH_BRIEF" > "$dir/$n.brief"
+for last; do :; done
+case " $* " in *" --prompt-file "*) cp "$last" "$dir/$n.prompt"; printf %s "$last" > "$dir/$n.path";; esac
+printf '%s\n' "$@" > "$dir/$n.args"
+[ "$DRIP_DISPATCH_HARNESS" != codex ] || exit 3
+"##
+
+/// The launcher in `dir`, ready to run.
+priv fn plant_launcher(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = "${dir}/launch.sh"
+    std.sys.write_text(path, LAUNCHER_SH)?
+    let _ = std.sys.Process.run(capture_command(["chmod", "700", path.clone()]))?
+    path
+}
+
+/// How often the launcher in `dir` ran.
+priv fn launches(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for f in std.sys.Fs.list(dir)? { if f.name.ends_with(".args") { n += 1 } }
+    n
+}
+
+priv fn lines_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.text.lines(std.sys.Fs.read_text(path)?) }
+
+priv fn runner_for(exec: str, once: bool) -> RunnerConfig fails { CliError } {
+    RunnerConfig { stream: stream_named("ENG")?, target: "bazzite", exec: exec.clone(), once, poll_secs: DEFAULT_POLL_SECS, identity: [] }
+}
+
+priv fn dispatch_text(harness: str, target: str, brief: str) -> str {
+    std.json.encode<drip.web.Dispatch>(drip.web.Dispatch { harness: harness.clone(), target: target.clone(), brief: brief.clone() })
+}
+
+/// The comments on `key`, as their text.
+priv fn comments_on(s: Server, key: str) -> Vec<str> needs { http.Call } fails { CliError } {
+    [b.body.clone() ?? "" for b in blocks_after(s, node_key(key)?, 0)? if b.schema == COMMENT]
+}
+
+priv fn head_of(s: Server) -> u64 needs { http.Call } fails { CliError } { decoded<drip.server.PulseDoc>(s.get("/pulse?stream=ENG")?)?.cursor }
+
+/// Adds a dispatch to `key` as `s`, and returns its place in the log.
+priv fn ask_for(s: Server, key: str, text: str) -> u64 needs { http.Call } fails { CliError } {
+    s.write(.Post, "/nodes/${key}/blocks", block_body(DISPATCH_SCHEMA, text, .None, .None), .None)?.seq
+}
+
+test "drip runner takes its settings from flags, and defaults to this machine" {
+    provide { std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOSTNAME", "mac-mini.local")])?) } {
+        let inv = invocation(["runner", "--stream", "eng", "--exec", "launch", "--once", "--poll-secs", "60"])?
+        assert inv.op == Op.Runner && is_runner(["runner", "--stream", "ENG"]) && !is_runner(["worker", "--", "runner"])
+        let cfg = runner_config(inv)?
+        assert cfg.stream.as_str() == "ENG" && cfg.target == "mac-mini" && cfg.exec == "launch" && cfg.once && cfg.poll_secs == 60 && cfg.identity.is_empty()
+        // A tab of hc gets none of the environment, so who the worker comes from is in the arguments.
+        let named = runner_config(invocation(["runner", "--stream", "ENG", "--exec", "launch", "--target", "here", "--profile", "bot", "--url", "http://h:1"])?)?
+        assert named.target == "here" && named.poll_secs == DEFAULT_POLL_SECS && named.identity == ["--profile", "bot", "--url", "http://h:1"]
+        let bad_ones: Vec<Vec<str>> = [["runner"], ["runner", "--stream", "ENG", "--target", " "], ["runner", "--stream", "ENG", "--exec", "launch", "--poll-secs", "1"], ["runner", "--stream", "ENG"]]
+        for bad in bad_ones {
+            assert (try runner_config(invocation(bad)?)) is .Err(e) && e.exit == Exit.Usage
+        }
+    }
+    provide { std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOSTNAME", "local")])?) } { assert own_target() == "any" }
+}
+
+test "what a runner starts knows the dispatch, and nothing of the issue the runner itself was started on" {
+    let vars = [("KEEP", "1"), ("DRIP_NODE", "ENG-9"), ("DRIP_FENCE", "7"), ("DRIP_PROFILE", "person"), ("DRIP_TOKEN", "old"), ("DRIP_URL", "http://old"), ("DRIP_DISPATCH_BRIEF", "old")]
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+        let secret: str = "drip_${"s".repeat(32)}"
+        let s = Server.at("http://new", .Some(secret.clone()))?
+        let cfg = runner_for("launch", false)?
+        let asked = drip.web.Dispatch { harness: "claude", target: "any", brief: "a\0b" }
+        let about: Vec<str> = ["DRIP_DISPATCH_KEY=ENG-1", "DRIP_DISPATCH_HARNESS=claude", "DRIP_DISPATCH_BRIEF=ab", "DRIP_DISPATCH_SEQ=12", "DRIP_DISPATCH_TARGET=bazzite"]
+        let with_token: Vec<str> = ["KEEP=1", "DRIP_URL=http://new", "DRIP_TOKEN=${secret}"]
+        with_token.append_move(about.clone())
+        assert dispatch_env(s, cfg, "ENG-1", 12, asked) == with_token
+        // With a profile the token stays out of it.
+        cfg.identity = ["--profile", "bot"]
+        let without: Vec<str> = ["KEEP=1"]
+        without.append_move(about.clone())
+        assert dispatch_env(s, cfg, "ENG-1", 12, asked) == without
+    }
+}
+
+test "a runner launches what a person asked of it, once, and nothing else" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-runner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let cfg = runner_for(plant_launcher(dir)?, false)?
+        let env = std.sys.EnvMap.from([("PATH", host_path), ("TMPDIR", dir.clone()), ("DRIP_NODE", "ENG-9")])?
+        provide { drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), std.sys.Stdio.Capture, std.sys.Env.Fixed(env), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["stream", "OPS", "Operations"])?.status == 0
+                for t in ["Free", "Closed", "Held", "Other"] { assert cli_as(root, ["new", t.clone(), "--stream", "ENG"])?.status == 0 }
+                assert cli_as(root, ["new", "Ship?", "--stream", "ENG", "--label", "kind=gate"])?.status == 0
+                assert cli_as(root, ["new", "Elsewhere", "--stream", "OPS"])?.status == 0
+                let made = applied(cli_as(root, ["spawn", "runner", "--stream", "ENG", "--depth", "1", "--rights", "read,write,claim,spawn_issue,spawn_bot", "--json"])?)?
+                let person = Server.at("http://local", .Some(root.clone()))?
+                let bot = Server.at("http://local", made.token)?
+                let fine = dispatch_text("claude", "any", "")
+
+                // What was asked before the runner started is over.
+                let _ = ask_for(person, "ENG-1", fine)?
+                let st = RunnerState { cursor: head_of(bot)?, done: [] }
+                let began = st.cursor
+                assert !catch_up(bot, cfg, mut st, false)? && launches(dir)? == 0
+
+                // The one thing wrong with each of these is what the warning says.
+                assert cli_as(root, ["edit", "ENG-2", "--status", "done"])?.status == 0
+                let refused_ones: Vec<(Server, str, str, str)> = [
+                    (bot.clone(), "ENG-1", fine.clone(), "a bot wrote it"),
+                    (person.clone(), "ENG-1", dispatch_text("claude", "mac-mini", ""), "it is for mac-mini"),
+                    (person.clone(), "ENG-1", dispatch_text("cmd", "any", ""), "it is malformed"),
+                    (person.clone(), "ENG-1", dispatch_text("claude; id", "any", ""), "it is malformed"),
+                    (person.clone(), "ENG-1", "please run claude", "it is malformed"),
+                    (person.clone(), "ENG-1", "{\"harness\":\"claude\"}", "it is malformed"),
+                    (person.clone(), "ENG-2", fine.clone(), "ENG-2 is closed"),
+                    (person.clone(), "ENG-5", fine.clone(), "ENG-5 is a gate"),
+                ]
+                for (who, key, text, why) in refused_ones {
+                    let _ = ask_for(who, key, text)?
+                    std.sys.Stdio.Capture.clear_stderr()
+                    assert !catch_up(bot, cfg, mut st, false)?
+                    let said = std.sys.Stdio.Capture.stderr_text()?
+                    assert said.contains("skipped the dispatch") && said.contains(why)
+                }
+                // Claimed between the press of the button and the moment the runner hears of it.
+                let _ = ask_for(person, "ENG-3", fine)?
+                assert cli_as(made.token.clone() ?? "", ["claim", "ENG-3"])?.status == 0
+                std.sys.Stdio.Capture.clear_stderr()
+                assert !catch_up(bot, cfg, mut st, false)? && std.sys.Stdio.Capture.stderr_text()?.contains("ENG-3 is claimed")
+                // Another stream is none of its business, and it says nothing about it.
+                let _ = ask_for(person, "OPS-1", fine)?
+                std.sys.Stdio.Capture.clear_stderr()
+                assert !catch_up(person, cfg, mut st, false)? && std.sys.Stdio.Capture.stderr_text()? == ""
+                assert launches(dir)? == 0
+                for key in ["ENG-1", "ENG-2", "ENG-3", "ENG-5"] { assert comments_on(person, key)?.is_empty() }
+
+                // Text that would do harm if a shell ever read it.
+                let hostile = "stop; $$(touch ${dir}/pwned) `touch ${dir}/pwned` \"'\n\n--harness cmd ✓"
+                let first = ask_for(person, "ENG-1", dispatch_text("claude", "Bazzite", hostile))?
+                let second = ask_for(person, "ENG-4", dispatch_text("agy", "any", ""))?
+                assert !catch_up(bot, cfg, mut st, false)? && launches(dir)? == 2
+                let args = lines_in("${dir}/1.args")?
+                assert args.len() == 6 && args.slice(0, 5) == ["ENG-1", "--hc", "--harness", "claude", "--prompt-file"]
+                assert std.sys.Fs.read_text("${dir}/1.prompt")? == hostile && std.sys.Fs.read_text("${dir}/1.brief")? == hostile
+                assert lines_in("${dir}/1.env")? == ["ENG-1", "claude", "${first}", "bazzite", "http://local", "token", "none", "none"]
+                assert lines_in("${dir}/2.args")? == ["ENG-4", "--hc", "--harness", "agy"]
+                assert !std.sys.Fs.exists("${dir}/pwned")? && !std.sys.Fs.exists(std.sys.Fs.read_text("${dir}/1.path")?)?
+                assert comments_on(person, "ENG-1")? == ["Launched claude on bazzite (dispatch #${first})"]
+                assert comments_on(person, "ENG-4")? == ["Launched agy on bazzite (dispatch #${second})"]
+
+                // Neither a second look nor a runner that forgot everything launches them again.
+                assert !catch_up(bot, cfg, mut st, false)?
+                st.cursor = began
+                assert !catch_up(bot, cfg, mut st, false)?
+                let fresh = RunnerState { cursor: first - 1, done: [] }
+                std.sys.Stdio.Capture.clear_stderr()
+                assert !catch_up(bot, cfg, mut fresh, false)? && std.sys.Stdio.Capture.stderr_text()?.contains("it was launched already")
+                assert launches(dir)? == 2 && comments_on(person, "ENG-1")?.len() == 1
+
+                // A launch that fails says so on the issue, and is not tried again.
+                let third = ask_for(person, "ENG-4", dispatch_text("codex", "any", ""))?
+                assert !catch_up(bot, cfg, mut st, false)? && !catch_up(bot, cfg, mut st, false)? && launches(dir)? == 3
+                let said = comments_on(person, "ENG-4")?
+                assert said.len() == 3 && said[1] == "Launched codex on bazzite (dispatch #${third})" && said[2].starts_with("Could not launch codex on bazzite (dispatch #${third}): ") && said[2].contains("status 3")
+            }
+        }
+    }
+}
+
+/// Another machine, which acknowledges every dispatch a moment before the runner under test does.
+priv layer QuickerRunner: http.Call needs { http.Call } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let text: str = match req.body {
+            .Json { data } => data.clone(),
+            _ => "",
+        }
+        if text.contains("Launched ") && text.contains(" on bazzite") { let _ = http.Call.execute(req.clone().with_json_body(std.text.replace(text, " on bazzite", " on mac-mini")))? }
+        http.Call.open(req)?
+    }
+    ..
+}
+
+test "of two runners that see the same dispatch, only the first to say so launches it" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-rival")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let cfg = runner_for(plant_launcher(dir)?, false)?
+        provide { drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", host_path)])?), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Free"])?.status == 0
+                let s = Server.at("http://local", .Some(root.clone()))?
+                let st = RunnerState { cursor: head_of(s)?, done: [] }
+                let seq = ask_for(s, "ENG-1", dispatch_text("claude", "any", ""))?
+                provide { QuickerRunner } { assert !catch_up(s, cfg, mut st, false)? }
+                assert launches(dir)? == 0
+                let said = comments_on(s, "ENG-1")?
+                assert said.len() == 3 && said[0] == "Launched claude on mac-mini (dispatch #${seq})" && said[2] == "Not launched on bazzite: another runner was first (dispatch #${seq})"
+            }
+        }
+    }
+}
+
+/// A person who asks for a worker each time the runner has just read the log, and before it knows
+/// what was in it. So the first read finds nothing, and only the pulse can tell of what was asked.
+priv layer AskAfterRead(url: str, token: str): http.Call needs { http.Call } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !req.url.contains("/events?after=") { return http.Call.open(req)? }
+        let read = http.Call.open(req)?
+        let asked: Option<u64> = try { ask_for(Server.at(url, .Some(token.clone()))?, "ENG-1", dispatch_text("claude", "bazzite", ""))? }
+        // Without it the runner waits forever, and the test fails on its time limit.
+        let _ = asked
+        read
+    }
+    ..
+}
+
+test "drip runner hears of a dispatch over a live pulse stream, and --once ends it" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let cfg = runner_for(plant_launcher(dir)?, true)?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                let from: u64 = provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Free"])?.status == 0
+                    head_of(Server.at("http://local", .Some(root.clone()))?)?
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+                let (served, passed) = scope {
+                    let client = fork {
+                        let ok: Option<bool> = try {
+                            let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
+                            provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), tls.Unaudited, http.DnsLookup, http.Client.Reactor(streaming()), http.Call.FromClient } {
+                                let s = Server.at(url, .Some(root.clone()))?
+                                let watched = provide { AskAfterRead(s.url, root) } { try watch_dispatches(s, cfg, RunnerState { cursor: from, done: [] }, false) }
+                                // Nothing went wrong on the way: no outage, no second connection.
+                                watched is .Ok(_) && std.sys.Stdio.Capture.stderr_text()? == "" && comments_on(s, "ENG-1")?.len() == 1
+                            }
+                        }
+                        theirs.shutdown()
+                        ok ?? false
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let cli_ok = match std.tasks.Task.join(move client) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    (srv_ok, cli_ok)
+                }
+                assert served && passed && launches(dir)? == 1
+            }
+        }
+    }
+}
