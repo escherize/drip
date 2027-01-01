@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 //
-// Records the replay of a real run from a live drip server: docs/drip-dag-replay.mp4 and its poster
-// frame, docs/drip-dag-replay.jpg. It only reads the server; the one thing it posts is the sign-in.
+// Records the replay of a real run from a live drip server: dag-replay.mp4 and its poster frame,
+// dag-replay.jpg. It only reads the server; the one thing it posts is the sign-in.
 //
 //   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/record-dag-replay.mjs
 //
 //   --base URL    the server, on this machine (default http://127.0.0.1:4747)
-//   --out DIR     where the video and poster go (default docs)
+//   --out DIR     where the video and poster go (default .blood/tmp/dag-replay)
 //   --checks DIR  where the check frames and the raw recording go (default .blood/tmp/video-check)
 //
 // The token comes from ~/.config/drip/config.json. It is sent to POST /session and never printed.
@@ -22,8 +22,8 @@ import { fileURLToPath } from 'node:url';
 const args = process.argv.slice(2), repo = fileURLToPath(new URL('..', import.meta.url));
 const option = (name, or) => { const at = args.indexOf(name); return at < 0 ? or : args[at + 1]; };
 const base = option('--base', 'http://127.0.0.1:4747').replace(/\/$/, '');
-const out = resolve(option('--out', join(repo, 'docs'))), checks = resolve(option('--checks', join(repo, '.blood/tmp/video-check')));
-const mp4 = join(out, 'drip-dag-replay.mp4'), jpg = join(out, 'drip-dag-replay.jpg'), raw = join(checks, 'raw.webm');
+const out = resolve(option('--out', join(repo, '.blood/tmp/dag-replay'))), checks = resolve(option('--checks', join(repo, '.blood/tmp/video-check')));
+const mp4 = join(out, 'dag-replay.mp4'), jpg = join(out, 'dag-replay.jpg'), raw = join(checks, 'raw.webm');
 assert(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname), 'the token is only sent to this machine');
 
 const PAGE = '/s/DEMO/dag/DEMO-1?at=2235', FIRST = 2178, POSTER = 2193, LAST = 2235;
