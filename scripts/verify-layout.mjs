@@ -86,8 +86,8 @@ const seed = async root => {
   const wait = (key, from) => api(`/nodes/${key}/edges`, { kind: 'blocks', from });
 
   for (const kind of ['decision', 'finding']) await make(TITLE, { kind: 'doc', doc_kind: kind, slug: `a-doc-with-a-long-slug-about-${kind}s-in-the-layout`, area: 'web', confidence: 'confirmed', paths: `${WORD},packages/web/**,docs/**` });
-  const mile = await make(`Milestone: ${TITLE}`, { kind: 'milestone', area: 'web' });
-  for (const n of [2, 3, 4]) await make(`Release ${n} with a long name for a small card`, { kind: 'milestone' });
+  const mile = await make(`Milestone: ${TITLE}`, { area: 'web' });
+  for (const n of [2, 3, 4]) await make(`Work of release ${n}`, {}, await make(`Release ${n} with a long name for a small card`));
   const epic = await make('Delegation and leases', { area: 'web', priority: '2' }, mile);
   const main = await make(TITLE, { priority: '1', area: 'web', component: 'delegation-tree-and-capability-pills', owner: 'the-responsive-layout-working-group', sprint: '2026-W52-the-long-one', reviewer: 'grace' }, epic);
   const held = [main];

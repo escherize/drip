@@ -10,7 +10,7 @@ See also: [Recipes](../recipes.md), `drip release --help`, `drip link --help`.
 
 ```sh
 drip stream APP "App" && drip stream --default APP
-drip new "Billing export v2" --milestone
+drip new "Billing export v2"
 drip new "Generate monthly CSV export" --parent APP-1 \
   --body "Export invoices for active orgs. Must include VAT ID."
 drip spawn worker-csv --under APP-1 --rights read,write,claim,spawn_issue --depth 0 --ttl 2h --save-profile worker-csv
@@ -77,7 +77,7 @@ drip dag --under APP-1
 ```
 
 ```text
-APP-1 Billing export v2 [backlog] [MILESTONE]
+APP-1 Billing export v2 [backlog]
 ├── APP-2 Generate monthly CSV export [backlog] (blocked by: APP-3)
 └── APP-3 Add vat_id column to orgs table [backlog] [READY]
 Ready Frontier (1): APP-3
@@ -131,7 +131,7 @@ drip dag --under APP-1
 Observed output:
 
 ```text
-APP-1 Billing export v2 [backlog] [MILESTONE]
+APP-1 Billing export v2 [backlog]
 ├── APP-2 Generate monthly CSV export [backlog] [READY]
 └── APP-3 Add vat_id column to orgs table [done]
 Ready Frontier (1): APP-2

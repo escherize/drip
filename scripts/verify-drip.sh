@@ -289,12 +289,11 @@ new() {
 check 0 "drip stream creates a stream" drip stream E2E "End to end"
 milestone_from_stdin() {
   printf '# Goal\n\nShip the **first** release.\n\n- one\n- two\n\n<img src=x onerror=alert(1)>\n' |
-    drip new "First release" --milestone --body - --json
+    drip new "First release" --body - --json
 }
-run 0 "new --milestone --body -" milestone_from_stdin
+run 0 "new --body -" milestone_from_stdin
 milestone=$(json "$out" node)
 run 0 "show the milestone" drip show "$milestone" --json
-same "drip new --milestone sets kind=milestone" "$(json "$out" node.labels.kind)" milestone
 has "its body came from stdin" "$(json "$out" blocks.0.body)" "Ship the **first** release."
 
 new "Parser" --parent "$milestone"; parser=$key
@@ -308,7 +307,7 @@ run 0 "dag" drip dag E2E
 has "drip dag marks the unblocked issue" "$out" "$parser Parser [backlog] [READY]"
 has "drip dag marks the blocked issue" "$out" "$printer Printer [backlog] (blocked by: $parser)"
 run 0 "dag --milestones" drip dag E2E --milestones
-has "drip dag --milestones sums up the milestone" "$out" "$milestone First release [backlog] [MILESTONE] (+2: 0/2 done, 1 ready)"
+has "drip dag --milestones sums up the milestone" "$out" "$milestone First release [backlog] (+2: 0/2 done, 1 ready)"
 lacks "drip dag --milestones leaves other issues out" "$out" "Unrelated"
 run 0 "dag --depth 0" drip dag E2E --depth 0
 has "drip dag --depth 0 draws the top level" "$out" "$outside Unrelated"
@@ -518,7 +517,7 @@ cat >"$work/plan.json" <<'JSON'
 {"stream": "PLAN", "nodes": [
   {"id": "test", "title": "Test it", "parent": "build", "needs": ["design"]},
   {"id": "build", "title": "Build it", "parent": "top", "labels": ["priority=1"]},
-  {"id": "top", "title": "Ship it", "milestone": true, "body": "Why we ship"},
+  {"id": "top", "title": "Ship it", "body": "Why we ship"},
   {"id": "design", "title": "Design it", "parent": "top", "blocks": ["test"]}]}
 JSON
 before=$(log_length)
@@ -540,8 +539,8 @@ made=$out
 same "parents come before children" "$(json "$made" created.0.id) $(json "$made" created.1.id) $(json "$made" created.2.id)" "top build test"
 same "a link given from both ends is made once" "$(json "$made" edges)" '[{"from": "PLAN-4", "to": "PLAN-3", "kind": "blocks"}]'
 run 0 "show the planned milestone" drip show PLAN-1 --json
-same "the milestone has its label, body and children" \
-  "$(json "$out" node.labels.kind) $(json "$out" blocks.0.body) $(json "$out" node.children)" 'milestone Why we ship ["PLAN-2", "PLAN-4"]'
+same "the milestone has its body and children" \
+  "$(json "$out" blocks.0.body) $(json "$out" node.children)" 'Why we ship ["PLAN-2", "PLAN-4"]'
 run 0 "show the nested issue" drip show PLAN-3 --json
 same "the nested issue has its parent and blocker" "$(json "$out" node.parent) $(json "$out" node.blocked_by)" 'PLAN-2 ["PLAN-4"]'
 

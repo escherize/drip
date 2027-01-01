@@ -43,13 +43,13 @@ const seed = async root => {
   await api('/streams', { key: 'REL', title: 'Release' });
   const make = async (title, labels = {}, parent) => (await api('/streams/REL/nodes', { title, labels, parent })).node;
   const block = (from, key) => api(`/nodes/${key}/edges`, { kind: 'blocks', from });
-  const k = { top: await make('Ship v1', { kind: 'milestone' }) };
+  const k = { top: await make('Ship v1') };
   k.epic = await make('Web polish', {}, k.top);
   k.done = []; for (let i = 0; i < 4; i++) k.done.push(await make(`Finished ${i}`, { status: 'done' }, k.epic));
   k.steps = []; for (let i = 0; i < 5; i++) k.steps.push(await make(`Step ${i}`, {}, k.epic));
   for (let i = 1; i < 5; i++) await block(k.steps[i - 1], k.steps[i]);
   await block(k.done[0], k.steps[0]);
-  k.gate = await make('Release gate', { kind: 'milestone' }, k.top);
+  k.gate = await make('Release gate', {}, k.top);
   for (const s of [...k.steps, ...k.done]) await block(s, k.gate);
   k.side = await make('CLI work', {}, k.top);
   k.tasks = []; for (let i = 0; i < 3; i++) k.tasks.push(await make(`CLI task ${i}`, {}, k.side));

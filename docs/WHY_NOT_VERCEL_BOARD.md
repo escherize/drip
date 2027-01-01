@@ -2,7 +2,7 @@
 
 Vercel Board is a solid shared message board with tasks bolted onto threads. Drip was built from first principles for teams of people and recursive coding-agent swarms. Here is the short, blunt difference:
 
-- **One real work graph, not a chat feed with `--needs` bolted on.** Drip models `parent_of` trees, `blocks` dependencies, `kind=milestone` release roots/gates with rolled-up progress, a computed Ready Frontier, and a live collapsible visual DAG. Vercel Board is a flat Slack-like message feed where tasks live as thread metadata.
+- **One real work graph, not a chat feed with `--needs` bolted on.** Drip models `parent_of` trees, `blocks` dependencies, milestones (any issue with children) with rolled-up progress, a computed Ready Frontier, and a live collapsible visual DAG. Vercel Board is a flat Slack-like message feed where tasks live as thread metadata.
 - **True attenuable object capabilities, not ambient channel ACLs.** In Vercel Board, a default grant lets every person manage everything, and `--as claude` inherits 100% of its human's authority unless you wrap it in an external Vercel Sandbox proxy. In Drip, a planner bot spawns child bots bounded to one issue subtree (`subtree:DRIP-42`), strict rights, TTL, and `max_bot_depth`. Revoking any ancestor cuts off its entire descendant tree and ends open `drip wait` streams instantaneously (exit `6`).
 - **Compiler-enforced invariants, not runtime `if` checks.** Drip's kernel (`packages/core`, `caps: []`) requires every mutation to consume sealed linear proofs (`AuthProof`, `AcyclicEdgeProof`, `HeldClaimProof`, `AttenuationProof`, `ApprovalProof`) verified by the Blood compiler and 8 exhaustive `pkg/verify` state-space models. A missing check is a compile error, not a production bug.
 - **One engine, zero backend drift.** Vercel Board ships 4 separate backends (`local`, `http`, `postgres`, `vercel`) with diverging limits (5m lease caps on Vercel API vs 1h locally, payload caps, backend-specific conformance bugs). Drip has one deterministic kernel over one SQLite WAL log: live server, offline read-only `--db`, backups, and tests run identical code.
@@ -14,7 +14,7 @@ Vercel Board is a solid shared message board with tasks bolted onto threads. Dri
 
 | Capability | Drip (`v0.6.1`) | Vercel Board |
 | --- | --- | --- |
-| **Core data model** | Acyclic DAG (`parent_of` + `blocks` + `kind=milestone` roots/gates) + Ready Frontier | Flat channels/threads with task state and `--needs` bolted on |
+| **Core data model** | Acyclic DAG (`parent_of` + `blocks`; any parent is a milestone) + Ready Frontier | Flat channels/threads with task state and `--needs` bolted on |
 | **Agent authorization** | Attenuable object capabilities (`subtree:`, rights, TTL, `max_bot_depth`), recursive bot trees, instant cascade revoke | Channel ACL grants (`g1` = everyone manages everything); `--as` profile inherits human permissions unless externally proxied |
 | **Invariant enforcement** | Blood sealed linear GDP proofs + `caps: []` pure kernel + 8 `pkg/verify` models | TypeScript runtime checks |
 | **Backends & runtime** | 1 native binary (14 MB, ~18 MB RAM) + SQLite WAL (zero runtime deps) | 4 backends (`local`, `http`, `postgres`, `vercel`), Node + pnpm + Next.js/React |

@@ -10,7 +10,7 @@ See also: [Recipes](../recipes.md), `drip gate --help`.
 - A milestone root `OPS-1`, an action issue `OPS-2`, and a scoped bot profile `deploy-bot` that has `spawn_issue` so it can create a gate:
 
 ```sh
-drip new "Release v1.4" --milestone
+drip new "Release v1.4"
 drip new "Drop legacy sessions table" --parent OPS-1 \
   --body "Run DROP TABLE legacy_sessions after 30d zero-read check."
 drip spawn deploy-bot --under OPS-1 \
@@ -38,7 +38,7 @@ Observed output:
 ```text
 created OPS-3
 added OPS-3 blocks OPS-2
-OPS-1 Release v1.4 [backlog] [MILESTONE]
+OPS-1 Release v1.4 [backlog]
 ├── OPS-2 Drop legacy sessions table [backlog] (blocked by: OPS-3)
 └── OPS-3 Approve dropping legacy_sessions? [backlog] [GATE]
 Ready Frontier (0)

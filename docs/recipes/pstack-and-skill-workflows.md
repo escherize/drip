@@ -13,7 +13,7 @@ See also: [Recipes](../recipes.md), `skills/drip-pstack/SKILL.md`, `drip plan pr
 {
   "stream": "CORE",
   "nodes": [
-    {"id": "root", "title": "Fix UTF-8 boundary panic in lexer", "milestone": true, "body": "Acceptance: blood test passes on multibyte fuzz corpus; zero panics on truncated UTF-8."},
+    {"id": "root", "title": "Fix UTF-8 boundary panic in lexer", "body": "Acceptance: blood test passes on multibyte fuzz corpus; zero panics on truncated UTF-8."},
     {"id": "repro", "title": "Capture minimal failing fuzz input", "parent": "root", "labels": ["priority=1", "phase=repro"]},
     {"id": "fix", "title": "Guard multibyte char boundary in scan_ident", "parent": "root", "needs": ["repro"], "labels": ["priority=1", "phase=fix"]},
     {"id": "docs", "title": "Document UTF-8 error codes in parser notes", "parent": "root", "labels": ["priority=3", "phase=docs"]},
@@ -35,7 +35,7 @@ Observed output (both commands print the same preview when no external keys are 
 
 ```text
 would create 5 issues and 2 links in CORE; nothing was written
-  root    Fix UTF-8 boundary panic in lexer  [kind=milestone]
+  root    Fix UTF-8 boundary panic in lexer
   repro   Capture minimal failing fuzz input  under root  [priority=1, phase=repro]
   fix     Guard multibyte char boundary in scan_ident  under root  [priority=1, phase=fix]
   docs    Document UTF-8 error codes in parser notes  under root  [priority=3, phase=docs]
@@ -43,7 +43,7 @@ would create 5 issues and 2 links in CORE; nothing was written
   repro blocks fix
   fix blocks verify
 
-root Fix UTF-8 boundary panic in lexer [backlog] [MILESTONE]
+root Fix UTF-8 boundary panic in lexer [backlog]
 ├── repro Capture minimal failing fuzz input [backlog] [P1] [CRITICAL] [READY] (unblocks 2)
 ├── fix Guard multibyte char boundary in scan_ident [backlog] [P1] [CRITICAL] (blocked by: repro) (unblocks 1)
 ├── docs Document UTF-8 error codes in parser notes [backlog] [P3] [READY]
@@ -79,7 +79,7 @@ drip dag --critical
 ```
 
 ```text
-CORE-1 Fix UTF-8 boundary panic in lexer [backlog] [MILESTONE]
+CORE-1 Fix UTF-8 boundary panic in lexer [backlog]
 ├── CORE-2 Capture minimal failing fuzz input [backlog] [P1] [CRITICAL] [READY] (unblocks 2)
 ├── CORE-3 Guard multibyte char boundary in scan_ident [backlog] [P1] [CRITICAL] (blocked by: CORE-2) (unblocks 1)
 ├── CORE-4 Document UTF-8 error codes in parser notes [backlog] [P3] [READY]
@@ -142,7 +142,7 @@ drip dag --critical
 Observed output:
 
 ```text
-CORE-1 Fix UTF-8 boundary panic in lexer [backlog] [MILESTONE]
+CORE-1 Fix UTF-8 boundary panic in lexer [backlog]
 ├── CORE-2 Capture minimal failing fuzz input [done] [P1]
 ├── CORE-3 Guard multibyte char boundary in scan_ident [backlog] [P1] [CRITICAL] [READY] (unblocks 1)
 ├── CORE-4 Document UTF-8 error codes in parser notes [backlog] [P3] [READY]

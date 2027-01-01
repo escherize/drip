@@ -10,7 +10,7 @@ See also: [Recipes](../recipes.md), [MCP.md](../MCP.md), `drip log --help`.
 
 ```sh
 drip stream SHIP "Ship" && drip stream --default SHIP
-drip new "v2 API migration" --milestone
+drip new "v2 API migration"
 drip new "Migrate auth middleware" --parent SHIP-1 --label priority=1
 drip new "Update OpenAPI schema" --parent SHIP-1 --label priority=2
 drip new "Run cross-client contract tests" --parent SHIP-1
@@ -19,7 +19,7 @@ drip link SHIP-3 SHIP-4
 ```
 
 ```text
-SHIP-1 v2 API migration [backlog] [MILESTONE]
+SHIP-1 v2 API migration [backlog]
 ├── SHIP-2 Migrate auth middleware [backlog] [P1] [READY]
 ├── SHIP-3 Update OpenAPI schema [backlog] [P2] [READY]
 └── SHIP-4 Run cross-client contract tests [backlog] (blocked by: SHIP-2, SHIP-3)

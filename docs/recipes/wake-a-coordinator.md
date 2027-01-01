@@ -11,7 +11,7 @@ See also: [Recipes](../recipes.md), `drip inbox --help`, `drip wait --help`.
 ```sh
 drip stream ENG "Engineering" && drip stream --default ENG
 drip spawn coord --stream ENG --rights read,write,claim,spawn_issue,spawn_bot --depth 1 --ttl 8h --save-profile coord
-drip --profile coord new "Ship parser" --milestone --stream ENG
+drip --profile coord new "Ship parser" --stream ENG
 drip --profile coord new "Implement lexer" --parent ENG-1
 drip --profile coord new "Implement parser" --parent ENG-1
 drip --profile coord link ENG-2 ENG-3

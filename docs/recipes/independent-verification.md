@@ -29,7 +29,7 @@ When an issue also calls for subjective design, API, or security judgment beyond
 
 ```sh
 drip stream SEC "Security" && drip stream --default SEC
-drip new "Harden auth & rollout" --milestone
+drip new "Harden auth & rollout"
 drip new "Validate JWT audience claim" --parent SEC-1 --verify \
   --body "Reject tokens whose aud claim does not match the service ID."
 drip new "Ship constant-time HMAC verifier" --parent SEC-1 --verifiers 3 \
@@ -43,7 +43,7 @@ drip dag SEC
 Observed output:
 
 ```text
-SEC-1 Harden auth & rollout [backlog] [MILESTONE]
+SEC-1 Harden auth & rollout [backlog]
 ├── SEC-2 Validate JWT audience claim [backlog] [VERIFY 0/1] [READY]
 ├── SEC-3 Ship constant-time HMAC verifier [backlog] [VERIFY 0/3] [READY]
 └── SEC-4 Enable strict token verification in prod [backlog] (blocked by: SEC-3)
@@ -235,7 +235,7 @@ drip dag SEC
 ```
 
 ```text
-SEC-1 Harden auth & rollout [backlog] [MILESTONE]
+SEC-1 Harden auth & rollout [backlog]
 ├── SEC-2 Validate JWT audience claim [done]
 ├── SEC-3 Ship constant-time HMAC verifier [todo] [VERIFY FAIL] [READY]
 └── SEC-4 Enable strict token verification in prod [backlog] (blocked by: SEC-3)
@@ -294,7 +294,7 @@ drip dag SEC
 ```
 
 ```text
-SEC-1 Harden auth & rollout [backlog] [MILESTONE]
+SEC-1 Harden auth & rollout [backlog]
 ├── SEC-2 Validate JWT audience claim [done]
 ├── SEC-3 Ship constant-time HMAC verifier [done]
 └── SEC-4 Enable strict token verification in prod [backlog] [READY]

@@ -105,7 +105,7 @@ A stream is one repository, product or domain. Its key prefixes every issue, so 
 ```sh
 drip stream CORE "Core"
 drip stream --default CORE
-drip new "First release" --milestone     # created CORE-1
+drip new "First release"                 # created CORE-1
 drip new "Write down what the first release needs" --parent CORE-1
 drip dag                                 # CORE-2 shows [READY]
 ```
@@ -149,7 +149,7 @@ The standalone `scripts/install-systemd.sh --dry-run` script is still included f
 | --- | --- | --- | --- |
 | Workspace | team: one server, one database, one event log | `drip up` | `*` |
 | Stream | repository, product or domain | `drip stream CORE "Core"` | `stream:CORE` |
-| Milestone | release or initiative: a root issue labelled `kind=milestone` | `drip new "Ship v1.0" --milestone` | `subtree:CORE-1` |
+| Milestone | release or initiative: any issue with issues below it | `drip new "Ship v1.0"`, then `--parent CORE-1` on its issues | `subtree:CORE-1` |
 | Issue | unit that one worker can claim, finish and prove | `drip new "Write the importer" --parent CORE-1` | `subtree:CORE-2` |
 
 **Milestone or new stream?** Add a milestone when the work ends and belongs to a stream you already have: a release, a migration, a launch. Add a stream when the work has no end date and its own repository, product or audience. Do not make a stream per release, per sprint or per agent. Progress adds up below a milestone, and a parent and its children always share a stream. A `blocks` link may cross streams, so a website launch can wait for an API release.

@@ -19,7 +19,7 @@ See also: [Recipes](../recipes.md), [Run multiple coding harnesses on one shared
 
 ```sh
 drip stream ENG "Engineering" && drip stream --default ENG
-drip new "Parallel release prep" --milestone
+drip new "Parallel release prep"
 drip new "Add rate-limit headers" --parent ENG-1 --verify --label priority=1
 drip new "Add retry jitter tests" --parent ENG-1 --verify --label priority=2
 drip dag ENG

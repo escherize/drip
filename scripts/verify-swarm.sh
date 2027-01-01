@@ -992,7 +992,7 @@ def found(name, stream):
     server = Server(name)
     try:
         server.drip("stream", stream, "Swarm")
-        return server, server.drip("new", "Ship it", "--stream", stream, "--milestone")["node"]
+        return server, server.drip("new", "Ship it", "--stream", stream)["node"]
     except BaseException:
         server.kill()
         raise

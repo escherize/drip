@@ -10,7 +10,7 @@ See also: [Recipes](../recipes.md), `drip spawn --help`, `drip revoke --help`, `
 
 ```sh
 drip stream PROD "Product" && drip stream --default PROD
-drip new "Q4 Launch" --milestone
+drip new "Q4 Launch"
 drip new "Public SDK docs" --parent PROD-1 --body "Contractor subtree: audit API examples."
 drip new "Fix curl snippets" --parent PROD-2
 drip new "Internal pricing engine" --parent PROD-1 --body "Confidential margin tables: do not expose."
