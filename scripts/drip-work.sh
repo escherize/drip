@@ -15,7 +15,8 @@ Usage: scripts/drip-work.sh KEY --harness claude|codex|agy|omp|cmd [OPTIONS]
 Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot --worktree`.
 By default harnesses run unattended inside the isolated worktree; pass --interactive to keep
 interactive prompts, or pass --hc to launch an interactive herdr (`hc`) worker tab with
-spawn-compliant flags, BLOOD_CC/BLOOD_JOBS, and worktree-local TMPDIR.
+spawn-compliant flags, BLOOD_CC/BLOOD_JOBS, and worktree-local TMPDIR. Write the worker's job in the
+issue's description (body@1); an issue without one is refused.
 
 PATH automatically prepends <repo-root>/.drip, ~/.blood/bin, ~/.local/bin, mise node/shims,
 /home/linuxbrew/.linuxbrew/opt/llvm/bin, and /home/linuxbrew/.linuxbrew/bin when present, so
@@ -47,6 +48,10 @@ Options:
   --rights CSV          Rights passed to `drip run --as-bot` (default: read,write,claim)
   --keep-bot            Keep the ephemeral bot capability live after the harness exits
   --prompt TEXT         Extra task instructions appended to the standard drip worker prompt
+  --prompt-file PATH    Read those instructions from a file instead, kept as it is, so that multi-line
+                        Markdown needs no shell quoting (not with --prompt)
+  --allow-empty-body    Launch even if the issue has no description; without it, drip-work first runs
+                        `drip show KEY --json` and refuses (exit 2) an issue with no body@1 text
   --bin PATH            Path to drip binary (default: $DRIP_BIN, <repo-root>/.drip/drip, or `drip`)
   --profile NAME        Drip profile for the parent `drip run` caller
   --url URL             Drip server URL override
@@ -227,6 +232,35 @@ if [ -n "$detected_blood_cc" ]; then
   export BLOOD_CC
 fi
 
+# Whether the `drip show KEY --json` document on stdin holds a description with text in it: prints yes
+# or no, or nothing if the document cannot be read. A redacted description does not count.
+issue_body_state() {
+  local doc out=""
+  doc=$(cat)
+  if command -v jq >/dev/null 2>&1; then
+    out=$(printf '%s' "$doc" | jq -r 'if any(.blocks[]; .schema == "body@1" and (.redacted | not) and ((.body // "") | explode | any(. > 32))) then "yes" else "no" end' 2>/dev/null || true)
+  fi
+  # A jq that is only a version manager's shim may print nothing.
+  if [ -z "$out" ] && command -v python3 >/dev/null 2>&1; then
+    out=$(printf '%s' "$doc" | python3 -c 'import json,sys; print("yes" if any(b["schema"] == "body@1" and not b.get("redacted") and (b.get("body") or "").strip() for b in json.load(sys.stdin)["blocks"]) else "no")' 2>/dev/null || true)
+  fi
+  printf '%s' "$out"
+}
+
+# Refuses an issue that tells a worker nothing, before any worktree, lease or tab exists.
+require_issue_body() {
+  local show_argv=("$drip_bin") doc
+  if [ -n "$url" ]; then show_argv+=(--url "$url"); fi
+  if [ -n "$profile" ]; then show_argv+=(--profile "$profile"); fi
+  show_argv+=(show "$key" --json)
+  doc=$("${show_argv[@]}") || die "cannot read ${key} to check its description; fix the error above, or pass --allow-empty-body to skip the check"
+  case "$(printf '%s' "$doc" | issue_body_state)" in
+    yes) ;;
+    no) die "${key} has no description (body@1), so a worker would start blind; add one with: drip note ${key} body@1 - < body.md (or pass --allow-empty-body)" ;;
+    *) die "cannot tell whether ${key} has a description: 'drip show ${key} --json' was not readable with jq or python3; pass --allow-empty-body to skip the check" ;;
+  esac
+}
+
 resolve_codex_cmd() {
   local want_abs=${1:-0}
   codex_cmd=(codex)
@@ -309,6 +343,8 @@ cap_ttl=
 rights=
 keep_bot=0
 extra_prompt=
+prompt_file=
+allow_empty_body=0
 if [ -n "${DRIP_BIN:-}" ]; then
   drip_bin=$DRIP_BIN
 elif [ -x "${repo_root}/.drip/drip" ]; then
@@ -390,6 +426,11 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || die "--prompt needs a value"
       extra_prompt=$2; shift 2 ;;
     --prompt=?*) extra_prompt=${1#*=}; shift ;;
+    --prompt-file)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "--prompt-file needs a value"
+      prompt_file=$2; shift 2 ;;
+    --prompt-file=?*) prompt_file=${1#*=}; shift ;;
+    --allow-empty-body) allow_empty_body=1; shift ;;
     --bin)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--bin needs a value"
       drip_bin=$2; shift 2 ;;
@@ -429,6 +470,13 @@ case "$harness" in
     die "unsupported harness '$harness'; expected one of: claude, codex, agy, omp, cmd"
     ;;
 esac
+
+if [ -n "$prompt_file" ]; then
+  if [ -n "$extra_prompt" ]; then die "pass either --prompt or --prompt-file, not both"; fi
+  [ -r "$prompt_file" ] && [ ! -d "$prompt_file" ] || die "cannot read --prompt-file '$prompt_file'"
+  extra_prompt=$(cat -- "$prompt_file")
+  [[ "$extra_prompt" =~ [^[:space:]] ]] || die "--prompt-file '$prompt_file' is empty"
+fi
 
 if [ "$hc_mode" -eq 0 ]; then
   if [ -n "$hc_name" ]; then die "--hc-name requires --hc"; fi
@@ -534,7 +582,7 @@ ${env_line}
 Steps:
 1. Run \`drip show \"\$DRIP_NODE\"\` to inspect the issue, context, and any existing blocks.
 2. Implement the requested change in this workspace and run the relevant checks/tests.
-3. Record concrete verification evidence with \`drip note \"\$DRIP_NODE\" proof@1 \"<summary>\" --fence \"\$DRIP_FENCE\"\`.
+3. Record concrete verification evidence with \`drip note \"\$DRIP_NODE\" proof@1 \"<summary>\" --fence \"\$DRIP_FENCE\"\`. For Markdown of more than one line, pass \`-\` instead of the text and send it on stdin.
 4. Move the issue to review with \`drip edit \"\$DRIP_NODE\" --status in-review --fence \"\$DRIP_FENCE\"\`."
 
 if [ -n "$extra_prompt" ]; then
@@ -663,6 +711,11 @@ if [ -n "$rights" ]; then run_argv+=(--rights "$rights"); fi
 if [ "$keep_bot" -eq 1 ]; then run_argv+=(--keep-bot); fi
 run_argv+=(-- "${harness_argv[@]}")
 
+if [ "$dry_run" -eq 0 ]; then
+  type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
+  if [ "$allow_empty_body" -eq 0 ]; then require_issue_body; fi
+fi
+
 if [ "$hc_mode" -eq 1 ]; then
   hc_tmpdir="${hc_cwd}/.blood/tmp"
   if [ "$dry_run" -eq 0 ]; then
@@ -745,7 +798,6 @@ if [ "$hc_mode" -eq 1 ]; then
   fi
 
   type -P "$hc_bin" >/dev/null || [ -x "$hc_bin" ] || die "hc binary '$hc_bin' not found"
-  type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
 
   exec "${hc_argv[@]}"
 fi
@@ -772,7 +824,5 @@ if [ "$no_worktree" -eq 1 ] && [ -z "${TMPDIR:-}" ]; then
   mkdir -p "$PWD/.blood/tmp"
   export TMPDIR="$PWD/.blood/tmp"
 fi
-
-type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
 
 exec "${run_argv[@]}"

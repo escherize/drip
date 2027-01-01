@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Automated test suite for scripts/drip-work.sh covering --hc mode (claude, codex, agy, omp, cmd),
 # legacy non---hc modes, env stripping, BLOOD_CC/BLOOD_JOBS/TMPDIR, Codex worktree pre-trust,
-# hc space auto-detection, PATH hygiene, argument validation, and syntax/shellcheck checks.
+# hc space auto-detection, PATH hygiene, --prompt-file, the empty-description guard, argument validation, and syntax/shellcheck checks.
 
 set -euo pipefail
 
@@ -92,7 +92,18 @@ mkdir -p "$mock_bin" "$fake_home/.local/bin" "$fake_home/.blood/bin" "$fake_node
 
 cat > "${mock_bin}/drip" <<'MOCK'
 #!/usr/bin/env bash
-printf 'mock-drip\n'
+if [ -n "${MOCK_DRIP_LOG:-}" ]; then printf '%s\n' "$*" >> "$MOCK_DRIP_LOG"; fi
+case " $* " in
+  *" show "*)
+    if [ -n "${MOCK_SHOW_FAIL:-}" ]; then
+      printf 'drip: no such issue\n' >&2
+      exit 3
+    fi
+    default_doc='{"node":{"key":"DRIP-261"},"blocks":[{"seq":1,"schema":"body@1","redacted":false,"body":"Do it."}]}'
+    printf '%s\n' "${MOCK_SHOW_DOC:-$default_doc}"
+    ;;
+  *) printf 'mock-drip\n' ;;
+esac
 MOCK
 
 cat > "${mock_bin}/clang" <<'MOCK'
@@ -332,7 +343,85 @@ assert_contains "$env_result" "JOBS=2" "hc claude env execution exports BLOOD_JO
 assert_contains "$env_result" "TMP=${work_canon}/.blood/tmp" "hc claude env execution exports worktree-local TMPDIR"
 assert_contains "$env_result" "CC=/custom/clang" "hc claude env execution exports BLOOD_CC"
 
-# 8. Validation / error cases
+# 8. --prompt-file: the file reaches the harness byte for byte
+prompt_file="${fixture}/brief.md"
+cat > "$prompt_file" <<'BRIEF'
+## Goal
+
+- Keep `$HOME`, "double" and 'single' quotes, $(touch pwned) and a literal \n as they are.
+
+Last line!
+BRIEF
+guard_dir="${fixture}/guard"
+mkdir -p "$guard_dir"
+prompt_args="${fixture}/prompt-args.txt"
+(
+  cd -- "$guard_dir"
+  "${base_env[@]}" MOCK_HC_ARGS_FILE="$prompt_args" \
+    bash "$script" DRIP-261 --harness claude --hc --no-worktree --prompt-file "$prompt_file" >/dev/null
+)
+assert_contains "$(cat "$prompt_args")" $'Additional instructions:\n'"$(cat "$prompt_file")" "--prompt-file passes its text to the harness unchanged"
+if [ -e "${guard_dir}/pwned" ]; then fail "--prompt-file ran a command from the file"; else pass "--prompt-file runs nothing from the file"; fi
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness claude "--prompt-file=${prompt_file}" --dry-run)
+assert_contains "$out" "Last line!" "--prompt-file=PATH works without --hc"
+assert_fails "rejects --prompt with --prompt-file" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --prompt hi --prompt-file "$prompt_file" --dry-run
+assert_fails "rejects a missing --prompt-file" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --prompt-file "${fixture}/none.md" --dry-run
+printf ' \n\n' > "${fixture}/blank.md"
+assert_fails "rejects a blank --prompt-file" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --prompt-file "${fixture}/blank.md" --dry-run
+
+# 9. Issues without a description are refused before anything is created.
+# guard_run [VAR=VALUE]... CMD... runs a real launch against the mocks; sets guard_status and guard_out.
+guard_run() {
+  rm -rf "$guard_dir" "${fixture}/guard-args.txt" "${fixture}/drip-log.txt"
+  mkdir -p "$guard_dir"
+  guard_status=0
+  guard_out=$(cd -- "$guard_dir" && "${base_env[@]}" MOCK_HC_ARGS_FILE="${fixture}/guard-args.txt" MOCK_DRIP_LOG="${fixture}/drip-log.txt" "$@" 2>&1) || guard_status=$?
+}
+assert_not_launched() {
+  assert_eq "$guard_status" "2" "$1 exits 2"
+  if [ -e "${fixture}/guard-args.txt" ] || [ -e "${guard_dir}/.blood" ]; then
+    fail "$1 launched or left files behind"
+  else
+    pass "$1 launches nothing and creates nothing"
+  fi
+}
+hc_launch=(bash "$script" DRIP-261 --harness claude --hc --no-worktree)
+no_body='{"node":{"key":"DRIP-261"},"blocks":[{"seq":1,"schema":"comment@1","redacted":false,"body":"see \"schema\":\"body@1\""}]}'
+
+guard_run "MOCK_SHOW_DOC=${no_body}" "${hc_launch[@]}"
+assert_not_launched "--hc on an issue with only a comment"
+assert_contains "$guard_out" "DRIP-261 has no description (body@1)" "the refusal names the issue and what is missing"
+assert_contains "$guard_out" "drip note DRIP-261 body@1 - < body.md" "the refusal says how to add a description"
+guard_run 'MOCK_SHOW_DOC={"blocks":[]}' "${hc_launch[@]}"
+assert_not_launched "--hc on an issue without blocks"
+guard_run 'MOCK_SHOW_DOC={"blocks":[{"schema":"body@1","redacted":false,"body":" \n "}]}' "${hc_launch[@]}"
+assert_not_launched "--hc on a blank description"
+guard_run 'MOCK_SHOW_DOC={"blocks":[{"schema":"body@1","redacted":true,"body":null}]}' "${hc_launch[@]}"
+assert_not_launched "--hc on a redacted description"
+guard_run MOCK_SHOW_FAIL=1 "${hc_launch[@]}"
+assert_not_launched "--hc on an issue that cannot be read"
+assert_contains "$guard_out" "cannot read DRIP-261" "an unreadable issue is not called blank"
+guard_run MOCK_SHOW_DOC=garbage "${hc_launch[@]}"
+assert_not_launched "--hc on an unreadable answer"
+assert_contains "$guard_out" "cannot tell whether DRIP-261 has a description" "an unreadable answer is not called blank"
+guard_run "MOCK_SHOW_DOC=${no_body}" bash "$script" DRIP-261 --harness claude --no-worktree
+assert_not_launched "a launch without --hc on a blank issue"
+
+guard_run "MOCK_SHOW_DOC=${no_body}" "${hc_launch[@]}" --allow-empty-body
+assert_eq "$guard_status" "0" "--allow-empty-body launches a blank issue"
+if [ -e "${fixture}/guard-args.txt" ] && [ ! -e "${fixture}/drip-log.txt" ]; then
+  pass "--allow-empty-body reaches hc run without reading the issue"
+else
+  fail "--allow-empty-body did not reach hc run, or read the issue"
+fi
+guard_run "MOCK_SHOW_DOC=${no_body}" "${hc_launch[@]}" --dry-run
+assert_eq "$guard_status" "0" "--dry-run skips the description check"
+if [ -e "${fixture}/drip-log.txt" ]; then fail "--dry-run called drip"; else pass "--dry-run does not call drip"; fi
+guard_run "${hc_launch[@]}" --profile bot-drip-hq --url http://127.0.0.1:1
+assert_eq "$guard_status" "0" "--hc launches an issue that has a description"
+assert_eq "$(cat "${fixture}/drip-log.txt")" "--url http://127.0.0.1:1 --profile bot-drip-hq show DRIP-261 --json" "the check reads the issue with the caller's --url and --profile"
+
+# 10. Validation / error cases
 assert_fails "rejects --hc-space without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-space sp1 --dry-run
 assert_fails "rejects --hc-name without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-name foo --dry-run
 assert_fails "rejects --hc-report without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-report t1 --dry-run
