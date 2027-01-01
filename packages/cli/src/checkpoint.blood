@@ -31,15 +31,27 @@ pub fn decode_checkpoint(raw: str) -> Option<Checkpoint> {
     if checkpoint_valid(cp) { .Some(cp) } else { .None }
 }
 
-priv fn checkpoint_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { CliError } {
-    let out = run_git(dir, args)?
+/// How long one git command may talk to a remote, in nanoseconds. A worker renews its lease between
+/// two of them, so none may hang.
+priv const REMOTE_GIT_NS: u64 = 60_000_000_000
+
+/// The temporary directory `--worktree` makes is never part of anyone's work.
+priv const NOT_WORKTREE_TMP: str = ":(exclude,top).blood/tmp"
+
+priv fn checkpoint_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { CliError } { git_or_fail(dir, args, 0)? }
+
+/// `checkpoint_git` for a command that talks to a remote.
+priv fn remote_git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { CliError } { git_or_fail(dir, args, REMOTE_GIT_NS)? }
+
+priv fn git_or_fail(dir: str, args: Vec<str>, limit: u64) -> str needs { std.sys.Process } fails { CliError } {
+    let out = run_git_within(dir, args, limit)?
     if !out.ok { fail CliError.of(.Failed, "git_failed", "git ${args[0]}: ${git_detail(out)}") }
     out.stdout.clone()
 }
 
 priv fn checkpoint_paths(dir: str) -> Vec<str> needs { std.sys.Process } fails { CliError } {
     let paths: Vec<str> = []
-    let commands: Vec<Vec<str>> = [["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"], ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]]
+    let commands: Vec<Vec<str>> = [["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", ".", NOT_WORKTREE_TMP], ["ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", ".", NOT_WORKTREE_TMP]]
     for args in commands {
         for p in std.text.split(checkpoint_git(dir, args)?, "\x00") {
             if !p.is_empty() { paths.push(p.clone()) }
@@ -88,7 +100,7 @@ priv fn checkpoint_tree(dir: str, head: str) -> str
     let index = checkpoint_git(dir, ["rev-parse", "--path-format=absolute", "--git-path", "drip-index-${nonce}"])?.trim()
     defer { let _ = try std.sys.Fs.remove(index) }
     let _ = index_git(dir, index, ["read-tree", head.clone()])?
-    let _ = index_git(dir, index, ["add", "-A", "--", "."])?
+    let _ = index_git(dir, index, ["add", "-A", "--", ".", NOT_WORKTREE_TMP])?
     index_git(dir, index, ["write-tree"])?
 }
 
@@ -96,11 +108,15 @@ priv fn checkpoint_tree(dir: str, head: str) -> str
 /// new worker commits as well as the previous snapshot, without force pushing.
 pub fn snapshot_and_push_wip(workdir: str, key: str, remote: str, summary: str) -> str
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
-    let branch = wip_branch_name(node_key(key)?.as_str())
+    push_snapshot(workdir, key, wip_branch_name(node_key(key)?.as_str()), remote, summary)?
+}
+
+priv fn push_snapshot(workdir: str, key: str, branch: str, remote: str, summary: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
     let dir = checkpoint_root(workdir)?
     let head = checkpoint_git(dir, ["rev-parse", "HEAD"])?.trim()
     let tree = checkpoint_tree(dir, head)?
-    let tip = checkpoint_git(dir, ["ls-remote", "--heads", "--", remote.clone(), "refs/heads/${branch}"])?.trim()
+    let tip = remote_git(dir, ["ls-remote", "--heads", "--", remote.clone(), "refs/heads/${branch}"])?.trim()
     let commit: Vec<str> = ["commit-tree", tree.clone(), "-p", head.clone()]
     let snapshot = tree != checkpoint_git(dir, ["rev-parse", "${head}^{tree}"])?.trim()
     let sha = head.clone()
@@ -122,7 +138,7 @@ pub fn snapshot_and_push_wip(workdir: str, key: str, remote: str, summary: str) 
         commit.push("WIP ${key}: ${summary}")
         sha = checkpoint_git(dir, commit)?.trim()
     }
-    let _ = checkpoint_git(dir, ["push", "--", remote.clone(), "${sha}:refs/heads/${branch}"])?
+    let _ = remote_git(dir, ["push", "--", remote.clone(), "${sha}:refs/heads/${branch}"])?
     sha
 }
 
@@ -156,8 +172,8 @@ pub fn resume_wip_branch(workdir: str, remote: str, cp: Checkpoint) -> bool need
     let branch = cp.branch.clone()
     let sha = cp.head_sha.clone()
     if !run_git(workdir, ["check-ref-format", "refs/heads/${branch}"])?.ok { return false }
-    if !checkpoint_git(workdir, ["status", "--porcelain", "-uall"])?.is_empty() { return false }
-    let _ = checkpoint_git(workdir, ["fetch", "--no-tags", "--", remote.clone(), "refs/heads/${branch}"])?
+    if !checkpoint_git(workdir, ["status", "--porcelain", "-uall", "--", ":/", NOT_WORKTREE_TMP])?.is_empty() { return false }
+    let _ = remote_git(workdir, ["fetch", "--no-tags", "--", remote.clone(), "refs/heads/${branch}"])?
     if !run_git(workdir, ["merge-base", "--is-ancestor", sha.clone(), "FETCH_HEAD"])?.ok { return false }
     let local = "refs/heads/${branch}"
     if run_git(workdir, ["show-ref", "--verify", "--quiet", local.clone()])?.ok {
@@ -170,31 +186,30 @@ pub fn resume_wip_branch(workdir: str, remote: str, cp: Checkpoint) -> bool need
     checkpoint_git(workdir, ["rev-parse", "HEAD"])?.trim() == sha
 }
 
-pub fn run_checkpoint_cmd(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> str
+/// The name of this machine, for the card.
+priv fn checkpoint_host() -> str needs { std.sys.Env, std.sys.Process } {
+    // Shells set HOSTNAME but seldom export it.
+    if std.sys.Env.var_non_empty("HOSTNAME") is .Some(name) { return name.clone() }
+    if (try std.sys.Process.run(capture_command(["uname", "-n"]))).ok() is .Some(out) && !out.stdout.trim().is_empty() { return out.stdout.trim() }
+    "local"
+}
+
+/// Records a checkpoint, or with `--resume` goes back to the latest one.
+priv fn run_checkpoint_cmd(s: Server, ask: CheckpointAsk, idem: Option<str>, as_json: bool) -> str
     needs { http.Call, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
-    if inv.operands.len() != 1 { fail CliError.usage("checkpoint requires one issue key") }
-    let key = node_key(inv.operands[0])?.as_str()
-    let dir = inv.value("--workdir") ?? "."
-    let remote = inv.value("--remote") ?? "origin"
-    if inv.has("--resume") {
-        if inv.has("--push") || inv.has("--summary") || inv.has("--next") { fail CliError.usage("--resume takes no snapshot options") }
+    let key = ask.key.as_str()
+    if ask.resume {
         let .Some(cp) = latest_checkpoint(s, key)? else { fail CliError.of(.NotFound, "no_checkpoint", "no usable checkpoint on ${key}") }
-        if !resume_wip_branch(dir, remote, cp)? { fail CliError.of(.Failed, "resume_failed", "check worktree cleanliness, branch history and checkpoint SHA") }
+        if !resume_wip_branch(ask.workdir, ask.remote, cp)? { fail CliError.of(.Failed, "resume_failed", "check worktree cleanliness, branch history and checkpoint SHA") }
         if as_json { return "${encode_checkpoint(cp)}\n" }
         return "resumed ${cp.branch} at ${cp.head_sha}\n${cp.summary}\n${cp.next_step}\n"
     }
-    let summary = inv.value("--summary") ?? fail CliError.usage("--summary is required")
+    let summary = ask.summary ?? fail CliError.usage("--summary is required, unless --show or --resume is given")
     if summary.trim().is_empty() { fail CliError.usage("--summary must not be empty") }
-    let fence = number_option(inv, "--fence")?
-    if fence is .None && std.sys.Env.var("DRIP_NODE") == .Some(key.clone()) && std.sys.Env.var("DRIP_FENCE") is .Some(raw) {
-        fence = .Some(std.num.parse_u64(raw) catch { _ => fail CliError.usage("invalid DRIP_FENCE") })
-    }
-    let cp = inspect_git_checkpoint(dir, key, summary, inv.value("--next") ?? "", std.sys.Env.var("HOSTNAME") ?? "local")?
-    if inv.has("--push") {
-        cp.branch = wip_branch_name(key)
-        cp.head_sha = snapshot_and_push_wip(dir, key, remote, summary)?
-    }
-    let _ = write_checkpoint(s, key, fence, cp, idem)?
+    let cp = inspect_git_checkpoint(ask.workdir, key, summary, ask.next_step ?? "", checkpoint_host())?
+    if ask.push || ask.branch != wip_branch_name(key) { cp.branch = ask.branch.clone() }
+    if ask.push { cp.head_sha = push_snapshot(ask.workdir, key, ask.branch, ask.remote, summary)? }
+    let _ = write_checkpoint(s, key, ask.fence, cp, idem)?
     if as_json { return "${encode_checkpoint(cp)}\n" }
     "checkpointed ${key} at ${cp.branch} ${cp.head_sha}\n"
 }

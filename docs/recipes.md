@@ -22,12 +22,12 @@ Run one matching issue with `drip worker --stream CORE --match team=web --once -
 While holding the lease, review the files to publish and save a recovery point from the worktree:
 
 ```sh
-drip checkpoint CORE-42 --fence "$DRIP_FENCE" --summary "Parser handles empty input" --next "Run the integration tests" --push
+drip checkpoint CORE-42 --fence "$DRIP_FENCE" --summary "Parser handles empty input" --next-step "Run the integration tests" --push
 ```
 
 The push publishes a snapshot on `origin` at `drip/wip/CORE-42` before recording `checkpoint@1`. Without `--push`, the note lists dirty paths but their contents stay local.
 
-After a crash, wait for the old lease to expire, claim `CORE-42` again and inspect `drip show CORE-42`. In a clean checkout run `drip checkpoint CORE-42 --resume`. Check the restored SHA against the card and continue from **Next** with the new fence.
+After a crash, wait for the old lease to expire, claim `CORE-42` again. A worker with `--push-wip` then resumes by itself. By hand, inspect `drip checkpoint CORE-42 --show` and in a clean checkout run `drip checkpoint CORE-42 --resume`. Check the restored SHA against the card and continue from **Next** with the new fence.
 
 ## Planned
 

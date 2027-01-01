@@ -1,0 +1,221 @@
+/// Tests for `drip worker --sandbox --push-wip` as a whole: a job that fails on one machine goes on
+/// from its checkpoint on another.
+namespace drip.cli
+
+/// Two clones, `a` and `b`, of one bare repository below `base`, as two machines would have them.
+priv fn two_machines(base: str) needs { std.sys.Fs, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let a = std.path.join(base, "a")
+    init_test_git_repo(a)?
+    let _ = checkpoint_git(base, ["clone", "-q", "--bare", "a", "bare.git"])?
+    let _ = checkpoint_git(a, ["remote", "add", "origin", "${base}/bare.git"])?
+    let _ = checkpoint_git(base, ["clone", "-q", "bare.git", "b"])?
+    let b = std.path.join(base, "b")
+    let _ = checkpoint_git(b, ["config", "user.email", "b@example.com"])?
+    let _ = checkpoint_git(b, ["config", "user.name", "Machine B"])?
+}
+
+/// One `drip worker --once --worktree --push-wip` with `more` options that runs `script`.
+priv fn wip_job(more: Vec<str>, script: str) -> Vec<str> {
+    let out: Vec<str> = ["worker", "--once", "--match", "os=linux", "--worktree", "--push-wip", "--json"]
+    out.append_move(more.clone())
+    out.append_move(["--", "/bin/sh", "-c", script.clone()])
+    out
+}
+
+/// How many `checkpoint@1` blocks ENG-1 has.
+priv fn checkpoint_count(root: str) -> u64
+    needs { http.Call } fails { CliError } {
+    let s = Server.at("http://local", .Some(root.clone()))?
+    let n: u64 = 0
+    for b in decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/ENG-1/blocks")?)? {
+        if b.schema == CHECKPOINT_SCHEMA { n += 1 }
+    }
+    n
+}
+
+test "a sandboxed job that fails on one machine is finished from its checkpoint on another" {
+    provide { std.sys.Host } {
+        // Without bwrap, as on some CI machines, all but the sandbox itself is still put to the test.
+        let boxed_here = bwrap_works()?
+        let sandbox: Vec<str> = ["--sandbox", if boxed_here { "bwrap" } else { "none" }]
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-wip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        two_machines(base)?
+        let a = std.path.join(base, "a")
+        let b = std.path.join(base, "b")
+        let wt_a = std.path.join(a, ".worktrees/ENG-1")
+        let wt_b = std.path.join(b, ".worktrees/ENG-1")
+        let main = checkpoint_git(a, ["rev-parse", "main"])?.trim()
+        let env = std.sys.EnvMap.from([("PATH", host_path), ("HOME", base.clone()), ("HOSTNAME", "machine-a")])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Parser", "--label", "os=linux"])?.status == 0
+                let s = Server.at("http://local", .Some(root.clone()))?
+
+                // Machine A writes a file and fails. It also leaves a temporary file, which is no work.
+                let saved = provide { CwdInDir(a, a) } {
+                    let r = cli_as(root, wip_job(sandbox, "echo half > step.txt; echo x > \"$$TMPDIR/junk\"; touch ../../outside 2>/dev/null; exit 7"))?
+                    let jobs = worker_jobs(r.out)?
+                    assert r.status == 0 && !r.err.contains("checkpoint") && jobs.len() == 1
+                    assert jobs[0].exit_code == 7 && jobs[0].released && jobs[0].branch == .Some("drip/ENG-1")
+                    assert std.sys.Fs.exists(std.path.join(a, "outside"))? == !boxed_here
+                    let .Some(cp) = latest_checkpoint(s, "ENG-1")? else { fail std.NotFound {} }
+                    assert cp.branch == "drip/wip/ENG-1" && cp.host == "machine-a" && cp.dirty && cp.files_touched == ["step.txt"]
+                    assert cp.summary == "the command failed with exit 7" && cp.next_step.contains("drip checkpoint ENG-1 --resume")
+                    assert checkpoint_git(std.path.join(base, "bare.git"), ["rev-parse", "drip/wip/ENG-1"])?.trim() == cp.head_sha
+                    assert checkpoint_git(a, ["ls-tree", "-r", "--name-only", cp.head_sha.clone()])? == "README.md\nstep.txt\n"
+                    // The worker's own branch and the base stay where they were.
+                    assert checkpoint_git(a, ["rev-parse", "drip/ENG-1"])?.trim() == main && checkpoint_git(a, ["rev-parse", "main"])?.trim() == main
+
+                    // Again on A: the file is still there, unlike on any other machine, and nothing new is recorded.
+                    let again = cli_as(root, wip_job(sandbox, "test \"$$(cat step.txt)\" = half && exit 8"))?
+                    assert worker_jobs(again.out)?[0].exit_code == 8 && again.err.contains("has changes of its own")
+                    assert checkpoint_count(root)? == 1
+                    cp.clone()
+                }
+
+                // Machine B has only the remote. It goes on from the checkpoint and commits the rest.
+                provide { CwdInDir(b, b) } {
+                    let script = "test \"$$(cat step.txt)\" = half && test \"$$DRIP_BRANCH\" = drip/wip/ENG-1 && echo done >> step.txt && git add step.txt && git commit -qm finish"
+                    let r = cli_as(root, wip_job(sandbox, script))?
+                    let jobs = worker_jobs(r.out)?
+                    assert r.status == 0 && r.err.contains("resumed ENG-1 from drip/wip/ENG-1 at ${saved.head_sha}, saved by machine-a")
+                    assert jobs.len() == 1 && jobs[0].ok && jobs[0].released && jobs[0].branch == .Some("drip/wip/ENG-1")
+                    assert std.sys.Fs.read_text(std.path.join(wt_b, "step.txt"))? == "half\ndone\n"
+                    assert checkpoint_git(wt_b, ["rev-parse", "HEAD^"])?.trim() == saved.head_sha
+                    assert checkpoint_count(root)? == 1
+
+                    // A later failure adds B's commit to the same branch, without a forced push.
+                    let late = cli_as(root, wip_job(sandbox, "exit 9"))?
+                    assert worker_jobs(late.out)?[0].exit_code == 9 && !late.err.contains("resumed")
+                    assert checkpoint_count(root)? == 1
+                    let more = cli_as(root, wip_job(sandbox, "echo more > more.txt; exit 9"))?
+                    assert worker_jobs(more.out)?[0].exit_code == 9 && checkpoint_count(root)? == 2
+                    let .Some(cp) = latest_checkpoint(s, "ENG-1")? else { fail std.NotFound {} }
+                    assert run_git(wt_b, ["merge-base", "--is-ancestor", saved.head_sha.clone(), cp.head_sha.clone()])?.ok
+                }
+
+                // A commit that only A has is not traded for the checkpoint.
+                let _ = checkpoint_git(wt_a, ["add", "step.txt"])?
+                let _ = checkpoint_git(wt_a, ["commit", "-qm", "only here"])?
+                let own = checkpoint_git(wt_a, ["rev-parse", "HEAD"])?
+                provide { CwdInDir(a, a) } {
+                    let r = cli_as(root, wip_job([], "true"))?
+                    assert worker_jobs(r.out)?[0].ok && r.err.contains("has changes of its own")
+                    assert checkpoint_git(wt_a, ["rev-parse", "HEAD"])? == own
+                }
+            }
+        }
+    }
+}
+
+test "a worker saves its work at each renewal, once per change, and a job that changed nothing saves nothing" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-wip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        two_machines(base)?
+        let a = std.path.join(base, "a")
+        let env = std.sys.EnvMap.from([("PATH", host_path), ("HOME", base.clone())])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), std.sys.Clock.Test, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback, CwdInDir(a, a) } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Parser", "--label", "os=linux"])?.status == 0
+                // Every look at the clock finds that half of the lease is gone.
+                std.sys.Clock.Test.set_step(std.time.seconds(1000))
+                let idle = cli_as(root, wip_job([], "sleep 1; exit 1"))?
+                assert worker_jobs(idle.out)?[0].exit_code == 1 && checkpoint_count(root)? == 0
+                assert checkpoint_git(a, ["ls-remote", "origin", "refs/heads/drip/*"])? == ""
+
+                let r = cli_as(root, wip_job([], "echo half > step.txt; sleep 2"))?
+                assert worker_jobs(r.out)?[0].ok && !r.err.contains("no checkpoint")
+                assert checkpoint_count(root)? == 1
+                let s = Server.at("http://local", .Some(root.clone()))?
+                let .Some(cp) = latest_checkpoint(s, "ENG-1")? else { fail std.NotFound {} }
+                assert cp.summary == "saved while the command was running" && cp.files_touched == ["step.txt"]
+
+                // A remote that cannot be reached costs the checkpoint, and not the job.
+                let _ = checkpoint_git(a, ["remote", "set-url", "origin", "${base}/gone.git"])?
+                let lost = cli_as(root, wip_job([], "echo more > more.txt; exit 4"))?
+                assert worker_jobs(lost.out)?[0].exit_code == 4 && worker_jobs(lost.out)?[0].released
+                assert lost.err.contains("no checkpoint of ENG-1 was recorded (the command failed with exit 4)") && checkpoint_count(root)? == 1
+            }
+        }
+    }
+}
+
+test "drip checkpoint records, pushes, shows and resumes from the command line" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-wip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        two_machines(base)?
+        let a = std.path.join(base, "a")
+        let b = std.path.join(base, "b")
+        // The fence here is that of another issue, so it must not go with ENG-1.
+        let env = std.sys.EnvMap.from([("PATH", host_path), ("HOME", base.clone()), ("DRIP_NODE", "ENG-2"), ("DRIP_FENCE", "999")])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Parser"])?.status == 0
+                let bad: Vec<(Vec<str>, str)> = [
+                    ([], "--summary is required"), (["--summary", " "], "must not be empty"), (["--resume", "--push"], "--resume cannot be combined"), (["--resume", "--show"], "cannot be combined"),
+                ]
+                for x in bad {
+                    let args: Vec<str> = ["checkpoint", "ENG-1", "--json-errors", "--workdir", a.clone()]
+                    args.append_move(x.0.clone())
+                    let e = refusal(cli_as(root, args)?)?
+                    assert e.exit == 2 && e.message.contains(x.1)
+                }
+                assert refusal(cli_as(root, ["checkpoint", "ENG-1", "--resume", "--workdir", b.clone(), "--json-errors"])?)?.code == "no_checkpoint"
+
+                std.sys.write_text(std.path.join(a, "step.txt"), "half\n")?
+                let put = cli_as(root, ["checkpoint", "ENG-1", "--workdir", a.clone(), "--summary", "Half done", "--next-step", "The rest", "--branch", "wip/parser", "--push", "--json"])?
+                let .Some(cp) = decode_checkpoint(put.out.trim()) else { fail std.NotFound {} }
+                assert put.status == 0 && cp.branch == "wip/parser" && cp.next_step == "The rest" && cp.files_touched == ["step.txt"]
+                assert cli_as(root, ["checkpoint", "ENG-1", "--show"])?.out.contains("Half done")
+                let got = cli_as(root, ["checkpoint", "ENG-1", "--resume", "--workdir", b.clone()])?
+                assert got.status == 0 && got.out == "resumed wip/parser at ${cp.head_sha}\nHalf done\nThe rest\n"
+                assert std.sys.Fs.read_text(std.path.join(b, "step.txt"))? == "half\n"
+            }
+        }
+    }
+}
+
+test "a worker refuses options it could not keep before it claims anything" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let count = event_count(root)?
+                let bad: Vec<(Vec<str>, str)> = [
+                    (["--push-wip"], "--push-wip requires --worktree"), (["--worktree", "--push-wip", "--ttl", "299s"], "--push-wip needs --ttl 300s or more"),
+                    (["--offline"], "--offline requires --sandbox"), (["--sandbox-rw", "/var/tmp"], "--sandbox-rw requires --sandbox"),
+                    (["--sandbox-image", "x"], "--sandbox-image requires --sandbox"), (["--sandbox", "bwrap", "--sandbox-image", "x"], "goes with podman or docker"),
+                ]
+                for x in bad {
+                    let args: Vec<str> = ["worker", "--once", "--json-errors"]
+                    args.append_move(x.0.clone())
+                    args.append_move(["--", "/bin/true"])
+                    let e = refusal(cli_as(root, args)?)?
+                    assert e.exit == 2 && e.message.contains(x.1)
+                }
+                // The environment here has no PATH to find a backend on.
+                assert cli_as(root, ["worker", "--once", "--sandbox", "auto", "--", "/bin/true"])?.status == 3
+                assert event_count(root)? == count
+            }
+        }
+    }
+}
