@@ -1,0 +1,101 @@
+namespace drip.cli
+
+priv fn example_checkpoint() -> Checkpoint {
+    Checkpoint {
+        branch: wip_branch_name("ENG-1"), head_sha: "1234567890abcdef1234567890abcdef12345678",
+        summary: "parser \"done\"\n✓", next_step: "run tests", files_touched: ["a b", "dir/c"],
+        host: "worker-a", dirty: true,
+    }
+}
+
+test "checkpoint@1 preserves paths and worker instructions through JSON" {
+    let cp = example_checkpoint()
+    assert cp.branch == "drip/wip/ENG-1"
+    assert decode_checkpoint(encode_checkpoint(cp)) == .Some(cp)
+}
+
+test "checkpoint@1 rejects bad JSON, missing fields and unsafe git arguments" {
+    for raw in ["", "{", "null", "{}", "[]", r#"{"branch":1}"#] {
+        assert decode_checkpoint(raw) is .None
+    }
+    let cp = example_checkpoint()
+    for bad in ["HEAD", "", "0123456789abcdef0123456789abcdef0123456z"] {
+        cp.head_sha = bad.clone()
+        assert decode_checkpoint(encode_checkpoint(cp)) is .None
+    }
+    cp = example_checkpoint()
+    cp.branch = "--detach"
+    assert decode_checkpoint(encode_checkpoint(cp)) is .None
+}
+
+test "two clones recover the published checkpoint after a push without a block" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-checkpoint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let a = std.path.join(base, "a")
+        let b = std.path.join(base, "b")
+        init_test_git_repo(a)?
+        let _ = checkpoint_git(base, ["clone", "--bare", "a", "bare.git"])?
+        let _ = checkpoint_git(a, ["remote", "add", "origin", "../bare.git"])?
+        let _ = checkpoint_git(base, ["clone", "bare.git", "b"])?
+        let main = checkpoint_git(a, ["rev-parse", "main"])?
+        let _ = checkpoint_git(a, ["switch", "-c", "drip/ENG-1"])?
+        std.sys.write_text("${a}/README.md", "committed")?
+        let _ = checkpoint_git(a, ["commit", "-am", "first step"])?
+        let head = checkpoint_git(a, ["rev-parse", "HEAD"])?
+        std.sys.write_text("${a}/README.md", "staged")?
+        let _ = checkpoint_git(a, ["add", "README.md"])?
+        std.sys.write_text("${a}/README.md", "unstaged")?
+        std.sys.write_text("${a}/new file", "untracked")?
+        std.sys.write_text("${a}/.gitignore", "ignored\n")?
+        std.sys.write_text("${a}/ignored", "private")?
+        let cp = inspect_git_checkpoint(a, "ENG-1", "parser done", "test parser", "worker-a")?
+        assert cp.dirty && cp.branch == "drip/ENG-1" && cp.files_touched.len() == 3
+        assert cp.files_touched.contains("new file")
+        cp.branch = wip_branch_name("ENG-1")
+        cp.head_sha = snapshot_and_push_wip(a, "ENG-1", "origin", cp.summary)?
+        assert checkpoint_git(a, ["rev-parse", "main"])? == main
+        assert checkpoint_git(a, ["rev-parse", "HEAD"])? == head
+        assert checkpoint_git(a, ["show", ":README.md"])? == "staged"
+        assert snapshot_and_push_wip(a, "ENG-1", "origin", cp.summary)? == cp.head_sha
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Parser", "--stream", "ENG"])?.status == 0
+                let s = Server.at("http://local", .Some(root.clone()))?
+                assert latest_checkpoint(s, "ENG-1")? is .None
+                let inv = Invocation {
+                    op: .Note, operands: ["ENG-1"],
+                    given: [("--workdir", a.clone()), ("--summary", "local only"), ("--next", "publish")],
+                }
+                let local = run_checkpoint_cmd(s, inv, .None, true)?
+                assert decode_checkpoint(local) == latest_checkpoint(s, "ENG-1")?
+                assert decode_checkpoint(local) is .Some(info) && info.head_sha == head.trim()
+                let .Some(lease) = applied(cli_as(root, ["claim", "ENG-1", "--json"])?)?.claim else { fail std.NotFound {} }
+                let fence = lease.fence
+                assert (try write_checkpoint(s, "ENG-1", .Some(fence + 1), cp, .None)) is .Err(_)
+                let _ = write_checkpoint(s, "ENG-1", .Some(fence), cp, .Some("first"))?
+                cp.summary = "parser and errors done"
+                let _ = write_checkpoint(s, "ENG-1", .Some(fence), cp, .Some("second"))?
+                assert cli_as(root, ["note", "ENG-1", "noise", "--fence", "${fence}"])?.status == 0
+                std.sys.write_text("${a}/new file", "later")?
+                assert snapshot_and_push_wip(a, "ENG-1", "origin", "unpublished")? != cp.head_sha
+                let .Some(saved) = latest_checkpoint(s, "ENG-1")? else { fail std.NotFound {} }
+                assert saved == cp
+                assert resume_wip_branch(b, "origin", saved)?
+                assert checkpoint_git(b, ["rev-parse", "HEAD"])?.trim() == cp.head_sha
+                assert checkpoint_git(b, ["branch", "--show-current"])?.trim() == cp.branch
+                assert std.sys.Fs.read_text("${b}/README.md")? == "unstaged"
+                assert std.sys.Fs.read_text("${b}/new file")? == "untracked"
+                assert !std.sys.Fs.exists("${b}/ignored")?
+                assert checkpoint_git(b, ["status", "--porcelain"])?.is_empty()
+                std.sys.write_text("${b}/README.md", "local edits")?
+                assert !resume_wip_branch(b, "origin", saved)?
+                assert std.sys.Fs.read_text("${b}/README.md")? == "local edits"
+            }
+        }
+    }
+}
