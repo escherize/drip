@@ -68,7 +68,7 @@ If the client cannot find `drip`, give the full path from `command -v drip`. Wit
 
 No tool uploads a file, because none may open one. From a shell, run `drip attach-file KEY PATH --fence N --profile worker-1`.
 
-The web UI draws notes as cards that put the verdict first. Start a `finding@1` with its severity (`P1: ...`) and a `decision@1` with the call in one sentence, then `Why:`. Write a `handoff@1` as lines that start with `Done:`, `Next:` and `Watch out:`.
+The web UI shows a note as you wrote it, as Markdown or as a JSON tree, so put the verdict first yourself. Start a `finding@1` with its severity (`P1: ...`) and a `decision@1` with the call in one sentence, then `Why:`. Write a `handoff@1` as lines that start with `Done:`, `Next:` and `Watch out:`.
 
 ## Tools
 

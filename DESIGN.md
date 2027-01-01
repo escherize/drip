@@ -184,7 +184,7 @@ A search runs on the caller's own projection. Issues out of reach neither show n
 
 ### Cards
 
-The UI draws `proof@1`, `finding@1`, `decision@1` and `handoff@1` with the verdict on top: commits, test counts and the checks it knows by name; severities and whether a decision is needed; the call; and Done, Next and Watch out. This is policy in the view. The kernel stores plain text and checks none of it, the whole text stays below, and a claim that is hedged or contradicts itself gets no pill.
+The UI shows `proof@1`, `finding@1`, `decision@1` and `handoff@1` as their author wrote them: a JSON object or array as a collapsible tree with its raw text, and anything else as Markdown. It reads no verdict, severity or count out of prose, where a wrong guess costs trust. Only a schema whose body has a fixed shape gets a card: `attachment@1`, `checkpoint@1` and `verdict@1`, and a body that does not have that shape is shown as text like any other. This is policy in the view. The kernel checks none of it for the four above.
 
 ---
 
