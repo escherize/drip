@@ -28,32 +28,70 @@ test "message request uses a numeric thread and escapes the body" {
     assert chat_query(ls, ["thread", "after", "limit"]) == "?thread=8&after=9&limit=10"
 }
 
-test "hook preserves shell commands and non-shell structured input" {
+test "a hook shows the main argument as text and leaves no other out" {
     let hook = invocation(["permit", "--hook", "--thread", "8", "--issue", "ENG-1"])?
-    let doc = chat_doc(permit_body(hook, "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -l\"},\"cwd\":\"/work\"}")?)?
-    assert field_text(doc, "command") == "ls -l" && field_text(doc, "cwd") == "/work"
+    let doc = chat_doc(hook_body(hook, hook_input("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -l\",\"description\":\"List files\"},\"cwd\":\"/work\"}")?.doc)?)?
+    assert field_text(doc, "command") == "ls -l" && field_text(doc, "cwd") == "/work" && field_text(doc, "reason") == "List files"
+    assert field_text(doc, "tool_name") == "Bash" && field_text(doc, "thread_id") == "8"
     assert field_text(doc, "channel") == "hq" && field_text(doc, "issue_key") == "ENG-1"
-    let edit = chat_doc(permit_body(hook, "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"a\"}}")?)?
-    assert field_text(edit, "command") == "{\"file_path\":\"a\"}"
-    assert (try permit_body(hook, "{}")).is_err()
-    assert (try permit_body(hook, "{\"tool_name\":\"Bash\",\"tool_input\":null}")).is_err()
+    let given = invocation(["permit", "--hook", "--reason", "mine"])?
+    assert field_text(chat_doc(hook_body(given, hook_input("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\",\"description\":\"theirs\"}}")?.doc)?)?, "reason") == "mine"
+    for (input, want) in [
+        ("{\"file_path\":\"/a b\"}", "/a b"),
+        ("{\"command\":\"make\",\"dangerouslyDisableSandbox\":true}", "make\n{\"dangerouslyDisableSandbox\":true}"),
+        ("{\"old_string\":\"x\",\"file_path\":\"a\",\"new_string\":\"y\"}", "a\n{\"old_string\":\"x\",\"new_string\":\"y\"}"),
+        ("{\"pattern\":\"fn .*\",\"path\":\"src\"}", "fn .*\n{\"path\":\"src\"}"),
+        ("{\"url\":\"https://a.test/\"}", "https://a.test/"),
+        ("{\"command\":[\"a\"],\"description\":\"d\"}", "{\"command\":[\"a\"],\"description\":\"d\"}"),
+        ("{\"command\":\" \",\"url\":7}", "{\"command\":\" \",\"url\":7}"),
+        ("{}", "{}"),
+    ] {
+        let (command, _) = tool_summary(std.json.Value.parse(input)?)?
+        assert command == want
+    }
+    for bad in ["{}", "{\"tool_name\":\"Bash\"}", "{\"tool_name\":\"Bash\",\"tool_input\":null}"] { assert (try hook_body(hook, hook_input(bad)?.doc)).is_err() }
+    let mixed = invocation(["permit", "--hook", "--tool", "Bash"])?
+    assert (try hook_body(mixed, hook_input("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}")?.doc)).is_err()
     let explicit = invocation(["permit", "--tool", "Bash", "--cmd", "pwd", "--channel", "Dev"])?
-    assert field_text(chat_doc(permit_body(explicit, "")?)?, "channel") == "dev"
+    assert field_text(chat_doc(permit_body(explicit)?)?, "channel") == "dev"
 }
 
-test "permission decisions deny on timeout and reject errors inside HTTP 200" {
+test "a hook knows its event, which is PreToolUse unless it says" {
+    assert hook_input("{}")?.event == .PreToolUse
+    assert hook_input("{\"hook_event_name\":\"PreToolUse\"}")?.event == .PreToolUse
+    assert hook_input("{\"hook_event_name\":\"PermissionRequest\"}")?.event == .PermissionRequest
+    for bad in ["{\"hook_event_name\":\"Stop\"}", "{\"hook_event_name\":null}", "nope", ""] { assert (try hook_input(bad)).is_err() }
+}
+
+test "each hook event gets its own decision JSON, and only an allowance allows" {
     for status in ["allow_once", "allow_session", "deny", "pending"] {
-        let doc = chat_doc("{\"status\":\"${status}\",\"decision_note\":\"line\\n2\"}")?
-        let normal = permit_answer(doc, false, true)?
-        assert normal.status == (if status == "pending" { 5 } else if status == "deny" { 2 } else { 0 })
-        let hook = permit_answer(doc, true, false)?
-        assert hook.status == 0
-        let .Some(result) = chat_doc(hook.out)?.get_view("hookSpecificOutput") else { assert false; return }
-        assert field_text(result.to_owned(), "hookEventName") == "PreToolUse"
-        assert field_text(result.to_owned(), "permissionDecision") == (if normal.status == 0 { "allow" } else { "deny" })
+        let doc = chat_doc("{\"status\":\"${status}\",\"decision_note\":\"line\\n\\\"2\\\"\"}")?
+        let code = permit_answer(doc, true)?.status
+        assert code == (if status == "pending" { 5 } else if status == "deny" { 2 } else { 0 })
+        let why = if code == 5 { "\"Permission timed out: nobody answered in drip chat\"" } else { "\"line\\n\\\"2\\\"\"" }
+        let asked = hook_decision(.PermissionRequest, doc)?
+        let before = hook_decision(.PreToolUse, doc)?
+        assert asked.status == 0 && before.status == 0
+        if code == 0 {
+            assert asked.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}\n"
+            assert before.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":${why}}}\n"
+        } else {
+            assert asked.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":${why}}}}\n"
+            assert before.out == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":${why}}}\n"
+        }
     }
+    assert hook_decision(.PermissionRequest, chat_doc("{\"status\":\"deny\",\"decision_note\":\"\"}")?)?.out.contains("\"message\":\"Denied in drip chat\"")
     assert (try chat_doc("{\"error\":{},\"status\":\"allow_once\"}")).is_err()
-    assert (try permit_answer(chat_doc("{}")?, true, false)).is_err()
+    assert (try hook_decision(.PermissionRequest, chat_doc("{}")?)).is_err()
+    assert (try permit_answer(chat_doc("{}")?, false)).is_err()
+}
+
+test "a request that could not be posted is denied before a tool call, and left to Claude Code when it asks" {
+    let e = CliError.of(.Failed, "unreachable", "no server")
+    let before = unasked(.PreToolUse, e)
+    assert before.status == 0 && before.out.contains("\"permissionDecision\":\"deny\"") && before.out.contains("no server")
+    let asked = unasked(.PermissionRequest, e)
+    assert asked.status == 1 && asked.out.is_empty() && asked.notes[0].message.contains("no server")
 }
 
 test "watch filters pulse noise and emits a single JSON line per event" {

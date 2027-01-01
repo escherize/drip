@@ -7,6 +7,7 @@
 # cleanup to `drip run`, and optionally launches interactive herdr (`hc`) worker tabs via `--hc`.
 # In such a tab, what people write on the issue while the worker runs is typed to it
 # (`drip run --on-message`).
+# A Claude Code worker asks for permission in drip chat, in a thread about its issue (`--permit-chat`).
 
 set -euo pipefail
 
@@ -50,6 +51,13 @@ Options:
   --cap-ttl DURATION    Bot capability TTL passed to `drip run --as-bot` (default: 2h)
   --rights CSV          Rights passed to `drip run --as-bot` (default: read,write,claim)
   --keep-bot            Keep the ephemeral bot capability live after the harness exits
+  --permit-chat         Ask for the worker's permissions in drip chat (default with --harness claude, and
+                        only for it): announces the worker in #<stream>, in a thread linked to KEY, and
+                        answers Claude Code's PermissionRequest hook with 'drip permit --hook'. It asks
+                        only what Claude Code would ask a person, so nothing in the unattended mode, which
+                        bypasses permissions. Nobody answering for 5 minutes is a denial. When Claude Code
+                        ends, its changes are attached to the thread as a diff
+  --no-permit-chat      Ask in the worker's terminal only, and post nothing to chat
   --prompt TEXT         Extra task instructions appended to the standard drip worker prompt
   --prompt-file PATH    Read those instructions from a file instead, kept as it is, so that multi-line
                         Markdown needs no shell quoting (not with --prompt)
@@ -204,6 +212,82 @@ trust_codex_worktree() {
   printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$rd" >> "$codex_cfg"
 }
 
+# `s` as a JSON string.
+json_str() {
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  printf '"%s"' "$s"
+}
+
+# The Claude Code settings that route its permission prompts to drip chat: permit_settings PERMIT_CMD DIFF_CMD.
+# PermissionRequest runs only when Claude Code is about to ask a person; PreToolUse would run on every
+# call. An allowance alone answers neither a question nor a plan, so those two stay in the terminal.
+permit_settings() {
+  local end=
+  if [ -n "$2" ]; then
+    end=$(printf ',\n    "SessionEnd": [{"hooks": [{"type": "command", "command": %s, "timeout": 30}]}]' "$(json_str "$2")")
+  fi
+  cat <<JSON
+{
+  "hooks": {
+    "PermissionRequest": [{
+      "matcher": "^(?!(AskUserQuestion|ExitPlanMode)$)",
+      "hooks": [{"type": "command", "command": $(json_str "$1"), "timeout": $((permit_wait + 30))}]
+    }]${end}
+  }
+}
+JSON
+}
+
+# How long a permission request waits for a person, in seconds. The hook gets a little longer.
+permit_wait=300
+
+# permit_chat_exec KEY DRIP_BIN CLAUDE [ARGS...] runs inside `drip run`, where the worker's own token is:
+# starts the worker's thread in chat, writes the hook settings, and becomes Claude Code with them.
+# Whatever fails here only costs the chat, never the worker. It must `exec`, since `drip run` passes signals
+# on to this process alone.
+permit_chat_exec() {
+  local key=$1 bin=$2 claude=$3
+  shift 3
+  if [ -z "${DRIP_TOKEN:-}" ] || [ -z "${DRIP_URL:-}" ]; then
+    printf 'drip-work: no DRIP_TOKEN or DRIP_URL, so permissions are not asked in drip chat\n' >&2
+    exec "$claude" "$@"
+  fi
+  local channel=${key%-*} root=${DRIP_WORKTREE:-$PWD} said="" thread="" base="" permit="" diff="" settings
+  channel=${channel,,}
+  bin=$(type -P "$bin" || printf '%s' "$bin")
+  if said=$("$bin" chat say "$channel" "Started claude worker on ${key}" --issue "$key" --json) &&
+    [[ "$said" =~ \"id\":[[:space:]]*([0-9]+) ]]; then
+    thread=${BASH_REMATCH[1]}
+    export DRIP_THREAD_ID=$thread
+  else
+    printf 'drip-work: could not start a thread in #%s; permissions are asked outside one\n' "$channel" >&2
+  fi
+  permit=$(quote_cmd "$bin" permit --hook --channel "$channel" --issue "$key" --timeout "$permit_wait")
+  if [ -n "$thread" ]; then
+    permit+=" --thread ${thread}"
+    # Against the commit it starts from, because a worker commits its changes.
+    if base=$(git -C "$root" rev-parse --verify --quiet HEAD); then
+      diff="d=\$($(quote_cmd git -C "$root" diff --no-color --no-ext-diff "$base")); if [ -n \"\$d\" ]; then printf '%s\\n' \"\$d\" | $(quote_cmd "$bin" chat diff "$thread" --file -) >/dev/null; fi"
+    fi
+  fi
+  settings="${root}/.blood/tmp/drip-claude-hooks.json"
+  if mkdir -p "${settings%/*}" && permit_settings "$permit" "$diff" >"$settings"; then
+    exec "$claude" --settings "$settings" "$@"
+  fi
+  printf 'drip-work: cannot write %s, so permissions are not asked in drip chat\n' "$settings" >&2
+  exec "$claude" "$@"
+}
+
+# How the launcher calls itself inside `drip run`; not for use by hand.
+if [ "${1:-}" = "__permit-chat" ]; then
+  shift
+  permit_chat_exec "$@"
+fi
+
 # Resolve repository root relative to this script so invocation needs zero caller PATH setup.
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null || (cd -- "$script_dir/.." && pwd -P))
@@ -355,6 +439,7 @@ keep_bot=0
 extra_prompt=
 prompt_file=
 allow_empty_body=0
+permit_chat=
 if [ -n "${DRIP_BIN:-}" ]; then
   drip_bin=$DRIP_BIN
 elif [ -x "${repo_root}/.drip/drip" ]; then
@@ -440,6 +525,8 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || die "--prompt-file needs a value"
       prompt_file=$2; shift 2 ;;
     --prompt-file=?*) prompt_file=${1#*=}; shift ;;
+    --permit-chat) permit_chat=1; shift ;;
+    --no-permit-chat) permit_chat=0; shift ;;
     --allow-empty-body) allow_empty_body=1; shift ;;
     --bin)
       [ $# -ge 2 ] && [ -n "$2" ] || die "--bin needs a value"
@@ -480,6 +567,12 @@ case "$harness" in
     die "unsupported harness '$harness'; expected one of: claude, codex, agy, omp, cmd"
     ;;
 esac
+
+if [ "$harness" != claude ]; then
+  if [ "$permit_chat" = 1 ]; then die "--permit-chat is only used with --harness claude"; fi
+  permit_chat=0
+fi
+permit_chat=${permit_chat:-1}
 
 if [ -n "$prompt_file" ]; then
   if [ -n "$extra_prompt" ]; then die "pass either --prompt or --prompt-file, not both"; fi
@@ -708,6 +801,10 @@ else
       harness_argv=(env "DRIP_TASK_PROMPT=${task_prompt}" bash -lc "$custom_cmd")
       ;;
   esac
+fi
+
+if [ "$permit_chat" -eq 1 ]; then
+  harness_argv=(bash "${script_dir}/$(basename -- "${BASH_SOURCE[0]}")" __permit-chat "$key" "$drip_bin" "${harness_argv[@]}")
 fi
 
 bot_name="${harness}-${key}"

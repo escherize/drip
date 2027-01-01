@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Automated test suite for scripts/drip-work.sh covering --hc mode (claude, codex, agy, omp, cmd),
 # legacy non---hc modes, env stripping, BLOOD_CC/BLOOD_JOBS/TMPDIR, Codex worktree pre-trust,
-# hc space auto-detection, PATH hygiene, --prompt-file, the empty-description guard, argument validation, and syntax/shellcheck checks.
+# hc space auto-detection, PATH hygiene, --prompt-file, the empty-description guard, --permit-chat, argument validation, and syntax/shellcheck checks.
 
 set -euo pipefail
 
@@ -157,12 +157,12 @@ base_env=(
 )
 
 # 2. Legacy non---hc dry-run: claude (unattended & interactive), codex, agy, omp, cmd
-out=$("${base_env[@]}" bash "$script" DRIP-101 --harness claude --dry-run)
+out=$("${base_env[@]}" bash "$script" DRIP-101 --harness claude --no-permit-chat --dry-run)
 assert_contains "$out" "tmpdir: <worktree>/.blood/tmp (created and exported by drip run --worktree)" "legacy claude unattended tmpdir policy"
 assert_contains "$out" "run cmd: ${mock_bin}/drip run DRIP-101 --as-bot claude-DRIP-101 --worktree -- claude -p --permission-mode bypassPermissions --no-session-persistence" "legacy claude unattended command"
 assert_not_contains "$out" "hc run" "legacy claude does not invoke hc run"
 
-out=$("${base_env[@]}" bash "$script" DRIP-102 --harness claude --interactive --base main --worktree "${fixture}/wt/DRIP-102" --ttl 20m --cap-ttl 4h --rights read,write,claim --prompt "Custom task" --dry-run)
+out=$("${base_env[@]}" bash "$script" DRIP-102 --harness claude --no-permit-chat --interactive --base main --worktree "${fixture}/wt/DRIP-102" --ttl 20m --cap-ttl 4h --rights read,write,claim --prompt "Custom task" --dry-run)
 assert_contains "$out" "--worktree --base main --worktree-dir ${fixture}/wt --ttl 20m --cap-ttl 4h --rights read\\,write\\,claim -- claude " "legacy claude interactive with all flags"
 assert_contains "$out" "Custom task" "legacy --prompt appended"
 assert_not_contains "$out" "--permission-mode bypassPermissions" "legacy claude interactive omits -p/bypassPermissions"
@@ -461,6 +461,103 @@ if [ -e "${fixture}/drip-log.txt" ]; then fail "--dry-run called drip"; else pas
 guard_run "${hc_launch[@]}" --profile bot-drip-hq --url http://127.0.0.1:1
 assert_eq "$guard_status" "0" "--hc launches an issue that has a description"
 assert_eq "$(cat "${fixture}/drip-log.txt")" "--url http://127.0.0.1:1 --profile bot-drip-hq show DRIP-261 --json" "the check reads the issue with the caller's --url and --profile"
+
+# 9b. --permit-chat: on for claude only, and what it does inside drip run
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc --dry-run)
+wired=" -- bash ${script} __permit-chat DRIP-261 ${mock_bin}/drip "
+assert_contains "$out" "${wired}${mock_bin}/claude --permission-mode auto " "--hc claude asks in drip chat unless told not to"
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness claude --permit-chat --dry-run)
+assert_contains "$out" "${wired}claude -p --permission-mode bypassPermissions" "--permit-chat leaves the permission mode alone"
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc --no-permit-chat --dry-run)
+assert_contains "$out" " -- ${mock_bin}/claude --permission-mode auto " "--no-permit-chat starts claude directly"
+out=$("${base_env[@]}" bash "$script" DRIP-261 --harness codex --hc --dry-run)
+assert_not_contains "$out" "__permit-chat" "codex is not wired to drip chat"
+assert_fails "rejects --permit-chat with another harness" "${base_env[@]}" bash "$script" DRIP-261 --harness codex --permit-chat --dry-run
+
+# A drip that runs the worker's command as `drip run` does, and keeps what the chat commands got.
+chat_bin="${fixture}/chat bin"
+mkdir -p "$chat_bin"
+cat > "${chat_bin}/drip" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${1:-}" = run ]; then
+  while [ "$1" != "--" ]; do shift; done
+  shift
+  if [ -z "${MOCK_NO_TOKEN:-}" ]; then export DRIP_TOKEN=drip_mock DRIP_URL=http://127.0.0.1:1; fi
+  "$@" &
+  echo "$!" > "$CHAT_LOG.pid"
+  wait "$!"
+  exit
+fi
+printf '%s\n' "$*" >> "$CHAT_LOG"
+case "$1 $2" in
+  "chat say")
+    if [ -n "${MOCK_SAY_FAIL:-}" ]; then echo "drip: no such route" >&2; exit 3; fi
+    printf '{"id":42,"channel":"drip","thread_id":null,"author_id":"p_1"}\n' ;;
+  "chat diff") cat > "$CHAT_LOG.diff" ;;
+esac
+MOCK
+cat > "${chat_bin}/claude" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$CHAT_LOG.claude-pid"
+printf '%s\0' "$@" > "$CHAT_LOG.args"
+printf '%s' "${DRIP_THREAD_ID:-}" > "$CHAT_LOG.thread"
+exit 7
+MOCK
+chmod +x "${chat_bin}/drip" "${chat_bin}/claude"
+chat_work="${fixture}/chat \"work\""
+mkdir -p "$chat_work"
+git -C "$chat_work" init -q
+git -C "$chat_work" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m start
+chat_log="${fixture}/chat.log"
+chat_settings="${chat_work}/.blood/tmp/drip-claude-hooks.json"
+# chat_run [VAR=VALUE]... : a launch without --hc; sets chat_status, chat_out and chat_args.
+chat_run() {
+  rm -rf "${chat_work}/.blood" "$chat_log" "$chat_log".*
+  chat_status=0
+  chat_out=$(cd -- "$chat_work" && "${base_env[@]}" "PATH=${chat_bin}:/usr/bin:/bin" "DRIP_BIN=${chat_bin}/drip" "CHAT_LOG=${chat_log}" "$@" \
+    bash "$script" DRIP-261 --harness claude --interactive --no-worktree --allow-empty-body 2>&1) || chat_status=$?
+  mapfile -d '' -t chat_args < "${chat_log}.args"
+}
+# setting EVENT FIELD prints a field of the one hook for EVENT, or of its matcher.
+setting() {
+  python3 -c 'import json,sys
+entry = json.load(open(sys.argv[1]))["hooks"].get(sys.argv[2], [{"hooks": [{}]}])[0]
+print({**entry, **entry["hooks"][0]}.get(sys.argv[3], ""))' "$chat_settings" "$1" "$2"
+}
+
+chat_run
+assert_eq "$chat_status" "7" "--permit-chat keeps claude's exit status"
+assert_eq "$(cat "${chat_log}.claude-pid")" "$(cat "${chat_log}.pid")" "claude replaces the wrapper, so signals from drip run reach it"
+assert_eq "$(cat "$chat_log")" "chat say drip Started claude worker on DRIP-261 --issue DRIP-261 --json" "the worker starts a thread linked to its issue"
+assert_eq "${chat_args[0]} ${chat_args[1]}" "--settings ${chat_settings}" "claude gets the generated settings"
+assert_contains "${chat_args[2]}" "You are working on drip issue DRIP-261." "claude still gets its prompt"
+assert_eq "$(cat "${chat_log}.thread")" "42" "claude gets DRIP_THREAD_ID"
+assert_eq "$(setting PermissionRequest timeout)" "330" "the hook outlives the 300 s wait"
+# shellcheck disable=SC2016
+assert_eq "$(setting PermissionRequest matcher)" '^(?!(AskUserQuestion|ExitPlanMode)$)' "questions and plans stay in the terminal"
+assert_not_contains "$(cat "$chat_settings")" "PreToolUse" "no hook runs on every tool call"
+: > "$chat_log"
+env "CHAT_LOG=${chat_log}" sh -c "$(setting PermissionRequest command)"
+assert_eq "$(cat "$chat_log")" "permit --hook --channel drip --issue DRIP-261 --timeout 300 --thread 42" "the hook command survives JSON and the shell, and asks in the thread"
+: > "$chat_log"
+env "CHAT_LOG=${chat_log}" sh -c "$(setting SessionEnd command)"
+assert_eq "$(cat "$chat_log")" "" "without changes no diff is posted"
+printf 'committed\n' > "${chat_work}/a.txt"
+git -C "$chat_work" add a.txt
+git -C "$chat_work" -c user.name=t -c user.email=t@example.com commit -q -m change
+env "CHAT_LOG=${chat_log}" sh -c "$(setting SessionEnd command)"
+assert_eq "$(cat "$chat_log")" "chat diff 42 --file -" "the end of a session posts a diff to the thread"
+assert_contains "$(cat "${chat_log}.diff")" "+committed" "the diff has what the worker committed"
+
+chat_run MOCK_SAY_FAIL=1
+assert_eq "$chat_status" "7" "claude starts although the thread could not"
+assert_contains "$chat_out" "could not start a thread in #drip" "a thread that could not start is reported"
+assert_not_contains "$(cat "$chat_settings")" "--thread" "without a thread the hook names none"
+assert_eq "$(setting SessionEnd command)" "" "without a thread there is no diff to post"
+chat_run MOCK_NO_TOKEN=1
+assert_eq "$chat_status" "7" "claude starts without a token"
+assert_not_contains "${chat_args[*]}" "--settings" "without a token nothing is wired"
+if [ -e "$chat_log" ]; then fail "without a token drip chat was called"; else pass "without a token nothing is posted"; fi
 
 # 10. Validation / error cases
 assert_fails "rejects --hc-space without --hc" "${base_env[@]}" bash "$script" DRIP-261 --harness claude --hc-space sp1 --dry-run

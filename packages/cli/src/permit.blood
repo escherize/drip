@@ -18,11 +18,21 @@ priv fn permit(s: Server, inv: Invocation, as_json: bool) -> Reply
         return chat_answer(chat_doc(text)?, as_json)
     }
     let timeout = duration_option(inv, "--timeout")? ?? 300
-    let input = if inv.has("--hook") { body_from_stdin()? } else { "" }
-    let body = permit_body(inv, input)?
+    if inv.has("--hook") { return permit_hook(s, inv, timeout, body_from_stdin()?)? }
+    permit_answer(await_permission(s, ask_permission(s, permit_body(inv)?)?, timeout)?, as_json)?
+}
+
+/// Posts a request and returns it as the server keeps it.
+priv fn ask_permission(s: Server, body: str) -> std.json.Value needs { http.Call } fails { CliError } {
     let v = chat_doc(s.send(.Post, "/permissions", body, .None)?)?
+    if field_text(v, "id").is_empty() { fail CliError.of(.Failed, "bad_response", "missing permission id") }
+    v
+}
+
+/// Holds on until somebody decides on `asked` or `timeout` seconds are over, and returns it as it is then.
+priv fn await_permission(s: Server, asked: std.json.Value, timeout: u64) -> std.json.Value needs { http.Call, std.sys.Clock } fails { CliError } {
+    let v = asked.clone()
     let id = field_text(v, "id")
-    if id.is_empty() { fail CliError.of(.Failed, "bad_response", "missing permission id") }
     let escaped = ""
     std.enc.push_percent(mut escaped, id, .Component)
     let deadline = deadline_in(timeout)
@@ -32,51 +42,182 @@ priv fn permit(s: Server, inv: Invocation, as_json: bool) -> Reply
         v = chat_doc(s.hold("/permissions/${escaped}/wait?timeout=${secs}", secs)?)?
         if field_text(v, "id") != id { fail CliError.of(.Failed, "bad_response", "permission ID changed") }
     }
-    permit_answer(v, inv.has("--hook"), as_json)?
+    v
 }
 
-priv fn permit_body(inv: Invocation, input: str) -> str fails { CliError } {
+priv fn permit_body(inv: Invocation) -> str fails { CliError } {
+    let .Some(tool) = inv.value("--tool") else { fail CliError.usage("expected --tool NAME --cmd CMD or --hook") }
+    let .Some(cmd) = inv.value("--cmd") else { fail CliError.usage("expected --cmd CMD") }
+    let fields = permit_fields(inv)?
+    fields.insert("tool_name", tool.clone())
+    fields.insert("command", cmd.clone())
+    if inv.value("--cwd") is .Some(dir) { fields.insert("cwd", dir.clone()) }
+    chat_body(fields, inv)?
+}
+
+/// Where a request goes and why, which the options say for a hook too.
+priv fn permit_fields(inv: Invocation) -> Map<str, str> fails { CliError } {
     let fields: Map<str, str> = Map.new()
     fields.insert("channel", chat_channel(inv.value("--channel") ?? "hq")?)
     if inv.value("--issue") is .Some(k) { fields.insert("issue_key", k.clone()) }
     if inv.value("--reason") is .Some(r) { fields.insert("reason", r.clone()) }
-    if inv.has("--hook") {
-        if inv.has("--tool") || inv.has("--cmd") || inv.has("--cwd") { fail CliError.usage("--hook reads the tool, input and cwd from stdin") }
-        let doc = std.json.Value.parse(input) catch { _ => fail CliError.usage("expected PreToolUse JSON") }
-        if doc.get_view("hook_event_name").is_some() && field_text(doc, "hook_event_name") != "PreToolUse" { fail CliError.usage("expected PreToolUse") }
-        let .Some(tool) = text_member(.Some(doc.clone()), "tool_name") else { fail CliError.usage("missing tool_name") }
-        let .Some(args) = doc.get_view("tool_input") else { fail CliError.usage("missing tool_input") }
-        if !args.is_object() { fail CliError.usage("expected tool_input object") }
-        fields.insert("tool_name", tool.clone())
-        fields.insert("command", if tool == "Bash" && args.len() == 1 && args.get_view("command") is .Some(c) && c.as_str() is .Some(cmd) { cmd.clone() } else { args.encode() })
-        fields.insert("cwd", field_text(doc, "cwd"))
-    } else {
-        let .Some(tool) = inv.value("--tool") else { fail CliError.usage("expected --tool NAME --cmd CMD or --hook") }
-        let .Some(cmd) = inv.value("--cmd") else { fail CliError.usage("expected --cmd CMD") }
-        fields.insert("tool_name", tool.clone())
-        fields.insert("command", cmd.clone())
-        if inv.value("--cwd") is .Some(dir) { fields.insert("cwd", dir.clone()) }
+    fields
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claude Code hooks
+// ---------------------------------------------------------------------------------------------
+
+/// The Claude Code event that `drip permit --hook` answers. The two read alike and answer differently.
+@derive(Copy, Eq)
+priv enum HookEvent {
+    /// Before every tool call, whether or not Claude Code would ask about it.
+    PreToolUse
+    /// Only when Claude Code is about to ask a person. Without an answer from the hook, it does.
+    PermissionRequest
+}
+
+/// What Claude Code writes to the hook's stdin.
+priv struct HookInput {
+    event: HookEvent
+    doc: std.json.Value
+}
+
+priv fn hook_input(text: str) -> HookInput fails { CliError } {
+    let doc = std.json.Value.parse(text) catch { _ => fail CliError.usage("expected the JSON of a Claude Code hook on stdin") }
+    let event: HookEvent = match if doc.get_view("hook_event_name").is_some() { field_text(doc, "hook_event_name") } else { "PreToolUse" } {
+        "PreToolUse" => .PreToolUse,
+        "PermissionRequest" => .PermissionRequest,
+        _ => fail CliError.usage("expected hook_event_name PreToolUse or PermissionRequest"),
     }
+    HookInput { event, doc }
+}
+
+/// Asks about the tool call that `text` describes, and answers for Claude Code.
+///
+/// Once the request is posted, whatever ends the wait without an allowance is a denial. If it cannot
+/// be posted nobody was asked: a `PermissionRequest` then gets no decision, so that Claude Code asks in
+/// its own way (and without a terminal denies), and a `PreToolUse` is denied.
+priv fn permit_hook(s: Server, inv: Invocation, timeout: u64, text: str) -> Reply needs { http.Call, std.sys.Clock } fails { CliError } {
+    let input = hook_input(text)?
+    let asked = match try post_hook(s, inv, input) {
+        .Ok(v) => v,
+        .Err(e) => return unasked(input.event, e),
+    }
+    match try settle_hook(s, input.event, asked, timeout) {
+        .Ok(r) => r,
+        .Err(e) => hook_answer(input.event, false, "drip lost the permission request while waiting: ${e.message}"),
+    }
+}
+
+priv fn settle_hook(s: Server, event: HookEvent, asked: std.json.Value, timeout: u64) -> Reply needs { http.Call, std.sys.Clock } fails { CliError } {
+    hook_decision(event, await_permission(s, asked, timeout)?)?
+}
+
+priv fn post_hook(s: Server, inv: Invocation, input: HookInput) -> std.json.Value needs { http.Call } fails { CliError } {
+    ask_permission(s, hook_body(inv, input.doc)?)?
+}
+
+/// The answer to `event` when `e` kept the request from being posted.
+priv fn unasked(event: HookEvent, e: CliError) -> Reply {
+    if event == .PreToolUse { return hook_answer(event, false, "drip could not ask for permission: ${e.message}") }
+    Reply { out: "", notes: [Note.of(e.code, "could not ask in drip chat, so Claude Code decides: ${e.message}")], status: 1 }
+}
+
+priv fn hook_body(inv: Invocation, doc: std.json.Value) -> str fails { CliError } {
+    if inv.has("--tool") || inv.has("--cmd") || inv.has("--cwd") { fail CliError.usage("--hook reads the tool, input and cwd from stdin") }
+    let .Some(tool) = text_member(.Some(doc.clone()), "tool_name") else { fail CliError.usage("missing tool_name") }
+    let .Some(args) = doc.get_view("tool_input") else { fail CliError.usage("missing tool_input") }
+    let fields = permit_fields(inv)?
+    let (command, why) = tool_summary(args.to_owned())?
+    if !fields.contains("reason") && !why.is_empty() { fields.insert("reason", why.clone()) }
+    fields.insert("tool_name", tool.clone())
+    fields.insert("command", command.clone())
+    fields.insert("cwd", field_text(doc, "cwd"))
     chat_body(fields, inv)?
 }
 
-priv fn hook_answer(allowed: bool, reason: str) -> Reply {
-    let decision = if allowed { "allow" } else { "deny" }
-    reply("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"${decision}\",\"permissionDecisionReason\":${std.json.encode<str>(reason)}}}\n")
+/// What a person is shown of a tool's input: its main argument as plain text, any others as JSON on the
+/// line below, and apart from them the description that the agent gave. Nothing is left out, since
+/// whoever allows the call allows all of it.
+priv fn tool_summary(args: std.json.Value) -> (str, str) fails { CliError } {
+    let .Object { keys, values } = args else { fail CliError.usage("expected tool_input object") }
+    let main = ""
+    for name in ["command", "file_path", "pattern", "url"] {
+        if args.get_view(name) is .Some(v) && v.as_str() is .Some(text) && !text.trim().is_empty() {
+            main = name.clone()
+            break
+        }
+    }
+    if main.is_empty() { return (args.encode(), "") }
+    let why = ""
+    let rest: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() {
+        if keys[i] == main { continue }
+        if keys[i] == "description" && values[i].as_str() is .Some(text) {
+            why = text.clone()
+            continue
+        }
+        rest.insert(keys[i].clone(), values[i].clone())
+    }
+    let out = field_text(args, main)
+    if !rest.is_empty() { out.push("\n${std.json.encode<Map<str, std.json.Value>>(rest)}") }
+    (out, why)
 }
 
-priv fn permit_answer(v: std.json.Value, hook: bool, as_json: bool) -> Reply fails { CliError } {
-    let status = field_text(v, "status")
-    let code: u8 = match status {
+priv fn hook_answer(event: HookEvent, allowed: bool, reason: str) -> Reply {
+    let word = if allowed { "allow" } else { "deny" }
+    let why = std.json.encode<str>(reason)
+    let answer = match event {
+        .PreToolUse => "\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"${word}\",\"permissionDecisionReason\":${why}",
+        // Only a denial has a message.
+        .PermissionRequest => {
+            let message = if allowed { "" } else { ",\"message\":${why}" }
+            "\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"${word}\"${message}}"
+        },
+    }
+    reply("{\"hookSpecificOutput\":{${answer}}}\n")
+}
+
+priv fn hook_decision(event: HookEvent, v: std.json.Value) -> Reply fails { CliError } {
+    let code = permit_status(v)?
+    let note = field_text(v, "decision_note")
+    let reason = if code == 5 {
+        "Permission timed out: nobody answered in drip chat"
+    } else if !note.is_empty() {
+        note.clone()
+    } else if code == 2 {
+        "Denied in drip chat"
+    } else {
+        field_text(v, "status")
+    }
+    // `allow_session` allows this call only: nobody was shown a rule that would cover later ones.
+    hook_answer(event, code == 0, reason)
+}
+
+/// The answer of a hook that failed with `e` before it read stdin, so before it could ask anybody.
+priv fn hook_failure(e: CliError) -> Reply needs { std.sys.Stdio } {
+    let event: HookEvent = match try hook_failure_input() {
+        .Ok(input) => input.event,
+        .Err(_) => .PreToolUse,
+    }
+    unasked(event, e)
+}
+
+priv fn hook_failure_input() -> HookInput needs { std.sys.Stdio } fails { CliError } { hook_input(body_from_stdin()?)? }
+
+/// The exit status for a request as it stands.
+priv fn permit_status(v: std.json.Value) -> u8 fails { CliError } {
+    match field_text(v, "status") {
         "allow_once" | "allow_session" => 0,
         "deny" => 2,
         "pending" => 5,
         _ => fail CliError.of(.Failed, "bad_response", "unknown permission status"),
     }
-    if hook {
-        let note = field_text(v, "decision_note")
-        return hook_answer(code == 0, if code == 5 { "Permission timed out" } else if note.is_empty() { status.clone() } else { note.clone() })
-    }
+}
+
+priv fn permit_answer(v: std.json.Value, as_json: bool) -> Reply fails { CliError } {
+    let code = permit_status(v)?
     let r = chat_answer(v, as_json)
     r.status = code
     r
