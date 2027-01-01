@@ -1,6 +1,6 @@
 # Move a drip server to Fly.io
 
-You end up with one always-on Fly machine in `ord` serving drip over HTTPS, its database on a persistent volume, every event and attachment carried over, and your CLI profiles pointing at it.
+You end up with one always-on Fly machine in `sjc` serving drip over HTTPS, its database on a persistent volume, every event and attachment carried over, and your CLI profiles pointing at it.
 
 The repository root has the two files this uses: [`Dockerfile`](https://github.com/escherize/drip/blob/main/Dockerfile) installs a released binary after checking it against the release's `SHA256SUMS.txt`, and [`fly.toml`](https://github.com/escherize/drip/blob/main/fly.toml) describes the machine.
 
@@ -23,7 +23,7 @@ export SRC_DB=$HOME/.local/share/drip/drip.db   # the old server's --db
 
 ```sh
 fly apps create "$APP"
-fly volumes create drip_data --app "$APP" --region ord --size 1 --yes
+fly volumes create drip_data --app "$APP" --region sjc --size 1 --yes
 ```
 
 Create exactly one volume. SQLite has one writer, so this app never runs a second machine.
@@ -33,7 +33,7 @@ Create exactly one volume. SQLite has one writer, so this app never runs a secon
 A volume can be written only through a machine that mounts it. This temporary one does nothing else, so drip never starts on an empty volume and founds a new workspace there.
 
 ```sh
-fly machine run --app "$APP" --region ord --name drip-loader --restart no \
+fly machine run --app "$APP" --region sjc --name drip-loader --restart no \
   --volume drip_data:/data debian:trixie-slim sleep infinity
 fly machine list --app "$APP"
 export LOADER=...   # the ID of drip-loader
@@ -87,7 +87,7 @@ fly logs --app "$APP" --no-tail
 export NEW=https://$APP.fly.dev
 read -rs TOKEN                           # paste your token; it is not shown
 
-curl -fsS "$NEW/api/v1/health"           # {"status":"ok","version":"0.10.5"}
+curl -fsS "$NEW/api/v1/health"           # {"status":"ok","version":"0.10.6"}
 curl -sI "http://$APP.fly.dev/"          # a redirect to https://
 
 # The same event count, head and root as in step 4
