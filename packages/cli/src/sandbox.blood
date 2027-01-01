@@ -1,0 +1,267 @@
+/// drip.cli — The sandbox that `drip run --sandbox` starts a command in.
+///
+/// `build_bwrap_argv` and `build_container_argv` are pure: they turn a `SandboxSpec` into a command
+/// line. `wrap_sandbox_command` first completes the spec with what this host has.
+///
+/// The sandbox keeps agents on one machine from writing over each other and the host. It is no
+/// boundary against hostile code: under bwrap the host's files stay readable and its sockets reachable.
+namespace drip.cli
+
+/// What runs the command.
+@derive(Copy, Eq, Show)
+pub enum SandboxMode {
+    /// The first of bwrap, podman and docker that this host has.
+    Auto
+    Bwrap
+    Podman
+    Docker
+    /// No sandbox.
+    None
+}
+
+/// What a sandboxed command may reach. Callers set the first five fields; `wrap_sandbox_command`
+/// works out the others.
+pub struct SandboxSpec {
+    pub mode: SandboxMode = .None
+    /// Without any network, the host's loopback included.
+    pub offline: bool = false
+    /// Where the command runs, and may write.
+    pub workdir: str = "."
+    /// More existing paths it may write.
+    pub extra_rw: Vec<str> = []
+    /// The image for podman and docker; `.None` is `SANDBOX_IMAGE`.
+    pub image: Option<str> = .None
+    /// The repository's common git directory, when it lies outside `workdir`.
+    pub git_dir: Option<str> = .None
+    /// Paths inside writable ones that stay read-only.
+    pub read_only: Vec<str> = []
+    /// Writable caches and harness state of this user. A container has its own home and gets none.
+    pub caches: Vec<str> = []
+    /// Whether the kernel lets bwrap make a PID namespace.
+    pub unshare_pid: bool = true
+    /// Whether `TMPDIR` names a place the sandbox does not have.
+    pub drop_tmpdir: bool = false
+    /// Names of the variables handed to a container, which starts without this environment.
+    pub env_names: Vec<str> = []
+}
+
+/// Spelled out in full, because podman may ask which registry a short name means.
+priv const SANDBOX_IMAGE: str = "docker.io/library/debian:bookworm-slim"
+
+/// What toolchains and harnesses write below the home directory.
+priv const HOME_STATE: [str; 8] = [".cache/blood", ".blood", ".codex", ".claude", ".claude.json", ".gemini", ".omp", ".config/drip"]
+
+pub fn SandboxMode.parse(raw: str) -> SandboxMode fails { CliError } {
+    match raw {
+        "auto" => .Auto,
+        "bwrap" => .Bwrap,
+        "podman" => .Podman,
+        "docker" => .Docker,
+        "none" => .None,
+        _ => fail CliError.usage("--sandbox must be auto, bwrap, podman, docker or none, not '${raw}'"),
+    }
+}
+
+/// Whether `path` is `dir` or below it; both absolute and normalized.
+priv fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with("${dir}/") }
+
+/// Where `path` really is, if it exists. `Fs.resolve` alone also answers for a missing one.
+priv fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    (try std.sys.Fs.resolve(path)).ok()
+}
+
+/// Every path the command may write.
+priv fn writable_paths(spec: SandboxSpec) -> Vec<str> {
+    let out: Vec<str> = [spec.workdir.clone()]
+    if spec.git_dir is .Some(g) { out.push(g.clone()) }
+    for p in spec.caches { out.push(p.clone()) }
+    for p in spec.extra_rw { out.push(p.clone()) }
+    out
+}
+
+/// The bwrap flags that do not depend on what the command may write.
+priv fn bwrap_base(spec: SandboxSpec) -> Vec<str> {
+    let out: Vec<str> = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent"]
+    if spec.unshare_pid { out.push("--unshare-pid") }
+    if spec.offline { out.push("--unshare-net") }
+    out
+}
+
+/// The command line that runs `cmd` under bwrap: the host read-only, an empty `/tmp`, and the
+/// writable paths of `spec`. Later mounts cover earlier ones, so a workdir below `/tmp` works.
+pub fn build_bwrap_argv(spec: SandboxSpec, cmd: Vec<str>) -> Vec<str> {
+    let out = bwrap_base(spec)
+    for p in writable_paths(spec) { out.append_move(["--bind", p.clone(), p.clone()]) }
+    for p in spec.read_only { out.append_move(["--ro-bind", p.clone(), p.clone()]) }
+    if spec.drop_tmpdir { out.append_move(["--unsetenv", "TMPDIR"]) }
+    out.append_move(["--chdir", spec.workdir.clone(), "--"])
+    out.append_move(cmd.clone())
+    out
+}
+
+/// The command line that runs `cmd` in a fresh container of `engine`, `podman` or `docker`.
+/// Variables go by name only, which keeps tokens out of process listings.
+pub fn build_container_argv(engine: str, spec: SandboxSpec, cmd: Vec<str>) -> Vec<str> {
+    // SELinux would otherwise refuse the mounts, and relabelling them would change the host's files.
+    let out: Vec<str> = [engine.clone(), "run", "--rm", "--init", "--interactive", "--security-opt", "label=disable"]
+    // The host's network, as under bwrap, so that a drip server on its loopback can be reached.
+    out.push(if spec.offline { "--network=none" } else { "--network=host" })
+    for p in writable_paths(spec) { out.append_move(["-v", "${p}:${p}"]) }
+    for p in spec.read_only { out.append_move(["-v", "${p}:${p}:ro"]) }
+    for n in spec.env_names { out.append_move(["--env", n.clone()]) }
+    out.append_move(["-w", spec.workdir.clone(), spec.image.clone() ?? SANDBOX_IMAGE])
+    out.append_move(cmd.clone())
+    out
+}
+
+/// How long bwrap gets to show that it works, in nanoseconds.
+priv const PROBE_NS: u64 = 10_000_000_000
+
+/// `spec` for bwrap, with a PID namespace if this host allows one. `.None` if bwrap is missing or
+/// does not work: some kernels and containers do not let it make the namespaces it needs.
+priv fn bwrap_spec(spec: SandboxSpec) -> Option<SandboxSpec> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = std.sys.which("bwrap", .BinaryOnly) else { return .None }
+    for unshare_pid in [true, false] {
+        let s = SandboxSpec { mode: .Bwrap, unshare_pid, ..spec.clone() }
+        let argv = bwrap_base(s)
+        argv[0] = program.clone()
+        argv.push("true")
+        let probe = capture_command(argv)
+        probe.timeout_ns = PROBE_NS
+        if (try std.sys.Process.run_status(probe)).ok() is .Some(out) && status_of(out.status) == 0 { return .Some(s) }
+    }
+    .None
+}
+
+priv fn installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.which(program, .BinaryOnly) is .Some(_) }
+
+priv fn missing_backend(program: str, hint: str) -> CliError {
+    CliError.of(.NotFound, "sandbox_not_found", "--sandbox ${program} needs '${program}', which is not on PATH").hinted(.Some(hint.clone()))
+}
+
+/// `spec` with a backend that this host has in place of `.Auto`.
+priv fn with_backend(spec: SandboxSpec) -> SandboxSpec needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    match spec.mode {
+        .None => spec.clone(),
+        .Bwrap => {
+            if !installed("bwrap") { fail missing_backend("bwrap", "install bubblewrap (Linux only), or use --sandbox podman or --sandbox docker") }
+            let .Some(s) = bwrap_spec(spec) else {
+                fail CliError.of(.Failed, "sandbox_unusable", "bwrap is installed but cannot create a sandbox here")
+                    .hinted(.Some("allow unprivileged user namespaces, or use --sandbox podman or --sandbox docker"))
+            }
+            s
+        },
+        .Podman => {
+            if !installed("podman") { fail missing_backend("podman", "install podman, or use --sandbox auto to take what is there") }
+            spec.clone()
+        },
+        .Docker => {
+            if !installed("docker") { fail missing_backend("docker", "install docker, or use --sandbox auto to take what is there") }
+            spec.clone()
+        },
+        .Auto => {
+            if bwrap_spec(spec) is .Some(s) { return s.clone() }
+            if installed("podman") { return SandboxSpec { mode: .Podman, ..spec.clone() } }
+            if installed("docker") { return SandboxSpec { mode: .Docker, ..spec.clone() } }
+            fail CliError.of(.NotFound, "sandbox_not_found", "--sandbox auto found no working bwrap, podman or docker on PATH")
+                .hinted(.Some("install bubblewrap (Linux), podman or docker, or run without --sandbox"))
+        },
+    }
+}
+
+/// Settles what does not depend on the workdir, so that `drip run` can refuse before it takes a lease.
+priv fn resolve_sandbox(spec: SandboxSpec) -> SandboxSpec needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    if spec.mode is .None {
+        if spec.offline { fail CliError.usage("--offline requires --sandbox auto, bwrap, podman or docker") }
+        return spec.clone()
+    }
+    let extra_rw: Vec<str> = []
+    for raw in spec.extra_rw {
+        let .Some(path) = real_path(raw) else { fail CliError.usage("--sandbox-rw '${raw}' does not exist") }
+        if path == "/" { fail CliError.usage("--sandbox-rw / would leave nothing sandboxed") }
+        extra_rw.push(path)
+    }
+    with_backend(SandboxSpec { extra_rw, ..spec.clone() })?
+}
+
+/// `spec` with the git directory its workdir needs. Hooks, config and a worktree's `.git` file stay
+/// read-only: what they say is run by git on the host, outside the sandbox.
+priv fn with_git(spec: SandboxSpec) -> SandboxSpec needs { std.sys.Fs, std.sys.Process } {
+    let s = spec.clone()
+    let .Some(found) = (try run_git(s.workdir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).ok() else { return s }
+    if !found.ok { return s }
+    let .Some(common) = real_path(found.stdout.trim()) else { return s }
+    if !is_within(common, s.workdir) { s.git_dir = .Some(common.clone()) }
+    for name in ["hooks", "config"] {
+        let path = std.path.join(common, name)
+        if std.sys.Fs.exists(path) ?? false { s.read_only.push(path) }
+    }
+    let link = std.path.join(s.workdir, ".git")
+    if (try std.sys.Fs.lstat(link)).ok() is .Some(st) && st.kind is .File { s.read_only.push(link) }
+    s
+}
+
+/// The home directory's caches and harness state that exist on this host.
+priv fn home_state(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for rel in HOME_STATE {
+        if real_path(std.path.join(home, rel)) is .Some(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// The command line that runs `cmd` in the sandbox `spec` describes, or `cmd` itself for `.None`.
+///
+/// `env_vars` is the environment the caller then starts it with. Of that, a container gets the
+/// `DRIP_*` variables, and `TMPDIR` if it lies in a writable path.
+pub fn wrap_sandbox_command(spec: SandboxSpec, cmd: Vec<str>, env_vars: Vec<(str, str)>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let settled = resolve_sandbox(spec)?
+    if settled.mode is .None { return cmd.clone() }
+    let .Some(workdir) = real_path(spec.workdir) else { fail CliError.of(.NotFound, "no_workdir", "the sandbox directory ${spec.workdir} does not exist") }
+    settled.workdir = workdir
+    if settled.workdir is "/" | "/tmp" {
+        fail CliError.usage("--sandbox cannot make ${settled.workdir} the writable directory").hinted(.Some("run from a project directory, or add --worktree"))
+    }
+    let s = with_git(settled)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let tmpdir = ""
+    for v in env_vars {
+        if v.0 == "HOME" { home = v.1.clone() }
+        if v.0 == "TMPDIR" { tmpdir = v.1.clone() }
+        if v.0.starts_with("DRIP_") { s.env_names.push(v.0.clone()) }
+    }
+    if s.mode is .Bwrap && home.starts_with("/") { s.caches = home_state(home) }
+    let kept = writable_paths(s).any({ p => is_within(tmpdir, p) })
+    if kept { s.env_names.push("TMPDIR") }
+    s.drop_tmpdir = !tmpdir.is_empty() && !kept
+    let engine = match s.mode {
+        .Podman => "podman",
+        .Docker => "docker",
+        _ => return build_bwrap_argv(s, cmd),
+    }
+    for p in writable_paths(s) {
+        if p.contains(":") { fail CliError.usage("${engine} cannot mount '${p}': its path holds a ':'") }
+    }
+    build_container_argv(engine, s, cmd)
+}
+
+/// Validates `--sandbox` and its dependent options, and finds the backend, before any network call.
+priv fn sandbox_ask(inv: Invocation) -> SandboxSpec needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let mode: SandboxMode = match inv.value("--sandbox") {
+        .Some(raw) => SandboxMode.parse(raw)?,
+        .None => .None,
+    }
+    if mode is .None {
+        for f in ["--offline", "--sandbox-rw", "--sandbox-image"] {
+            if inv.has(f) { fail CliError.usage("${f} requires --sandbox auto, bwrap, podman or docker") }
+        }
+    }
+    let image = inv.value("--sandbox-image")
+    if image is .Some(raw) {
+        if mode is .Bwrap { fail CliError.usage("--sandbox-image goes with podman or docker; bwrap uses the host's files") }
+        if raw.trim().is_empty() || raw.starts_with("-") { fail CliError.usage("invalid --sandbox-image '${raw}'") }
+    }
+    resolve_sandbox(SandboxSpec { mode, offline: inv.has("--offline"), extra_rw: inv.values("--sandbox-rw"), image })?
+}

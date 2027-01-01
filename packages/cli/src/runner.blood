@@ -14,6 +14,10 @@ priv const RUN_HELP: str = """
     runs CMD inside it with DRIP_WORKTREE, DRIP_BRANCH, and TMPDIR (defaulting to
     <worktree>/.blood/tmp unless already set) set, and prints a summary on exit (removing
     a clean worktree when --cleanup is given and CMD exits 0, while keeping the branch).
+    With --sandbox CMD sees the host read-only and an empty /tmp, and writes only to its directory,
+    the repository's .git (not its hooks or config), toolchain and harness state in your home such as
+    ~/.claude, and each --sandbox-rw PATH. podman and docker show it an image instead of the host,
+    with DRIP_* set and no home state. The network stays on unless --offline is given.
     All after '--' belongs to CMD, flags too. Stdin, stdout and stderr are CMD's. The exit status is
     that of CMD, or 128 plus the number of the signal that ended it; the ones below are drip's own,
     when CMD did not start or --done was refused.
@@ -431,11 +435,11 @@ priv fn finish_worktree(wt: ActiveWorktree, cmd_status: u8) -> Note needs { std.
 
 /// The environment of the command: this process's, and which lease, ephemeral bot credential,
 /// and git worktree it runs under.
-priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>) -> Vec<str> needs { std.sys.Env } {
+priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>) -> Vec<(str, str)> needs { std.sys.Env } {
     let strip_bot = bot is .Some(_)
     let strip_wt = wt is .Some(_)
     let has_tmpdir = false
-    let out: Vec<str> = []
+    let out: Vec<(str, str)> = []
     for v in std.sys.Env.vars() {
         if v.0 == "DRIP_NODE" || v.0 == "DRIP_FENCE" { continue }
         if strip_bot && (v.0 == "DRIP_TOKEN" || v.0 == "DRIP_URL" || v.0 == "DRIP_PROFILE") { continue }
@@ -444,34 +448,37 @@ priv fn child_env(l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWork
             if v.1.is_empty() { continue }
             has_tmpdir = true
         }
-        out.push("${v.0}=${v.1}")
+        out.push((v.0.clone(), v.1.clone()))
     }
-    out.push("DRIP_NODE=${l.key}")
-    out.push("DRIP_FENCE=${l.fence}")
+    out.push(("DRIP_NODE", l.key.clone()))
+    out.push(("DRIP_FENCE", "${l.fence}"))
     if bot is .Some(b) {
-        out.push("DRIP_URL=${b.server.url}")
-        out.push("DRIP_TOKEN=${b.token.reveal()}")
+        out.push(("DRIP_URL", b.server.url.clone()))
+        out.push(("DRIP_TOKEN", b.token.reveal()))
     }
     if wt is .Some(w) {
-        out.push("DRIP_WORKTREE=${w.path}")
-        out.push("DRIP_BRANCH=${w.branch}")
-        if !has_tmpdir { out.push("TMPDIR=${w.tmpdir}") }
+        out.push(("DRIP_WORKTREE", w.path.clone()))
+        out.push(("DRIP_BRANCH", w.branch.clone()))
+        if !has_tmpdir { out.push(("TMPDIR", w.tmpdir.clone())) }
     }
     out
 }
 
-/// Starts `argv` with this process's streams. It shares the process group too, so that a terminal
-/// treats both as one job.
-priv fn start(argv: Vec<str>, l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CliError } {
-    let cmd = std.sys.command(argv[0])
-    cmd.args = argv.slice(1, argv.len())
+/// Starts `argv`, inside `sandbox` if it names one, with this process's streams. It shares the
+/// process group too, so that a terminal treats both as one job.
+priv fn start(argv: Vec<str>, l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>, sandbox: SandboxSpec) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let env = child_env(l, bot, wt)
+    let spec = sandbox.clone()
+    if wt is .Some(w) { spec.workdir = w.path.clone() }
+    let cmd = capture_command(wrap_sandbox_command(spec, argv, env)?)
     if wt is .Some(w) { cmd.cwd = w.path.clone() }
-    cmd.env = .Some(child_env(l, bot, wt))
+    cmd.env = .Some(["${v.0}=${v.1}" for v in env])
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     std.sys.spawn_io(cmd, options) catch {
         e => {
-            if e.kind is .NotFound { fail CliError.of(.NotFound, "command_not_found", "cannot run '${argv[0]}': no such command") }
-            fail CliError.of(.Failed, "cannot_run", "cannot run '${argv[0]}': ${e.kind}")
+            if e.kind is .NotFound { fail CliError.of(.NotFound, "command_not_found", "cannot run '${cmd.program}': no such command") }
+            fail CliError.of(.Failed, "cannot_run", "cannot run '${cmd.program}': ${e.kind}")
         },
     }
 }
@@ -503,13 +510,13 @@ priv fn attend(s: Server, l: HeldLease, mut child: std.sys.IoChild, signals: std
 }
 
 /// Runs `argv` under `l` and returns how it ended.
-priv fn supervise(s: Server, l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>, argv: Vec<str>, json_errors: bool) -> std.sys.Exit
-    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+priv fn supervise(s: Server, l: HeldLease, bot: Option<EphemeralBot>, wt: Option<ActiveWorktree>, sandbox: SandboxSpec, argv: Vec<str>, json_errors: bool) -> std.sys.Exit
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
     // Caught from before the command starts until it has ended, so none can end this process and
     // leave the lease behind.
     let signals = std.sys.Signals.open([.Int, .Quit, .Term, .Hup]) catch { e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}") }
     defer signals.close() ?? ()
-    let child = start(argv, l, bot, wt)?
+    let child = start(argv, l, bot, wt, sandbox)?
     match try attend(s, l, mut child, signals, json_errors) {
         .Ok(_) => child.close_exit() catch { e => fail CliError.of(.Failed, "io_error", "lost track of the command: ${e.kind}") },
         .Err(e) => {
@@ -547,6 +554,7 @@ priv fn run_leased(inv: Invocation) -> Reply
     if inv.has("--result") && !inv.has("--done") { fail CliError.usage("--result goes with --done") }
     let ask = bot_ask(inv, ttl, fence)?
     let wt_ask = worktree_ask(inv)?
+    let sandbox = sandbox_ask(inv)?
     let wt_plan: Option<WorktreePlan> = match wt_ask {
         .Some(wa) => .Some(plan_worktree(key, wa)?),
         .None => .None,
@@ -580,7 +588,7 @@ priv fn run_leased(inv: Invocation) -> Reply
         .None => .None,
     }
     let r = reply("")
-    match try supervise(act, l, bot, wt, inv.tail, json_errors) {
+    match try supervise(act, l, bot, wt, sandbox, inv.tail, json_errors) {
         .Ok(exit) => r.status = status_of(exit),
         .Err(e) => {
             if give_back(act, l) is .Some(why) { warn(why, json_errors) }
