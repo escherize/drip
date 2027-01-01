@@ -1,0 +1,326 @@
+namespace drip.web
+
+// The timeline page: `Graph | Timeline` on the graph's own address, and the two panes below the
+// lanes, a list of events and the one that is chosen.
+
+/// The most bytes of blocks one page shows, newest first. The others are a link away.
+priv const TL_TEXT_BYTES: u64 = 393_216
+
+/// The query that asks a graph page for its timeline.
+priv const TL_QUERY: str = "view=timeline"
+
+/// The address of the timeline of `stream`, or of the issues under `focus`.
+pub fn timeline_path(stream: drip.domain.StreamKey, focus: Option<drip.domain.NodeKey>) -> str {
+    with_query(if focus is .Some(f) { dag_focus_path(f) } else { dag_path(stream) }, [TL_QUERY], [])
+}
+
+/// `Graph | Timeline`: both show the same issues, at the same moment.
+priv fn graph_tabs(mut b: HtmlBuf, v: Viewer, stream: drip.domain.StreamKey, focus: Option<drip.domain.NodeKey>, lens: Lens, timeline: bool) {
+    b.open("nav")
+    b.attr("class", "lens-bar view-tabs")
+    b.attr("aria-label", "View")
+    b.open("div")
+    b.attr("class", "dag-levels")
+    for (label, what, on) in [("Graph", "What waits for what", !timeline), ("Timeline", "Who worked when, and who handed off to whom", timeline)] {
+        let base: str = with_query(if focus is .Some(f) { dag_focus_path(f) } else { dag_path(stream) }, if label == "Timeline" { [TL_QUERY] } else { [] }, lens.query())
+        pill_link(mut b, if v.replay is .Some(r) { moment_href(base, r.seq) } else { base }, label, what, on)
+    }
+    b.close("div")
+    b.close("nav")
+}
+
+/// What the panes need to know of the page around them.
+priv struct TimelineRoom {
+    v: Viewer
+    /// The address of this timeline.
+    base: str
+    /// The streams whose keys become links in a text.
+    linked: Vec<str>
+    writes: bool
+    now: u64
+}
+
+priv fn tab_button(mut b: HtmlBuf, name: str, value: str, label: str, n: u64, on: bool) {
+    b.open("button")
+    b.attr("type", "button")
+    b.attr("class", "tl-tab")
+    b.attr("data-tl-tab", "${name}${value}")
+    b.attr("aria-pressed", if on { "true" } else { "false" })
+    b.text(label)
+    b.elem("b", "", "${n}")
+    b.close("button")
+}
+
+/// The filters over the list. Only a script can run them, so they stay hidden until one does.
+priv fn timeline_tabs(mut b: HtmlBuf, t: Timeline) {
+    let proofs: u64 = 0
+    let gates: u64 = 0
+    for e in t.events {
+        if e.tone is .Proof | .Verdict { proofs += 1 }
+        if e.tone is .Gate { gates += 1 }
+    }
+    b.open("div")
+    b.attr("class", "tl-tabs")
+    b.attr("role", "group")
+    b.attr("aria-label", "Filter events")
+    b.attr("data-tl-tabs", "1")
+    b.flag("hidden")
+    tab_button(mut b, "all", "", "All", t.events.len(), true)
+    for i in 0..t.lanes.len() { tab_button(mut b, "lane-", "${i}", clip_text(t.lanes[i].name, 24), t.lanes[i].events, false) }
+    tab_button(mut b, "proofs", "", "Proofs", proofs, false)
+    tab_button(mut b, "gates", "", "Gates", gates, false)
+    b.close("div")
+}
+
+priv fn timeline_list(mut b: HtmlBuf, t: Timeline, chosen: u64) {
+    let start: u64 = if t.events.is_empty() { 0 } else { t.events[0].at }
+    b.open("ol")
+    b.attr("class", "tl-list")
+    b.attr("data-tl-list", "1")
+    for e in t.events {
+        b.open("li")
+        b.attr("data-tl-row", "${e.seq}")
+        b.attr("data-tl-of", "lane-${e.lane}")
+        b.attr("data-tl-tone", e.tone.name())
+        b.open("a")
+        b.attr("class", "tl-row")
+        b.attr("href", tl_anchor(e.seq))
+        b.attr("data-tl-seq", "${e.seq}")
+        if e.seq == chosen { b.attr("aria-current", "true") }
+        b.elem("span", "tl-at", elapsed_text(e.at - std.num.min(e.at, start)))
+        b.elem("i", "tl-tone--${e.tone.name()}", "")
+        b.elem("b", tl_hue(e.lane), t.lanes[e.lane].name)
+        b.elem("span", "tl-what", e.what)
+        b.close("a")
+        b.close("li")
+    }
+    b.close("ol")
+}
+
+/// The block that event `e` wrote, or that says what it decided: a decision and a verdict write
+/// theirs right after themselves.
+priv fn block_of(blocks: Map<u64, drip.state.Block>, e: TimelineEvent) -> Option<drip.state.Block> {
+    match e.tone {
+        .Gate | .Verdict => blocks.get_cloned(e.seq + 1),
+        _ => blocks.get_cloned(e.seq),
+    }
+}
+
+/// The blocks written by the events of `t`, by seq.
+priv fn blocks_by_seq(st: drip.state.WorldState, t: Timeline) -> Map<u64, drip.state.Block> {
+    let out: Map<u64, drip.state.Block> = Map.new()
+    let seen: Set<drip.domain.NodeKey> = []
+    for e in t.events {
+        let .Some(k) = e.node else { continue }
+        if !seen.insert(k.clone()) { continue }
+        for bl in st.blocks_of(k) { out.insert(bl.seq, bl.clone()) }
+    }
+    out
+}
+
+/// A link to the event at the other end of an arc.
+priv fn cause_line(mut b: HtmlBuf, t: Timeline, label: str, other: TimelineEvent) {
+    b.open("li")
+    b.elem("span", "muted", label)
+    b.open("a")
+    b.attr("href", tl_anchor(other.seq))
+    b.attr("data-tl-seq", "${other.seq}")
+    b.text("${t.lanes[other.lane].name} ${other.what}")
+    b.close("a")
+    b.close("li")
+}
+
+/// Everything about one event. `whole` shows the text it wrote, and not only a link to it.
+priv fn timeline_detail(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, r: TimelineRoom, t: Timeline, i: u64, log: drip.event.LogEvent, block: Option<drip.state.Block>, whole: bool, on: bool) {
+    let e = t.events[i]
+    b.open("article")
+    b.attr("class", if on { "tl-detail is-on" } else { "tl-detail" })
+    b.attr("id", "tl-e-${e.seq}")
+    b.attr("data-tl-detail", "${e.seq}")
+    if e.node is .Some(k) && viewer_covers(st, r.v, k) {
+        b.attr("data-tl-node", k.as_str())
+        b.attr("data-tl-post", node_action(k, "blocks"))
+    }
+    b.attr("data-tl-hail", hail_of(st, r.v, log.actor))
+    b.open("div")
+    b.attr("class", "tl-detail-head")
+    b.elem("i", "tl-tone--${e.tone.name()}", "")
+    b.elem("h3", "", "${t.lanes[e.lane].name} ${e.what}")
+    b.open("span")
+    b.attr("class", "tl-when")
+    b.attr("title", fmt_time(e.at))
+    b.text("${fmt_rel(e.at, r.now)} · seq ${e.seq}")
+    b.close("span")
+    b.close("div")
+    if e.node is .Some(k) {
+        b.open("p")
+        b.attr("class", "tl-node")
+        node_link(mut b, st, k)
+        b.close("p")
+    }
+    let more: str = event_detail(log)
+    if !more.is_empty() && block is .None { b.elem("p", "tl-facts", more) }
+    b.open("ul")
+    b.attr("class", "tl-causes")
+    for a in t.arcs {
+        if a.to == i { cause_line(mut b, t, "Because", t.events[a.from]) }
+        if a.from == i { cause_line(mut b, t, "Led to", t.events[a.to]) }
+    }
+    b.open("li")
+    b.open("a")
+    b.attr("class", "tl-from")
+    b.attr("href", moment_href(r.base, e.seq))
+    b.text("Replay from this event")
+    b.close("a")
+    b.close("li")
+    b.close("ul")
+    if block is .Some(bl) {
+        if whole {
+            schema_block(mut b, st, blobs, bl, false, r.linked, r.now)
+        } else {
+            b.open("p")
+            b.open("a")
+            b.attr("href", "${node_path(bl.node)}#block-${bl.seq}")
+            b.text("Read ${bl.schema.as_str()} on ${bl.node.as_str()}")
+            b.close("a")
+            b.close("p")
+        }
+    }
+    b.close("article")
+}
+
+/// How a note to `who` begins: `@coder `, or nothing when it is the viewer, or has no handle.
+priv fn hail_of(st: drip.state.WorldState, v: Viewer, who: drip.domain.PrincipalId) -> str {
+    if who == v.principal { return "" }
+    if st.principal(who) is .Some(p) && drip.domain.extract_handle(p.display) is .Some(h) { "@${h} " } else { "" }
+}
+
+/// The form that cuts in on the issue of the chosen event. `timeline_script` aims it at the event that
+/// is chosen next, unless a note has been begun.
+priv fn cut_in_form(mut b: HtmlBuf, r: TimelineRoom, k: drip.domain.NodeKey, hail: str) {
+    b.open("div")
+    b.attr("class", "tl-cut")
+    b.attr("data-tl-cut", "1")
+    form_open(mut b, node_action(k, "blocks"), r.v, "form")
+    hidden_field(mut b, "schema", "comment@1")
+    b.open("label")
+    b.attr("class", "label")
+    b.attr("for", "tl-note")
+    b.text("Cut in on ")
+    b.open("b")
+    b.attr("data-tl-aim", "1")
+    b.text(k.as_str())
+    b.close("b")
+    b.close("label")
+    b.open("textarea")
+    b.attr("class", "textarea")
+    b.attr("id", "tl-note")
+    b.attr("name", "body")
+    b.attr("rows", "3")
+    b.attr("placeholder", "A note everyone on this issue sees")
+    b.flag("required")
+    b.text(hail)
+    b.close("textarea")
+    submit_button(mut b, "Post note", "btn--primary")
+    b.close("form")
+    b.close("div")
+}
+
+/// Both panes. The newest event is chosen, which in a replay is the one at its moment.
+priv fn timeline_inspector(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, r: TimelineRoom, t: Timeline, events: [drip.event.LogEvent]) {
+    let last: u64 = t.events.len() - 1
+    let blocks = blocks_by_seq(st, t)
+    let left: u64 = TL_TEXT_BYTES
+    // Below this index a text is a link.
+    let whole: u64 = t.events.len()
+    while whole > 0 {
+        let size: u64 = 0
+        if block_of(blocks, t.events[whole - 1]) is .Some(bl) && blobs.text(bl.payload) is .Some(x) { size = x.len() }
+        if size > left { break }
+        left -= size
+        whole -= 1
+    }
+    let logs: Map<u64, drip.event.LogEvent> = Map.new()
+    for e in events { if e.seq >= t.events[0].seq { logs.insert(e.seq, e.clone()) } }
+    b.open("div")
+    b.attr("class", "tl-panes")
+    b.open("section")
+    b.attr("class", "tl-pane")
+    b.attr("aria-label", "Events")
+    timeline_tabs(mut b, t)
+    timeline_list(mut b, t, t.events[last].seq)
+    b.close("section")
+    b.open("section")
+    b.attr("class", "tl-pane tl-pane--one")
+    b.attr("aria-label", "Chosen event")
+    for i in 0..t.events.len() {
+        let .Some(log) = logs.get_view(t.events[i].seq) else { continue }
+        timeline_detail(mut b, st, blobs, r, t, i, log, block_of(blocks, t.events[i]), i >= whole, i == last)
+    }
+    if r.writes {
+        // The newest event on an issue, if the very newest has none.
+        let i: u64 = last
+        while i > 0 && !(t.events[i].node is .Some(k) && viewer_covers(st, r.v, k)) { i -= 1 }
+        if t.events[i].node is .Some(k) && viewer_covers(st, r.v, k) { cut_in_form(mut b, r, k, hail_of(st, r.v, t.lanes[t.events[i].lane].who)) }
+    }
+    b.close("section")
+    b.close("div")
+}
+
+/// The timeline of `stream`, or of the issues under `focus`. `events` is the whole log as far as the
+/// viewer may see it. In a replay, what comes after the moment only sets how long the axis is.
+pub fn render_timeline_view(
+    st: drip.state.WorldState,
+    blobs: drip.event.BlobStore,
+    events: [drip.event.LogEvent],
+    v: Viewer,
+    stream: drip.domain.StreamKey,
+    focus: Option<drip.domain.NodeKey>,
+    lens: Lens,
+    now: u64,
+) -> SafeHtml {
+    let .Some(info) = st.stream(stream) else { return missing_stream(st, v, stream) }
+    let title: str = info.title
+    if focus is .Some(f) {
+        let .Some(n) = st.node(f) else { return render_not_found(st, v, "Issue ${f.as_str()} is not in stream ${stream.as_str()}.") }
+        title = n.title
+    }
+    let page: drip.state.PageScope = match focus {
+        .Some(f) => .Subtree(f.clone()),
+        .None => .Stream(stream.clone()),
+    }
+    let cut: Option<u64> = match v.replay {
+        .Some(r) => .Some(r.seq),
+        .None => .None,
+    }
+    let t = timeline_of(st, blobs, events, page, cut, now)
+    let b: HtmlBuf = HtmlBuf.new()
+    // A live timeline plays by itself, and each of its events has a link into the replay.
+    if cut is .Some(_) { scrubber_bar(mut b, v) }
+    page_head_cta(mut b, title, if focus is .Some(f) { "subtree ${f.as_str()}" } else { "" }, .None)
+    graph_tabs(mut b, v, stream, focus, lens, true)
+    let grant = grant_of(st, v)
+    if t.events.is_empty() {
+        b.elem("p", "empty panel", "Nothing has happened here yet.")
+    } else {
+        let room = TimelineRoom {
+            v: v.clone(),
+            base: timeline_path(stream, focus),
+            linked: [s.key.as_str() for s in reachable_streams(st, grant)],
+            writes: allows(grant, .Write) && !info.archived,
+            now,
+        }
+        b.open("section")
+        b.attr("class", "tl")
+        b.attr("aria-label", "Timeline")
+        b.attr("data-tl", if cut is .Some(_) { "replay" } else { "live" })
+        timeline_figure(mut b, t, cut is .Some(_))
+        timeline_inspector(mut b, st, blobs, room, t, events)
+        b.open("script")
+        b.raw_trusted(TIMELINE_JS)
+        b.close("script")
+        b.close("section")
+    }
+    let crumb: str = if focus is .Some(f) { "Timeline ${f.as_str()}" } else { "Timeline" }
+    app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "timeline", crumbs: stream_crumbs(st, stream, crumb), lens: .Some(lens) }, "${stream.as_str()} Timeline", b.finish())
+}
