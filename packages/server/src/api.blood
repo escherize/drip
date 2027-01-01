@@ -909,6 +909,34 @@ priv fn ServerState.claim_advice(s: ServerState, c: Caller, cmd: drip.engine.Com
     claim_hint(node)
 }
 
+/// The status of work that someone has taken up.
+priv const STARTED: str = "in-progress"
+
+/// Whether claiming `n` moves it to `STARTED`: only from `backlog`, `todo` or no status, so that
+/// work in review or closed stays as it is, and only in a stream whose board has that column.
+priv fn ServerState.starts(s: ServerState, n: drip.state.Node) -> bool {
+    let waiting: bool = match n.label("status") {
+        .Some(x) => x == "backlog" || x == "todo",
+        .None => true,
+    }
+    waiting && s.engine.state().board_columns_for(s.engine.blobs(), n.key.stream()).contains(STARTED)
+}
+
+/// Moves the issue of the new lease `l` on to `STARTED`, so that claimed work never sits in the
+/// backlog. This is policy and not part of the claim: the claim stands when `c` may not write, or
+/// when a rule of the stream refuses the move.
+priv fn ServerState.start_work(mut s: ServerState, c: Caller, l: drip.state.Claim)
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    let .Some(n) = s.engine.node(l.node) else { return }
+    if !c.eff.rights.has(.Write) || !s.starts(n) { return }
+    let set: Vec<drip.event.Label> = [drip.event.Label.of("status", STARTED)]
+    // `Stale` means that another process wrote first and the engine has caught up: once more.
+    for _ in 0..2 {
+        let ran = try s.engine.run(c.token, .UpdateNode { node: l.node.clone(), title: .None, set: set.clone(), clear: [], fence: .Some(l.fence) })
+        if !(ran is .Err(.Stale { .. })) { return }
+    }
+}
+
 /// `apply`, filing the token of an invitation under `code` when there is one.
 priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>, cmd: drip.engine.Command, code: Option<str>) -> AppliedDoc
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
@@ -964,6 +992,7 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
             },
             .Node(n) => doc.node = .Some(n.as_str()),
             .Claimed(l) => {
+                if cmd is .AcquireClaim { .. } | .ClaimReady { .. } { s.start_work(c, l) }
                 // `ClaimReady` names no node; the claim says which one it took.
                 doc.node = .Some(l.node.as_str())
                 doc.claim = .Some(claim_doc(l))
@@ -972,6 +1001,11 @@ priv fn ServerState.apply_as(mut s: ServerState, c: Caller, retry: Option<Retry>
     }
     if doc.node is .Some(k) && s.engine.node(node_key(k)?) is .Some(n) { doc.updated_seq = .Some(n.updated_seq) }
     doc
+}
+
+/// Whether `e` is `actor` moving `node` on to `STARTED`.
+priv fn is_start(e: drip.event.LogEvent, node: drip.domain.NodeKey, actor: drip.domain.PrincipalId) -> bool {
+    e.actor == actor && e.kind is .NodeUpdated { node: at, set, .. } && at == node && set == [drip.event.Label.of("status", STARTED)]
 }
 
 /// Fills `doc` for a retry from the log as it stood when the first run ended, never from the
@@ -998,7 +1032,9 @@ priv fn ServerState.recall(mut s: ServerState, mut doc: AppliedDoc, last: u64) n
     let .Some(k) = doc.node.clone() else { return }
     let about = node_key(k)?
     let claim: Option<ClaimDoc> = .None
-    for i in 0..last + 1 {
+    // The first run of a claim may also have moved the issue on (`start_work`).
+    let end: u64 = if first.kind is .ClaimAcquired { .. } && s.event_log.get_view(last + 1) is .Some(next) && is_start(next, about, first.actor) { last + 1 } else { last }
+    for i in 0..end + 1 {
         let e = s.event_log[i]
         if e.kind.node() is .Some(n) && n != about { continue }
         match e.kind {

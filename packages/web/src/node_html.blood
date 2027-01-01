@@ -120,15 +120,23 @@ priv enum MainAct {
 /// What the viewer most likely came to `n` to do, of what they may do now.
 priv fn main_act(st: drip.state.WorldState, v: Viewer, n: drip.state.Node, grant: Option<drip.ocap.Effective>, claim: Option<drip.state.Claim>, now: u64) -> MainAct {
     if n.is_gate() { return if gate_refusal(st, v, n, gate_waits(st, n.key).len()) is .None { .Decide } else { .Note } }
-    if claim is .Some(c) && c.holder == v.principal { return .Complete }
     if n.is_closed() { return .Note }
-    if n.verify_required() > 0 {
-        if may_verify(st, v, n, grant) && !st.verdict_standing(n.key, now).satisfied { return .Verify }
-    } else if n.status() == "in-review" && claim is .None && allows(grant, .Write) {
-        return .MarkDone
-    }
+    if awaits_verdict(st, n, now) { return if may_verify(st, v, n, grant) && !has_voted(st, v, n.key, now) { .Verify } else { .Note } }
+    if claim is .Some(c) { return if c.holder == v.principal { .Complete } else { .Note } }
+    if drip.state.is_review_status(n.status()) { return if n.verify_required() == 0 && allows(grant, .Write) { .MarkDone } else { .Note } }
     if finished_container(st, n, now) && allows(grant, .Write) { return .MarkDone }
-    if claim is .None && allows(grant, .Claim) { .Claim } else { .Note }
+    if st.is_ready(n.key, now) && allows(grant, .Claim) { .Claim } else { .Note }
+}
+
+/// Whether `n` is in review and lacks verdicts it asks for.
+priv fn awaits_verdict(st: drip.state.WorldState, n: drip.state.Node, now: u64) -> bool {
+    n.verify_required() > 0 && drip.state.is_review_status(n.status()) && !st.verdict_standing(n.key, now).satisfied
+}
+
+/// Whether the viewer's verdict on `k` as it is now is in already.
+priv fn has_voted(st: drip.state.WorldState, v: Viewer, k: drip.domain.NodeKey, now: u64) -> bool {
+    let vs = st.verdict_standing(k, now)
+    vs.passed.any({ r => r.verifier == v.principal }) || vs.failed.any({ r => r.verifier == v.principal })
 }
 
 /// Whether all that is left of `n` is to close it: it has children, they and its blockers are all
@@ -145,75 +153,154 @@ priv fn may_verify(st: drip.state.WorldState, v: Viewer, n: drip.state.Node, gra
 /// The class that fills a button when it is the page's main action.
 priv fn main_class(on: bool) -> str { if on { "btn--primary" } else { "" } }
 
-/// The live claim on `n`, or the form to take it. Its holder sees the fence and the lease
-/// actions; anyone else sees who holds it and until when. Nothing when `n` cannot be claimed.
-priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, may_claim: bool, main: MainAct, now: u64) {
+/// The answer to "do I need to do anything right now?": `lead` in a few words, and the `rest` in
+/// a sentence after it, if any. `yours` when the issue waits for the viewer.
+priv struct NextStep {
+    lead: str
+    rest: str = ""
+    yours: bool = false
+}
+
+/// `DRIP-4, DRIP-6 and 2 more`.
+priv fn some_keys(keys: Vec<drip.domain.NodeKey>) -> str {
+    let names: Vec<str> = []
+    for k in keys { if names.len() < 3 { names.push(k.as_str()) } }
+    let more: u64 = keys.len() - names.len()
+    let list: str = std.text.join(names, ", ")
+    if more > 0 { "${list} and ${more} more" } else { list }
+}
+
+/// What the page of `n` tells the viewer to do. It follows `main`, so the words and the filled
+/// button never disagree.
+priv fn next_step(st: drip.state.WorldState, v: Viewer, n: drip.state.Node, grant: Option<drip.ocap.Effective>, claim: Option<drip.state.Claim>, main: MainAct, now: u64) -> NextStep {
+    if n.is_closed() { return NextStep { lead: if n.status() == "cancelled" { "Cancelled" } else { "Done" } } }
+    if claim is .Some(c) && v.replay is .Some(_) {
+        return if c.holder == v.principal { NextStep { lead: "You were working on this" } } else { NextStep { lead: "${clip_text(principal_name(st, c.holder), 40)} was working on this" } }
+    }
+    if v.replay is .Some(_) { return NextStep { lead: "Nobody held this issue at this moment" } }
+    let waits = gate_waits(st, n.key)
+    if n.is_gate() {
+        let standing = st.gate_standing(n.key)
+        if standing is .Approved { .. } | .Used { return NextStep { lead: "No action needed", rest: "This gate was approved" } }
+        if main == .Decide {
+            return if standing is .Rejected { NextStep { lead: "Rejected", rest: "It blocks until you approve it" } } else { NextStep { lead: "Waiting on you", rest: "Approve or reject this gate", yours: true } }
+        }
+        return if waits.is_empty() { NextStep { lead: "No action needed", rest: "Waiting for a person to decide" } } else { NextStep { lead: "Blocked", rest: "Waiting on ${some_keys(waits)}" } }
+    }
+    if main == .Verify { return NextStep { lead: "Waiting on your verdict", yours: true } }
+    if awaits_verdict(st, n, now) { return NextStep { lead: "Waiting on an independent verifier" } }
+    if claim is .Some(c) {
+        return if c.holder == v.principal { NextStep { lead: "You are working on this" } } else { NextStep { lead: "No action needed", rest: "${clip_text(principal_name(st, c.holder), 40)} is working on this" } }
+    }
+    if main == .MarkDone { return NextStep { lead: "Ready for review", rest: "Inspect proof and complete", yours: true } }
+    if drip.state.is_review_status(n.status()) { return NextStep { lead: "No action needed", rest: "Waiting on review" } }
+    if !waits.is_empty() { return NextStep { lead: "Blocked", rest: "Waiting on ${some_keys(waits)}" } }
+    if n.is_doc() { return NextStep { lead: "No action needed", rest: "This is here to read" } }
+    if main != .Claim { return NextStep { lead: "Ready", rest: "Nobody has claimed this yet" } }
+    let spawns: bool = grant is .Some(e) && e.rights.has(.SpawnBot) && e.max_bot_depth > 0
+    NextStep { lead: "Ready", rest: if spawns { "Claim to start or spawn a bot" } else { "Claim to start" } }
+}
+
+/// A form with one button that acts on the viewer's own lease `c`.
+priv fn lease_button(mut b: HtmlBuf, v: Viewer, c: drip.state.Claim, action: str, label: str, cls: str) {
+    form_open(mut b, node_action(c.node, action), v, "")
+    fence_field(mut b, c)
+    submit_button(mut b, label, cls)
+    b.close("form")
+}
+
+/// The form that takes the lease on `k`.
+priv fn claim_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, cls: str) {
+    form_open(mut b, node_action(k, "claim"), v, "form-inline")
+    select_field(mut b, "claim-ttl", "ttl", "Lease", lease_options(), "3600")
+    submit_button(mut b, "Claim issue", cls)
+    b.close("form")
+}
+
+/// Opens the fold at the foot of the card, for what most readers never need.
+priv fn lease_fold(mut b: HtmlBuf, summary: str) {
+    b.open("details")
+    b.attr("class", "lease-fold")
+    b.elem("summary", "", summary)
+}
+
+/// The numbers of the lease `c`, and the form that renews it for its holder, folded away.
+priv fn lease_details(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: drip.state.Claim) {
+    lease_fold(mut b, "Lease details")
+    b.open("dl")
+    b.attr("class", "kv")
+    b.elem("dt", "", "Holder")
+    b.open("dd")
+    principal_pill(mut b, st, c.holder)
+    b.close("dd")
+    b.elem("dt", "", "Fence")
+    b.elem("dd", "fence", "${c.fence}")
+    b.elem("dt", "", "Lease")
+    b.open("dd")
+    b.attr("title", "Acquired ${fmt_time(c.acquired_at)} with ${c.cap.as_str()}")
+    b.elem("span", "fence", "#${c.lease}")
+    b.close("dd")
+    b.elem("dt", "", "Expires")
+    b.elem("dd", "", fmt_time(c.expires_at))
+    b.close("dl")
+    if c.holder == v.principal && v.replay is .None {
+        form_open(mut b, node_action(c.node, "renew"), v, "form-inline")
+        fence_field(mut b, c)
+        select_field(mut b, "renew-ttl", "ttl", "New lease, from now", lease_options(), "3600")
+        submit_button(mut b, "Renew lease", "")
+        b.close("form")
+    }
+    b.close("details")
+}
+
+/// The card at the top of the side column: what the viewer has to do about `n`, if anything, and
+/// the buttons for it. A gate or a verdict has its form in the panel below. The fence and the lease
+/// are folded away, and so is taking an issue that is not ready.
+priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: drip.state.Node, grant: Option<drip.ocap.Effective>, main: MainAct, now: u64) {
     let k = n.key
     let held = st.live_claim(k, now)
-    if held is .None && (n.is_closed() || n.is_gate()) { return }
+    let claimable: bool = !n.is_closed() && !n.is_gate()
+    // On a replayed gate there is nothing to do and nobody to name.
+    if v.replay is .Some(_) && n.is_gate() { return }
+    let step = next_step(st, v, n, grant, held, main, now)
     b.open("section")
-    b.attr("class", "panel panel-pad claim-panel")
-    b.attr("id", "claim")
-    b.attr("aria-label", "Claim")
-    b.elem("div", "panel-head", "Claim")
+    b.attr("class", if step.yours { "panel panel-pad claim-panel is-yours" } else { "panel panel-pad claim-panel" })
+    b.attr("id", if held is .Some(_) || claimable { "claim" } else { "next" })
+    b.attr("aria-label", "Next action")
+    b.open("p")
+    b.attr("class", "next-line")
+    b.elem("b", "", "${step.lead}.")
+    if !step.rest.is_empty() { b.text(" ${step.rest}.") }
+    b.close("p")
     match held {
         .Some(c) => {
-            let mine: bool = c.holder == v.principal
-            if mine { b.elem("p", "", "You hold this issue.") }
-            if mine && v.replay is .None {
+            if !n.is_closed() { b.elem("p", "hint", "Lease ends ${fmt_rel(c.expires_at, now)}") }
+            if c.holder == v.principal && v.replay is .None {
                 b.open("div")
                 b.attr("class", "btn-row")
-                form_open(mut b, node_action(k, "complete"), v, "")
-                fence_field(mut b, c)
-                submit_button(mut b, "Complete issue", main_class(main == .Complete))
-                b.close("form")
-                form_open(mut b, node_action(k, "release"), v, "")
-                fence_field(mut b, c)
-                submit_button(mut b, "Release claim", "btn--danger")
-                b.close("form")
+                // Without the verdicts it waits for, completing it would be refused.
+                if main == .Complete { lease_button(mut b, v, c, "complete", "Complete issue", main_class(true)) }
+                lease_button(mut b, v, c, "release", "Release claim", "btn--danger")
                 b.close("div")
             }
-            b.open("dl")
-            b.attr("class", "kv")
-            if mine {
-                b.elem("dt", "", "Fence")
-                b.elem("dd", "fence-now", "${c.fence}")
-            } else {
-                b.elem("dt", "", "Holder")
-                b.open("dd")
-                principal_pill(mut b, st, c.holder)
-                b.close("dd")
-            }
-            b.elem("dt", "", "Lease")
-            b.open("dd")
-            b.attr("title", "Acquired ${fmt_time(c.acquired_at)} with ${c.cap.as_str()}")
-            b.elem("span", "fence", "#${c.lease}")
-            b.close("dd")
-            b.elem("dt", "", "Expires")
-            b.elem("dd", "", "${fmt_rel(c.expires_at, now)} (${fmt_time(c.expires_at)})")
-            b.close("dl")
-            if mine && v.replay is .None {
-                form_open(mut b, node_action(k, "renew"), v, "form-inline")
-                fence_field(mut b, c)
-                select_field(mut b, "renew-ttl", "ttl", "New lease, from now", lease_options(), "3600")
-                submit_button(mut b, "Renew lease", "")
-                b.close("form")
-            }
+            lease_details(mut b, st, v, c)
         },
         .None => {
-            if st.claim(k) is .Some(old) {
-                let why: str = if old.unexpired(now) { "ended when its holder's access was revoked" } else { "expired ${fmt_rel(old.expires_at, now)}" }
-                b.elem("p", "hint", "Lease #${old.lease} ${why}.")
-            }
-            if v.replay is .Some(_) {
-                b.elem("p", "muted", "Nobody held this issue at this moment.")
-            } else if !may_claim {
-                b.elem("p", "muted", "Nobody holds this issue. Your capability lacks the claim right.")
-            } else {
-                form_open(mut b, node_action(k, "claim"), v, "form-inline")
-                select_field(mut b, "claim-ttl", "ttl", "Lease", lease_options(), "3600")
-                submit_button(mut b, "Claim issue", main_class(main == .Claim))
-                b.close("form")
+            if claimable && v.replay is .None {
+                if st.claim(k) is .Some(old) {
+                    let why: str = if old.unexpired(now) { "ended when its holder's access was revoked" } else { "expired ${fmt_rel(old.expires_at, now)}" }
+                    b.elem("p", "hint", "The last claim ${why}.")
+                }
+                if !allows(grant, .Claim) {
+                    if st.is_ready(k, now) { b.elem("p", "hint", "Your capability lacks the claim right.") }
+                } else if main == .Claim {
+                    claim_form(mut b, v, k, main_class(true))
+                } else if main != .Verify {
+                    // Who takes an issue can no longer judge it, so a verifier is not offered that.
+                    lease_fold(mut b, "Claim anyway")
+                    claim_form(mut b, v, k, "")
+                    b.close("details")
+                }
             }
         },
     }
@@ -610,11 +697,11 @@ priv fn review_banner(
     main: MainAct,
     now: u64,
 ) {
-    if v.replay is .Some(_) || n.is_gate() || n.verify_required() > 0 || n.status() != "in-review" { return }
+    if v.replay is .Some(_) || n.is_gate() || n.verify_required() > 0 || !drip.state.is_review_status(n.status()) { return }
     let key = n.key
     let copy: str = match newest_proof(st, key) {
-        .Some(p) => "In review · proof posted ${fmt_rel(p.at, now)} by ${clip_text(principal_name(st, p.author), 24)}.",
-        .None => "In review · awaiting sign-off.",
+        .Some(p) => "Proof posted ${fmt_rel(p.at, now)} by ${clip_text(principal_name(st, p.author), 24)}.",
+        .None => "No proof posted yet.",
     }
     let held_by_other: bool = claim is .Some(c) && c.holder != v.principal
     let acts: Option<html.Html> = if allows(grant, .Write) && !held_by_other {
@@ -813,7 +900,7 @@ priv fn relations_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, ke
 }
 
 /// The issue page's layout and folds. The top spans the main column; where the columns stack, the
-/// panel with the page's main action follows it, ahead of the description and the notes.
+/// next action and the panel it points to follow it, ahead of the description and the notes.
 /// The main column names its track, or it sits in the narrow one until the side has been parsed,
 /// and the graph's script, which runs before that, fits the graph to the wrong width.
 priv fn issue_css() -> str {
@@ -828,9 +915,10 @@ priv fn issue_css() -> str {
 .rel-children:first-child{margin-top:0}
 .rel-children>.panel-head{margin:0 auto 0 0}
 .issue-side .fold-panel .btn--primary{border-color:var(--line-2);background:var(--panel-2);color:var(--text);font-weight:500;box-shadow:none}
+.issue-side>.claim-panel{order:-1}
 @media (max-width:1080px){.split:has(>.detail-top)>.issue-side{display:contents}
   .split>.detail-top{order:-2}
-  .issue-side>:is(.claim-panel,.gate-panel,.verify-panel):has(.btn--primary,.gate-yes){order:-1}}
+  .issue-side>:is(.gate-panel,.verify-panel):has(.gate-yes){order:-1}}
 "##
 }
 
@@ -928,7 +1016,7 @@ pub fn render_node_detail(
         match refused {
             .Some(why) => {
                 if allows(grant, .Write) && claim is .Some(_) {
-                    b.elem("p", "hint", "${why} You can still leave a comment or decision.")
+                    b.elem("p", "hint", "Only the holder can post work here. You can still leave a comment or decision.")
                     note_form(mut b, v, key, .None, unfenced_note_kinds(), main)
                 } else {
                     b.elem("p", "callout", why)
@@ -947,7 +1035,7 @@ pub fn render_node_detail(
     // Side column.
     b.open("aside")
     b.attr("class", "side issue-side")
-    claim_panel(mut b, st, v, n, allows(grant, .Claim), main, now)
+    claim_panel(mut b, st, v, n, grant, main, now)
     if !wide_gate { gate_panel(mut b, st, blobs, events, v, n, now) }
     verdict_panel(mut b, st, v, n, main, now)
     relations_panel(mut b, st, v, key, allows(grant, .SpawnIssue), if live { drip.state.last_step(events, st, blobs, .Node(key.clone())) } else { .None })

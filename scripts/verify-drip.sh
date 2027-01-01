@@ -581,7 +581,7 @@ run 0 "show the stdin result job" drip show "$stdin_job" --json
 same "and records the stdin result without leaving a lease" "$(json "$out" node.status) $(json "$out" node.claim) $(json "$out" blocks.-1.body)" "done null stdin result"
 check 23 "drip run --done exits with its command's failure" drip_run "$failing" --done -- sh -c 'exit 23'
 run 0 "show the failing job" drip show "$failing" --json
-same "and frees the issue without closing it" "$(json "$out" node.status) $(json "$out" node.claim)" "backlog null"
+same "and frees the issue without closing it" "$(json "$out" node.status) $(json "$out" node.claim)" "in-progress null"
 
 new "Signalled job" --stream E2E; sig_job=$key
 env -i DRIP_NO_REPO_CONFIG=1 HOME="$work/home" TMPDIR="$work/tmp" USER=founder PATH="$PATH" ${url:+DRIP_URL="$url"} \
