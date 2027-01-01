@@ -1,0 +1,76 @@
+namespace drip.cli
+
+test "chat and permit command groups parse their own options" {
+    assert invocation(["chat", "channel", "new", "dev", "--stream", "ENG"])?.op == .ChannelNew
+    assert invocation(["chat", "channels"])?.op == .Channels
+    assert invocation(["chat", "ls"])?.operands.is_empty()
+    assert invocation(["chat", "say", "hq", "-"])?.op == .Say
+    assert invocation(["chat", "promote", "17"])?.op == .Promote
+    assert invocation(["chat", "diff", "17", "--file", "-"])?.op == .Diff
+    assert uses_streaming(["chat", "watch", "HQ", "--stream", "--json", "--after", "9"])
+    assert invocation(["permit", "ls", "--status", "all"])?.op == .PermitList
+    assert invocation(["permit", "decide", "p1", "--allow-once"])?.op == .Decide
+    assert parse_status(["chat", "reply", "hq"]) == 2
+    assert parse_status(["permit", "ls", "--hook"]) == 2
+    assert parse_status(["chat", "say", "hq", "--thread", "1"]) == 2
+}
+
+test "message request uses a numeric thread and escapes the body" {
+    let inv = invocation(["chat", "reply", "HQ", "12", "hi"])?
+    let fields: Map<str, str> = Map.new()
+    fields.insert("body", "a\"b\nc")
+    let doc = chat_doc(chat_body(fields, inv)?)?
+    assert field_text(doc, "body") == "a\"b\nc"
+    assert doc.get_view("thread_id") is .Some(id) && id.as_u64() == .Some(12)
+    assert chat_channel("#HQ")? == "hq"
+    assert (try chat_channel("../bad")).is_err()
+    let ls = invocation(["chat", "ls", "hq", "--thread", "8", "--after", "9", "--limit", "10"])?
+    assert chat_query(ls, ["thread", "after", "limit"]) == "?thread=8&after=9&limit=10"
+}
+
+test "hook preserves shell commands and non-shell structured input" {
+    let hook = invocation(["permit", "--hook", "--thread", "8", "--issue", "ENG-1"])?
+    let doc = chat_doc(permit_body(hook, "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -l\"},\"cwd\":\"/work\"}")?)?
+    assert field_text(doc, "command") == "ls -l" && field_text(doc, "cwd") == "/work"
+    assert field_text(doc, "channel") == "hq" && field_text(doc, "issue_key") == "ENG-1"
+    let edit = chat_doc(permit_body(hook, "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"a\"}}")?)?
+    assert field_text(edit, "command") == "{\"file_path\":\"a\"}"
+    assert (try permit_body(hook, "{}")).is_err()
+    assert (try permit_body(hook, "{\"tool_name\":\"Bash\",\"tool_input\":null}")).is_err()
+    let explicit = invocation(["permit", "--tool", "Bash", "--cmd", "pwd", "--channel", "Dev"])?
+    assert field_text(chat_doc(permit_body(explicit, "")?)?, "channel") == "dev"
+}
+
+test "permission decisions deny on timeout and reject errors inside HTTP 200" {
+    for status in ["allow_once", "allow_session", "deny", "pending"] {
+        let doc = chat_doc("{\"status\":\"${status}\",\"decision_note\":\"line\\n2\"}")?
+        let normal = permit_answer(doc, false, true)?
+        assert normal.status == (if status == "pending" { 5 } else if status == "deny" { 2 } else { 0 })
+        let hook = permit_answer(doc, true, false)?
+        assert hook.status == 0
+        let .Some(result) = chat_doc(hook.out)?.get_view("hookSpecificOutput") else { assert false; return }
+        assert field_text(result.to_owned(), "hookEventName") == "PreToolUse"
+        assert field_text(result.to_owned(), "permissionDecision") == (if normal.status == 0 { "allow" } else { "deny" })
+    }
+    assert (try chat_doc("{\"error\":{},\"status\":\"allow_once\"}")).is_err()
+    assert (try permit_answer(chat_doc("{}")?, true, false)).is_err()
+}
+
+test "watch filters pulse noise and emits a single JSON line per event" {
+    let feed = ChatFeed { channel: .Some("hq"), after: .None, left: 2, json: true }
+    let parser = http.SseParser.new()
+    let bytes = std.bytes.of_str("event: chat\ndata: {\"channel\":\"hq\",\"id\":4,\"body\":\"hello\\nworld\"}\n\nevent: permission\r\ndata: {\"channel\":\"hq\",\"id\":\"p1\",\"status\":\"pending\"}\r\n\r\n")
+    let pos: u64 = 0
+    for kind in ["chat", "permission"] {
+        let .Some(e) = parser.step(bytes, mut pos) ?? .None else { assert false; return }
+        let line = chat_event(mut feed, e.event, e.data)? ?? ""
+        assert !line.contains("\n") && field_text(chat_doc(line)?, "event") == kind
+        if kind == "chat" { assert chat_event(mut feed, kind, e.data)?.is_none() }
+        feed.after = .None
+        feed.json = false
+        assert !(chat_event(mut feed, kind, e.data)? ?? "").contains("\n")
+        feed.json = true
+    }
+    assert chat_event(mut feed, "snapshot", "{}")?.is_none()
+    assert chat_event(mut feed, "chat", "{\"channel\":\"private\"}")?.is_none()
+}
