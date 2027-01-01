@@ -1,0 +1,110 @@
+/// drip.cli — Telling the server what a worker is doing: `drip presence`, and the heartbeat of `drip run`.
+///
+/// Presence is a courtesy. The server forgets it after 30 s and never logs it, and a heartbeat that
+/// fails is not even worth a warning: the command that runs must not notice.
+namespace drip.cli
+
+/// Where `drip run` finds the presence command when `--presence-cmd` is not given.
+priv const PRESENCE_ENV: str = "DRIP_PRESENCE_CMD"
+
+/// How long from one heartbeat to the next, in nanoseconds: two may be lost before the server forgets.
+priv const BEAT_NS: u64 = 10_000_000_000
+
+/// The longest pause after heartbeats that failed.
+priv const LONGEST_BEAT_NS: u64 = 120_000_000_000
+
+/// How long the presence command may take. Signals and the lease wait for it.
+priv const PRESENCE_LIMIT_NS: u64 = 2_000_000_000
+
+/// What to ask how the work goes, and where.
+priv struct PresenceHook {
+    cmd: str
+    env: Vec<(str, str)>
+    cwd: str
+}
+
+/// The heartbeat of one `drip run`.
+@derive(Copy)
+priv struct Heartbeat {
+    /// When the next one is due; `.None` once the server has refused one for good.
+    due: Option<u64>
+    misses: u64 = 0
+}
+
+@derive(std.Json)
+priv struct PresenceAsk {
+    fence: u64
+    state: str
+    detail: str
+    keep: bool
+}
+
+/// The presence command `inv` or the environment names, if any.
+priv fn presence_command(inv: Invocation) -> Option<str> needs { std.sys.Env } fails { CliError } {
+    let .Some(raw) = inv.value("--presence-cmd") else { return std.sys.Env.var_non_empty(PRESENCE_ENV) }
+    if raw.trim().is_empty() { fail CliError.usage("--presence-cmd must not be empty") }
+    .Some(raw)
+}
+
+/// The state and detail on the first line of `out`, as in `blocked which database?`.
+priv fn presence_said(out: str) -> Option<(str, str)> {
+    let line = std.text.splitn(out.trim(), "\n", 2)[0].trim()
+    let words = std.text.splitn(line, " ", 2)
+    let .Some(state) = drip.web.LiveState.parse(words[0]) else { return .None }
+    .Some((state.name(), if words.len() > 1 { words[1].trim() } else { "" }))
+}
+
+/// What the presence command says now; `.None` when it fails, takes too long or says something else.
+priv fn PresenceHook.ask(p: PresenceHook) -> Option<(str, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", p.cmd.clone()]
+    cmd.cwd = p.cwd.clone()
+    cmd.env = .Some(["${v.0}=${v.1}" for v in p.env])
+    cmd.timeout_ns = PRESENCE_LIMIT_NS
+    let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    presence_said(out.stdout)
+}
+
+/// Sends a heartbeat for `l` if one is due. Without a presence command it is a bare sign of life, which
+/// leaves alone what the command that runs has said of itself.
+pub fn Heartbeat.beat(mut h: Heartbeat, s: Server, l: HeldLease) needs { http.Call, std.sys.Clock, std.sys.Process } {
+    let .Some(at) = h.due else { return }
+    if std.sys.Clock.now() < at { return }
+    let said: Option<(str, str)> = match l.presence {
+        .Some(p) => p.ask(),
+        .None => .None,
+    }
+    let ask = PresenceAsk { fence: l.fence, state: "working", detail: "", keep: true }
+    if said is .Some(x) { ask = PresenceAsk { state: x.0.clone(), detail: x.1.clone(), keep: false, ..ask } }
+    let sent = try s.tell("/nodes/${l.key}/presence", std.json.encode<PresenceAsk>(ask))
+    let now = std.sys.Clock.now()
+    match sent {
+        .Ok(_) => {
+            h.misses = 0
+            h.due = .Some(now + BEAT_NS)
+        },
+        .Err(e) => {
+            // An older server does not know the route, and a lease that is gone has nothing to tell.
+            if is_final(e) {
+                h.due = .None
+                return
+            }
+            h.misses = std.num.min(h.misses + 1, 4)
+            h.due = .Some(now + std.num.min(BEAT_NS << h.misses, LONGEST_BEAT_NS))
+        },
+    }
+}
+
+/// `drip presence KEY --fence N --state S [--detail TEXT]`.
+priv fn presence(s: Server, inv: Invocation, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
+    let key = node_key(inv.operands[0])?.as_str()
+    let fence = fence_of(inv)?
+    let .Some(state) = drip.web.LiveState.parse(inv.value("--state") ?? "") else { fail CliError.usage("--state must be working, blocked or waiting") }
+    let body = std.json.encode<PresenceAsk>(PresenceAsk { fence, state: state.name(), detail: inv.value("--detail") ?? "", keep: false })
+    let doc = decoded<drip.server.PresenceDoc>(s.tell("/nodes/${key}/presence", body)?)?
+    let more = if doc.detail.is_empty() { "" } else { " · ${terminal_text(doc.detail)}" }
+    either<drip.server.PresenceDoc>(as_json, doc, "${doc.node} is ${doc.state}${more} (for ${drip.server.PRESENCE_TTL}s)\n")
+}

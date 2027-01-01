@@ -70,6 +70,8 @@ priv fn control_path(stream: Option<drip.domain.StreamKey>, away: Option<Away>) 
 /// Why an issue needs a person, most urgent first.
 @derive(Copy, Eq, Show)
 pub enum NeedReason {
+    /// Whoever holds it says that they cannot go on without an answer.
+    Blocked
     /// A gate that only a person's decision closes.
     Decision
     /// An open `verify=N` node with a standing `FAIL` verdict.
@@ -84,11 +86,12 @@ pub enum NeedReason {
 
 priv fn NeedReason.rank(r: NeedReason) -> u64 {
     match r {
-        .Decision => 0,
-        .VerdictFailed => 1,
-        .LeaseEnding => 2,
-        .Verify => 3,
-        .Review => 4,
+        .Blocked => 0,
+        .Decision => 1,
+        .VerdictFailed => 2,
+        .LeaseEnding => 3,
+        .Verify => 4,
+        .Review => 5,
     }
 }
 
@@ -285,6 +288,20 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
     Control { needs, working, ready, finished, next: if next == std.u64.MAX { .None } else { .Some(next) } }
 }
 
+/// `c` with what holders say of themselves: one who is blocked needs a person before anything else
+/// does. `live` counts only for the lease it was said under.
+pub fn Control.heard(c: Control, live: Map<drip.domain.NodeKey, Live>) -> Control {
+    let stuck: Vec<Need> = []
+    for w in c.working {
+        if live.get_view(w.claim.node) is .Some(x) && x.state is .Blocked && x.fence == w.claim.fence {
+            stuck.push(Need { key: w.claim.node.clone(), reason: .Blocked, since: x.since, who: w.claim.holder.clone() })
+        }
+    }
+    stuck.sort_by { a, b => if a.since != b.since { a.since.cmp(b.since) } else { a.key.as_str().cmp(b.key.as_str()) } }
+    for x in c.needs { stuck.push(x.clone()) }
+    Control { needs: stuck, ..c.clone() }
+}
+
 /// The part of `c` about one stream.
 pub fn Control.only(c: Control, stream: drip.domain.StreamKey) -> Control {
     Control {
@@ -418,7 +435,7 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     // A replayed page has no grant, but its reader still has a scope.
     let seen = (try drip.ocap.resolve(st, v.cap, 0)).ok()
     let all: Control = match seen {
-        .Some(e) => control_of(st, events, e.scope, away, now),
+        .Some(e) => control_of(st, events, e.scope, away, now).heard(v.live),
         .None => Control { needs: [], working: [], ready: [], finished: [], next: .None },
     }
     let c: Control = match stream {
@@ -703,6 +720,7 @@ priv fn control_note(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
 
 priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, v: Viewer, x: Need, here: str, now: u64) {
     let (id, tone, word, href): (str, str, str, str) = match x.reason {
+        .Blocked => ("blocked", "badge--amber", "Blocked", node_path(x.key)),
         .Decision => ("decide", "badge--amber", "Decision", "${node_path(x.key)}#gate"),
         .VerdictFailed => ("verdict-fail", "badge--red", "VERIFY FAIL", "${node_path(x.key)}#verify"),
         .LeaseEnding => ("lease", "badge--red", "Lease ending", "${node_path(x.key)}#claim"),
@@ -732,6 +750,11 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
     principal_pill(mut b, st, x.who)
     b.open("span")
     match x.reason {
+        .Blocked => {
+            b.text("needs an answer to go on. Waiting for ")
+            control_time(mut b, "since", x.since, now)
+            b.text(".")
+        },
         .Decision => {
             b.text("asks for a decision. Waiting for ")
             control_time(mut b, "since", x.since, now)
@@ -762,6 +785,11 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
     b.close("span")
     b.close("p")
     match x.reason {
+        .Blocked => {
+            live_pill(mut b, v, x.key)
+            if latest_note(st, blobs, x.key, progress_tags()) is .Some((bl, line)) { noted_excerpt(mut b, st, bl, line, now) }
+            if st.live_claim(x.key, now) is .Some(c) && c.holder != v.principal && allows(grant_of(st, v), .Write) { steer_here(mut b, st, v, c) }
+        },
         .Decision => {
             // What is being decided: the newest finding or description, falling back to proof.
             if latest_note(st, blobs, x.key, ["finding@1", "body@1"]) is .Some((bl, line)) {
@@ -855,6 +883,7 @@ priv fn review_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: dri
 /// Breaks down `needs` into plain-English buckets in urgency order so the away strip says *what*
 /// is waiting on a person without forcing a scroll.
 priv fn waiting_summary(needs: Vec<Need>) -> str {
+    let stuck: u64 = 0
     let approvals: u64 = 0
     let fails: u64 = 0
     let leases: u64 = 0
@@ -862,6 +891,7 @@ priv fn waiting_summary(needs: Vec<Need>) -> str {
     let reviews: u64 = 0
     for x in needs {
         match x.reason {
+            .Blocked => stuck += 1,
             .Decision => approvals += 1,
             .VerdictFailed => fails += 1,
             .LeaseEnding => leases += 1,
@@ -870,6 +900,7 @@ priv fn waiting_summary(needs: Vec<Need>) -> str {
         }
     }
     let parts: Vec<str> = []
+    if stuck > 0 { parts.push("${stuck} blocked") }
     if approvals > 0 { parts.push(counted(approvals, "approval", "approvals")) }
     if fails > 0 { parts.push(counted(fails, "verify fail", "verify fails")) }
     if leases > 0 { parts.push(counted(leases, "expiring lease", "expiring leases")) }
@@ -1097,7 +1128,11 @@ priv fn working_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
     control_time(mut b, "ago", x.did_at, now)
     b.close("span")
     b.close("p")
-    if may_write && c.holder != v.principal { steer_here(mut b, st, v, c) }
+    let live = v.live.get_view(c.node)
+    live_pill(mut b, v, c.node)
+    // One who is blocked has the message form under what needs a person.
+    let stuck: bool = live is .Some(l) && l.state is .Blocked && l.fence == c.fence
+    if may_write && !stuck && c.holder != v.principal { steer_here(mut b, st, v, c) }
     b.close("li")
 }
 
@@ -1362,6 +1397,7 @@ window.addEventListener('drip:pulse',function(e){
   // What a snapshot says was missed is on the page asked for here.
   if(d.type==='snapshot'){d.gap=false;misses=0;due();}
   else if(d.type==='pulse'){d.handled=true;due();}
+  else if(d.type==='presence'){due();}
 });
 document.addEventListener('visibilitychange',function(){run();if(!document.hidden&&stale){due();}});
 window.addEventListener('pageshow',function(e){if(e.persisted){due();}});
@@ -1496,6 +1532,8 @@ pub fn control_css() -> str {
 .ctl-up-good{color:var(--green)}
 .ctl-up-bad{color:var(--red)}
 .ctl-up-warn{color:var(--amber)}
+.ctl-item--blocked{border-color:color-mix(in srgb,var(--amber) 45%,transparent);background:linear-gradient(var(--amber-wash),var(--amber-wash)),var(--panel)}
+.ctl-item--blocked .ctl-cue::before{background:var(--amber)}
 .ctl-item--decide .ctl-cue::before{background:var(--amber)}
 .ctl-item--review .ctl-cue::before{background:var(--violet)}
 .ctl-item--verdict-fail .ctl-cue::before{background:var(--red)}

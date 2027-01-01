@@ -81,6 +81,8 @@ pub struct PulseDoc {
     /// Open `verify=N` nodes with a standing `FAIL` verdict.
     pub verdict_failed: Vec<str> = []
     pub caps: Vec<PulseCap>
+    /// What the holders of issues say they are doing.
+    pub live: Vec<PresenceDoc> = []
 }
 
 @derive(std.Json)
@@ -192,6 +194,10 @@ pub struct PulseFlight {
     /// The next beat to send, counted from the first one ever; `.None` before the first turn.
     priv at: Option<u64> = .None
     priv beat_at: u64 = 0
+    /// What its reader was last told of the holders' presence, and the `PresenceState.rev` it was
+    /// looked up at.
+    priv live: str = ""
+    priv live_rev: u64 = 0
 }
 
 /// What the pulse keeps between requests: its open streams by request id, the latest beats, and
@@ -309,7 +315,7 @@ priv fn known_lease(
 priv fn revokes(k: drip.event.EventKind) -> bool { k is .CapabilityRevoked { .. } | .PrincipalRevoked { .. } }
 
 /// Brings the beats up to `now`. Costs next to nothing when nothing happened since the last call.
-priv fn ServerState.follow(mut s: ServerState, now: u64) needs { drip.engine.EventStore } fails { ApiError } {
+pub fn ServerState.follow(mut s: ServerState, now: u64) needs { drip.engine.EventStore } fails { ApiError } {
     let end = s.engine.seq()
     let .Some(seen) = s.pulse.seen else { return s.follow_afresh(now)? }
     let (len, head) = seen
@@ -347,6 +353,10 @@ priv fn ServerState.follow(mut s: ServerState, now: u64) needs { drip.engine.Eve
         let waits = awaits(st, k)
         if waits && s.pulse.gates.insert(k.clone()) { beats[first + i].awaiting.push(k.clone()) }
         if !waits && s.pulse.gates.remove(k) && !decided.contains(k) { beats[first + i].withdrawn.push(k.clone()) }
+    }
+    if s.alerts.on {
+        for b in beats { for k in b.awaiting { s.alerts.note(.Gate, k, "${b.before}") } }
+        s.note_reviews(news)
     }
     for b in move beats { s.pulse.keep(b, end) }
     for b in move late { s.pulse.keep(b, end) }
@@ -644,9 +654,10 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
     let now = drip.engine.Clock.now()
     // A store that cannot be read now may be later; until then there is nothing to say.
     if (try s.follow(now)).is_err() { return .Wait }
+    s.settle_presence(now)
     let end = s.pulse.end()
     let .Some(held) = s.pulse.flights.get_view(id) else { return .Done }
-    if held.at == .Some(end) && now < held.beat_at { return .Wait }
+    if held.at == .Some(end) && now < held.beat_at && held.live_rev == s.presence.rev { return .Wait }
     let .Some(f) = s.pulse.flights.get_cloned(id) else { return .Done }
     let c = match try s.listener(f) {
         .Ok(x) => x,
@@ -670,7 +681,12 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
             next = at
             cursor = k
         }
-        http.sse_event(mut out, "snapshot", "", std.json.encode<PulseDoc>(snapshot_of(s.engine.state(), eff, now, cursor)))
+        let doc = snapshot_of(s.engine.state(), eff, now, cursor)
+        let live = s.live_doc(eff)
+        doc.live = live.live.clone()
+        f.live = std.json.encode<LiveDoc>(live)
+        f.live_rev = s.presence.rev
+        http.sse_event(mut out, "snapshot", "", std.json.encode<PulseDoc>(doc))
     }
     while next < end && out.len() - start < PULSE_TURN {
         if read_unscoped(eff.scope) {
@@ -678,6 +694,13 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
             if s.pulse.drawn.get_view(next) is .Some(text) { out.push_str(text) }
         } else { out.push_str(s.draw(eff, next)) }
         next += 1
+    }
+    if f.live_rev != s.presence.rev {
+        // Compared as this reader sees it: that something changed elsewhere is not theirs to know.
+        let live = std.json.encode<LiveDoc>(s.live_doc(eff))
+        if live != f.live { http.sse_event(mut out, "presence", "", live) }
+        f.live = live
+        f.live_rev = s.presence.rev
     }
     if out.len() == start && now >= f.beat_at { http.sse_event(mut out, "ping", "", "{}") }
     if out.len() > start { f.beat_at = now + PULSE_BEAT }
@@ -687,12 +710,17 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
 }
 
 /// `GET /api/v1/pulse`: the snapshot, of one stream with `?stream=`.
-pub fn ServerState.pulse_doc(s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+pub fn ServerState.pulse_doc(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
     let c = s.authenticate(req)?
     c.need(.Read)?
     let place = s.place(c, value_of(query_of(req)?, "stream"), .None)?
     let cursor = std.num.max(s.engine.seq(), 1) - 1
-    json<PulseDoc>(200, snapshot_of(s.engine.state(), kept_to(c, place.stream), drip.engine.Clock.now(), cursor))
+    let now = drip.engine.Clock.now()
+    let eff = kept_to(c, place.stream)
+    s.settle_presence(now)
+    let doc = snapshot_of(s.engine.state(), eff, now, cursor)
+    doc.live = s.live_doc(eff).live
+    json<PulseDoc>(200, doc)
 }
 
 /// The id of a stream that one call opens and closes. The ids of held ones start at 1.

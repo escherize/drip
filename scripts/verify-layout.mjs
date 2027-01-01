@@ -117,6 +117,15 @@ const seed = async root => {
   const b5 = await spawn(b4.token, 'leaf-bot', `subtree:${main}`, 0);
   const free = [[b2, held[2]], [b3, held[5]], [b3, held[1]], [b5, held[1]]];
   for (const [b, key] of free) await as(b.token)(`/nodes/${key}/claim`, { ttl: 3500 }).catch(e => { if (!/409/.test(e.message)) throw e; });
+  // Two holders who say how they are doing, for as long as this runs: the server forgets it after 30 s.
+  const say = async () => {
+    for (const { node, fence, holder } of (await api('/pulse', undefined, 'GET')).leases) {
+      const b = [b2, b3, b5].find(x => x.principal === holder);
+      if (b) await as(b.token)(`/nodes/${node}/presence`, b === b2 ? { fence, state: 'blocked', detail: `Which of these may I delete? ${WORD}` } : { fence, state: 'working', detail: `running ${WORD}` });
+    }
+  };
+  await say();
+  setInterval(() => say().catch(() => {}), 10000).unref();
   const gone = await spawn(root, 'revoked-bot', 'stream:ENG', 0);
   await api(`/principals/${gone.principal ?? gone.id}/revoke`, {}).catch(e => { throw new Error(`${e.message} ${Object.keys(gone)}`); });
 

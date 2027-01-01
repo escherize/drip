@@ -1,0 +1,176 @@
+/// drip.server — What the holders of issues say they are doing right now.
+///
+/// `POST /api/v1/nodes/{key}/presence` comes from whoever holds the lease on `{key}`, under its fence:
+/// `working`, `blocked` or `waiting`, with one short line. It lives in memory alone, for
+/// `PRESENCE_TTL` seconds after the last heartbeat and never longer than the lease, so it adds
+/// nothing to the event log and a restart forgets it. `GET /api/v1/presence` lists what is live, and a
+/// `presence` event on `/pulse/stream` carries the same list to each reader whenever theirs changes.
+namespace drip.server
+
+/// How long one heartbeat counts, in seconds.
+pub const PRESENCE_TTL: u64 = 30
+
+/// The most characters kept of a `detail`.
+pub const MAX_PRESENCE_DETAIL: u64 = 140
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PresenceBody {
+    fence: Option<u64> = .None
+    state: str = ""
+    detail: str = ""
+    /// A sign of life with no news: keeps what the holder last said, and `state` counts only when they
+    /// have said nothing. `drip run` sends these, so as not to talk over the agent it runs.
+    keep: bool = false
+}
+
+/// What the holder of one issue says.
+@derive(std.Json, Eq)
+pub struct PresenceDoc {
+    pub node: str
+    pub holder: str
+    pub fence: u64
+    /// `working`, `blocked` or `waiting`.
+    pub state: str
+    pub detail: str
+    /// When they came to be in this state, in Unix epoch seconds.
+    pub since: u64
+}
+
+/// `GET /api/v1/presence`, and the data of a `presence` event.
+@derive(std.Json)
+pub struct LiveDoc {
+    pub live: Vec<PresenceDoc>
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+priv struct Presence {
+    node: drip.domain.NodeKey
+    holder: drip.domain.PrincipalId
+    says: drip.web.Live
+    expires_at: u64
+}
+
+pub struct PresenceState {
+    priv entries: Map<drip.domain.NodeKey, Presence>
+    /// Grows whenever a reader could see something else than before.
+    pub rev: u64
+    /// The length of the log when the leases behind `entries` were last looked at, and when the first
+    /// entry or lease among them runs out.
+    priv seen: u64
+    priv next_expiry: u64
+}
+
+pub fn PresenceState.new() -> PresenceState { PresenceState { entries: Map.new(), rev: 1, seen: 0, next_expiry: std.u64.MAX } }
+
+/// Drops what no longer counts: a heartbeat too old, or a lease that ended, however it did.
+pub fn ServerState.settle_presence(mut s: ServerState, now: u64) {
+    if s.presence.entries.is_empty() { return }
+    let seq = s.engine.seq()
+    if s.presence.seen == seq && now < s.presence.next_expiry { return }
+    let next = std.u64.MAX
+    let gone: Vec<drip.domain.NodeKey> = []
+    for x in s.presence.entries.values_view() {
+        if now < x.expires_at && s.engine.state().live_claim(x.node, now) is .Some(c) && c.fence == x.says.fence {
+            next = std.num.min(next, std.num.min(x.expires_at, c.expires_at))
+        } else { gone.push(x.node.clone()) }
+    }
+    for k in gone { let _ = s.presence.entries.remove(k) }
+    if !gone.is_empty() { s.presence.rev += 1 }
+    s.presence.seen = seq
+    s.presence.next_expiry = next
+}
+
+/// What the holder of `k` says now, if anything.
+pub fn ServerState.presence_on(mut s: ServerState, k: drip.domain.NodeKey, now: u64) -> Option<drip.web.Live> {
+    s.settle_presence(now)
+    match s.presence.entries.get_view(k) {
+        .Some(x) => .Some(x.says.clone()),
+        .None => .None,
+    }
+}
+
+/// What the holders of the issues `eff` may see say now, for a page.
+pub fn ServerState.live_map(mut s: ServerState, eff: drip.ocap.Effective, now: u64) -> Map<drip.domain.NodeKey, drip.web.Live> {
+    s.settle_presence(now)
+    let out: Map<drip.domain.NodeKey, drip.web.Live> = Map.new()
+    for x in s.presence.entries.values_view() { if sees(s.engine.state(), eff, x.node) { out.insert(x.node.clone(), x.says.clone()) } }
+    out
+}
+
+/// The same as a document, by key. Call `settle_presence` first.
+pub fn ServerState.live_doc(s: ServerState, eff: drip.ocap.Effective) -> LiveDoc {
+    let out: Vec<PresenceDoc> = [doc_of(x) for x in s.presence.entries.values_view() if sees(s.engine.state(), eff, x.node)]
+    out.sort_by { a, b => a.node.cmp(b.node) }
+    LiveDoc { live: out }
+}
+
+priv fn doc_of(x: Presence) -> PresenceDoc {
+    PresenceDoc {
+        node: x.node.as_str(), holder: x.holder.as_str(), fence: x.says.fence, state: x.says.state.name(), detail: x.says.detail.clone(), since: x.says.since,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+/// `text` on one line, without control characters, cut to `MAX_PRESENCE_DETAIL` characters.
+priv fn short_detail(text: str) -> str {
+    let line = printable(text, " ").trim()
+    // What is kept when the line turns out too long, which leaves room for the sign that it was cut.
+    let kept = ""
+    let out = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        n += 1
+        if n > MAX_PRESENCE_DETAIL { return "${kept.trim()}…" }
+        std.text.push_char(mut out, c)
+        if n < MAX_PRESENCE_DETAIL { std.text.push_char(mut kept, c) }
+    }
+    out
+}
+
+/// `POST /api/v1/nodes/{key}/presence`. Takes the lease as `prove_claim_held_fenced` does, but never
+/// runs the kernel: there is nothing to record.
+pub fn ServerState.report_presence(mut s: ServerState, req: http.Request, c: Caller) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+    if !c.eff.rights.has(.Write) { c.need(.Claim)? }
+    let k = s.target(req, c)?
+    let b = body_of<PresenceBody>(req)?
+    let .Some(state) = drip.web.LiveState.parse(b.state) else { fail ApiError.bad("state must be working, blocked or waiting") }
+    let .Some(fence) = b.fence else { fail fence_required() }
+    let now = drip.engine.Clock.now()
+    let .Some(lease) = s.engine.state().live_claim(k, now) else { fail from_claim(.NotClaimed { node: k.as_str() }) }
+    if fence != lease.fence { fail from_claim(.StaleFence { node: k.as_str(), expected: fence, actual: lease.fence }) }
+    if lease.holder != c.eff.holder { fail from_claim(.NotHolder { node: k.as_str(), holder: lease.holder.as_str() }) }
+
+    let was = s.presence_on(k, now)
+    let says = drip.web.Live { fence, state, detail: short_detail(b.detail), since: now }
+    if was is .Some(w) {
+        if b.keep { says = w.clone() } else if w.state == state { says.since = w.since }
+    }
+    if was != .Some(says.clone()) { s.presence.rev += 1 }
+    // Being blocked is news once, and again with another question.
+    let news = says.state is .Blocked && !(was is .Some(w) && w.state is .Blocked && w.detail == says.detail)
+    if news { s.alerts.note(.Blocked, k, "${fence} ${says.detail}") }
+    let x = Presence { node: k.clone(), holder: lease.holder.clone(), says, expires_at: now + PRESENCE_TTL }
+    s.presence.next_expiry = std.num.min(s.presence.next_expiry, std.num.min(x.expires_at, lease.expires_at))
+    let doc = doc_of(x)
+    s.presence.entries.insert(k, x)
+    json<PresenceDoc>(200, doc)
+}
+
+/// `GET /api/v1/presence`, of one stream with `?stream=`.
+pub fn ServerState.presence_list(mut s: ServerState, req: http.Request, c: Caller) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+    c.need(.Read)?
+    let place = s.place(c, value_of(query_of(req)?, "stream"), .None)?
+    s.settle_presence(drip.engine.Clock.now())
+    json<LiveDoc>(200, s.live_doc(kept_to(c, place.stream)))
+}
