@@ -339,20 +339,23 @@ try {
   if (await small.count()) { await small.scrollIntoViewIfNeeded(); await pinned(p, k.epic, 'small graph: fold', () => small.click()); }
   ok('a deep issue links to its milestone');
 
-  const demo = { above: 'DEMO-1', parent: 'DEMO-2', child: 'DEMO-9', link: 'DEMO-14', inChain: ['DEMO-1', 'DEMO-4', 'DEMO-13', 'DEMO-14', 'DEMO-16'], offChain: ['DEMO-5', 'DEMO-8', 'DEMO-12', 'DEMO-15'], filtered: 0 };
   for (const [where, url] of [['landing', `${base}/`], ...(exported ? [['exported', pathToFileURL(resolve(exported)).href]] : [])]) {
     const q = await c.newPage();
     await q.goto(url);
-    await q.locator('[data-dag-demo].is-live').scrollIntoViewIfNeeded();
-    await handle(q, where, demo);
-    await menu(q, 'DEMO-16', 'Hide all done');
-    assert.equal(await pill(q).textContent(), '3 hidden · Show all');
-    await q.locator('[data-dag-reset]').click();
-    assert(await pill(q).isHidden() && (await drawn(q)).length === 16);
-    // Finishing an issue still works.
-    await card(q, 'DEMO-13').click(); await q.locator('[data-di="do"]').click();
-    assert.match(await q.locator('[data-dag-said]').textContent(), /^DEMO-13 is done\. Now ready: DEMO-14/);
-    ok(`${where}: hide all done, reset, and finish an issue`);
+    const now = async () => Number(await q.locator('[data-rp-rail]').getAttribute('aria-valuenow'));
+    const held = key => q.locator(`[data-rp] [data-key="${key}"]`).getAttribute('data-state');
+    await q.locator('[data-rp-rail]').focus();
+    await q.keyboard.press('Home');
+    assert.equal(await now(), 1);
+    assert.equal(await held('APP-4'), 'ready');
+    const first = await q.locator('[data-rp-root]').textContent();
+    await q.locator('[data-rp-on]').click();
+    assert.equal(await held('APP-4'), 'active');
+    assert.notEqual(await q.locator('[data-rp-root]').textContent(), first);
+    await q.locator('[data-rp-rail]').focus();
+    await q.keyboard.press('End');
+    assert.equal(await q.locator('[data-rp] .dag-node--done').count(), 10);
+    ok(`${where}: the replay steps through the release`);
     await q.close();
   }
   assert.deepEqual(errors, []);
