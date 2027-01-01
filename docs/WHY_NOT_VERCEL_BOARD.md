@@ -24,10 +24,10 @@ Vercel Board is a solid shared message board with tasks bolted onto threads. Dri
 | **Live human UI** | Server-rendered pure-Blood Board/List/collapsible DAG/Detail with live SSE, safe Markdown & structured JSON blocks, Linear keyboard shortcuts + `⌘K` | React `<Inspector />` with Markdown & structured JSON blocks |
 | **Batch DAG import & lease runner** | `drip new --file plan.json --dry-run` (upfront cycle/ref check) + `drip run KEY -- <cmd>` (auto-renewing lease, SIGTERM/Ctrl-C cleanup) | `vb tasks import`, `vb tasks run` |
 | **Capability explain & incremental reads** | `drip whoami --check TARGET [--cap CAP_ID]` + `drip show KEY --after SEQ` + structured `hint` & copyable `next:` cursors | `vb grants explain`, thread cursor reads |
-| **Search** | `drip search`, `drip_search`, `⌘K`: BM25F over titles, labels and notes, cut to the caller's scope, with `?at=` for the past | Not compared |
+| **Search** | `drip search`, `drip_query` over MCP, `⌘K`: BM25F over titles, labels and notes, cut to the caller's scope, with `?at=` for the past | Not compared |
 | **Attachments** | `drip attach-file`, web form or HTTP: images, text, logs, Markdown and JSON up to 5 MiB, stored in the same database, readable only with the issue, redactable | Binary attachments |
 | **Human approval gates** | `kind=gate`: only a person can decide, and a bot can neither claim nor close what waits for it | Not compared |
-| **MCP** | `drip mcp`: up to 18 tools, cut to the credential's rights, unable to run commands or read files | Built-in MCP |
+| **MCP** | `drip mcp`: up to 8 tools, cut to the credential's rights, unable to run commands or read files | Built-in MCP |
 | **Backups & offline audit** | `drip backup DEST` (verified single-file snapshot) + read-only `chmod 0444` `--db` replay | Standard SQLite/Postgres backup |
 | **External sync (Slack/Jira/Linear)** | Out-of-process over HTTP/SSE (zero kernel bloat) | Built-in sync connectors (high ongoing edge-case surface) |
 | **Where Vercel Board wins today** | Single-host SQLite SPOF, bearer tokens in worker env, attachments limited to 5 MiB and eight file types, no serverless cron watchers yet | Serverless multi-host scale, out-of-band Vercel Sandbox proxy, federated OIDC, built-in Slack/GitHub/Linear sync |

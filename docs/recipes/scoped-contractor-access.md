@@ -172,7 +172,7 @@ PROD-3  [backlog]  [READY]  Fix curl snippets
 ## Limits
 
 - **Verified:** All commands, outputs, and exit codes above (`whoami --check` exit 0 on denial, `show` out-of-scope exit 4, `search` hiding sibling content, write/claim/edit refusals exit 4, scope/rights/depth escalation refusals exit 4, attenuated child spawn + claim, ancestor `revoke` causing exit 6 on both parent and child plus immediate lease drop, and cross-subtree `blocks` edge behavior) were executed live against an isolated scratch `drip 0.5.0` server.
-- **Not verified:** Inviting a human contractor with `drip invite` / `drip login --invite`, natural TTL expiration of a capability after hours, and `drip_revoke_worker` over MCP (which also removes local profile files).
+- **Not verified:** Inviting a human contractor with `drip invite` / `drip login --invite`, natural TTL expiration of a capability after hours, and `drip_spawn` with `action: "revoke"` over MCP (which also removes local profile files).
 - **Gotchas observed:**
   - `drip show PROD-2` from inside `subtree:PROD-2` still prints the parent key (`parent PROD-1`), and if an out-of-scope issue blocks an in-scope issue, `drip show` prints the blocker key with `(outside your scope, so it may be closed)` — never its title or body.
   - `drip revoke cap_...` revokes the capability on the server, but does not delete local CLI profiles saved on disk via `--save-profile` (`drip profile --rm NAME` cleans up the local entry).

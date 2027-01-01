@@ -726,40 +726,40 @@ same "an unknown version is refused, with those that would do" "$(json "$out" er
 
 mcp "$modern" "$root" tools/list '{}'
 all_tools=$(tool_names)
-has "tools/list offers a founder drip_spawn_worker" " $all_tools " " drip_spawn_worker "
+has "tools/list offers a founder drip_spawn" " $all_tools " " drip_spawn "
+same "and at most eight tools in all" "$(wc -w <<<"$all_tools" | tr -d " ")" 8
 lacks "no tool decides a gate" "$all_tools" approve
 for version in "$modern" "$legacy"; do
   mcp "$version" "$leaf" tools/list '{}'
   leaf_tools=$(tool_names)
-  has "MCP $version: tools/list offers a leaf bot drip_claim_ready" " $leaf_tools " " drip_claim_ready "
-  lacks "MCP $version: but not drip_spawn_worker" "$leaf_tools" drip_spawn_worker
+  has "MCP $version: tools/list offers a leaf bot drip_claim" " $leaf_tools " " drip_claim "
+  lacks "MCP $version: but not drip_spawn" "$leaf_tools" drip_spawn
 
   new "Work over MCP $version" --parent "$milestone" --label "mcp=$version"; mcp_job=$key
-  tool "$version" "$leaf" drip_whoami '{}'
-  same "MCP $version: drip_whoami is the leaf bot" "$(json "$out" is_bot) $(json "$out" cap)" "true $leaf_cap"
-  tool "$version" "$leaf" drip_claim_ready '{"under": "'"$milestone"'", "labels": ["mcp='"$version"'"]}'
-  same "MCP $version: drip_claim_ready takes the issue" "$(json "$out" node)" "$mcp_job"
+  tool "$version" "$leaf" drip_query '{"mode": "status"}'
+  same "MCP $version: drip_query says it is the leaf bot" "$(json "$out" you.is_bot) $(json "$out" you.cap)" "true $leaf_cap"
+  tool "$version" "$leaf" drip_claim '{"action": "claim_ready", "under": "'"$milestone"'", "labels": ["mcp='"$version"'"]}'
+  same "MCP $version: drip_claim takes the ready issue" "$(json "$out" key)" "$mcp_job"
   mcp_fence=$(json "$out" fence)
-  mcp "$version" "$leaf" tools/call '{"name": "drip_complete", "arguments": {"node": "'"$mcp_job"'", "fence": '"$((mcp_fence - 1))"'}}'
+  mcp "$version" "$leaf" tools/call '{"name": "drip_edit", "arguments": {"key": "'"$mcp_job"'", "status": "done", "fence": '"$((mcp_fence - 1))"'}}'
   same "MCP $version: a stale fence is refused as a result" "$(json "$out" result.isError)" true
-  tool "$version" "$leaf" drip_submit_proof '{"node": "'"$mcp_job"'", "fence": '"$mcp_fence"', "summary": "Done over MCP",
-    "checks": [{"command": "true", "result": "exit 0", "evidence": "none"}]}'
-  tool "$version" "$leaf" drip_complete '{"node": "'"$mcp_job"'", "fence": '"$mcp_fence"'}'
+  tool "$version" "$leaf" drip_note '{"key": "'"$mcp_job"'", "fence": '"$mcp_fence"', "schema": "proof@1", "body": "Done over MCP: true, exit 0"}'
+  tool "$version" "$leaf" drip_edit '{"key": "'"$mcp_job"'", "status": "done", "fence": '"$mcp_fence"'}'
   run 0 "show the MCP issue" drip show "$mcp_job" --json
   same "MCP $version: proof and completion are recorded" \
     "$(json "$out" node.status) $(json "$out" node.claim) $(json "$out" blocks.-1.schema)" "done null proof@1"
-  mcp "$version" "$leaf" tools/call '{"name": "drip_show", "arguments": {"node": "'"$outside"'"}}'
+  mcp "$version" "$leaf" tools/call '{"name": "drip_query", "arguments": {"mode": "show", "key": "'"$outside"'"}}'
   same "MCP $version: an issue out of scope is refused as a result" "$(json "$out" result.isError)" true
 done
 
-tool "$modern" "$root" drip_spawn_worker '{"handle": "mcp-worker", "under": "'"$milestone"'"}'
-lacks "drip_spawn_worker never shows the token" "$out" "drip_"
+tool "$modern" "$root" drip_spawn '{"action": "spawn", "handle": "mcp-worker", "under": "'"$milestone"'"}'
+lacks "drip_spawn never shows the token" "$out" "drip_"
 worker_cap=$(json "$out" cap)
 worker_profile=$(json "$out" mcp.args.-1)
 run 0 "whoami with the worker's profile" drip --profile "$worker_profile" whoami --json
 same "the profile it names is the worker's" "$(json "$out" cap) $(json "$out" scope)" "$worker_cap subtree:$milestone"
-tool "$legacy" "$root" drip_revoke_worker '{"cap": "'"$worker_cap"'"}'
-same "drip_revoke_worker removes the profile" "$(json "$out" profiles_removed)" "[\"$worker_profile\"]"
+tool "$legacy" "$root" drip_spawn '{"action": "revoke", "cap": "'"$worker_cap"'"}'
+same "drip_spawn with action revoke removes the profile" "$(json "$out" profiles_removed)" "[\"$worker_profile\"]"
 
 # ------------------------------------------------------------------------------------------------
 section "14. Gates and the control room"
@@ -786,8 +786,8 @@ gate_stands() {
     check 4 "CLI: drip gate $gate --check exits 4" as_bot "$leaf" gate "$gate" --check
   fi
   for version in "$modern" "$legacy"; do
-    tool "$version" "$leaf" drip_check_gate '{"gate": "'"$gate"'"}'
-    same "MCP $version: drip_check_gate agrees" "$(json "$out" standing)" "$want"
+    tool "$version" "$leaf" drip_gate '{"action": "check", "key": "'"$gate"'"}'
+    same "MCP $version: drip_gate agrees" "$(json "$out" standing)" "$want"
   done
 }
 
@@ -809,9 +809,9 @@ new "Drop the old table" --parent "$milestone"; risky=$key
 run 0 "spawn a bot that may ask" drip spawn asker --under "$milestone" --rights read,write,claim,spawn_issue --json
 asker=$(json "$out" token)
 for version in "$modern" "$legacy"; do
-  tool "$version" "$asker" drip_request_approval '{"node": "'"$risky"'", "title": "Drop it? ('"$version"')", "evidence": "Unread for **30** days"}'
-  same "MCP $version: a bot asks for approval" "$(json "$out" node)" "$risky"
-  if [ "$version" = "$modern" ]; then gate=$(json "$out" gate); else second_gate=$(json "$out" gate); fi
+  tool "$version" "$asker" drip_create '{"title": "Drop it? ('"$version"')", "body": "Unread for **30** days", "labels": ["kind=gate"], "parent": "'"$milestone"'", "blocks": ["'"$risky"'"]}'
+  same "MCP $version: a bot asks for approval" "$(json "$out" links.0.to)" "$risky"
+  if [ "$version" = "$modern" ]; then gate=$(json "$out" created.0.key); else second_gate=$(json "$out" created.0.key); fi
 done
 same "the issue waits for its gates" "$(ready_now "$risky")" false
 gate_stands "$gate" gate_pending
