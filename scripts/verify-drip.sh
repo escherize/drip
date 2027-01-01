@@ -98,8 +98,8 @@ url=
 # Whatever is private below is private because drip made it so.
 umask 022
 
-# Runs drip with nothing inherited: no DRIP_* variable, no XDG directory, not even PATH.
-clean_drip() { env -i HOME="$work/home" TMPDIR="$work/tmp" USER=founder ${url:+DRIP_URL="$url"} "$@"; }
+# Ignore ancestor drip.toml files even when the scratch directory lives under a bound stream.
+clean_drip() { env -i DRIP_NO_REPO_CONFIG=1 HOME="$work/home" TMPDIR="$work/tmp" USER=founder ${url:+DRIP_URL="$url"} "$@"; }
 # As the founder, from the saved profile.
 drip() { clean_drip "$bin" "$@"; }
 # As the holder of a token: as_bot TOKEN ARGUMENTS...
@@ -244,7 +244,7 @@ section "1. Start, sign in"
 # ------------------------------------------------------------------------------------------------
 
 # Not through a function, so that $! is the server itself. Port 0 is any free port.
-env -i HOME="$work/home" TMPDIR="$work/tmp" USER=founder \
+env -i DRIP_NO_REPO_CONFIG=1 HOME="$work/home" TMPDIR="$work/tmp" USER=founder \
   "$bin" up --host 127.0.0.1 --port 0 --db "$db" --founder-handle founder >"$work/up.log" 2>&1 &
 server=$!
 listening() { grep -q 'listening on http' "$work/up.log" || stopped "$server"; }
@@ -584,7 +584,7 @@ run 0 "show the failing job" drip show "$failing" --json
 same "and frees the issue without closing it" "$(json "$out" node.status) $(json "$out" node.claim)" "backlog null"
 
 new "Signalled job" --stream E2E; sig_job=$key
-env -i HOME="$work/home" TMPDIR="$work/tmp" USER=founder PATH="$PATH" ${url:+DRIP_URL="$url"} \
+env -i DRIP_NO_REPO_CONFIG=1 HOME="$work/home" TMPDIR="$work/tmp" USER=founder PATH="$PATH" ${url:+DRIP_URL="$url"} \
   "$bin" run "$sig_job" -- sleep 30 >"$work/sig.out" 2>"$work/sig.err" &
 sig_pid=$!
 sig_leased() { [ "$(lease_end "$sig_job")" -gt 0 ]; }
@@ -598,7 +598,7 @@ new "Piped job" --stream E2E; pipe_job=$key
 run_piped_cat() { printf 'in\n' | drip_run "$pipe_job" -- cat -; }
 run 0 "piped stdin/stdout" run_piped_cat
 same "drip run passes stdin and stdout through to the command" "$out" "in"
-run_sigpipe() { sh -c 'env -i HOME="$1" TMPDIR="$2" USER=founder PATH="$3" DRIP_URL="$4" "$5" run "$6" -- yes | head -n 1 >/dev/null' sh "$work/home" "$work/tmp" "$PATH" "$url" "$bin" "$pipe_job"; }
+run_sigpipe() { sh -c 'env -i DRIP_NO_REPO_CONFIG=1 HOME="$1" TMPDIR="$2" USER=founder PATH="$3" DRIP_URL="$4" "$5" run "$6" -- yes | head -n 1 >/dev/null' sh "$work/home" "$work/tmp" "$PATH" "$url" "$bin" "$pipe_job"; }
 check 0 "a closed pipe ends drip run cleanly" run_sigpipe
 same "and frees the piped issue's lease" "$(lease_end "$pipe_job")" 0
 
