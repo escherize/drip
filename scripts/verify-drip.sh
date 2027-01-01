@@ -979,7 +979,66 @@ check 0 "all $length events replay to the root the log gives" replay_all
 same "and the last root is the one drip log --verify reaches" "$out" "$newest_root"
 
 # ------------------------------------------------------------------------------------------------
-section "17. Shutdown"
+section "17. Permissions in chat"
+# ------------------------------------------------------------------------------------------------
+
+new "Ask before pushing" --parent "$milestone"; asking=$key
+run 0 "spawn a worker" drip spawn hooked --under "$asking" --depth 0 --rights read,write,claim --json
+hooked=$(json "$out" token)
+hooked_cap=$(json "$out" cap)
+run 0 "the worker starts a thread" as_bot "$hooked" chat say e2e "Started claude worker on $asking" --issue "$asking" --json
+thread=$(json "$out" id)
+same "a worker starts a thread about its issue" "$(json "$out" issue_key)" "$asking"
+check 4 "but none about nothing in particular" as_bot "$hooked" chat say e2e "hello"
+
+# hook EVENT SECONDS: runs the hook for EVENT in the background, as the worker. Its output goes to $work/hook.out.
+hook() {
+  printf '{"session_id":"s","hook_event_name":"%s","cwd":"/work","tool_name":"Bash","tool_input":{"command":"git push","description":"Publish"},"permission_suggestions":[]}' "$1" >"$work/hook.in"
+  env -i DRIP_NO_REPO_CONFIG=1 HOME="$work/home" TMPDIR="$work/tmp" DRIP_URL="$url" DRIP_TOKEN="$hooked" \
+    "$bin" permit --hook --channel e2e --issue "$asking" --thread "$thread" --timeout "$2" <"$work/hook.in" >"$work/hook.out" 2>"$work/hook.err" &
+  hook_pid=$!
+}
+asked_now() {
+  drip permit ls --channel e2e --thread "$thread" --json >"$work/asked" 2>/dev/null && [ "$(json "$(<"$work/asked")" 0.status 2>/dev/null)" = pending ]
+}
+# answered NAME WANT: the hook ends with status 0 and prints WANT.
+answered() {
+  finish "$hook_pid"
+  same "$1" "$status $(<"$work/hook.out")" "0 $2"
+}
+for event in PermissionRequest PreToolUse; do
+  for decision in allow-once allow-session deny; do
+    hook "$event" 30
+    until_true 10 asked_now || fail "$event: no request arrived" "$(<"$work/hook.err")"
+    asked=$(<"$work/asked")
+    same "$event: the founder sees the command and why" "$(json "$asked" 0.command) $(json "$asked" 0.reason) $(json "$asked" 0.issue_key)" "git push Publish $asking"
+    run 0 "decide" drip permit decide "$(json "$asked" 0.id)" "--$decision" --note "as said"
+    case "$event $decision" in
+      "PermissionRequest deny") want='"decision":{"behavior":"deny","message":"as said"}' ;;
+      "PermissionRequest "*) want='"decision":{"behavior":"allow"}' ;;
+      "PreToolUse deny") want='"permissionDecision":"deny","permissionDecisionReason":"as said"' ;;
+      *) want='"permissionDecision":"allow","permissionDecisionReason":"as said"' ;;
+    esac
+    answered "$event: --$decision reaches the hook" '{"hookSpecificOutput":{"hookEventName":"'"$event"'",'"$want"'}}'
+  done
+done
+hook PermissionRequest 1
+answered "nobody answering is a denial" '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Permission timed out: nobody answered in drip chat"}}}'
+hook PermissionRequest 30
+until_true 10 asked_now || fail "no request arrived" "$(<"$work/hook.err")"
+run 0 "revoke the worker" drip revoke "$hooked_cap"
+finish "$hook_pid"
+same "a worker revoked while it waits is denied" "$status $(json "$(<"$work/hook.out")" hookSpecificOutput.decision.behavior)" "0 deny"
+has "and told why" "$(<"$work/hook.out")" "drip lost the permission request while waiting: "
+hook PermissionRequest 30
+finish "$hook_pid"
+same "a request that cannot be posted is left to Claude Code" "$status $(<"$work/hook.out")" "1 "
+hook PreToolUse 30
+finish "$hook_pid"
+same "but before a tool call it is denied" "$status $(json "$(<"$work/hook.out")" hookSpecificOutput.permissionDecision)" "0 deny"
+
+# ------------------------------------------------------------------------------------------------
+section "18. Shutdown"
 # ------------------------------------------------------------------------------------------------
 
 # A browser signs in, to come back in the next section.

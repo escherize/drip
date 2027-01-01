@@ -55,9 +55,9 @@ Merge this entry into `.claude/settings.json`. Make sure the Claude Code process
 ```json
 {
   "hooks": {
-    "PreToolUse": [
+    "PermissionRequest": [
       {
-        "matcher": "Bash",
+        "matcher": "^(?!(AskUserQuestion|ExitPlanMode)$)",
         "hooks": [
           {
             "type": "command",
@@ -71,4 +71,29 @@ Merge this entry into `.claude/settings.json`. Make sure the Claude Code process
 }
 ```
 
-Run a Bash tool call and review it from the other terminal. Claude Code supplies the tool name, input and working directory on stdin. The hook writes one JSON decision under `hookSpecificOutput`. Either allowance approves the current call. The hook asks again on the next invocation. A denial, timeout or failed wait produces a deny decision.
+Use `PermissionRequest`. It runs only when Claude Code is about to ask a person, so allowed commands and routine reads send nothing. The matcher leaves questions and plans in the terminal, because they need more of an answer than yes or no.
+
+Have Claude Code do something it must ask about, and review it from the other terminal. The request shows the command, file path, pattern or URL as plain text, with any other arguments as JSON below it. The agent's own description becomes the reason.
+
+| What happens | What the hook answers |
+|---|---|
+| `--allow-once` or `--allow-session` | Allow, for this call only. The next call that needs permission asks again |
+| `--deny` | Deny, with your note as the message to the agent |
+| Nobody decides in time, or the wait fails (the bot was revoked, the server stopped) | Deny, with the reason |
+| The request cannot be posted (no server, no chat on it, no right to write) | No decision and exit status 1, so Claude Code asks in its own terminal. With `claude -p` it denies |
+
+### Review every call with `PreToolUse`
+
+The same command also answers `PreToolUse`, which runs before **every** tool call, whether or not Claude Code would ask. Use it only with a narrow `matcher` such as `Bash`, or each `Read` waits for you. It differs in one way: a request that cannot be posted is denied.
+
+## Workers started with `drip-work.sh`
+
+`scripts/drip-work.sh KEY --harness claude` sets all of this up, also when `drip runner` starts it. Inside `drip run`, with the worker's own bot, it:
+
+1. Posts `Started claude worker on ENG-42` in the stream's channel (`#eng`), linked to the issue. That starts the worker's thread, and Claude Code gets its ID as `DRIP_THREAD_ID`.
+2. Writes `<worktree>/.blood/tmp/drip-claude-hooks.json` with the `PermissionRequest` hook for that thread, and passes it to `claude --settings`. Your own Claude Code settings still apply.
+3. When the Claude Code session ends, attaches the worker's changes since it started, committed or not, as the diff of the thread. New files count once they are added to git.
+
+If the thread cannot be started, the worker starts anyway and asks outside a thread. Pass `--no-permit-chat` to keep prompts in the terminal and post nothing.
+
+The permission mode stays as it was. With `--hc` that is `auto`, which asks now and then. Without `--hc` or `--interactive` the worker bypasses permissions, so it has nothing to ask.
