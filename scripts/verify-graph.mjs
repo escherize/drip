@@ -343,18 +343,18 @@ try {
     const q = await c.newPage();
     await q.goto(url);
     const now = async () => Number(await q.locator('[data-rp-rail]').getAttribute('aria-valuenow'));
-    const held = key => q.locator(`[data-rp] [data-key="${key}"]`).getAttribute('class');
+    const held = key => q.locator(`[data-rp] [data-key="${key}"]`).getAttribute('data-state');
     await q.locator('[data-rp-rail]').focus();
     await q.keyboard.press('Home');
     assert.equal(await now(), 1);
-    assert.match(await held('REL-6'), /is-ready/);
+    assert.equal(await held('APP-4'), 'ready');
     const first = await q.locator('[data-rp-root]').textContent();
     await q.locator('[data-rp-on]').click();
-    assert.match(await held('REL-6'), /is-claimed/);
+    assert.equal(await held('APP-4'), 'active');
     assert.notEqual(await q.locator('[data-rp-root]').textContent(), first);
     await q.locator('[data-rp-rail]').focus();
     await q.keyboard.press('End');
-    assert.equal(await q.locator('[data-rp] .rp-card.is-done').count(), 10);
+    assert.equal(await q.locator('[data-rp] .dag-node--done').count(), 10);
     ok(`${where}: the replay steps through the release`);
     await q.close();
   }
