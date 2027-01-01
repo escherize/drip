@@ -5,8 +5,9 @@ namespace drip.web
 // puts it on a page.
 //
 // Time runs from left to right in `TL_SPAN` units, whatever the width of the drawing. The axis is not linear
-// where that would say nothing: a stretch without any event is cut to `TL_QUIET` seconds, and two
-// events are never closer than `TL_STEP`. Every label on it is still a true time.
+// where that would say nothing: a stretch without any event is cut to `TL_QUIET` seconds, and every
+// step takes `TL_STEP` on top of its time. So no step is more than four times as wide as another, and
+// a playhead that gives each the same time never leaps or stands still. Every label is a true time.
 
 /// The width of a drawing, in units: hundredths of a percent.
 pub const TL_SPAN: u64 = 10000
@@ -20,8 +21,11 @@ pub const TL_EVENTS: u64 = 300
 /// The most seconds a stretch without events takes up.
 priv const TL_QUIET: u64 = 300
 
-/// The fewest seconds between two events, so that those of one second stand side by side.
-priv const TL_STEP: u64 = 6
+/// The seconds every step takes on top of its time, so that events of one second stand side by side.
+priv const TL_STEP: u64 = 100
+
+/// How many events the window of a replay moves on by. In between, nothing drawn changes its place.
+priv const TL_PAGE: u64 = 100
 
 /// Heights in px: the axis, a row of leases, the space around the rows of a lane, and the pill of a
 /// lease below the name of its issue.
@@ -102,6 +106,7 @@ pub struct TimelineLease {
 
 /// A stretch between two leases of a lane.
 pub struct TimelineGap {
+    pub lane: u64
     pub x0: u64
     pub x1: u64
     pub y: u64
@@ -138,6 +143,10 @@ pub struct Timeline {
     pub arcs: Vec<TimelineArc>
     /// The labels of the axis, as `(x, text)`, and whether each tells of a stretch that was cut.
     pub marks: Vec<(u64, str, bool)>
+    /// The way of the playhead: the seq and the `x` of every event on the axis. In a replay that
+    /// includes the ones still to come, so that the drawing keeps its width and the playhead knows
+    /// where to go.
+    pub course: Vec<(u64, u64)>
     /// The seconds from the first event drawn until now, or until the moment of a replay.
     pub seconds: u64
     /// In px.
@@ -165,7 +174,7 @@ priv fn axis_of(at: [u64], end: u64) -> Vec<Knot> {
     out.push(Knot { at: now, x: 0 })
     for i in 1..at.len() + 1 {
         let next = std.num.max(now, if i < at.len() { at[i] } else { end })
-        sum += std.num.max(TL_STEP, std.num.min(TL_QUIET, next - now))
+        sum += TL_STEP + std.num.min(TL_QUIET, next - now)
         out.push(Knot { at: next, x: sum })
         now = next
     }
@@ -279,7 +288,8 @@ priv fn deed_text(st: drip.state.WorldState, k: drip.event.EventKind) -> str {
 }
 
 /// The events of `events` that a timeline of `page` can draw, as indices, oldest first: the steps of
-/// the page, and the grants that made the bots which took them.
+/// the page, and the grants that made the bots which took them. In a replay `st` does not know yet who
+/// comes later, and the log does.
 priv fn drawable(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], page: drip.state.PageScope) -> Vec<u64> {
     let steps: Set<u64> = []
     let all = drip.state.Reach.bare(drip.ocap.CapScope.everywhere())
@@ -292,12 +302,14 @@ priv fn drawable(st: drip.state.WorldState, blobs: drip.event.BlobStore, events:
         if steps.contains(e.seq) || e.kind is .CapabilityMinted { holder, .. } && authors.contains(holder) { authors.insert(e.actor.clone()) }
     }
     let made: Set<drip.domain.PrincipalId> = []
+    let bots: Set<drip.domain.PrincipalId> = []
+    for e in events { if e.kind is .PrincipalCreated { principal, kind } && kind is .Bot { .. } { bots.insert(principal.clone()) } }
     let out: Vec<u64> = []
     for i in 0..events.len() {
         let e = events[i]
         if e.kind is .CapabilityMinted { holder, .. } {
             // The first grant makes the bot; a person is invited, not spawned.
-            let bot: bool = st.principal(holder) is .Some(p) && p.is_bot()
+            let bot: bool = bots.contains(holder) || st.principal(holder) is .Some(p) && p.is_bot()
             if bot && holder != e.actor && authors.contains(holder) && made.insert(holder.clone()) { out.push(i) }
         } else if steps.contains(e.seq) && tone_of(e.kind) is .Some(_) {
             out.push(i)
@@ -453,8 +465,8 @@ priv fn Walk.step(mut w: Walk, st: drip.state.WorldState, e: drip.event.LogEvent
 // ---------------------------------------------------------------- the projection
 
 /// The timeline of `page` after event `cut`, or of all of `events` without one. `events` holds the
-/// whole log as far as its reader may see it, later events too: they say how long the axis is, so
-/// that it stays as it is while a replay goes on, and nothing else of them is drawn.
+/// whole log as far as its reader may see it, later events too: they say how long the axis is and
+/// where its steps are, so that it stays as it is while a replay goes on. Nothing of them is drawn.
 pub fn timeline_of(
     st: drip.state.WorldState,
     blobs: drip.event.BlobStore,
@@ -470,6 +482,8 @@ pub fn timeline_of(
         for i in every { if events[i].seq <= seq { past += 1 } }
     }
     let lo: u64 = past - std.num.min(past, TL_EVENTS)
+    // The window of a replay moves on by whole pages, and always has room for the next event.
+    if cut is .Some(_) { lo = if past < TL_EVENTS { 0 } else { ((past - TL_EVENTS) / TL_PAGE + 1) * TL_PAGE } }
     let hi: u64 = std.num.min(every.len(), lo + TL_EVENTS)
     let times: Vec<u64> = [events[every[i]].at for i in lo..hi]
     // In a replay that has not reached the last event drawn, the axis ends there, and not at "now".
@@ -553,6 +567,7 @@ pub fn timeline_of(
     Timeline {
         gaps, lanes, leases, arcs,
         marks: axis_marks(axis),
+        course: [(events[every[i]].seq, axis[i - lo].x) for i in lo..hi],
         seconds: if drawn.is_empty() { 0 } else { std.num.max(now, drawn[0].at) - drawn[0].at },
         events: drawn,
         height: top,
@@ -571,7 +586,7 @@ priv fn gaps_of(st: drip.state.WorldState, lanes: [TimelineLane], leases: [Timel
             if l.lane != lane { continue }
             if last is .Some(p) && l.x0 > p.x1 {
                 let (why, blocked) = wait_reason(l.claim, lane, p.x1, l.x0, arcs, events)
-                out.push(TimelineGap { x0: p.x1, x1: l.x0, y, label: "${why} · ${span_text(l.from - std.num.min(l.from, p.to))}", blocked })
+                out.push(TimelineGap { lane, x0: p.x1, x1: l.x0, y, label: "${why} · ${span_text(l.from - std.num.min(l.from, p.to))}", blocked })
             }
             if last is .None || last is .Some(p) && p.x1 <= l.x1 { last = .Some(l.clone()) }
         }
@@ -583,9 +598,9 @@ priv fn gaps_of(st: drip.state.WorldState, lanes: [TimelineLane], leases: [Timel
         }
         if judged is .Some(e) {
             let what: str = if e.tone == .Gate { "awaiting gate" } else { "awaiting verdict" }
-            out.push(TimelineGap { x0: p.x1, x1: e.x, y, label: "${what} · ${span_text(e.at - std.num.min(e.at, p.to))}", blocked: true })
+            out.push(TimelineGap { lane, x0: p.x1, x1: e.x, y, label: "${what} · ${span_text(e.at - std.num.min(e.at, p.to))}", blocked: true })
         } else if p.end != "held" && st.node(p.node) is .Some(n) && drip.state.is_review_status(n.status()) && p.x1 < TL_SPAN - TL_EDGE {
-            out.push(TimelineGap { x0: p.x1, x1: TL_SPAN - TL_EDGE, y, label: "awaiting review", blocked: true })
+            out.push(TimelineGap { lane, x0: p.x1, x1: TL_SPAN - TL_EDGE, y, label: "awaiting review", blocked: true })
         }
     }
     out

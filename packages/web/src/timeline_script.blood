@@ -1,5 +1,27 @@
 namespace drip.web
 
+/// Moves a playhead for the scripts of the timeline, of the scrubber and of the landing page's replay,
+/// each of which holds a copy. `to` goes to a place at an even pace, drawn once a frame, and `put` is
+/// there at once. A `to` with a `done` is a clock too: it takes its time even for a reader who asked
+/// for less motion, and then only arrives. One without is mere motion, and for them it is a `put`.
+priv const GLIDER_JS: str = r##"function glider(draw){
+  var pos=0,frame=0;
+  function put(x){cancelAnimationFrame(frame);frame=0;pos=x;draw(x);}
+  function to(goal,ms,done){
+    var from=pos,began=performance.now(),calm=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if(calm&&!done){put(goal);return;}
+    cancelAnimationFrame(frame);
+    frame=requestAnimationFrame(function next(now){
+      var part=Math.max(0,(now-began)/ms);
+      if(part>=1){put(goal);if(done){done();}return;}
+      if(!calm){pos=from+(goal-from)*part;draw(pos);}
+      frame=requestAnimationFrame(next);
+    });
+  }
+  return {at:function(){return pos;},put:put,to:to,again:function(){draw(pos);}};
+}
+"##
+
 /// Runs every timeline of the page. Static, authored here; it writes text only through
 /// `textContent` and form values.
 ///
@@ -8,22 +30,38 @@ namespace drip.web
 /// place: what has not happened yet at the playhead is dimmed. On a replayed page the scrubber does
 /// that, and `Replay` works its Play button, so the two never disagree.
 ///
-/// `root.dripTimeline.seek(seq)` moves a live timeline to its last event up to `seq`, for a page that
-/// has a clock of its own. An element with the class `is-held` is one the reader has touched:
-/// `app_script` then leaves it to them to refresh.
+/// `root.dripTimeline` is for a page that has a clock of its own. `seek(seq)` moves the timeline to its
+/// last event up to `seq`, and `ride(seq)` the playhead alone, to between two ticks when `seq` lies
+/// between two events. The lanes scroll along. `picked()` is the event the reader chose, if any.
+///
+/// In the app a lane folds away while none of its events and leases is in the part of the axis that is
+/// in view, or has happened yet at the playhead. It comes back at once and goes a moment later, so
+/// that lanes do not flicker as the axis runs by. `share` says how much of each lane is open, from 0 to
+/// 1, and `lay` puts the names, the rows and the ends of the arcs where that leads. A replayed page
+/// draws a new timeline for every step, so `bar.dripLanes` hands the shares on.
+///
+/// `Graph | Timeline` keeps its place: its links name the moment played to, and what was chosen goes
+/// along in `sessionStorage`, in the form that `scrubber_script` reads and writes.
+///
+/// An element with the class `is-held` is one the reader has touched: `app_script` then leaves it to
+/// them to refresh.
 priv fn timeline_script() -> str {
-    r##"(function(){
-var STEP=420;
+    let js: str = "(function(){\n"
+    js.push(GLIDER_JS)
+    js.push(r##"var STEP=420,KEY='drip.replay';
 function all(root,sel){return Array.prototype.slice.call(root.querySelectorAll(sel));}
 function start(root){
   if(root.dripTimeline)return;
-  var bar=document.querySelector('.scrub.is-replay'),replay=root.getAttribute('data-tl')==='replay'&&bar;
+  // The page moves a `driven` timeline: its scrubber, or the replay of the landing page.
+  var bar=document.querySelector('.scrub.is-replay'),driven=root.getAttribute('data-tl')==='replay',replay=driven&&bar;
   var rows=all(root,'[data-tl-row]'),seqs=rows.map(function(r){return Number(r.getAttribute('data-tl-row'));});
   var scroll=root.querySelector('.tl-scroll'),list=root.querySelector('[data-tl-list]'),bubble=root.querySelector('[data-tl-bubble]');
   var play=root.querySelector('[data-tl-play]'),range=root.querySelector('[data-tl-range]'),clock=root.querySelector('.tl-clock');
   var head=root.querySelector('[data-tl-head]'),form=root.querySelector('[data-tl-cut] form'),note=form&&form.querySelector('textarea');
-  var drawn=all(root,'svg [data-tl-seq]'),ticks=new Map(),timer=0,tab='all',chosen=seqs[seqs.length-1],full=clock.textContent;
-  root.classList.add('is-live');
+  var drawn=all(root,'svg [data-tl-seq]'),ticks=new Map(),running=false,tab='all',chosen=seqs[seqs.length-1],full=clock.textContent;
+  var course=head.getAttribute('data-tl-head').split(' ').map(function(x){return x.split(':').map(Number);});
+  var now=seqs.length-1,picked=null,carried=driven&&!bar?null:carry();
+  root.classList.add('is-live');root.classList.toggle('is-playing',driven);
   all(root,'.tl-tick').forEach(function(t){ticks.set(Number(t.getAttribute('data-tl-seq')),t);});
 
   function aim(detail){
@@ -44,6 +82,99 @@ function start(root){
     var r=t.getBoundingClientRect(),s=scroll.getBoundingClientRect();
     if(r.left<s.left+24||r.right>s.right-24){scroll.scrollLeft+=r.left-s.left-s.width/2;}
   }
+  // How far along the axis `seq` lies, in percent.
+  function along(seq){
+    var i=0;while(i+1<course.length&&course[i+1][0]<=seq){i++;}
+    var a=course[i],z=course[i+1];
+    return (z&&seq>a[0]?a[1]+(z[1]-a[1])*(seq-a[0])/(z[0]-a[0]):a[1])/100;
+  }
+  // The lanes move under the playhead once it leaves the middle half of what is in view.
+  function ride(seq){
+    var x=along(seq),wide=scroll.scrollWidth,view=scroll.clientWidth;
+    head.setAttribute('x',x.toFixed(3)+'%');
+    if(wide<=view)return;
+    var left=scroll.scrollLeft,to=Math.min(x/100*wide-view/4,Math.max(x/100*wide-view*3/4,left));
+    if(to!==left){scroll.scrollLeft=to;}
+  }
+
+  // ---- lanes that fold away
+
+  var folds=!driven||!!bar,whole=false,share=[],goal=[],before=[],shutting=0,pill=root.querySelector('[data-tl-idle]');
+  var svg=root.querySelector('.tl-svg'),wires=root.querySelector('.tl-arcs'),names=all(root,'.tl-name'),seats={};
+  var lanes=all(root,'[data-tl-band]').map(function(el,i){
+    var name=names[i].querySelector('b').textContent,nth=seats[name]=(seats[name]||0)+1;
+    return {el:el,name:names[i],key:nth+' '+name,top:Number(el.getAttribute('y')),height:Number(el.getAttribute('height')),spans:[]};
+  });
+  var parts=all(root,'[data-tl-on]').map(function(el){return {el:el,lane:Number(el.getAttribute('data-tl-on'))};});
+  var arcs=all(root,'.tl-arc').map(function(el){return {el:el,paths:all(el,'path'),ends:el.getAttribute('data-tl-ends').split(' ').map(Number)};});
+  parts.forEach(function(p){all(p.el,'.tl-bar,.tl-lease').forEach(function(el){
+    var x=parseFloat(el.getAttribute('x')),on=el.closest('[data-tl-seq]');
+    lanes[p.lane].spans.push({from:x,to:el.matches('.tl-lease')?x+parseFloat(el.getAttribute('width')):x,seq:Number(on.getAttribute('data-tl-seq'))});
+  });});
+  try{whole=window.sessionStorage.getItem('drip.lanes')==='all';}catch(x){}
+  function lay(){
+    var y=lanes[0].top,first=y,moved=[],n=0,kept={};
+    lanes.forEach(function(l,i){
+      var s=share[i],h=l.height*s;
+      moved[i]=y-l.top;kept[l.key]=[s,goal[i]];
+      l.el.setAttribute('y',y);l.el.setAttribute('height',h);l.el.classList.toggle('is-odd',n%2===1);
+      l.name.hidden=s===0;l.name.style.height=h+'px';l.name.style.opacity=s;
+      y+=h;if(s>0){n++;}
+    });
+    parts.forEach(function(p){
+      var s=share[p.lane];
+      p.el.setAttribute('transform','translate(0 '+moved[p.lane]+')');p.el.style.opacity=s;p.el.style.visibility=s===0?'hidden':'';
+    });
+    // The same curve as `arc_path`.
+    arcs.forEach(function(a){
+      var e=a.ends,y0=e[2]+moved[e[0]],y1=e[5]+moved[e[3]],bend=Math.max(Math.abs(e[4]-e[1])/2,180);
+      var d='M'+e[1]+' '+y0+' C'+(e[1]+bend)+' '+y0+' '+Math.max(0,e[4]-bend)+' '+y1+' '+e[4]+' '+y1;
+      a.el.style.visibility=goal[e[0]]&&goal[e[3]]?'':'hidden';
+      a.paths.forEach(function(p){p.setAttribute('d',d);});
+    });
+    svg.setAttribute('height',y);wires.setAttribute('height',y);wires.setAttribute('viewBox','0 0 10000 '+y);
+    all(svg,'.tl-line').forEach(function(l){l.setAttribute('height',y-first);});
+    head.setAttribute('height',y-Number(head.getAttribute('y')));
+    if(bar){bar.dripLanes=kept;}
+  }
+  var sway=glider(function(x){
+    share=goal.map(function(g,i){return x===1?g:before[i]+(g-before[i])*x;});lay();
+  });
+  function fold(to){
+    before=share.slice();goal=to;sway.put(0);sway.to(1,200);
+  }
+  function look(atOnce){
+    var wide=scroll.scrollWidth,view=scroll.clientWidth;
+    if(!folds||!view||!root.isConnected)return;
+    var lo=scroll.scrollLeft/wide*100,hi=lo+view/wide*100,until=now<seqs.length-1?seqs[now]:Infinity;
+    var busy=lanes.map(function(l){return l.spans.some(function(s){return s.to>=lo&&s.from<=hi&&(s.seq<=until||s.seq===chosen);});});
+    // Where nothing happens, the lanes stay as they are.
+    if(busy.indexOf(true)<0){busy=goal.length?goal.map(Boolean):busy.map(function(){return true;});}
+    var want=busy.map(function(on){return on||whole?1:0;}),idle=busy.filter(function(on){return !on;}).length;
+    arcs.forEach(function(a){a.el.classList.toggle('is-afar',[a.ends[1],a.ends[4]].some(function(x){return x/100<lo||x/100>hi;}));});
+    if(!goal.length){goal=want;sway.put(1);}
+    else if(atOnce){if(String(want)!==String(goal)){fold(want);}}
+    else{
+      var open=goal.map(function(g,i){return Math.max(g,want[i]);});
+      if(String(open)!==String(goal)){fold(open);}
+      if(String(open)!==String(want)&&!shutting){shutting=setTimeout(function(){shutting=0;look(true);},400);}
+    }
+    var gone=goal.filter(function(g){return !g;}).length;
+    pill.hidden=whole?!idle:!gone;
+    pill.textContent=whole?'Hide idle':gone+(gone===1?' idle lane':' idle lanes')+' hidden \u00b7 Show all';
+  }
+  if(folds&&bar&&bar.dripLanes){
+    share=lanes.map(function(l){return bar.dripLanes[l.key]?bar.dripLanes[l.key][0]:0;});
+    goal=lanes.map(function(l){return bar.dripLanes[l.key]?bar.dripLanes[l.key][1]:0;});
+    lay();if(String(share)!==String(goal)){fold(goal);}
+  }
+  pill.addEventListener('click',function(){
+    whole=!whole;
+    try{window.sessionStorage.setItem('drip.lanes',whole?'all':'');}catch(x){}
+    look(true);
+  });
+  if(folds&&window.ResizeObserver){new ResizeObserver(function(){look();}).observe(scroll);}
+
   function choose(seq,arc){
     var detail=root.querySelector('[data-tl-detail="'+seq+'"]');if(!detail)return;
     chosen=seq;
@@ -80,29 +211,71 @@ function start(root){
 
   // ---- playing in place
 
-  function stop(){clearInterval(timer);timer=0;play.textContent='▶ Replay';}
+  // Places are numbers of events, and 2.5 is halfway between the third and the fourth.
+  var motion=glider(function(x){
+    var i=Math.floor(x),from=seqs[i];
+    if(running){range.value=x;}
+    ride(i+1<seqs.length?from+(seqs[i+1]-from)*(x-i):from);
+  });
+  function stop(){
+    if(!running)return;
+    running=false;play.textContent='▶ Replay';range.step=1;range.value=now;motion.to(now,180);
+  }
   function at(i){
     var done=i>=seqs.length-1,seq=seqs[i],row=rows[i];
+    now=i;picked=null;
     if(range){range.value=i;range.setAttribute('aria-valuetext',row.textContent);}
-    root.classList.toggle('is-playing',!done);
+    root.classList.toggle('is-playing',driven||!done);
+    if(!driven){tabs(done?null:seq);}
     drawn.forEach(function(el){el.classList.toggle('is-after',Number(el.getAttribute('data-tl-seq'))>seq);});
     rows.forEach(function(r,n){r.classList.toggle('is-after',n>i);});
-    var t=ticks.get(seq);if(t){head.setAttribute('x',t.querySelector('.tl-bar').getAttribute('x'));}
     clock.textContent=done?full:row.querySelector('.tl-at').textContent;
-    choose(seq);pan(seq);
+    choose(seq);look();
     if(done){stop();}
   }
+  function leg(){motion.to(now+1,STEP,function(){
+    if(!root.isConnected)return;
+    at(now+1);if(running){leg();}
+  });}
   function toggle(){
     hold();
-    if(timer){stop();return;}
-    var from=Number(range.value);
-    if(from>=seqs.length-1){from=0;filter('all');at(0);}
-    play.textContent='❚❚ Pause';
-    timer=setInterval(function(){if(!root.isConnected){clearInterval(timer);return;}at(Number(range.value)+1);},STEP);
+    if(running){stop();return;}
+    if(seqs.length<2)return;
+    if(now>=seqs.length-1){filter('all');at(0);motion.put(0);}
+    running=true;play.textContent='❚❚ Pause';range.step='any';leg();
   }
   function seek(seq){
     var i=0;while(i+1<seqs.length&&seqs[i+1]<=seq){i++;}
     at(i);
+  }
+
+  // ---- keeping the place between `Graph | Timeline`
+
+  function tabs(seq){
+    all(document,'.view-tabs a').forEach(function(a){
+      var u=new URL(a.href);
+      if(seq===null){u.searchParams.delete('at');}else{u.searchParams.set('at',seq);}
+      a.setAttribute('href',u.pathname+u.search);
+    });
+  }
+  // What the other view left. On a replayed page the scrubber takes it away.
+  function carry(){
+    try{
+      var got=JSON.parse(window.sessionStorage.getItem(KEY));
+      if(!bar){window.sessionStorage.removeItem(KEY);}
+      return got&&got.path===window.location.pathname?got.kept:null;
+    }catch(x){return null;}
+  }
+  function nodeOf(seq){var d=root.querySelector('[data-tl-detail="'+seq+'"]');return d&&d.getAttribute('data-tl-node');}
+  function carriedEvent(){
+    if(!carried)return undefined;
+    if(seqs.indexOf(carried.event)>=0)return carried.event;
+    return carried.chosen?seqs.filter(function(seq){return nodeOf(seq)===carried.chosen;}).pop():undefined;
+  }
+  function hand(){
+    var kept=carried||{shut:{},open:{}};
+    kept.event=picked;if(picked!==null&&nodeOf(picked)){kept.chosen=nodeOf(picked);}
+    try{window.sessionStorage.setItem(KEY,JSON.stringify({path:window.location.pathname,kept:kept,y:window.scrollY}));}catch(x){}
   }
 
   // ---- pointing and choosing
@@ -118,7 +291,7 @@ function start(root){
     if(el){tip(el,e.clientX,e.clientY);}else{bubble.hidden=true;}
   });
   scroll.addEventListener('pointerleave',function(){bubble.hidden=true;});
-  scroll.addEventListener('scroll',function(){bubble.hidden=true;},{passive:true});
+  scroll.addEventListener('scroll',function(){bubble.hidden=true;look();},{passive:true});
   scroll.addEventListener('focusin',function(e){
     var el=e.target.closest('[data-tl-tip]');if(!el||!e.target.matches(':focus-visible'))return;
     var r=el.getBoundingClientRect();tip(el,r.left+r.width/2,r.top);
@@ -133,10 +306,11 @@ function start(root){
       e.preventDefault();
       var seq=Number(el.getAttribute('data-tl-seq')),row=rows[seqs.indexOf(seq)];
       if(!row)return;
-      if(timer){stop();}
+      stop();
       if(row.hidden){filter('all');}
-      choose(seq,el.matches('.tl-arc')?el:null);
+      picked=seq;choose(seq,el.matches('.tl-arc')?el:null);
       if(!el.closest('svg')){pan(seq);}
+      look();
       return;
     }
     var name=lane?'lane-'+lane.getAttribute('data-tl-lane'):pick.getAttribute('data-tl-tab');
@@ -176,14 +350,20 @@ function start(root){
     if(bar.dripTl){takeOver(bar.dripTl);}
   }else if(range){
     play.addEventListener('click',toggle);
-    range.addEventListener('input',function(){hold();if(timer){stop();}at(Number(range.value));});
+    range.addEventListener('input',function(){var i=Math.round(Number(range.value));hold();stop();at(i);motion.put(i);});
+    range.addEventListener('pointerdown',stop);
+    all(document,'.view-tabs a').forEach(function(a){a.addEventListener('click',function(e){if(!(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)){hand();}});});
   }
-  choose(chosen);pan(chosen);
-  root.dripTimeline={seek:seek,stop:stop};
+  motion.put(now);
+  var opens=carriedEvent();if(opens===undefined){opens=chosen;}
+  choose(opens);pan(opens);
+  if(!goal.length){look();}
+  root.dripTimeline={seek:seek,ride:ride,choose:choose,picked:function(){return picked===null?null:{seq:picked,node:nodeOf(picked)};}};
   var asked=/^#tl-e-(\d+)$/.exec(window.location.hash);
   if(asked&&seqs.indexOf(Number(asked[1]))>=0){choose(Number(asked[1]));pan(Number(asked[1]));}
 }
 all(document,'[data-tl]').forEach(start);
 })();
-"##
+"##)
+    js
 }

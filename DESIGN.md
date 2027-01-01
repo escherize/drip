@@ -146,7 +146,8 @@ The server follows a new claim with an ordinary fenced update that sets `status=
 - **Redaction.** Text comes from the current blob store. What is redacted today is redacted at every earlier moment.
 - **Authority.** The caller is checked against the live state first, and sees of the past only what they may see today. For a scoped caller, an event out of sight answers exactly like one that never happened.
 - **Steps.** The bar of a graph or an issue stops only at the events that touched what the page draws. `GET /api/v1/replay/marks` lists them in `steps` for a `stream`, `subtree` or `node`. The `tone` of a mark names the milestone it is (`create`, `claim`, `done`, `gate`, `fail` or `people`), which gives its tick a colour and full height; everyday events have none and stay short and muted. `?at=` still takes any event.
-- **Motion.** Going from one moment to another moves the cards that both have, and keeps the zoom, the filters and the critical path. With reduced motion nothing moves.
+- **Motion.** Going from one moment to another moves the cards that both have, and keeps the zoom, the filters and the critical path. With reduced motion nothing moves. On the timeline the playhead glides from event to event. No step of its axis is more than four times as wide as another, and the axis stays as it is while a replay goes on. `Graph | Timeline` keep the moment and the chosen issue.
+- **Idle lanes.** A lane of the timeline folds away while nothing of it is in view or has happened yet. `Show all` keeps every lane open for the rest of the browser session.
 - **Read-only.** A replayed page has no forms. The control room shows only the present.
 
 ### Pulse: what is happening now
