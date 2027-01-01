@@ -1,13 +1,12 @@
 # drip
 
-drip is a single-binary work graph, event log, and capability layer for people running parallel coding agents (Claude Code, Codex, Antigravity, OpenCode).
+drip is the harness-agnostic control plane for autonomous coding swarms: Claude Code, Codex, Antigravity, OpenCode, or any CLI agent.
 
-When several agents work on a repo at once, listing tasks is the easy part. Four harder problems show up quickly:
+1. **Causal Work Graph.** Structure releases, nested milestones, and blockers in one DAG. Agents pull the next ready task instead of colliding.
+2. **Sandboxed Multi-Machine Workers.** Drain one queue across Linux, macOS, and cloud boxes with any harness. Isolate each lease with bwrap or a container, and resume from its `checkpoint@1` after a crash.
+3. **Live Control Room & Time-Travel Replay.** Watch every agent live in one fast UI, and scrub the BLAKE3 Merkle log back to any moment.
 
-1. **Authority boundaries** — keeping a worker inside its subtree and stopping runaway sub-agent loops.
-2. **Independent verification** — gating completion on independent deterministic eval/oracle bots (and optional reviewers) while stopping any builder or spawned child from marking its own work done.
-3. **Human-only approvals** — holding deploys, migrations, and deletions until a person signs off on the exact evidence.
-4. **Catching up after stepping away** — seeing what finished, what is waiting on you (and why), and rewinding any run across harnesses.
+Underneath: scoped, revocable Agent Passes, oracle-first verification, and human gates, in a single native Blood binary on SQLite WAL.
 
 Everything on this page compiles, passes tests, and is model-checked in `pkg/verify` today.
 
