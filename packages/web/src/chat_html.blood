@@ -1,0 +1,679 @@
+namespace drip.web
+
+// The chats: one channel's messages, and beside them the thread the address names.
+//
+// This file is the only place that turns a message or a permission into markup. `chat_script` has no
+// renderer of its own: after any news it asks for the same page again and takes over what changed.
+// So Markdown, escaping and who may decide a permission are settled once, here.
+
+// ---------------------------------------------------------------- addresses
+
+/// The chats of the workspace. Without a channel the server opens the first one the viewer may read.
+pub const CHAT_PATH: str = "/chat"
+
+/// Where `chat_script` is served once `externalize` has taken it out of the page. Like every asset it
+/// is named after its content, so it can be cached for good.
+pub const CHAT_ASSET_JS: str = CHAT_JS_URL
+
+/// Create a channel (`POST`, JSON).
+pub const CHAT_CHANNELS_ACTION: str = "/api/v1/chat/channels"
+
+/// `/chat/{channel}`.
+pub fn chat_path(channel: str) -> str { "${CHAT_PATH}/${url_encode(channel)}" }
+
+/// `/s/{stream}/chat`: the channel of a stream.
+pub fn stream_chat_path(s: drip.domain.StreamKey) -> str { stream_path(s, "chat") }
+
+/// `base`, a channel's page, with a thread open beside it.
+pub fn chat_thread_path(base: str, thread: str) -> str { "${base}?thread=${url_encode(thread)}" }
+
+// ---------------------------------------------------------------- what a page shows
+
+/// A channel in the rail of every page (`Viewer.channels`).
+pub struct ChatChannelLink {
+    pub channel: str
+    /// How many permissions wait for a person there.
+    pub pending: u64 = 0
+}
+
+pub struct ChatChannelView {
+    pub channel: str
+    pub title: str = ""
+    /// The stream whose work it is about, or `.None` for a chat that belongs to no board.
+    pub stream_key: Option<drip.domain.StreamKey> = .None
+    pub pending_permissions: u64 = 0
+}
+
+/// One tool call of a message: a line such as `Ran cargo test`, and what it folds away.
+pub struct ChatToolView {
+    pub label: str
+    pub detail: str = ""
+}
+
+pub struct ChatMessageView {
+    pub id: str
+    pub author_name: str
+    pub body: str
+    /// Unix seconds.
+    pub created_at: u64
+    pub tools: Vec<ChatToolView> = []
+    /// The issue the message is about, or the one made out of it.
+    pub issue: Option<drip.domain.NodeKey> = .None
+    pub reply_count: u64 = 0
+    pub last_reply_at: Option<u64> = .None
+}
+
+/// A tool call that an agent asked leave for.
+pub struct ChatPermissionView {
+    pub id: str
+    /// The id of the message that heads its thread.
+    pub thread_id: Option<str> = .None
+    pub requester_name: str
+    pub tool_name: str
+    pub command: str
+    pub cwd: str = ""
+    pub reason: str = ""
+    /// `pending`, or how it was decided.
+    pub status: str
+    pub decided_by_name: str = ""
+    pub decision_note: str = ""
+    pub created_at: u64
+}
+
+pub fn ChatPermissionView.is_pending(p: ChatPermissionView) -> bool { p.status == "pending" }
+
+/// The newest snapshot of what a thread's agent has changed in its worktree.
+pub struct ChatDiffView {
+    pub author_name: str
+    pub diff_text: str
+    /// One line on the files it touches.
+    pub files_summary: str = ""
+    pub updated_at: u64
+}
+
+@derive(Copy, Eq)
+pub enum ChatTab {
+    Thread
+    Changes
+}
+
+/// The tab that `?tab=` names; anything but `changes` is the thread.
+pub fn ChatTab.parse(raw: str) -> ChatTab { if raw == "changes" { .Changes } else { .Thread } }
+
+pub struct ChatThreadView {
+    pub root: ChatMessageView
+    /// Oldest first.
+    pub replies: Vec<ChatMessageView> = []
+    pub tab: ChatTab = .Thread
+    /// For the `Changes` tab. When it is `.None` there, `chat_script` asks the API for it.
+    pub diff: Option<ChatDiffView> = .None
+}
+
+/// Everything `render_chat_page` draws besides the workspace itself.
+pub struct ChatPage {
+    /// The channels the viewer may read, in the order the rail lists them.
+    pub channels: Vec<ChatChannelView> = []
+    /// The one on show, or `.None` when there is none yet.
+    pub channel: Option<str> = .None
+    /// Set on `/s/{stream}/chat`, whose links then stay below the stream.
+    pub stream: Option<drip.domain.StreamKey> = .None
+    /// The newest messages that head a thread, oldest first.
+    pub messages: Vec<ChatMessageView> = []
+    /// Whether the channel holds messages older than these.
+    pub has_older: bool = false
+    /// The permissions asked for in the channel, decided ones too.
+    pub permissions: Vec<ChatPermissionView> = []
+    pub thread: Option<ChatThreadView> = .None
+}
+
+// ---------------------------------------------------------------- the page
+
+/// What the rows of one page have in common.
+priv struct ChatDraw {
+    grant: Option<drip.ocap.Effective>
+    /// The stream keys whose issues become links.
+    streams: Vec<str>
+    /// Only a person decides a permission or a gate.
+    person: bool
+    /// Where the channel's own page is.
+    base: str
+    now: u64
+}
+
+/// The chats: the channel `p.channel`, and the thread `p.thread` beside it.
+pub fn render_chat_page(st: drip.state.WorldState, v: Viewer, p: ChatPage, now: u64) -> SafeHtml {
+    // The rail and the page tell the same counts.
+    let w = Viewer { channels: [ChatChannelLink { channel: c.channel.clone(), pending: c.pending_permissions } for c in p.channels], ..v.clone() }
+    let grant = grant_of(st, v)
+    let name: str = p.channel ?? ""
+    let about: ChatChannelView = ChatChannelView { channel: name.clone() }
+    for c in p.channels { if c.channel == name { about = c.clone() } }
+    let draw = ChatDraw {
+        streams: [s.key.as_str() for s in reachable_streams(st, grant)],
+        person: st.principal(v.principal) is .Some(who) && !who.is_bot(),
+        base: if p.stream is .Some(s) { stream_chat_path(s) } else { chat_path(name) },
+        now,
+        grant: grant.clone(),
+    }
+    let may_write: bool = allows(grant, .Write)
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("div")
+    b.attr("class", "chat")
+    b.attr("data-chat", name)
+    b.open("section")
+    b.attr("class", "chat-main")
+    b.attr("aria-label", if name.is_empty() { "Chats" } else { "#${name}" })
+    channel_switch(mut b, p, name)
+    channel_head(mut b, about)
+    if may_write { new_chat_form(mut b, st, v, grant, name.is_empty()) }
+    if name.is_empty() {
+        b.elem("p", "chat-empty", "No chats yet.")
+    } else {
+        b.open("div")
+        b.attr("class", "chat-feed")
+        b.attr("data-chat-feed", "main")
+        b.attr("tabindex", "0")
+        b.attr("role", "group")
+        b.attr("aria-label", "Messages")
+        if p.has_older { notice_row(mut b, "older", "Older messages are not shown here.") }
+        if p.messages.is_empty() && p.permissions.is_empty() { notice_row(mut b, "empty", "No messages yet.") }
+        feed_rows(mut b, st, v, draw, p.messages, p.permissions, false)
+        b.close("div")
+        composer(mut b, v, may_write, name, .None)
+    }
+    b.close("section")
+    thread_drawer(mut b, st, v, draw, p, about, may_write)
+    b.open("p")
+    b.attr("class", "chat-say")
+    b.attr("role", "status")
+    b.attr("data-chat-say", "1")
+    b.close("p")
+    b.close("div")
+    b.open("script")
+    b.raw_trusted(CHAT_JS)
+    b.close("script")
+    let crumbs: Vec<str> = if name.is_empty() { ["Chats"] } else { ["Chats", "#${name}"] }
+    let title: str = match p.thread {
+        .Some(t) => "#${name}: ${clip_text(first_line(t.root.body), 60)}",
+        .None => if name.is_empty() { "Chats" } else { "#${name}" },
+    }
+    app_page(st, w, AppNav { stream: p.stream.clone(), active: "chat:${name}", crumbs }, title, b.finish())
+}
+
+priv fn first_line(text: str) -> str { text.trim().split("\n")[0].trim().clone() }
+
+/// A way between channels for windows too narrow for the rail to name them.
+priv fn channel_switch(mut b: HtmlBuf, p: ChatPage, name: str) {
+    b.open("nav")
+    b.attr("class", "chat-switch")
+    b.attr("aria-label", "Channels")
+    b.attr("data-chat-part", "switch")
+    for c in p.channels {
+        b.open("a")
+        b.attr("href", chat_path(c.channel))
+        b.attr("data-chat-link", "1")
+        if c.channel == name { b.attr("aria-current", "page") }
+        b.text("#${c.channel}")
+        attention(mut b, c.pending_permissions, "waiting for a decision")
+        b.close("a")
+    }
+    b.open("a")
+    b.attr("href", "${CHAT_PATH}#new-chat")
+    b.attr("data-open-fold", "new-chat")
+    b.text("+ New")
+    b.close("a")
+    b.close("nav")
+}
+
+/// How much waits for a person, or nothing at all.
+priv fn attention(mut b: HtmlBuf, n: u64, what: str) {
+    if n == 0 { return }
+    b.open("b")
+    b.attr("class", "rail-due")
+    b.attr("title", "${n} ${what}")
+    b.text("${n}")
+    b.close("b")
+}
+
+priv fn channel_head(mut b: HtmlBuf, c: ChatChannelView) {
+    b.open("header")
+    b.attr("class", "chat-head")
+    b.attr("data-chat-part", "head")
+    b.elem("h1", "", if c.channel.is_empty() { "Chats" } else { "#${c.channel}" })
+    if !c.title.is_empty() && c.title != c.channel { b.elem("span", "chat-topic", c.title) }
+    if c.stream_key is .Some(s) {
+        b.open("a")
+        b.attr("class", "chat-board")
+        b.attr("href", board_path(s))
+        b.text("${s.as_str()} board")
+        b.close("a")
+    }
+    b.close("header")
+}
+
+/// The streams the viewer may create an issue at the top of.
+priv fn writable_streams(st: drip.state.WorldState, grant: Option<drip.ocap.Effective>) -> Vec<(str, str)> {
+    let .Some(e) = grant else { return [] }
+    if !e.rights.has(.SpawnIssue) { return [] }
+    [(s.key.as_str(), "${s.key.as_str()} ${s.title}") for s in reachable_streams(st, grant) if !s.archived && drip.ocap.covers(st, e.scope, .Stream(s.key.clone()))]
+}
+
+priv fn new_chat_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, grant: Option<drip.ocap.Effective>, open: bool) {
+    b.open("details")
+    b.attr("class", "quick-create chat-new")
+    b.attr("id", "new-chat")
+    if open { b.flag("open") }
+    b.elem("summary", "fold-head", "New chat")
+    chat_form(mut b, CHAT_CHANNELS_ACTION, v, "form-inline", "data-chat-new", "1")
+    input_field(mut b, shaped(fld("chat-slug", "slug", "Name"), "[a-z0-9][a-z0-9_\\-]{0,63}", "Lowercase letters, digits, - and _"), "", "product-strategy", true)
+    input_field(mut b, fld("chat-title", "title", "Topic (optional)"), "", "What it is for", false)
+    let boards: Vec<(str, str)> = [("none", "No board")]
+    boards.append_move(move writable_streams(st, grant))
+    select_field(mut b, "chat-stream", "stream_key", "Board", boards, "none")
+    submit_button(mut b, "Create chat", "")
+    b.close("form")
+    b.close("details")
+}
+
+// ---------------------------------------------------------------- rows
+
+priv fn notice_row(mut b: HtmlBuf, key: str, text: str) {
+    b.open("p")
+    b.attr("class", "chat-empty")
+    b.attr("data-key", key)
+    b.text(text)
+    b.close("p")
+}
+
+/// The messages with the permissions among them. What is still to be decided stands where it cannot
+/// be missed: under the message that heads its thread, or else last. What was decided is a line at the
+/// time it was asked, in the thread it belongs to.
+priv fn feed_rows(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: ChatDraw, messages: Vec<ChatMessageView>, permissions: Vec<ChatPermissionView>, in_thread: bool) {
+    let heads: Set<str> = Set.new()
+    if !in_thread { for m in messages { let _ = heads.insert(m.id.clone()) } }
+    let since: u64 = 0
+    for m in messages {
+        // Times may run backwards for a moment, and each permission has one row.
+        let until: u64 = std.num.max(since, m.created_at)
+        decided_rows(mut b, permissions, heads, since, until, c.now)
+        since = until
+        message_row(mut b, st, c, m, in_thread)
+        if in_thread { continue }
+        for p in permissions { if p.is_pending() && p.thread_id == .Some(m.id.clone()) { permission_card(mut b, v, c, p) } }
+    }
+    decided_rows(mut b, permissions, heads, since, std.u64.MAX, c.now)
+    for p in permissions {
+        if p.is_pending() && !(p.thread_id is .Some(t) && heads.contains(t)) { permission_card(mut b, v, c, p) }
+    }
+}
+
+/// The permissions decided that were asked for from `since` up to `until`, less those of a thread
+/// headed by one of `heads`.
+priv fn decided_rows(mut b: HtmlBuf, permissions: Vec<ChatPermissionView>, heads: Set<str>, since: u64, until: u64, now: u64) {
+    for p in permissions {
+        if p.is_pending() || p.created_at < since || p.created_at >= until { continue }
+        if p.thread_id is .Some(t) && heads.contains(t) { continue }
+        decided_row(mut b, p, now)
+    }
+}
+
+/// `09:30` for today and the date before it for any other day, in UTC until `chat_script` puts it in
+/// the reader's own time.
+priv fn chat_time(mut b: HtmlBuf, t: u64, now: u64) {
+    let full: str = fmt_time(t)
+    b.open("span")
+    b.attr("class", "chat-time")
+    b.attr("data-at", "${t}")
+    b.attr("title", full)
+    b.text(if t / 86400 == now / 86400 { full[11..16] } else { full[0..16] })
+    b.close("span")
+}
+
+priv fn message_row(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, m: ChatMessageView, in_thread: bool) {
+    b.open("article")
+    b.attr("class", "chat-row")
+    b.attr("data-key", "m-${m.id}")
+    b.open("p")
+    b.attr("class", "chat-by")
+    b.elem("b", "", short_name(m.author_name))
+    chat_time(mut b, m.created_at, c.now)
+    if m.issue is .Some(k) { issue_link(mut b, st, c, k) }
+    b.close("p")
+    if !m.body.trim().is_empty() {
+        let body: HtmlBuf = HtmlBuf.new()
+        block_text_html(mut body, m.body, c.streams)
+        b.html(with_issue_dots(st, c, body.finish()))
+    }
+    for t in m.tools { tool_line(mut b, t) }
+    if m.issue is .Some(k) { gate_card(mut b, st, c, k) }
+    if !in_thread {
+        b.open("a")
+        b.attr("class", if m.reply_count == 0 { "chat-replies is-none" } else { "chat-replies" })
+        b.attr("href", chat_thread_path(c.base, m.id))
+        b.attr("data-chat-link", "1")
+        b.attr("data-opens", m.id)
+        b.text(match m.reply_count {
+            0 => "Reply",
+            1 => "1 reply",
+            n => "${n} replies",
+        })
+        b.close("a")
+        if m.reply_count > 0 && m.last_reply_at is .Some(t) {
+            b.open("span")
+            b.attr("class", "chat-last")
+            b.text("last ")
+            chat_time(mut b, t, c.now)
+            b.close("span")
+        }
+    }
+    b.close("article")
+}
+
+priv fn tool_line(mut b: HtmlBuf, t: ChatToolView) {
+    if t.detail.trim().is_empty() { return b.elem("p", "chat-tool", t.label) }
+    b.open("details")
+    b.attr("class", "chat-tool")
+    b.elem("summary", "", t.label)
+    pre_open(mut b)
+    b.text(t.detail)
+    pre_close(mut b)
+    b.close("details")
+}
+
+/// Whether the viewer may see issue `k`. The state also holds stubs of issues out of reach.
+priv fn in_reach(st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) -> bool {
+    c.grant is .Some(e) && drip.ocap.covers(st, e.scope, .Node(k.clone())) && st.node(k) is .Some(_)
+}
+
+/// `#DRIP-42` with a dot in the colour of its status.
+priv fn issue_link(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) {
+    b.open("a")
+    b.attr("class", "chat-issue")
+    b.attr("href", node_path(k))
+    if in_reach(st, c, k) && st.node(k) is .Some(n) {
+        b.attr("title", "${n.title} (${n.status()})")
+        b.open("i")
+        b.attr("class", "chat-dot ${std.text.replace(status_class(n.status()), "dot--", "is-")}")
+        b.close("i")
+    }
+    b.text("#${k.as_str()}")
+    b.close("a")
+}
+
+/// `html`, a message's text, with each link that `md_inline` made of an issue key drawn as
+/// `issue_link`. What a writer typed is escaped, so nothing of theirs can look like such a link.
+priv fn with_issue_dots(st: drip.state.WorldState, c: ChatDraw, move html: SafeHtml) -> SafeHtml {
+    let text: str = html.into_str()
+    let opens: str = "<a href=\"/n/"
+    let out: HtmlBuf = HtmlBuf.new()
+    let at: u64 = 0
+    while true {
+        let next: u64 = text.find_from(opens, at) ?? text.len()
+        if next == text.len() { break }
+        let from: u64 = next + opens.len()
+        let quote: u64 = text.find_from("\"", from) ?? text.len()
+        let raw: str = text[from..quote]
+        let tail: str = "\">${raw}</a>"
+        let rest: view str = text[quote..]
+        let key = (try drip.domain.NodeKey.parse(raw)).ok()
+        if key is .Some(k) && rest.starts_with(tail) {
+            // A `#` typed before the key is part of the link.
+            let stop: u64 = if next > at && text.byte(next - 1) == '#' { next - 1 } else { next }
+            out.raw_trusted(text[at..stop])
+            issue_link(mut out, st, c, k)
+            at = quote + tail.len()
+        } else {
+            out.raw_trusted(text[at..from])
+            at = from
+        }
+    }
+    out.raw_trusted(text[at..])
+    out.finish()
+}
+
+// ---------------------------------------------------------------- what waits for a person
+
+/// A gate that awaits its decision. It is decided on its own page, beside the evidence: nobody
+/// approves what they have not seen.
+priv fn gate_card(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) {
+    if !in_reach(st, c, k) || !st.undecided_gates().contains(k) { return }
+    let .Some(n) = st.node(k) else { return }
+    b.open("section")
+    b.attr("class", "chat-ask")
+    b.attr("aria-label", "Gate ${k.as_str()}")
+    b.open("p")
+    b.elem("b", "", n.title)
+    b.text(" waits for a person to approve it")
+    b.close("p")
+    if c.person {
+        b.open("a")
+        b.attr("class", "btn btn--primary btn--sm")
+        b.attr("href", node_path(k))
+        b.text("Review and approve")
+        b.close("a")
+    }
+    b.close("section")
+}
+
+/// `s` with the characters that reorder or hide text spelled out, so that a command reads the way a
+/// shell would take it.
+priv fn plain_command(s: str) -> str {
+    let out: str = s.clone()
+    let hidden: [(str, str); 14] = [
+        ("\u{200b}", "\\u200b"), ("\u{200c}", "\\u200c"), ("\u{200d}", "\\u200d"), ("\u{200e}", "\\u200e"), ("\u{200f}", "\\u200f"),
+        ("\u{202a}", "\\u202a"), ("\u{202b}", "\\u202b"), ("\u{202c}", "\\u202c"), ("\u{202d}", "\\u202d"), ("\u{202e}", "\\u202e"),
+        ("\u{2066}", "\\u2066"), ("\u{2067}", "\\u2067"), ("\u{2068}", "\\u2068"), ("\u{2069}", "\\u2069"),
+    ]
+    for pair in hidden { if out.contains(pair.0) { out = std.text.replace(out, pair.0, pair.1) } }
+    out
+}
+
+/// A tool call that waits for leave, whole: what is approved is what is shown.
+priv fn permission_card(mut b: HtmlBuf, v: Viewer, c: ChatDraw, p: ChatPermissionView) {
+    b.open("section")
+    b.attr("class", "chat-ask")
+    b.attr("data-key", "p-${p.id}")
+    b.attr("aria-label", "Permission request")
+    b.open("p")
+    b.elem("b", "", short_name(p.requester_name))
+    b.text(" asks to use ")
+    b.elem("b", "", plain_command(p.tool_name))
+    chat_time(mut b, p.created_at, c.now)
+    b.close("p")
+    pre_open(mut b)
+    b.text(plain_command(p.command))
+    pre_close(mut b)
+    if !p.cwd.is_empty() { b.elem("p", "chat-where", "in ${plain_command(p.cwd)}") }
+    if !p.reason.is_empty() { b.elem("p", "", p.reason) }
+    if c.person {
+        chat_form(mut b, "/api/v1/permissions/${url_encode(p.id)}/decide", v, "btn-row", "data-chat-decide", p.id)
+        for (value, label, cls) in [("allow_once", "Allow once", "btn btn--primary btn--sm"), ("allow_session", "Allow for session", "btn btn--sm"), ("deny", "Deny", "btn btn--danger btn--sm")] {
+            b.open("button")
+            b.attr("class", cls)
+            b.attr("type", "submit")
+            b.attr("name", "decision")
+            b.attr("value", value)
+            b.text(label)
+            b.close("button")
+        }
+        b.close("form")
+    } else {
+        b.elem("p", "chat-where", "Waiting for a person to decide.")
+    }
+    b.close("section")
+}
+
+/// What was decided, in words. A status this version does not know is shown as it is.
+priv fn decision_words(status: str) -> str {
+    if status.contains("session") { return "allowed for the session" }
+    if status.starts_with("allow") { return "allowed once" }
+    if status.starts_with("den") { return "denied" }
+    status.clone()
+}
+
+priv fn decided_row(mut b: HtmlBuf, p: ChatPermissionView, now: u64) {
+    b.open("details")
+    b.attr("class", "chat-tool")
+    b.attr("data-key", "p-${p.id}")
+    b.open("summary")
+    b.text("${p.tool_name} ${decision_words(p.status)}")
+    if !p.decided_by_name.is_empty() { b.text(" by ${short_name(p.decided_by_name)}") }
+    b.text(" ")
+    chat_time(mut b, p.created_at, now)
+    b.close("summary")
+    pre_open(mut b)
+    b.text(plain_command(p.command))
+    pre_close(mut b)
+    if !p.decision_note.is_empty() { b.elem("p", "chat-where", p.decision_note) }
+    b.close("details")
+}
+
+// ---------------------------------------------------------------- writing
+
+/// A form that `chat_script` sends to the API as JSON, known by its attribute `mark`.
+priv fn chat_form(mut b: HtmlBuf, action: str, v: Viewer, cls: str, mark: str, value: str) {
+    b.open("form")
+    b.attr("class", cls)
+    b.attr("method", "post")
+    b.attr("action", action)
+    b.attr(mark, value)
+    hidden_field(mut b, "_csrf", v.csrf)
+}
+
+/// The box to write in: to the channel, or to the thread headed by message `thread`.
+priv fn composer(mut b: HtmlBuf, v: Viewer, may_write: bool, channel: str, thread: Option<str>) {
+    if !may_write { return b.elem("p", "chat-empty", "You can read this chat, but not write in it.") }
+    let to: str = match thread {
+        .Some(_) => "Reply in this thread",
+        .None => "Message #${channel}",
+    }
+    let draft: str = match thread {
+        .Some(id) => "t:${id}",
+        .None => "c:${channel}",
+    }
+    chat_form(mut b, "/api/v1/chat/${url_encode(channel)}/messages", v, "chat-compose", "data-chat-compose", draft)
+    if thread is .Some(id) { hidden_field(mut b, "thread_id", id) }
+    b.open("textarea")
+    b.attr("class", "textarea")
+    b.attr("name", "body")
+    b.attr("rows", "2")
+    b.attr("aria-label", to)
+    b.attr("placeholder", to)
+    b.flag("required")
+    b.close("textarea")
+    submit_button(mut b, "Send", "btn--sm")
+    b.close("form")
+}
+
+// ---------------------------------------------------------------- the thread
+
+/// The thread beside the channel. Without one the drawer stays in the page, hidden, and takes no
+/// column.
+priv fn thread_drawer(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: ChatDraw, p: ChatPage, about: ChatChannelView, may_write: bool) {
+    b.open("aside")
+    b.attr("class", "chat-drawer")
+    b.attr("aria-label", "Thread")
+    let .Some(t) = p.thread else {
+        b.attr("data-chat-drawer", "")
+        b.flag("hidden")
+        return b.close("aside")
+    }
+    let here: str = chat_thread_path(c.base, t.root.id)
+    let changes: bool = t.tab == .Changes
+    b.attr("data-chat-drawer", if changes { "${t.root.id} changes" } else { t.root.id })
+    b.open("header")
+    b.attr("class", "chat-head")
+    b.attr("data-chat-part", "thread-head")
+    b.open("nav")
+    b.attr("class", "chat-tabs")
+    b.attr("aria-label", "Thread views")
+    drawer_tab(mut b, here, "Thread", !changes)
+    drawer_tab(mut b, "${here}&tab=changes", "Changes", changes)
+    b.close("nav")
+    promote_control(mut b, st, v, c, t.root, about)
+    b.open("a")
+    b.attr("class", "chat-close")
+    b.attr("href", c.base)
+    b.attr("data-chat-link", "1")
+    b.attr("data-chat-close", t.root.id)
+    b.attr("aria-label", "Close thread")
+    b.attr("title", "Close thread")
+    b.text("×")
+    b.close("a")
+    b.close("header")
+    if changes {
+        thread_changes(mut b, t, c.now)
+    } else {
+        b.open("div")
+        b.attr("class", "chat-feed")
+        b.attr("data-chat-feed", "thread")
+        b.attr("tabindex", "0")
+        b.attr("role", "group")
+        b.attr("aria-label", "Thread messages")
+        let all: Vec<ChatMessageView> = [t.root.clone()]
+        for r in t.replies { all.push(r.clone()) }
+        let asked: Vec<ChatPermissionView> = [x.clone() for x in p.permissions if x.thread_id == .Some(t.root.id.clone())]
+        feed_rows(mut b, st, v, c, all, asked, true)
+        b.close("div")
+        composer(mut b, v, may_write, about.channel, .Some(t.root.id.clone()))
+    }
+    b.close("aside")
+}
+
+priv fn drawer_tab(mut b: HtmlBuf, href: str, label: str, on: bool) {
+    b.open("a")
+    b.attr("href", href)
+    b.attr("data-chat-link", "1")
+    if on { b.attr("aria-current", "page") }
+    b.text(label)
+    b.close("a")
+}
+
+/// Makes an issue of the thread, once. A channel of a stream knows where it goes; any other asks,
+/// and starts with the first stream the viewer may write to.
+priv fn promote_control(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: ChatDraw, root: ChatMessageView, about: ChatChannelView) {
+    if root.issue is .Some(k) { return issue_link(mut b, st, c, k) }
+    let open: Vec<(str, str)> = writable_streams(st, c.grant)
+    let action: str = "/api/v1/chat/messages/${url_encode(root.id)}/promote"
+    if about.stream_key is .Some(s) {
+        let may: bool = false
+        for (key, _) in open { if key == s.as_str() { may = true } }
+        if !may { return }
+        chat_form(mut b, action, v, "chat-promote", "data-chat-promote", root.id)
+        hidden_field(mut b, "stream", s.as_str())
+        submit_button(mut b, "→ Create issue", "btn--sm")
+        return b.close("form")
+    }
+    if open.is_empty() { return }
+    b.open("details")
+    b.attr("class", "chat-promote")
+    b.elem("summary", "btn btn--sm", "→ Create issue")
+    chat_form(mut b, action, v, "form", "data-chat-promote", root.id)
+    select_field(mut b, "promote-stream", "stream", "Stream", open, open[0].0)
+    input_field(mut b, fld("promote-title", "title", "Title"), clip_text(first_line(root.body), 120), "", false)
+    submit_button(mut b, "Create issue", "btn--primary btn--sm")
+    b.close("form")
+    b.close("details")
+}
+
+priv fn thread_changes(mut b: HtmlBuf, t: ChatThreadView, now: u64) {
+    b.open("div")
+    b.attr("class", "chat-changes")
+    match t.diff {
+        .Some(d) => {
+            b.attr("data-chat-part", "changes")
+            b.open("p")
+            b.attr("class", "chat-by")
+            b.elem("b", "", short_name(d.author_name))
+            chat_time(mut b, d.updated_at, now)
+            b.text(d.files_summary)
+            b.close("p")
+            if d.diff_text.trim().is_empty() { b.elem("p", "chat-empty", "No changes yet.") } else { render_diff(mut b, d.diff_text) }
+        },
+        .None => {
+            b.attr("data-chat-diff", t.root.id)
+            b.elem("p", "chat-empty", "Loading the changes.")
+        },
+    }
+    b.close("div")
+}
