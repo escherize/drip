@@ -3,11 +3,11 @@
 # Repeatable dead-code, unused-dependency, and import/namespace-cycle checker for drip
 # powered by Bandage (https://github.com/anveld-dev/bandage).
 #
-# Pinned & verified commit: 547d8f9ad8336c69bc5f190b3ff0c09a27b27b17 (v0.3.2).
-# On Blood 0.0.27 (drip's pinned toolchain), Bandage v0.3.2's package.blood declares
-# toolchain "0.0.28"; building with BLOOD_TOOLCHAIN=local after `blood pkg update`
-# re-locks Bandage's stdlib deps (toml, watch, walk, git.config, verify) to v0.0.27
-# and compiles cleanly with zero source modifications.
+# Pinned & verified commit: 3ad0d3c151406bcf4ea5e8ca5f4c22095a0a60d2 ("Build on Blood 0.0.29",
+# the first after v0.3.2, which no longer compiles since Blood 0.0.29). It declares toolchain
+# "0.0.29"; on Blood 0.0.30 (drip's pinned toolchain), building with BLOOD_TOOLCHAIN=local after
+# `blood pkg update` re-locks Bandage's stdlib deps to v0.0.30 and compiles cleanly with zero
+# source modifications.
 #
 # Usage:
 #   scripts/check-deadcode.sh [OPTIONS] [-- EXTRA_BANDAGE_ARGS...]
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 BANDAGE_REPO="https://github.com/anveld-dev/bandage.git"
-BANDAGE_COMMIT="547d8f9ad8336c69bc5f190b3ff0c09a27b27b17"
+BANDAGE_COMMIT="3ad0d3c151406bcf4ea5e8ca5f4c22095a0a60d2"
 BANDAGE_SHORT="${BANDAGE_COMMIT:0:12}"
 
 usage() {

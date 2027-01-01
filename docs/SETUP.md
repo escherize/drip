@@ -48,7 +48,7 @@ grep -F "drip-$ver-darwin-arm64.tar.gz" SHA256SUMS.txt | shasum -a 256 -c - && t
 install -d ~/.local/bin && install -m 755 "drip-$ver-darwin-arm64/drip" ~/.local/bin/drip
 ```
 
-Anywhere else — including Intel macOS, Linux arm64, Ubuntu 22.04 (glibc 2.35), and Debian 12 (glibc 2.36) — build from source with [Blood v0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and Clang 16 or later:
+Anywhere else — including Intel macOS, Linux arm64, Ubuntu 22.04 (glibc 2.35), and Debian 12 (glibc 2.36) — build from source with [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and Clang 16 or later (on arm64, Clang 18 or Apple Clang 17 or later):
 
 ```sh
 git clone https://github.com/escherize/drip && cd drip

@@ -4,7 +4,7 @@
 # powered by blood-mutants (https://github.com/jackrdye/blood-mutants).
 #
 # Pinned & verified commit: 7eb03fbae5399f37dedb0ea89d8fbbafaec8b59b.
-# Builds cleanly on Blood 0.0.27 with zero source patches.
+# Builds cleanly on Blood 0.0.30 with zero source patches.
 #
 # By default, stages an isolated single-member temporary workspace containing only
 # `packages/core` and its filtered `package.lock` entries under `.blood/tmp/` so each

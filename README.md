@@ -58,7 +58,7 @@ To install drip as a resident background user service on either Linux (`systemd 
 
 ### Build from source
 
-Requires [Blood v0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) and Clang 16+:
+Requires [Blood v0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and Clang 16+ (on arm64, Clang 18+ or Apple Clang 17+):
 
 ```sh
 git clone https://github.com/escherize/drip && cd drip
@@ -131,8 +131,8 @@ No hidden limitations, no vapourware — here is what drip deliberately does not
 
 - **No sprints, story points, velocity charts, or time estimates.** Critical path counts open dependency hops, not fake hours. If you want Jira or Linear sprint rituals, use Jira or Linear.
 - **No hosted SaaS or cloud accounts.** One native binary (~14 MB) and one SQLite file you own (`drip backup`, `systemd`, Tailscale Serve, optional GitHub OAuth). You run it.
-- **Prebuilt binaries cover Linux x86_64 (glibc ≥ 2.38) and macOS Apple Silicon (`darwin-arm64`).** Linux binaries target Fedora 39+, Ubuntu 24.04+, Debian 13+, and Arch. On Intel macOS, Linux arm64, or older Linux (Ubuntu 22.04 / Debian 12), build from source in two commands with Blood `v0.0.27` + Clang 16+.
-- **Built in pre-alpha Blood (`v0.0.27`).** Only required if you build from source — chosen deliberately so `packages/core` and `packages/web` declare `caps: []` (zero ambient I/O) and all six linear proofs are enforced by the compiler, not runtime discipline.
+- **Prebuilt binaries cover Linux x86_64 (glibc ≥ 2.38) and macOS Apple Silicon (`darwin-arm64`).** Linux binaries target Fedora 39+, Ubuntu 24.04+, Debian 13+, and Arch. On Intel macOS, Linux arm64, or older Linux (Ubuntu 22.04 / Debian 12), build from source in two commands with Blood `v0.0.30` + Clang 16+ (on arm64, Clang 18+ or Apple Clang 17+).
+- **Built in pre-alpha Blood (`v0.0.30`).** Only required if you build from source — chosen deliberately so `packages/core` and `packages/web` declare `caps: []` (zero ambient I/O) and all six linear proofs are enforced by the compiler, not runtime discipline.
 - **Zero workflow state machines in the kernel.** drip enforces authority, leases, separation of duty, and human gates, and leaves queues, labels, and playbooks to declarative `ViewSpec` views (`drip view`) and skills.
 
 ## Recipes (all 7 live-verified)

@@ -1,6 +1,6 @@
 # drip — Agent & HQ Operating Guide
 
-This repository is **`drip`**: a first-principles causal event-log, DAG, and object-capability coordination system for people and coding agents, written **100% in Blood** (`v0.0.27`).
+This repository is **`drip`**: a first-principles causal event-log, DAG, and object-capability coordination system for people and coding agents, written **100% in Blood** (`v0.0.30`).
 
 ## Workflow & Engineering Rigor (`pstack`)
 
@@ -11,12 +11,13 @@ Core rules for every contributor and spawned agent:
 2. **Parse, Don't Validate:** Parse all external strings (CLI args, HTTP bodies, query params, tokens, keys) once at the boundary into opaque types in `drip.domain`. Internal code never accepts raw `str` for IDs, keys, or tokens.
 3. **Ghosts of Departed Proofs (GDP) — Structural, Never Ceremonial:**
    - All proof witnesses (`AuthProof`, `AcyclicEdgeProof`, `HeldClaimProof`, `AttenuationProof`, `ApprovalProof`) are `linear struct` types sealed to `namespace drip.proofs`.
+   - Kernel-built structs (`drip.domain` keys, `Capability`, `LogEvent`, `WorldState`, `Engine`, the `*Grant`s, ...) are `@sealed`: only their exact home namespace may write a literal, a `..` update or a struct pattern, or implement a sealed service. Elsewhere, even in another core namespace, call a constructor or read fields. `pub` fields of an owned value stay writable, so keep a field `priv` when writing it would break an invariant. `EventStore`, `Clock` and `IdGen` stay unsealed, because `store` and `server` provide their layers.
    - Every kernel mutation consumes the required linear proofs. Never bypass `drip.proofs` or replace proof consumption with boolean checks.
 4. **True Object Capabilities (Zero Ambient Authority):**
    - No global "Admin" boolean, no legacy all-team hacks.
    - Every capability chains back to a root grant via `parent_cap`. Child capabilities MUST strictly attenuate (`C' <= C` in scope, rights, `max_bot_depth`, and TTL).
    - Revoking any ancestor capability or principal instantaneously invalidates all descendants.
-5. **Blood Idioms (`v0.0.27`):**
+5. **Blood Idioms (`v0.0.30`):**
    - Use `needs { ... }` / `fails { ... }` / `layer` / `provide { ... }` (Blood's native Effect-style architecture).
    - Keep `packages/core` and `packages/web` at `caps: []` (zero ambient IO).
    - No `/* */` block comments (`//` and `///` only). No `let mut` (locals are mutable until borrowed).
