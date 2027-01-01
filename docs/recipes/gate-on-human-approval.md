@@ -187,7 +187,7 @@ it stays open and goes on blocking OPS-2
 ## Limits
 
 - **Verified:** All commands, outputs, and exit codes above (`claim` refusal exit 4, self-approve refusal exit 4, stale `--expected-seq` refusal exit 4, `wait --ready` waking with exit 0 upon approval, `gate --check` passing after `comment@1` and failing with `gate_changed` exit 4 after `finding@1`, and `--reject` leaving the gate open with `approval@1` block) were executed live against an isolated scratch `drip 0.5.0` server.
-- **Not verified:** Approving/rejecting in the browser UI (`/control` or gate page), approver capability revocation invalidating an existing approval, and `drip_request_approval` / `drip_check_gate` over MCP.
+- **Not verified:** Approving/rejecting in the browser UI (`/control` or gate page), approver capability revocation invalidating an existing approval, and making and checking a gate over MCP (`drip_create` with the label `kind=gate`, `drip_gate`).
 - **Gotchas observed:**
   - A bot without the `spawn_issue` right cannot create a gate itself (exit `4`); in that case it must ask the coordinator to create and link the gate.
   - Approval invalidation is retroactive on `drip gate KEY --check`, not on an already-claimed issue's lease: if a bot already claimed `OPS-2` before `OPS-3` changed, the bot only discovers the invalidation if it runs `drip gate OPS-3 --check` right before executing the irreversible command.

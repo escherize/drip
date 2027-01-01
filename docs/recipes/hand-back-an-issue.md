@@ -142,7 +142,7 @@ Ready Frontier (1): APP-2
 ## Limits
 
 - **Verified:** All commands above — bare-release pitfall, creating/linking `APP-3 blocks APP-2`, child-subtask blocking under single-issue scope (`--under KEY`), `spawn_issue` refusal (exit 4), `in-review` exclusion (`ls --ready` empty, `claim --ready` exit 5), explicit claim warning on a blocked non-gate issue, and automatic return to `[READY]` on `drip done` — were executed live against an isolated scratch `drip 0.5.0` server.
-- **Not verified:** Coordinator inbox notification on `in-review` in this recipe (covered in [Wake a coordinator and resume after a crash](wake-a-coordinator.md)), and MCP `drip_release` handoff without a shell.
+- **Not verified:** Coordinator inbox notification on `in-review` in this recipe (covered in [Wake a coordinator and resume after a crash](wake-a-coordinator.md)), and the same handoff over MCP without a shell (`drip_note`, `drip_edit`, then `drip_claim` with `action: "release"`).
 - **Gotchas observed:**
   - An open non-gate blocker removes `APP-2` from `drip ls --ready` and `drip claim --ready`, but does **not** hard-lock explicit `drip claim APP-2`: an explicit claim succeeds (exit `0`) with a stderr warning (`drip: warning: ... is blocked by ...`). Only `kind=gate` blockers hard-refuse explicit bot claims (exit `4`).
   - `drip done` requires holding a lease, so after a worker releases an `in-review` issue, the reviewer must run `drip claim KEY` before `drip done KEY --fence N`.

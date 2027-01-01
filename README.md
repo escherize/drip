@@ -172,7 +172,7 @@ Every mutating kernel command takes compiler-sealed `linear struct` witnesses fr
 - **`ApprovalProof`** — Gate decision comes from a live human principal (`Person`, never a bot) pinned to the gate's current `subject_seq`.
 - **`VerdictProof`** — Independent `Right.Verify` decision (from deterministic eval/oracle bots or optional reviewers) pinned to `subject_seq`, barring self-verification and descendant-verification at any bot depth.
 
-## Connect agents over MCP (19 tools) or CLI
+## Connect agents over MCP (8 tools) or CLI
 
 **If your agent has a shell, prefer `drip ... --json --json-errors`** — the CLI covers the entire surface (including status edits, `attach-file`, `plan preview`, `view`, `log`, and `backup`). Use `drip mcp --profile NAME` for shell-less clients or clean per-worker isolation without injecting env vars:
 
@@ -180,7 +180,7 @@ Every mutating kernel command takes compiler-sealed `linear struct` witnesses fr
 claude mcp add drip -- drip mcp --profile worker-1
 ```
 
-`drip mcp` exposes up to **19 tools** filtered to the profile's rights (including `drip_verify`, `drip_request_approval`, `drip_check_gate`, `drip_spawn_worker`, `drip_revoke_worker`, and `drip_search`) and is compiler-restricted from running commands or reading local files. See [docs/MCP.md](docs/MCP.md) for Claude Code, Antigravity, Codex, and Cursor setups.
+`drip mcp` exposes up to **8 tools** filtered to the profile's rights (`drip_query`, `drip_create`, `drip_edit`, `drip_claim`, `drip_note`, `drip_verify`, `drip_gate`, and `drip_spawn`) and is compiler-restricted from running commands or reading local files. See [docs/MCP.md](docs/MCP.md) for Claude Code, Antigravity, Codex, and Cursor setups.
 
 ## Hosting & bundled skill
 

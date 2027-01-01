@@ -22,9 +22,28 @@ Core rules for every contributor and spawned agent:
    - No `/* */` block comments (`//` and `///` only). No `let mut` (locals are mutable until borrowed).
    - Inner loop: `blood test`. Finish gate: `blood check && blood test && blood lint && blood build`.
 6. **Prove It Works:** Never declare done from "it compiles." Run unit tests, `pkg/verify` model checks, loopback HTTP/SSE tests, and real CLI + server verification against the compiled `drip` binary.
-7. **Simple Unchained Commands for External Tools:** Never chain `git push`, `hc`, `gh`, `git worktree`, `drip`, `blood`, or `systemctl` commands with `&&`, `;`, or subshells (`$(...)`), and never prefix them with inline `PATH=` or `HOME=` environment assignments. Run one simple, literal, prefix-matchable command per call so approval rules generalize cleanly. Launch workers via `scripts/drip-work.sh KEY --harness claude|codex|agy|omp` rather than ad-hoc shell wrappers.
+7. **Simple Unchained Commands for External Tools:** Never chain `git push`, `hc`, `gh`, `git worktree`, `drip`, `blood`, or `systemctl` commands with `&&`, `;`, or subshells (`$(...)`), and never prefix them with inline `PATH=` or `HOME=` environment assignments. Run one simple, literal, prefix-matchable command per call so approval rules generalize cleanly. Launch workers via `scripts/drip-work.sh` (see [Launching workers](#launching-workers)) rather than ad-hoc shell wrappers.
 8. **Reversible Recommended Choices:** When a choice is reversible and has a clear recommendation, take it and report what you did. Only stop to ask Bryan about destructive actions (e.g., deleting files or data) or product decisions he has not made yet. While any question is open, keep executing all independent work that does not depend on the answer.
 9. **Release Order:** Push `main` first, wait for the `check` workflow to pass green on `main`, and only then create and push the release tag (`push main` → wait for `check` green → tag & push tag).
+
+## Launching workers
+
+An HQ or any other session that hands an issue to a worker MUST start it with:
+
+```sh
+scripts/drip-work.sh KEY --hc --harness claude|codex|agy --profile bot-drip-hq
+```
+
+- **Never run a raw `hc run ... claude` (or `codex`, `agy`).** That worker gets no token of its own, so its `drip` calls fall back to the saved default profile, which is the person's login. `drip-work.sh` goes through `drip run --as-bot`, which gives the worker a leaf bot limited to its issue and revokes it at the end.
+- **HQ has its own bot too.** `--profile bot-drip-hq` mints workers under HQ's bot and not under the person. Bryan creates it once, with his own login: `drip spawn drip-hq --stream DRIP --depth 1 --rights read,write,claim,spawn_issue,spawn_bot --save-profile bot-drip-hq`. HQ passes `--profile bot-drip-hq` to its own `drip` calls as well. The person's login is for review and gates; a bot can never approve a gate.
+- **Describe the issue first.** The launcher reads the issue and refuses (exit 2) one without a `body@1` description. `--allow-empty-body` overrides that, for an issue whose title says it all.
+- **Send multi-line Markdown from a file or stdin, never as `"...\n..."`.** In double quotes the shell leaves `\n` as two characters, and `drip new --body` and `drip note` refuse such text (exit 2). Use:
+
+  ```sh
+  drip new "Title" --stream DRIP --body - < body.md
+  drip note KEY body@1 - < body.md
+  scripts/drip-work.sh KEY --hc --harness claude --profile bot-drip-hq --prompt-file brief.md
+  ```
 
 ## Workspace Layout
 

@@ -843,7 +843,7 @@ def make_plan(planner, root):
                  "idem": f"plan-{len(issues)}"}
         if needs:
             given["needs"] = list(needs)
-        issues.append(planner.call("drip_create_issue", **given)["node"])
+        issues.append(planner.call("drip_create", **given)["created"][0]["key"])
         return issues[-1]
 
     front = [issue(f"front {i}") for i in range(6)]
@@ -855,7 +855,8 @@ def make_plan(planner, root):
         last = issue(f"side {i}.0")
         for j in (1, 2):
             last = issue(f"side {i}.{j}", [last])
-    gate = planner.call("drip_request_approval", node=release, title="Release it?", evidence="All that comes before it is done.", idem="gate")["gate"]
+    gate = planner.call("drip_create", title="Release it?", body="All that comes before it is done.", labels=["kind=gate"], parent=root,
+                        blocks=[release], idem="gate")["created"][0]["key"]
     return issues, gate, {release, *after}
 
 
@@ -870,7 +871,7 @@ class Swarm:
 
     def spawn(self, planner, name, version):
         """A worker as the planner's answer describes it: the MCP entry with the saved profile."""
-        bot = planner.call("drip_spawn_worker", handle=name, under=self.root, idem=f"spawn-{name}")
+        bot = planner.call("drip_spawn", action="spawn", handle=name, under=self.root, idem=f"spawn-{name}")
         client = Client(self.server, name, version, profile=bot["mcp"]["args"][-1])
         client.bot = bot
         return client
@@ -889,8 +890,8 @@ class Swarm:
 
     def take(self, client, **more):
         """The next ready issue, or nothing."""
-        got = client.call("drip_claim_ready", under=self.root, labels=[PLANNED], wait_seconds=1, idem=f"take-{client.name}-{next(client.ids)}", **more)
-        return got if got["ready"] else None
+        got = client.call("drip_claim", action="claim_ready", under=self.root, labels=[PLANNED], wait_seconds=1, idem=f"take-{client.name}-{next(client.ids)}", **more)
+        return got if got["held"] else None
 
     def work(self, client):
         """What a worker does until the run is over: claim, read, note, prove, complete."""
@@ -899,18 +900,17 @@ class Swarm:
             got = self.take(client, ttl=60)
             if not got:
                 continue
-            node, fence = got["node"], got["fence"]
-            seen = client.call("drip_show", node=node)
+            node, fence = got["key"], got["fence"]
+            seen = client.call("drip_query", mode="show", key=node)
             for block in seen["notes"]:
                 if block["schema"] == "handoff@1":
                     self.handoffs[node] = (client.name, block["body"])
             time.sleep(chance.uniform(0.01, 0.08))
             if chance.random() < 0.3:
-                client.call("drip_renew", node=node, fence=fence, ttl=60)
-            client.call("drip_note", node=node, schema="finding@1", body=f"{client.name} looked into it", fence=fence)
-            client.call("drip_submit_proof", node=node, fence=fence, summary="Done",
-                        checks=[{"command": "true", "result": "exit 0", "evidence": f"by {client.name}"}])
-            client.call("drip_complete", node=node, fence=fence, idem=f"done-{node}")
+                client.call("drip_claim", action="renew", key=node, fence=fence, ttl=60)
+            client.call("drip_note", key=node, schema="finding@1", body=f"{client.name} looked into it", fence=fence)
+            client.call("drip_note", key=node, schema="proof@1", body=f"Done by {client.name}: true, exit 0", fence=fence)
+            client.call("drip_edit", key=node, status="done", fence=fence, idem=f"done-{node}")
             self.completed.setdefault(client.name, []).append(node)
 
     def nodes(self):
@@ -940,18 +940,18 @@ def open_gate(swarm, planner, worker, issues, gate, held):
     nodes = swarm.nodes()
     check(f"{len(issues) - len(held)} issues get done, and the {len(held)} behind the gate wait",
           all(nodes[k]["status"] == "backlog" and not nodes[k]["claim"] for k in held))
-    check("the planner sees that nobody approved", planner.call("drip_check_gate", gate=gate)["standing"] == "gate_pending")
+    check("the planner sees that nobody approved", planner.call("drip_gate", action="check", key=gate)["standing"] == "gate_pending")
     waiting = [g for g in server.get("/gates") if g["key"] == gate]
     check("the gate awaits a person", len(waiting) == 1 and waiting[0]["awaiting"], waiting)
     verdict = {"approve": True, "subject_seq": waiting[0]["subject_seq"], "comment": "Go"}
     bot = server.drip("spawn", "impostor", "--under", swarm.root)
     status, answer = server.ask("POST", f"/gates/{gate}/decide", verdict, token=bot["token"])
     check("a bot cannot approve it", status == 403, f"{status} {answer}")
-    worker.refused("drip_claim", node=gate)
+    worker.refused("drip_claim", action="claim", key=gate)
     ok("nor claim it over MCP")
     status, answer = server.ask("POST", f"/gates/{gate}/decide", verdict)
     check("the founder approves it", status == 200, f"{status} {answer}")
-    check("the planner sees the approval", planner.call("drip_check_gate", gate=gate)["approved"])
+    check("the planner sees the approval", planner.call("drip_gate", action="check", key=gate)["approved"])
     return answer["seq"]
 
 
@@ -1024,7 +1024,7 @@ def peace():
         check("every issue was completed by one worker, once", sorted(sum(swarm.completed.values(), [])) == sorted(issues), swarm.completed)
         check("every worker did some of them", len(swarm.completed) == WORKERS, {k: len(v) for k, v in swarm.completed.items()})
         for worker in workers:
-            ended = planner.call("drip_revoke_worker", cap=worker.bot["cap"])
+            ended = planner.call("drip_spawn", action="revoke", cap=worker.bot["cap"])
             if ended["profiles_removed"] != [worker.bot["profile"]]:
                 raise Wrong(f"revoking {worker.name}: {ended}")
         ok("the planner revokes them all, and their profiles are gone")
@@ -1051,37 +1051,37 @@ def chaos():
 
         # Each of the doomed takes an issue first, so that what they leave behind is known.
         lost = swarm.take(victim, ttl=SHORT_LEASE)
-        victim.call("drip_note", node=lost["node"], schema="handoff@1", body="Half done; the rest is left.", fence=lost["fence"])
+        victim.call("drip_note", key=lost["key"], schema="handoff@1", body="Half done; the rest is left.", fence=lost["fence"])
         orphaned = {}
         for child in children:
             got = swarm.take(child, ttl=600)
-            child.call("drip_note", node=got["node"], schema="handoff@1", body=f"{child.name} was here.", fence=got["fence"])
-            orphaned[got["node"]] = (child, got["fence"])
+            child.call("drip_note", key=got["key"], schema="handoff@1", body=f"{child.name} was here.", fence=got["fence"])
+            orphaned[got["key"]] = (child, got["fence"])
 
         for worker in steady:
             swarm.start(swarm.work, worker)
         victim.kill()
-        ok(f"a worker is killed with kill -9 while it holds {lost['node']}")
+        ok(f"a worker is killed with kill -9 while it holds {lost['key']}")
         nodes = swarm.nodes()
-        check("its lease is still there", nodes[lost["node"]]["claim"] and nodes[lost["node"]]["claim"]["fence"] == lost["fence"])
+        check("its lease is still there", nodes[lost["key"]]["claim"] and nodes[lost["key"]]["claim"]["fence"] == lost["fence"])
         until("the swarm is at work", lambda: swarm.nodes() and swarm.completed)
         pulse.cut(root)
 
         check("the bots of the other planner hold leases", all(swarm.nodes()[n]["claim"] for n in orphaned))
         revoked = server.drip("revoke", doomed_planner.bot["cap"], "--reason", "chaos")["seq"]
         for node, (child, fence) in orphaned.items():
-            for tool in ("drip_complete", "drip_renew"):
-                child.refused(tool, node=node, fence=fence)
-            child.refused("drip_whoami")
-        doomed_planner.refused("drip_whoami")
+            child.refused("drip_edit", key=node, status="done", fence=fence)
+            child.refused("drip_claim", action="renew", key=node, fence=fence)
+            child.refused("drip_query", mode="status")
+        doomed_planner.refused("drip_query", mode="status")
         ok("once that planner is revoked, it and its bots can do nothing, though they hold the fences")
         pulse.cut(root)
 
         # The dead worker comes back after its lease ran out, with the fence it remembers.
-        until(f"the lease on {lost['node']} runs out and another worker finishes it",
-              lambda: swarm.nodes()[lost["node"]]["status"] == "done", SHORT_LEASE + 20)
+        until(f"the lease on {lost['key']} runs out and another worker finishes it",
+              lambda: swarm.nodes()[lost["key"]]["status"] == "done", SHORT_LEASE + 20)
         zombie = Client(server, "zombie", victim.version, profile=victim.bot["profile"])
-        zombie.refused("drip_complete", node=lost["node"], fence=lost["fence"])
+        zombie.refused("drip_edit", key=lost["key"], status="done", fence=lost["fence"])
         ok("the killed worker comes back with its old fence, and is refused")
         zombie.close()
         until("the orphaned issues are finished", lambda: all(swarm.nodes()[n]["status"] == "done" for n in orphaned))
@@ -1091,7 +1091,7 @@ def chaos():
         swarm.until_done(issues)
         swarm.end()
         check(f"the {len(steady)} workers that are left finish the plan", sorted(sum(swarm.completed.values(), [])) == sorted(issues), swarm.completed)
-        want = {lost["node"]: "Half done; the rest is left.", **{n: f"{c.name} was here." for n, (c, _) in orphaned.items()}}
+        want = {lost["key"]: "Half done; the rest is left.", **{n: f"{c.name} was here." for n, (c, _) in orphaned.items()}}
         got = {n: swarm.handoffs.get(n, (None, None))[1] for n in want}
         check("whoever took over an interrupted issue saw its handoff@1", got == want, got)
         for client in [planner, doomed_planner, *steady, *children]:
@@ -1107,8 +1107,8 @@ def chaos():
 
         rows, replays = judged(server, "chaos", issues, gate, "CHAOS")
         events = [checker.Event(row["header"]) for row in rows]
-        first, again = [e for e in events if e.kind == "ClaimAcquired" and e.node == lost["node"]]
-        renewed = [e for e in events if e.kind in ("ClaimRenewed", "ClaimReleased") and e.node == lost["node"] and e.seq < again.seq]
+        first, again = [e for e in events if e.kind == "ClaimAcquired" and e.node == lost["key"]]
+        renewed = [e for e in events if e.kind in ("ClaimRenewed", "ClaimReleased") and e.node == lost["key"] and e.seq < again.seq]
         check("the log says that the killed worker's issue was taken over only after its lease ran out",
               again.at >= first.expires and again.holder != first.holder and not renewed, f"{first.expires} {again.at}")
         for node in orphaned:
