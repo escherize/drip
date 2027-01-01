@@ -16,6 +16,9 @@
 /// A stream that resumes gets the snapshot too, as of now, and then every event after its cursor.
 /// A caller who may no longer read gets one `refused` frame, and the stream ends.
 ///
+/// What is said in chat goes out on the same streams, as `chat` and `permission` events
+/// (`chat.blood`).
+///
 /// `DripExchange` calls the `ServerHandle` functions below, outside the state lock. Each answers
 /// `.None` (or does nothing) for a request that is not an open pulse stream.
 namespace drip.server
@@ -207,6 +210,8 @@ pub struct PulseFlight {
     /// looked up at.
     priv live: str = ""
     priv live_rev: u64 = 0
+    /// The next beat of `ChatState` to send.
+    priv chat_at: u64 = 0
 }
 
 /// What the pulse keeps between requests: its open streams by request id, the latest beats, and
@@ -655,7 +660,7 @@ priv fn ServerState.start_pulse(mut s: ServerState, id: u64, req: http.Request) 
     if own >= MAX_PULSES_EACH { fail ApiError.of(429, "too_many_streams", "this capability has ${MAX_PULSES_EACH} pulse streams open, the most it may; close one first") }
     if s.pulse.flights.len() >= MAX_PULSES { fail ApiError.of(503, "too_many_streams", "too many pulse streams are open; retry shortly") }
     let session: Option<str> = if c.csrf is .Some(_) { session_id(req) } else { .None }
-    s.pulse.flights.insert(id, PulseFlight { token: c.token.clone(), cap: c.eff.cap.clone(), session, stream: place.stream, after })
+    s.pulse.flights.insert(id, PulseFlight { token: c.token.clone(), cap: c.eff.cap.clone(), session, stream: place.stream, after, chat_at: s.chat.end() })
 }
 
 /// Who `f` belongs to, as of now: a grant can end while its holder listens.
@@ -676,7 +681,7 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
     s.settle_presence(now)
     let end = s.pulse.end()
     let .Some(held) = s.pulse.flights.get_view(id) else { return .Done }
-    if held.at == .Some(end) && now < held.beat_at && held.live_rev == s.presence.rev { return .Wait }
+    if held.at == .Some(end) && now < held.beat_at && held.live_rev == s.presence.rev && held.chat_at == s.chat.end() { return .Wait }
     let .Some(f) = s.pulse.flights.get_cloned(id) else { return .Done }
     let c = match try s.listener(f) {
         .Ok(x) => x,
@@ -687,6 +692,12 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
         },
     }
     let eff = kept_to(c, f.stream)
+    if f.chat_at < s.chat.start() {
+        // It missed something that is no longer kept. A new snapshot tells it to read up on that.
+        f.chat_at = s.chat.start()
+        f.at = .None
+        f.after = .None
+    }
     let start = out.len()
     let seq = s.engine.seq()
     if f.at is .None { out.push_str("retry: ${SSE_RETRY_MS}\n\n") }
@@ -721,11 +732,16 @@ priv fn ServerState.step_pulse(mut s: ServerState, id: u64, mut out: std.bytes.B
         f.live = live
         f.live_rev = s.presence.rev
     }
+    while f.chat_at < s.chat.end() && out.len() - start < PULSE_TURN {
+        s.draw_chat(eff, f.chat_at, mut out)
+        f.chat_at += 1
+    }
     if out.len() == start && now >= f.beat_at { http.sse_event(mut out, "ping", "", "{}") }
     if out.len() > start { f.beat_at = now + PULSE_BEAT }
     f.at = .Some(next)
+    let behind = next < end || f.chat_at < s.chat.end()
     s.pulse.flights.insert(id, f)
-    if next < end { .More } else { .Wait }
+    if behind { .More } else { .Wait }
 }
 
 /// `GET /api/v1/pulse`: the snapshot, of one stream with `?stream=`.

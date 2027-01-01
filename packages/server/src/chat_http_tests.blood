@@ -1,0 +1,607 @@
+/// Plane B over the real router and a real SQLite store: who reaches what, threads, bots, promotion,
+/// permission requests and the events of both. They share the harness of `server_tests.blood`.
+namespace drip.server
+
+/// Everything chat needs but the app: `provide` it, then `DripApp(h), DripApp.Chat(h)`.
+priv bundle ChatKernel = { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, drip.store.SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter }
+
+priv fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+/// Says `body` in `channel`, with more fields such as `,"thread_id":1`.
+priv fn post(token: str, channel: str, body: str, more: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/chat/${channel}/messages", token, "{\"body\":${quoted(body)}${more}}")?
+}
+
+/// `post` where it has to work.
+priv fn said(token: str, channel: str, body: str, more: str) -> ChatMessageDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = post(token, channel, body, more)?
+    assert r.status == 201
+    std.json.decode<ChatMessageDoc>(r.text)?
+}
+
+priv fn listed(token: str, path: str) -> Vec<ChatMessageDoc> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/chat/${path}", token, "")?
+    assert r.status == 200
+    std.json.decode<Vec<ChatMessageDoc>>(r.text)?
+}
+
+priv fn channels_of(token: str) -> Vec<ChannelDoc> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.json.decode<Vec<ChannelDoc>>(api(.Get, "/chat/channels", token, "")?.text)?
+}
+
+priv fn asks(token: str, channel: str, more: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/permissions", token, "{\"channel\":\"${channel}\",\"tool_name\":\"Bash\",\"command\":\"rm -rf build\"${more}}")?
+}
+
+priv fn asked_for(token: str, channel: str) -> PermissionDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = asks(token, channel, "")?
+    assert r.status == 201
+    std.json.decode<PermissionDoc>(r.text)?
+}
+
+priv fn decide(token: str, id: str, decision: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/permissions/${id}/decide", token, "{\"decision\":\"${decision}\",\"note\":\"because\"}")?
+}
+
+/// A person with `rights` in `scope`.
+priv fn human(root: str, name: str, scope: str, rights: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let made = api(.Post, "/invites", root, "{\"display\":\"${name}\",\"scope\":\"${scope}\",\"rights\":[${rights}]}")?
+    assert made.status == 201
+    std.json.decode<RedeemedDoc>(api(.Post, "/invites/redeem", "", "{\"code\":\"${made.applied()?.invite ?? ""}\"}")?.text)?.token
+}
+
+priv fn two_streams(root: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    plant_tree(root)?
+    assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+}
+
+priv fn about(key: str) -> str { ",\"issue_key\":\"${key}\"" }
+
+priv const RW: str = "\"read\",\"write\""
+
+// ---------------------------------------------------------------------------------------------
+// Who reaches what
+// ---------------------------------------------------------------------------------------------
+
+test "a worker of one stream reaches its channel only, and nothing once it is revoked" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"product-strategy\"}")?.status == 201
+            let made = bot(root, "coder", "stream:ENG", RW, 0)?
+            let coder = made.token ?? ""
+            let (hq, ops) = (said(root, "HQ", "the plan", "")?, said(root, "ops", "the pager", "")?)
+            let plan = said(root, "product-strategy", "the strategy", "")?
+            let secret = asked_for(root, "ops")?
+            assert said(coder, "ENG", "hello", "")?.channel == "eng"
+            assert [x.channel.clone() for x in channels_of(coder)?] == ["eng"] && channels_of(coder)?[0].stream_key == .Some("ENG")
+            for c in ["hq", "ops", "product-strategy", "nowhere"] {
+                // One answer, whether or not there is such a channel.
+                for r in [api(.Get, "/chat/${c}/messages", coder, "")?, post(coder, c, "x", "")?, asks(coder, c, "")?, api(.Get, "/permissions?channel=${c}", coder, "")?] {
+                    assert r.status == 403 && r.code() == "out_of_scope"
+                }
+            }
+            for id in [hq.id, ops.id, plan.id, 999] {
+                assert api(.Get, "/chat/threads/${id}/diff", coder, "")?.status == 403
+                assert api(.Put, "/chat/threads/${id}/diff", coder, "{\"diff_text\":\"+a\"}")?.status == 403
+            }
+            for id in [secret.id.clone(), "perm_none"] { assert api(.Get, "/permissions/${id}/wait?timeout=1", coder, "")?.status == 403 }
+            assert std.json.decode<Vec<PermissionDoc>>(api(.Get, "/permissions?status=all", coder, "")?.text)?.is_empty()
+            // A part of a stream is not the stream, and reading is not writing.
+            let leaf = bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? ""
+            assert channels_of(leaf)?.is_empty() && post(leaf, "eng", "x", "")?.status == 403
+            let reader = bot(root, "reader", "*", "\"read\"", 0)?.token ?? ""
+            assert listed(reader, "hq/messages")?.len() == 1 && post(reader, "hq", "x", "")?.code() == "missing_right" && asks(reader, "hq", "")?.code() == "missing_right"
+
+            assert api(.Post, "/caps/${made.cap ?? ""}/revoke", root, "{}")?.status == 200
+            for r in [api(.Get, "/chat/channels", coder, "")?, api(.Get, "/chat/eng/messages", coder, "")?, post(coder, "eng", "x", "")?, asks(coder, "eng", "")?, api(.Get, "/permissions", coder, "")?] {
+                assert r.status == 401
+            }
+        }
+    }
+}
+
+test "a channel needs no stream, and a stream made later under its name does not open it" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let before = log_len(root)?
+            let create = "/chat/channels"
+            let made = api(.Post, create, root, "{\"slug\":\"#Product-Strategy\",\"title\":\"Where we go\"}")?
+            assert made.status == 201
+            let doc = std.json.decode<ChannelDoc>(made.text)?
+            assert doc.channel == "product-strategy" && doc.stream_key is .None && doc.title == "Where we go"
+            assert api(.Post, create, root, "{\"slug\":\"eng-design\",\"stream_key\":\"eng\"}")?.status == 201
+            assert api(.Post, create, root, "{\"slug\":\"ops\"}")?.status == 201
+            // Taken: what every workspace has, what exists, and the name of a stream for anything else.
+            for body in ["{\"slug\":\"HQ\"}", "{\"slug\":\"ops\"}", "{\"slug\":\"eng\"}"] { assert api(.Post, create, root, body)?.code() == "channel_exists" }
+            for slug in ["", "a b", "über", "a/b", "a_b", "0123456789012345678901234567890123456789012345678"] { assert api(.Post, create, root, "{\"slug\":\"${slug}\"}")?.status == 400 }
+            assert api(.Post, create, root, "{\"slug\":\"x\",\"stream_key\":\"NOPE\"}")?.status == 404
+            assert [x.channel.clone() for x in channels_of(root)?] == ["hq", "eng-design", "ops", "product-strategy", "eng"]
+            assert log_len(root)? == before
+
+            let coder = bot(root, "coder", "stream:ENG", RW, 0)?.token ?? ""
+            assert api(.Post, create, coder, "{\"slug\":\"mine\"}")?.status == 403 && api(.Post, create, coder, "{\"slug\":\"mine\",\"stream_key\":\"OPS\"}")?.status == 403
+            assert api(.Post, create, coder, "{\"slug\":\"mine\",\"stream_key\":\"ENG\"}")?.status == 201
+            assert [x.channel.clone() for x in channels_of(coder)?] == ["eng-design", "mine", "eng"]
+            assert said(coder, "eng-design", "boxes", "")?.id > 0
+
+            let m = said(root, "ops", "for the whole workspace only", "")?
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+            let oncall = bot(root, "oncall", "stream:OPS", RW, 0)?.token ?? ""
+            assert channels_of(oncall)?.is_empty() && api(.Get, "/chat/ops/messages", oncall, "")?.status == 403
+            // Its threads still go where they are told to.
+            assert api(.Post, "/chat/messages/${m.id}/promote", root, "{}")?.status == 400
+            assert api(.Post, "/chat/messages/${m.id}/promote", root, "{\"stream\":\"ENG\"}")?.text.contains("\"issue_key\":\"ENG-5\"")
+            // Upper and lower case are one channel, and an archived stream takes no more messages.
+            assert said(root, "ENG", "one", "")?.channel == "eng" && listed(root, "eng/messages")?.len() == 1 && listed(root, "ENG/messages")?.len() == 1
+            assert api(.Post, "/streams/ENG/archive", root, "{}")?.status == 200
+            assert post(root, "eng", "two", "")?.code() == "archived" && listed(root, "eng/messages")?.len() == 1
+            assert [x.channel.clone() for x in channels_of(root)?] == ["hq", "ops", "product-strategy"]
+        }
+    }
+}
+
+test "the whole workspace reaches more than a stream, and a stream more than a subtree" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"product-strategy\"}")?.status == 201
+            let all = bot(root, "all", "*", RW, 0)?.token ?? ""
+            let eng = bot(root, "eng", "stream:ENG", RW, 0)?.token ?? ""
+            let leaf = bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? ""
+            // By the issue each thread is about: in the subtree or not, and in which channel.
+            let mine = said(root, "eng", "apple mine", about("ENG-2"))?
+            let deep = said(root, "eng", "apple deep", about("ENG-4"))?
+            let sibling = said(root, "eng", "apple sibling", about("ENG-3"))?
+            let plain = said(root, "eng", "apple plain", "")?
+            let ops = said(root, "ops", "apple ops", about("ENG-4"))?
+            let hq = said(root, "hq", "apple hq", about("ENG-4"))?
+            let plans = said(root, "product-strategy", "apple plans", about("ENG-4"))?
+            // A reply about the subtree does not open the thread it is in.
+            let bait = said(root, "eng", "bait", ",\"thread_id\":${plain.id}${about("ENG-4")}")?
+            assert bait.issue_key == .Some("ENG-4")
+
+            listen(h, 1, all, .None)?
+            listen(h, 2, eng, .None)?
+            listen(h, 3, leaf, .None)?
+            for id in [1u64, 2u64, 3u64] { let _ = heard(h, id)? }
+            let counts: Vec<u64> = []
+            for (token, rank) in [(all, 3u64), (eng, 2u64), (leaf.clone(), 1u64)] {
+                let seen: u64 = 0
+                for (m, least) in [(mine.clone(), 1u64), (deep.clone(), 1u64), (sibling.clone(), 2u64), (plain.clone(), 2u64), (ops.clone(), 3u64), (hq.clone(), 3u64), (plans.clone(), 3u64)] {
+                    let here = ",\"thread_id\":${m.id}"
+                    let want: u16 = if rank >= least { 200 } else { 403 }
+                    let wrote: u16 = if rank >= least { 201 } else { 403 }
+                    assert api(.Get, "/chat/${m.channel}/messages?thread=${m.id}", token, "")?.status == want
+                    assert api(.Put, "/chat/threads/${m.id}/diff", token, "{\"diff_text\":\"+a\"}")?.status == want
+                    assert api(.Get, "/chat/threads/${m.id}/diff", token, "")?.status == want
+                    assert post(token, m.channel, "pear", here)?.status == wrote && asks(token, m.channel, here)?.status == wrote
+                    assert api(.Get, "/permissions?channel=${m.channel}&thread=${m.id}", token, "")?.status == want
+                    if rank >= least { seen += 1 }
+                }
+                let hits = std.json.decode<SearchDoc>(api(.Get, "/search?q=apple", token, "")?.text)?.chat_hits
+                assert hits.len() == seen
+                counts.push(std.json.decode<Vec<PermissionDoc>>(api(.Get, "/permissions", token, "")?.text)?.len())
+            }
+            // 7 asked as the first, 4 as the second and 2 as the third, and each sees those of all three.
+            assert counts == [7, 8, 6]
+            let (a, b, c) = (chat_events(heard(h, 1)?).len(), chat_events(heard(h, 2)?).len(), chat_events(heard(h, 3)?).len())
+            assert a == 26 && b == 20 && c == 12
+
+            // No lists for the subtree, and no answer to whether something exists.
+            assert channels_of(leaf)?.is_empty()
+            for ch in ["eng", "ops", "hq", "product-strategy", "nowhere"] { assert api(.Get, "/chat/${ch}/messages", leaf, "")?.status == 403 && post(leaf, ch, "x", "")?.status == 403 && asks(leaf, ch, "")?.status == 403 }
+            for id in [plain.id, bait.id, 999] {
+                let (r, w) = (api(.Get, "/chat/eng/messages?thread=${id}", leaf, "")?, post(leaf, "eng", "x", ",\"thread_id\":${id}${about("ENG-4")}")?)
+                assert r.status == 403 && w.status == 403 && r.text == w.text
+                assert asks(leaf, "eng", ",\"thread_id\":${id}${about("ENG-4")}")?.status == 403
+            }
+            assert api(.Get, "/chat/ops/messages?thread=${mine.id}", leaf, "")?.status == 403
+            // A new thread only about the subtree, and only in the channels of its stream.
+            assert post(leaf, "eng", "new", about("ENG-4"))?.status == 201 && asks(leaf, "eng", about("ENG-4"))?.status == 201
+            for k in ["ENG-1", "ENG-3", "ENG-99", "OPS-1"] { assert post(leaf, "eng", "new", about(k))?.status == 403 && asks(leaf, "eng", about(k))?.status == 403 }
+            for ch in ["ops", "hq", "product-strategy"] { assert post(leaf, ch, "new", about("ENG-4"))?.status == 403 && asks(leaf, ch, about("ENG-4"))?.status == 403 }
+            assert api(.Post, "/chat/channels", leaf, "{\"slug\":\"mine\",\"stream_key\":\"ENG\"}")?.status == 403
+            // It may wait for an answer, which takes a person who may write in the whole channel.
+            let p = std.json.decode<PermissionDoc>(asks(leaf, "eng", ",\"thread_id\":${deep.id}")?.text)?
+            assert api(.Get, "/permissions/${p.id}/wait?timeout=1", leaf, "")?.status == 200
+            let near = human(root, "Nia (@nia)", "subtree:ENG-2", RW)?
+            assert decide(near, p.id, "allow_once")?.code() == "out_of_scope" && decide(root, p.id, "allow_once")?.status == 200
+            assert api(.Get, "/permissions/${p.id}/wait?timeout=1", leaf, "")?.text.contains("allow_once")
+            // Other replies in a thread of the subtree are in reach, and one level stays the most.
+            let re = said(leaf, "eng", "done", ",\"thread_id\":${deep.id}")?
+            assert post(leaf, "eng", "x", ",\"thread_id\":${re.id}")?.status == 400
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------
+
+test "threads have one level, and a listing says what each of them holds" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let top = said(root, "eng", "first", ",\"issue_key\":\"ENG-4\",\"tools\":[{\"name\":\"Bash\"}]")?
+            assert top.author_kind == "person" && top.author_name == "Ada (@ada)" && top.issue_status == .Some("backlog") && top.tools.encode() == "[{\"name\":\"Bash\"}]"
+            let re = said(root, "eng", "a reply", ",\"thread_id\":${top.id}")?
+            let elsewhere = said(root, "ops", "other", "")?
+            for id in [re.id, elsewhere.id, 99] { assert post(root, "eng", "x", ",\"thread_id\":${id}")?.status == 400 }
+            assert post(root, "eng", "x", ",\"thread_id\":${re.id}")?.text.contains("Reply to the message that started the thread: ${top.id}")
+            assert asks(root, "eng", ",\"thread_id\":${top.id}")?.status == 201 && asks(root, "eng", ",\"thread_id\":${re.id}")?.status == 400
+            put_status("ENG-4", root, "in-review")?
+            let all = listed(root, "eng/messages")?
+            assert all.len() == 1 && all[0].reply_count == 1 && all[0].last_reply_at is .Some(_) && all[0].pending_permissions == 1 && all[0].issue_status == .Some("in-review")
+            assert [m.id for m in listed(root, "eng/messages?thread=${top.id}")?] == [top.id, re.id]
+            assert [m.id for m in listed(root, "eng/messages?flat=1&after=${top.id}")?] == [re.id]
+            assert listed(root, "eng/messages?limit=999")?.len() == 1
+            for q in ["limit=0", "after=x", "thread=x", "nope=1"] { assert api(.Get, "/chat/eng/messages?${q}", root, "")?.status == 400 }
+            assert api(.Get, "/chat/eng/messages?thread=${elsewhere.id}", root, "")?.status == 404 && api(.Get, "/chat/nope/messages", root, "")?.status == 404
+            let c = [x.clone() for x in channels_of(root)? if x.channel == "eng"]
+            assert c[0].message_count == 2 && c[0].last_message_id == re.id && c[0].pending_permissions == 1 && c[0].stream_key == .Some("ENG")
+
+            // An issue out of the reader's reach is not named, and may not be claimed.
+            let hq = said(root, "hq", "about", ",\"issue_key\":\"ENG-3\"")?
+            assert hq.issue_key == .Some("ENG-3")
+            let ops = bot(root, "ops", "stream:OPS", RW, 0)?.token ?? ""
+            assert post(ops, "ops", "x", ",\"issue_key\":\"ENG-3\"")?.status == 403
+            assert said(root, "ops", "see", ",\"issue_key\":\"ENG-3\"")?.issue_key is .Some(_) && listed(ops, "ops/messages")?[1].issue_key is .None
+
+            for body in ["{\"body\":\" \"}", "{}", "{\"body\":\"x\",\"tools\":{}}", "{\"body\":\"x\",\"nope\":1}"] { assert api(.Post, "/chat/eng/messages", root, body)?.status == 400 }
+            assert post(root, "eng", std.text.repeat("x", 65_536), "")?.status == 201 && post(root, "eng", std.text.repeat("x", 65_537), "")?.status == 413
+            assert post(root, "eng", "x", ",\"tools\":[\"${std.text.repeat("x", 65_536)}\"]")?.status == 413
+        }
+    }
+}
+
+test "bots cannot call everybody, nor talk on without a person" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let (a, b) = (bot(root, "a", "stream:ENG", RW, 0)?.token ?? "", bot(root, "b", "stream:ENG", RW, 0)?.token ?? "")
+            for body in ["@here look", "hey @Channel!", "(@HERE)"] { assert post(a, "eng", body, "")?.code() == "mention_refused" && post(root, "eng", body, "")?.status == 201 }
+            assert post(a, "eng", "mail a@here.com, @hereford", "")?.status == 201
+            let top = said(root, "eng", "go", "")?
+            let here = ",\"thread_id\":${top.id}"
+            for i in 0..12u64 { assert post(if i % 2 == 0 { a } else { b }, "eng", "no, you", here)?.status == 201 }
+            let stop = post(a, "eng", "no, you", here)?
+            assert stop.status == 429 && stop.code() == "bot_loop" && hint_of(stop)?.contains("person")
+            // Another thread is not held up, and a person lets this one go on.
+            for _ in 0..12u64 { assert post(a, "eng", "news", "")?.status == 201 }
+            assert post(b, "eng", "news", "")?.status == 429
+            assert post(root, "eng", "fine", here)?.status == 201 && post(a, "eng", "ok", here)?.status == 201 && post(b, "eng", "news", "")?.status == 429
+            // At the top level, what is an hour old no longer counts; in a thread it does.
+            drip.engine.ClockControl.advance(3601)
+            assert post(b, "eng", "news", "")?.status == 201
+        }
+    }
+}
+
+test "a promoted thread is one real issue, and chat leaves the log alone" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let writer = bot(root, "writer", "stream:ENG", RW, 0)?.token ?? ""
+            let maker = bot(root, "maker", "stream:ENG", "${RW},\"spawn_issue\"", 0)?.token ?? ""
+            let before = log_len(root)?
+            let top = said(root, "eng", "\n## Retry uploads\nThey fail on slow links.", "")?
+            let re = said(writer, "eng", "I saw it too", ",\"thread_id\":${top.id}")?
+            assert asks(writer, "eng", "")?.status == 201 && api(.Put, "/chat/threads/${top.id}/diff", writer, "{\"diff_text\":\"+a\"}")?.status == 200
+            assert log_len(root)? == before
+            let path = "/chat/messages/${re.id}/promote"
+            assert api(.Post, path, writer, "{}")?.code() == "missing_right" && api(.Post, path, maker, "{\"stream\":\"OPS\"}")?.status == 400
+            let r = api(.Post, path, maker, "{}")?
+            assert r.status == 201
+            let made = std.json.decode<PromotedDoc>(r.text)?
+            assert made.message_id == top.id && made.issue_key == "ENG-5"
+            let issue = api(.Get, "/nodes/ENG-5", root, "")?.text
+            assert issue.contains("Retry uploads") && !issue.contains("## Retry")
+            let notes = std.json.decode<Vec<BlockDoc>>(api(.Get, "/nodes/ENG-5/blocks", root, "")?.text)?
+            assert notes.len() == 1 && notes[0].schema == "body@1" && notes[0].body is .Some(text) && text.contains("They fail on slow links.") && text.contains("**writer**")
+            assert listed(root, "eng/messages")?[0].issue_key == .Some("ENG-5")
+            assert api(.Post, path, maker, "{}")?.code() == "already_linked" && log_len(root)? > before
+            // From a channel without a stream it has to be said where; the caller's own reach counts.
+            let hq = said(root, "hq", "hire", "")?
+            assert api(.Post, "/chat/messages/${hq.id}/promote", maker, "{\"stream\":\"ENG\"}")?.status == 403
+            assert api(.Post, "/chat/messages/${hq.id}/promote", root, "{}")?.status == 400
+            let moved = api(.Post, "/chat/messages/${hq.id}/promote", root, "{\"stream\":\"ops\",\"title\":\"Hire somebody\"}")?
+            assert moved.status == 201 && moved.text.contains("\"issue_key\":\"OPS-1\"") && api(.Get, "/nodes/OPS-1", root, "")?.text.contains("Hire somebody")
+            assert api(.Post, "/chat/messages/99/promote", root, "{}")?.status == 404
+        }
+    }
+}
+
+test "a promotion whose link failed is finished by the next try, without a second issue" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let m = said(root, "eng", "once", "")?
+            let path = "/chat/messages/${m.id}/promote"
+            assert api(.Post, path, root, "{}")?.status == 201
+            let after = log_len(root)?
+            let _ = sql"UPDATE chat_messages SET issue_key = NULL".exec()?
+            let again = api(.Post, path, root, "{\"title\":\"Another title\"}")?
+            assert again.status == 201 && again.text.contains("ENG-5") && log_len(root)? == after && listed(root, "eng/messages")?[0].issue_key == .Some("ENG-5")
+        }
+    }
+}
+
+test "a thread keeps its latest diff" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let top = said(root, "eng", "work", "")?
+            let re = said(root, "eng", "more", ",\"thread_id\":${top.id}")?
+            let path = "/chat/threads/${top.id}/diff"
+            assert api(.Get, path, root, "")?.status == 404
+            let text = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n same\n--- sql\n+one\n same\n--- a/y\n+++ b/y\n@@ -0,0 +1,2 @@\n+p\n++++ q\n"
+            let put = api(.Put, path, root, "{\"diff_text\":${quoted(text)}}")?
+            assert put.status == 200 && put.text.contains("\"files_summary\":\"2 files, +3 -1\"")
+            assert api(.Put, path, root, "{\"diff_text\":\"+b\",\"files_summary\":\"mine\"}")?.status == 200
+            let got = std.json.decode<DiffDoc>(api(.Get, path, root, "")?.text)?
+            assert got.diff_text == "+b" && got.files_summary == "mine" && got.channel == "eng"
+            assert api(.Put, "/chat/threads/${re.id}/diff", root, "{\"diff_text\":\"+b\"}")?.status == 400 && api(.Get, "/chat/threads/99/diff", root, "")?.status == 404
+            // Escapes make the request larger than the diff.
+            assert api(.Put, path, root, "{\"diff_text\":${quoted("+${std.text.repeat("\n", 262_143)}")}}")?.status == 200
+            let most = "+${std.text.repeat("x", 262_143)}"
+            assert api(.Put, path, root, "{\"diff_text\":\"${most}\"}")?.status == 200 && api(.Put, path, root, "{\"diff_text\":\"${most}x\"}")?.status == 413
+        }
+    }
+}
+
+test "a search finds messages only in channels the caller may read" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert std.json.decode<SearchDoc>(api(.Get, "/search?q=branch", root, "")?.text)?.chat_hits.is_empty() && api(.Get, "/chat/channels", root, "")?.status == 501
+        }
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"strategy\"}")?.status == 201
+            let plain = std.json.decode<SearchDoc>(api(.Get, "/search?q=branch", root, "")?.text)?
+            let coder = bot(root, "coder", "stream:ENG", RW, 0)?.token ?? ""
+            let leaf = bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? ""
+            for c in ["hq", "ops", "strategy"] { assert said(root, c, "the secret branch", "")?.id > 0 }
+            let m = said(root, "eng", "${std.text.repeat("word ", 60)} the open Branch ${std.text.repeat("word ", 60)}", "")?
+            let full = std.json.decode<SearchDoc>(api(.Get, "/search?q=branch", root, "")?.text)?
+            assert full.total == plain.total && full.hits.len() == plain.hits.len() && full.chat_hits.len() == 4
+            let mine = std.json.decode<SearchDoc>(api(.Get, "/search?q=branch", coder, "")?.text)?.chat_hits
+            assert mine.len() == 1 && mine[0].id == m.id && mine[0].channel == "eng" && mine[0].snippet.contains("open Branch") && mine[0].snippet.len() < 180
+            assert std.json.decode<SearchDoc>(api(.Get, "/search?q=branch", leaf, "")?.text)?.chat_hits.is_empty()
+            assert std.json.decode<SearchDoc>(api(.Get, "/search?q=branch&stream=ENG", root, "")?.text)?.chat_hits.len() == 1
+            assert std.json.decode<SearchDoc>(api(.Get, "/search?q=branch&status=todo", root, "")?.text)?.chat_hits.is_empty()
+            assert std.json.decode<SearchDoc>(api(.Get, "/search?q=secret+branch", root, "")?.text)?.chat_hits.len() == 3
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Permission requests
+// ---------------------------------------------------------------------------------------------
+
+test "only a person who may write there decides, and only once" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            h.configure(Notifier { ntfy: .Some("https://ntfy.example/t") }, SettingsDoc {})
+            let coder = bot(root, "coder", "stream:ENG", RW, 0)?.token ?? ""
+            let boss = bot(root, "boss", "*", FULL, 1)?.token ?? ""
+            let p = asked_for(coder, "ENG")?
+            assert p.status == "pending" && p.requester_name == "coder" && p.id.starts_with("perm_") && p.id.len() == 25 && p.channel == "eng"
+            let ring = h.take_alerts()
+            assert ring.len() == 1 && ring[0].title == "#eng: permission needed" && ring[0].text.contains("coder wants to use Bash: rm -rf build") && ring[0].text.contains(p.id) && ring[0].path == "/control"
+            assert h.take_alerts().is_empty()
+            for token in [coder.clone(), boss] { assert decide(token, p.id, "allow_once")?.status == 403 && decide(token, p.id, "allow_once")?.code() == "person_only" }
+            let (viewer, other) = (human(root, "Vi (@vi)", "*", "\"read\"")?, human(root, "Otto (@otto)", "stream:OPS", RW)?)
+            assert decide(viewer, p.id, "deny")?.code() == "missing_right" && decide(other, p.id, "deny")?.code() == "out_of_scope" && decide(root, "perm_none", "deny")?.status == 404
+            assert decide(root, p.id, "maybe")?.status == 400
+            let once = api(.Get, "/permissions/${p.id}/wait?timeout=1", coder, "")?
+            assert once.status == 200 && std.json.decode<PermissionDoc>(once.text)?.timed_out
+            let eve = human(root, "Eve (@eve)", "stream:ENG", RW)?
+            let yes = decide(eve, p.id, "allow_session")?
+            assert yes.status == 200
+            let d = std.json.decode<PermissionDoc>(yes.text)?
+            assert d.status == "allow_session" && d.decided_by_name == .Some("Eve (@eve)") && d.decision_note == "because" && d.decided_at is .Some(_)
+            let twice = decide(root, p.id, "deny")?
+            assert twice.status == 409 && twice.code() == "already_decided"
+            let seen = std.json.decode<PermissionDoc>(api(.Get, "/permissions/${p.id}/wait", coder, "")?.text)?
+            assert seen.status == "allow_session" && !seen.timed_out
+            // What is decided before the alert went out rings nowhere.
+            let q = asked_for(coder, "eng")?
+            assert decide(root, q.id, "deny")?.status == 200 && h.take_alerts().is_empty()
+            assert std.json.decode<Vec<PermissionDoc>>(api(.Get, "/permissions", root, "")?.text)?.is_empty()
+            assert [x.id.clone() for x in std.json.decode<Vec<PermissionDoc>>(api(.Get, "/permissions?status=all&channel=ENG", root, "")?.text)?] == [q.id, p.id]
+            assert api(.Get, "/permissions?status=x", root, "")?.status == 400
+            for body in ["{\"channel\":\"eng\",\"tool_name\":\"\",\"command\":\"x\"}", "{\"channel\":\"eng\",\"tool_name\":\"x\",\"command\":\" \"}", "{\"channel\":\"eng\",\"tool_name\":\"x\"}"] {
+                assert api(.Post, "/permissions", coder, body)?.status == 400
+            }
+        }
+    }
+}
+
+test "a browser session decides only with its anti-forgery token" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let p = asked_for(root, "eng")?
+            let cookie = signed_in(root)?
+            let req = http.ClientRequest.post("http://local/api/v1/permissions/${p.id}/decide").with_json_body("{\"decision\":\"deny\"}").with_header("Cookie", cookie)?
+            assert Reply.of(http.Call.execute(req)?)?.status == 403
+            let csrf = csrf_in(page("/n/ENG-4", cookie)?)
+            assert !csrf.is_empty() && Reply.of(http.Call.execute(req.with_header(CSRF_HEADER, csrf)?)?)?.status == 200
+        }
+    }
+}
+
+/// A request for `GET /permissions/{id}/wait` as the event loop hands it to the exchange, routed.
+priv fn held_request(id: str, token: str, secs: str) -> http.Request fails { std.NotFound } {
+    let raw = wire("GET /api/v1/permissions/${id}/wait?timeout=${secs}", token, "")
+    let scan: u64 = 0
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let .Whole { req: parsed } = http.next_request(rx.view_of(), mut scan, 65_536) else { fail std.NotFound {} }
+    let req = http.Request.from_wire(parsed, move rx)
+    let all = routes_table()
+    for i in 0..all.len() { if all[i].action == .Chat(.AwaitPermission) { req.route_id = i.to_u32() } }
+    req.match_status = 200
+    req.params[0] = std.bytes.Span { off: raw.find(id)?.to_u32(), len: id.len().to_u32() }
+    req.param_count = 1
+    req
+}
+
+/// What a held wait says now, and whether it is over.
+priv fn pulled(id: u64) -> (bool, str) needs { http.Exchange } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let step = http.Exchange.pull(http.RequestMeta { request_id: id }, http.FlightId.new(id), mut out)
+    (step is .Done, out.to_str()?)
+}
+
+test "a held wait ends with the decision, the timeout, or the loss of the right to know" {
+    provide { std.sys.Net.Live, ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        let (bound, running) = http.BoundServer.bind(http.ServerConfig {})?
+        defer running.release()
+        defer bound.close()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            provide { DripExchange(h, running), PermissionWaits(h, running) } {
+                plant_tree(root)?
+                let made = bot(root, "coder", "stream:ENG", RW, 0)?
+                let coder = made.token ?? ""
+                let p = asked_for(coder, "eng")?
+                // The secs asked for are kept from 1 to 300.
+                for (id, secs) in [(1u64, "0"), (2u64, "9999"), (3u64, "300"), (4u64, "300")] {
+                    let req = held_request(p.id, if id == 4 { root } else { coder }, secs)?
+                    let opened = http.Exchange.handle(http.RequestMeta { request_id: id }, mut req, .Empty)
+                    assert opened is .Pull { .. }
+                    assert pulled(id)? == (false, "")
+                }
+                assert Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState => s.chat.waits.len() }) == 4
+                drip.engine.ClockControl.advance(1)
+                let (over, text) = pulled(1)?
+                assert over && std.json.decode<PermissionDoc>(text)?.timed_out && std.json.decode<PermissionDoc>(text)?.status == "pending"
+                drip.engine.ClockControl.advance(30)
+                assert pulled(2)? == (false, "\n")
+                http.Exchange.on_close(http.RequestMeta { request_id: 3 }, .PeerClosed)
+                // Revoked while it waits, the bot is not told what was decided after that.
+                assert api(.Post, "/caps/${made.cap ?? ""}/revoke", root, "{}")?.status == 200
+                assert decide(root, p.id, "allow_once")?.status == 200
+                let (ended, refusal) = pulled(2)?
+                assert ended && std.json.decode<ErrorDoc>(refusal.trim())?.error.code == "capability_revoked" && !refusal.contains("allow_once")
+                let (done, answer) = pulled(4)?
+                assert done && std.json.decode<PermissionDoc>(answer)?.status == "allow_once"
+                assert Shared.with_mutex<ServerState, bool>(h.state, { mut s: ServerState => s.chat.waits.is_empty() })
+            }
+        }
+    }
+}
+
+/// Holds a wait open, decides, and answers what the wait said and how long after the decision, in ns.
+priv fn woken(port: u16, coder: str, root: str, id: str) -> (str, u64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let held = dial(port, wire("GET /api/v1/permissions/${id}/wait?timeout=60", coder, ""))?
+    defer std.sys.Net.close_quiet(move held)
+    let heard = std.bytes.Bytes.new()
+    let _ = read_to(held, mut heard, "\r\n\r\n")?
+    let start = std.sys.Clock.now()
+    let writer = dial(port, wire("POST /api/v1/permissions/${id}/decide", root, "{\"decision\":\"deny\",\"note\":\"too broad\"}"))?
+    defer std.sys.Net.close_quiet(move writer)
+    let text = read_to(held, mut heard, "")?
+    (text, std.sys.Clock.now() - start)
+}
+
+test "over real sockets a decision wakes its wait within 100 ms" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h) } {
+            let (coder, id): (str, str) = provide { http.Call.Loopback } {
+                plant_tree(root)?
+                let t = bot(root, "coder", "stream:ENG", RW, 0)?.token ?? ""
+                (t, asked_for(t, "eng")?.id)
+            }
+            let (bound, running) = http.BoundServer.bind(listen_config(http.LOOPBACK, 0))?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let (text, took) = scope {
+                let client = fork {
+                    let r: Option<(str, u64)> = try woken(port, coder, root, id)
+                    theirs.shutdown()
+                    r ?? ("", 0u64)
+                }
+                provide { DripExchange(h, running), PermissionWaits(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let _: Option<()> = try bound.run()
+                }
+                match std.tasks.Task.join(move client) {
+                    .Ok(v) => v,
+                    .Err(_) => ("", 0u64),
+                }
+            }
+            assert text.contains("200 OK") && text.contains("Content-Type: application/json") && text.contains("\"status\":\"deny\"") && text.contains("too broad")
+            assert took < 100_000_000
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------------------------
+
+priv fn chat_events(body: str) -> Vec<str> { [x.event.clone() for x in sent_in(body) if x.event == "chat" || x.event == "permission"] }
+
+test "a stream is told what is said where its reader may read, until that ends" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"strategy\"}")?.status == 201
+            let made = bot(root, "coder", "stream:ENG", RW, 0)?
+            let coder = made.token ?? ""
+            let _ = said(root, "eng", "before", "")?
+            listen(h, 1, root, .None)?
+            listen(h, 2, coder, .None)?
+            for id in [1u64, 2u64] { let first = heard(h, id)?; assert first.contains("event: snapshot") && chat_events(first).is_empty() }
+            for c in ["eng", "ops", "hq", "strategy"] { let _ = said(root, c, "word in ${c}", ",\"issue_key\":\"ENG-4\"")? }
+            let p = asked_for(coder, "eng")?
+            let (all, some) = (heard(h, 1)?, heard(h, 2)?)
+            assert chat_events(all) == ["chat", "chat", "chat", "chat", "permission"] && chat_events(some) == ["chat", "permission"]
+            assert some.contains("word in eng") && some.contains("\"issue_status\":\"backlog\"") && !some.contains("word in ops") && !some.contains("word in hq") && !some.contains("word in strategy")
+            assert decide(root, p.id, "deny")?.status == 200
+            assert heard(h, 2)?.contains("\"status\":\"deny\"") && chat_events(heard(h, 2)?).is_empty()
+            // One that fell behind what is kept is told to start over.
+            for _ in 0..250u64 { let _ = said(root, "eng", "flood", "")? }
+            let late = heard(h, 2)?
+            assert late.contains("event: snapshot") && chat_events(late).len() == 200
+            assert api(.Post, "/caps/${made.cap ?? ""}/revoke", root, "{}")?.status == 200
+            let _ = said(root, "eng", "after it", "")?
+            let (_, rest) = hear(h, 2)?
+            assert !rest.contains("after it")
+        }
+    }
+}

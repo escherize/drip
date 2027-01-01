@@ -1,0 +1,141 @@
+namespace drip.store
+
+priv fn said(channel: str, thread: Option<u64>, is_bot: bool, body: str, at: str) -> ChatMessage {
+    ChatMessage { channel: channel.clone(), thread_id: thread, author_id: if is_bot { "p_bot" } else { "p_ada" }, author_name: if is_bot { "Bot" } else { "Ada" }, is_bot, body: body.clone(), created_at: at.clone() }
+}
+
+priv fn asked(id: str, channel: str, thread: Option<u64>, at: str) -> PermissionRequest {
+    PermissionRequest { id: id.clone(), channel: channel.clone(), thread_id: thread, requester_id: "p_bot", requester_name: "Bot", tool_name: "Bash", command: "ls", created_at: at.clone() }
+}
+
+priv fn allowed() -> PermissionDecision { PermissionDecision { status: "allow_once", by: "p_ada", by_name: "Ada", at: "2027-01-01T00:00:09Z", note: "fine" } }
+
+priv fn ids(ms: Vec<ChatMessage>) -> Vec<u64> { [m.id for m in ms] }
+
+test "messages are read by channel, by thread and from a place on" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let root = ChatMessage { issue_key: .Some("ENG-1"), tools_json: "[{\"a\":1}]", ..said("eng", .None, false, "hello 'world'", "t1") }
+        assert Chat.add_message(root)? == 1
+        assert Chat.add_message(said("eng", .Some(1), true, "one", "t2"))? == 2
+        assert Chat.add_message(said("ops", .None, true, "elsewhere", "t3"))? == 3
+        assert Chat.add_message(said("eng", .Some(1), false, "two", "t4"))? == 4
+        assert Chat.add_message(said("eng", .None, true, "next", "t5"))? == 5
+        assert Chat.message(1)? == .Some(ChatMessage { id: 1, ..root.clone() }) && Chat.message(9)? is .None && Chat.message(std.u64.MAX)? is .None
+        let eng = ChatQuery { channel: "eng", limit: 10 }
+        assert ids(Chat.messages(eng)?) == [1, 5]
+        assert ids(Chat.messages(ChatQuery { flat: true, ..eng.clone() })?) == [1, 2, 4, 5]
+        // Without a place the newest ones, with one those right after it; both oldest first.
+        assert ids(Chat.messages(ChatQuery { flat: true, limit: 2, ..eng.clone() })?) == [4, 5]
+        assert ids(Chat.messages(ChatQuery { flat: true, limit: 2, after: .Some(1), ..eng.clone() })?) == [2, 4]
+        assert ids(Chat.messages(ChatQuery { thread: .Some(1), ..eng.clone() })?) == [1, 2, 4]
+        assert Chat.messages(ChatQuery { thread: .Some(1), channel: "ops", limit: 10 })?.is_empty()
+        let stats = Chat.thread_stats([1, 5])?
+        assert stats.get_cloned(1) == .Some(ThreadStats { replies: 2, last_reply_at: .Some("t4") }) && stats.get_cloned(5) is .None
+        assert Chat.link_issue(5, "ENG-7")? && !Chat.link_issue(5, "ENG-8")? && !Chat.link_issue(1, "ENG-8")?
+        assert Chat.message(5)? is .Some(m) && m.issue_key == .Some("ENG-7")
+    }
+}
+
+test "the run of a bot ends where a person speaks, and at the top level also with time" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let _ = Chat.add_message(said("eng", .None, false, "go", "t1"))?
+        assert Chat.bot_run("eng", .Some(1), "")? == 0
+        for _ in 0..3 { let _ = Chat.add_message(said("eng", .Some(1), true, "on it", "t2"))? }
+        assert Chat.bot_run("eng", .Some(1), "t9")? == 3
+        // A person elsewhere in the channel does not count for this thread, nor it for the channel.
+        let _ = Chat.add_message(said("eng", .None, false, "hi", "t3"))?
+        assert Chat.bot_run("eng", .Some(1), "t9")? == 3 && Chat.bot_run("eng", .None, "")? == 0
+        let _ = Chat.add_message(said("eng", .None, true, "a", "t4"))?
+        let _ = Chat.add_message(said("eng", .None, true, "b", "t6"))?
+        assert Chat.bot_run("eng", .None, "")? == 2 && Chat.bot_run("eng", .None, "t5")? == 1 && Chat.bot_run("ops", .None, "")? == 0
+        let _ = Chat.add_message(said("eng", .Some(1), false, "stop", "t7"))?
+        assert Chat.bot_run("eng", .Some(1), "")? == 0
+    }
+}
+
+test "a search takes each word as it is, and stays in its channels" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        for (channel, body) in [("eng", "Fix the Parser"), ("ops", "parser is down"), ("eng", "100% done"), ("eng", "100 done")] {
+            let _ = Chat.add_message(said(channel, .None, false, body, "t"))?
+        }
+        assert ids(Chat.find_messages(["parser"], ChatView {}, 9)?) == [2, 1]
+        assert ids(Chat.find_messages(["parser", "fix"], ChatView {}, 9)?) == [1]
+        assert ids(Chat.find_messages(["parser"], ChatView { channels: .Some(["ops"]) }, 9)?) == [2] && ids(Chat.find_messages(["parser"], ChatView {}, 1)?) == [2]
+        assert Chat.find_messages(["parser"], ChatView { channels: .Some([]) }, 9)?.is_empty() && Chat.find_messages([], ChatView {}, 9)?.is_empty()
+        assert ids(Chat.find_messages(["100%"], ChatView {}, 9)?) == [3] && Chat.find_messages(["p_rser"], ChatView {}, 9)?.is_empty()
+    }
+}
+
+test "a permission request is decided once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        Chat.add_permission(asked("perm_a", "eng", .Some(1), "t1"))?
+        Chat.add_permission(asked("perm_b", "ops", .None, "t2"))?
+        assert Chat.permission("perm_a")? == .Some(asked("perm_a", "eng", .Some(1), "t1")) && Chat.permission("perm_c")? is .None
+        assert [p.id.clone() for p in Chat.permissions(true, ChatView {}, .None, 9)?] == ["perm_b", "perm_a"]
+        assert [p.id.clone() for p in Chat.permissions(true, ChatView { channels: .Some(["eng"]) }, .None, 9)?] == ["perm_a"] && Chat.permissions(true, ChatView {}, .Some(2), 9)?.is_empty()
+        assert Chat.thread_stats([1])?.get_cloned(1) == .Some(ThreadStats { pending: 1 }) && Chat.channel_stats()?.get_cloned("ops") == .Some(ChannelStats { pending: 1 })
+        assert Chat.decide("perm_a", allowed())? && !Chat.decide("perm_a", PermissionDecision { status: "deny", ..allowed() })? && !Chat.decide("perm_c", allowed())?
+        assert Chat.permission("perm_a")? is .Some(p) && p.status == "allow_once" && p.decided_by_name == .Some("Ada") && p.decision_note == "fine"
+        assert Chat.permissions(true, ChatView {}, .None, 9)?.len() == 1 && Chat.permissions(false, ChatView {}, .None, 9)?.len() == 2 && Chat.thread_stats([1])?.is_empty()
+    }
+}
+
+test "a thread keeps its latest diff" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let d = ThreadDiff { thread_id: 1, channel: "eng", author_id: "p_bot", author_name: "Bot", diff_text: "+a\n", files_summary: "1 file", updated_at: "t1" }
+        Chat.put_diff(d)?
+        Chat.put_diff(ThreadDiff { diff_text: "+b\n", ..d.clone() })?
+        assert Chat.diff(1)? == .Some(ThreadDiff { diff_text: "+b\n", ..d.clone() }) && Chat.diff(2)? is .None
+    }
+}
+
+test "an older database gains the chat tables, which neither the log nor a backup trips over" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-chat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (path, copy) = (std.path.join(std.r#test.TempDir.path(tmp), "drip.db"), std.path.join(std.r#test.TempDir.path(tmp), "copy.db"))
+        provide { sql.sqlite.Open(path, .{}), SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let eng = drip.engine.Engine.open()?
+            let _ = one_node(mut eng)?
+            for t in ["chat_channels", "chat_messages", "permission_requests", "thread_diffs"] { let _ = sql.Db.run(.Auto, .Exec, "DROP TABLE ${t}", [], 0)? }
+        }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let before = verify_full_replay()?
+            for i in 0..3 { assert Chat.add_message(said("hq", .None, false, "m", "t"))? == i + 1 }
+            let _ = sql"DELETE FROM chat_messages WHERE id = 3".exec()?
+            // An id is never given twice, not even that of a message that is gone.
+            assert Chat.add_message(said("hq", .None, false, "m", "t"))? == 4
+            Chat.add_permission(asked("perm_a", "hq", .None, "t"))?
+            assert verify_full_replay()? == before
+            let _ = backup_to(copy)?
+        }
+        provide { sql.sqlite.Open(copy, .{}), SqliteStore } {
+            assert ids(Chat.messages(ChatQuery { channel: "hq", limit: 9 })?) == [1, 2, 4] && Chat.permission("perm_a")? is .Some(_)
+            assert Chat.add_message(said("hq", .None, false, "m", "t"))? == 5
+        }
+    }
+}
+
+test "a view by issue holds the threads about it, and not what a reply says" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let _ = Chat.add_message(ChatMessage { issue_key: .Some("ENG-1"), ..said("eng", .None, false, "pear root", "t1") })?
+        let _ = Chat.add_message(said("eng", .Some(1), false, "pear reply", "t2"))?
+        let _ = Chat.add_message(said("eng", .None, false, "pear other", "t3"))?
+        let _ = Chat.add_message(ChatMessage { issue_key: .Some("ENG-1"), ..said("eng", .Some(3), false, "pear aside", "t4") })?
+        let about = ChatView { channels: .Some(["eng"]), issues: .Some(["ENG-1", "ENG-2"]) }
+        assert ids(Chat.find_messages(["pear"], about, 9)?) == [2, 1] && Chat.find_messages(["pear"], ChatView { issues: .Some([]) }, 9)?.is_empty()
+        Chat.add_permission(asked("perm_a", "eng", .Some(1), "t1"))?
+        Chat.add_permission(asked("perm_b", "eng", .Some(3), "t2"))?
+        Chat.add_permission(PermissionRequest { issue_key: .Some("ENG-2"), ..asked("perm_c", "eng", .None, "t3") })?
+        assert [p.id.clone() for p in Chat.permissions(true, about, .None, 9)?] == ["perm_c", "perm_a"]
+    }
+}
+
+test "a channel is created once, and then stays as it is" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let plan = ChatChannel { slug: "plan", title: "Plans", created_by: "p_ada", created_at: "t1" }
+        assert Chat.add_channel(plan)? && !Chat.add_channel(ChatChannel { stream_key: .Some("ENG"), ..plan.clone() })?
+        assert Chat.add_channel(ChatChannel { slug: "design", stream_key: .Some("ENG"), created_by: "p_ada", created_at: "t2" })?
+        assert Chat.channel("plan")? == .Some(plan) && Chat.channel("nope")? is .None && [x.slug.clone() for x in Chat.channels()?] == ["design", "plan"]
+    }
+}

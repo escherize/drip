@@ -1,0 +1,303 @@
+/// drip.server — Permission requests: a tool call that waits until a person allows it.
+///
+/// A bot asks with `POST /api/v1/permissions` and holds `GET .../wait` open. Only a person may answer,
+/// and only once. The wait is held like `/wait` (`wait.blood`): nothing blocks, a decision is a write,
+/// and a write wakes the loop, which then asks every open wait for its next bytes.
+namespace drip.server
+
+/// How long a wait for a decision lasts unless the caller says, and at least and at most, in seconds.
+pub const PERMISSION_TIMEOUT: u64 = 30
+pub const MIN_PERMISSION_TIMEOUT: u64 = 1
+pub const MAX_PERMISSION_TIMEOUT: u64 = 300
+
+/// The most bytes of a tool's name, and of `cwd`, `reason` and a decision's `note`. A command may be as
+/// long as a message.
+priv const MAX_TOOL_NAME: u64 = 200
+priv const MAX_PERMISSION_NOTE: u64 = 4096
+
+/// The most of a command that an alert repeats, in bytes.
+priv const MAX_ALERT_COMMAND: u64 = 200
+
+/// A request and what became of it; also the data of a `permission` event.
+@derive(std.Json)
+pub struct PermissionDoc {
+    pub id: str
+    pub channel: str
+    pub thread_id: Option<u64>
+    /// Null for a reader who may not see the issue.
+    pub issue_key: Option<str>
+    pub requester_id: str
+    pub requester_name: str
+    pub tool_name: str
+    pub command: str
+    pub cwd: str
+    pub reason: str
+    /// `pending`, or the decision: `allow_once`, `allow_session` or `deny`.
+    pub status: str
+    pub decided_by: Option<str>
+    pub decided_by_name: Option<str>
+    pub decided_at: Option<str>
+    pub decision_note: str
+    pub created_at: str
+    /// Whether a wait ended before anybody decided.
+    pub timed_out: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AskBody {
+    pub channel: str
+    pub thread_id: Option<u64> = .None
+    pub issue_key: Option<str> = .None
+    pub tool_name: str
+    pub command: str
+    pub cwd: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DecideBody {
+    /// `allow_once`, `allow_session` or `deny`.
+    pub decision: str
+    pub note: str = ""
+}
+
+/// One held wait. It outlives the request that opened it, so it holds what identifies the caller
+/// rather than what they were allowed then.
+pub struct PermissionWaiter {
+    priv token: drip.domain.RawToken
+    /// The capability it counts against.
+    priv cap: drip.domain.CapId
+    /// The session cookie, for a caller who sent that instead of a token.
+    priv session: Option<str>
+    /// What it waits for, as it stands now.
+    priv request: drip.store.PermissionRequest
+    /// The stream that its channel belongs to, if any.
+    priv stream: Option<drip.domain.StreamKey>
+    /// The issues it is about.
+    priv issues: Vec<str>
+    priv deadline: u64
+    priv beat_at: u64
+}
+
+priv fn permission_doc(st: drip.state.WorldState, eff: drip.ocap.Effective, p: drip.store.PermissionRequest) -> PermissionDoc {
+    let (issue_key, _) = issue_seen(st, eff, p.issue_key)
+    PermissionDoc {
+        id: p.id.clone(), channel: p.channel.clone(), thread_id: p.thread_id, issue_key, requester_id: p.requester_id.clone(), requester_name: p.requester_name.clone(),
+        tool_name: p.tool_name.clone(), command: p.command.clone(), cwd: p.cwd.clone(), reason: p.reason.clone(), status: p.status.clone(),
+        decided_by: p.decided_by.clone(), decided_by_name: p.decided_by_name.clone(), decided_at: p.decided_at.clone(), decision_note: p.decision_note.clone(), created_at: p.created_at.clone(),
+    }
+}
+
+priv fn is_pending(p: drip.store.PermissionRequest) -> bool { p.status == drip.store.PENDING }
+
+/// The request that the path names, and its channel, if `c` has `right` on the channel, or
+/// on the issue that the request or its thread is about.
+priv fn ServerState.permission_at(s: ServerState, c: Caller, req: http.Request, right: drip.ocap.Right) -> (drip.store.PermissionRequest, Channel)
+    needs { drip.store.Chat } fails { ApiError } {
+    c.need(right)?
+    let id = segment(req, 0)
+    let what = "permission request ${printable(id[0..id.floor_char_boundary(std.num.min(id.len(), 64))], " ")}"
+    let found = drip.store.Chat.permission(id) catch { e => fail from_store(e) }
+    let .Some(p) = found else { fail unseen(c, what) }
+    let .Some(x) = s.find_channel(p.channel)? else { fail unseen(c, what) }
+    if !reaches(s.engine.state(), c.eff.scope, x.stream, issues_of(p)?) { fail unseen(c, what) }
+    (p.clone(), x)
+}
+
+/// The issues that `p` is about: its own, and that of its thread.
+priv fn issues_of(p: drip.store.PermissionRequest) -> Vec<str> needs { drip.store.Chat } fails { ApiError } {
+    let out = listed_key(p.issue_key)
+    for k in thread_issue(p.thread_id)? { out.push(k.clone()) }
+    out
+}
+
+/// `GET /api/v1/permissions`: newest first, and only those that wait unless `status=all`.
+pub fn ServerState.permission_list(s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat } fails { ApiError } {
+    c.need(.Read)?
+    let q = query_of(req)?
+    only_params(q, "a list of permission requests", ["status", "channel", "thread"])?
+    let pending: bool = match value_of(q, "status") ?? drip.store.PENDING {
+        "pending" => true,
+        "all" => false,
+        _ => fail ApiError.bad("status must be 'pending' or 'all'"),
+    }
+    let thread = opt_number(q, "thread")?
+    let view = s.chat_view(c, .None)?
+    if value_of(q, "channel") is .Some(raw) { view.channels = .Some([s.channel_for(c, raw, .Read, thread, .None)?.slug.clone()]) }
+    let found = drip.store.Chat.permissions(pending, view, thread, MAX_CHAT_LIMIT) catch { e => fail from_store(e) }
+    json<Vec<PermissionDoc>>(200, [permission_doc(s.engine.state(), c.eff, p) for p in found])
+}
+
+/// An id that cannot be guessed.
+priv fn permission_id() -> str needs { drip.engine.IdGen } fails { ApiError } { "perm_${drip.event.digest_of(std.bytes.of_str(fresh_secret("")?)).to_hex()[0..20]}" }
+
+priv fn check_len(what: str, text: str, most: u64) fails { ApiError } { if text.len() > most { fail too_large(what, most, text.len()) } }
+
+/// `POST /api/v1/permissions`
+pub fn ServerState.ask_permission(mut s: ServerState, c: Caller, req: http.Request) -> http.Response
+    needs { drip.store.Chat, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let b = body_of<AskBody>(req)?
+    let place = s.open_channel(c, b.channel, b.thread_id, b.issue_key)?
+    let channel = place.slug.clone()
+    if b.tool_name.trim().is_empty() { fail ApiError.bad("tool_name must not be empty") }
+    if b.command.trim().is_empty() { fail ApiError.bad("command must not be empty") }
+    check_len("tool_name", b.tool_name, MAX_TOOL_NAME)?
+    check_len("command", b.command, MAX_CHAT_BYTES)?
+    check_len("cwd", b.cwd, MAX_PERMISSION_NOTE)?
+    check_len("reason", b.reason, MAX_PERMISSION_NOTE)?
+    check_thread(channel, b.thread_id)?
+    let issue_key = s.issue_named(c, b.issue_key)?
+    let (requester_name, _) = s.author(c)
+    let p = drip.store.PermissionRequest {
+        id: permission_id()?, channel, thread_id: b.thread_id, issue_key, requester_id: c.eff.holder.as_str(), requester_name,
+        tool_name: b.tool_name.trim(), command: b.command.clone(), cwd: b.cwd.clone(), reason: b.reason.clone(), created_at: drip.domain.utc(drip.engine.Clock.now()),
+    }
+    drip.store.Chat.add_permission(p) catch { e => fail from_store(e) }
+    s.alerts.ask(p.id, permission_alert(p))
+    s.chat_beat(place, issues_of(p)?, .Asked(p.clone()))
+    json<PermissionDoc>(201, permission_doc(s.engine.state(), c.eff, p))
+}
+
+/// What a phone is told of `p`, with how to answer it.
+priv fn permission_alert(p: drip.store.PermissionRequest) -> Alert {
+    let line = std.text.join(std.text.split_whitespace(printable(p.command, " ")), " ")
+    if line.len() > MAX_ALERT_COMMAND { line = "${line[0..line.floor_char_boundary(MAX_ALERT_COMMAND)]}…" }
+    let node = p.issue_key.clone() ?? ""
+    let place = if node.is_empty() { "#${p.channel}" } else { node.clone() }
+    Alert {
+        node, path: "/control", title: "${place}: permission needed",
+        text: "${printable(p.requester_name, " ")} wants to use ${printable(p.tool_name, " ")}: ${line}\ndrip permit decide ${p.id} --allow-once",
+    }
+}
+
+/// `POST /api/v1/permissions/{id}/decide`: a person's answer, the first of which stands.
+pub fn ServerState.decide_permission(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+    let who = s.engine.state().principal(c.eff.holder)
+    if !(who is .Some(p) && p.kind is .Person) { fail ApiError.of(403, "person_only", "only a person may decide a permission request") }
+    let (asked, place) = s.permission_at(c, req, .Write)?
+    // A subtree may ask, and read the answer. The answer is for who may write in the whole channel.
+    if !covers_channel(s.engine.state(), c.eff.scope, place.stream) { fail ApiError.outside(c.eff.scope, "#${place.slug}") }
+    let b = body_of<DecideBody>(req)?
+    if !(b.decision is "allow_once" | "allow_session" | "deny") { fail ApiError.bad("decision must be 'allow_once', 'allow_session' or 'deny'") }
+    check_len("note", b.note, MAX_PERMISSION_NOTE)?
+    let (by_name, _) = s.author(c)
+    let d = drip.store.PermissionDecision { status: b.decision.clone(), by: c.eff.holder.as_str(), by_name, at: drip.domain.utc(drip.engine.Clock.now()), note: b.note.trim() }
+    if !(drip.store.Chat.decide(asked.id, d) catch { e => fail from_store(e) }) {
+        fail ApiError.of(409, "already_decided", "${asked.id} was decided already: ${asked.status} by ${asked.decided_by_name ?? "somebody"}")
+    }
+    let p = drip.store.PermissionRequest {
+        status: d.status.clone(), decided_by: .Some(d.by.clone()), decided_by_name: .Some(d.by_name.clone()), decided_at: .Some(d.at.clone()), decision_note: d.note.clone(), ..asked.clone()
+    }
+    for id in s.chat.waits.keys() {
+        if s.chat.waits.get_cloned(id) is .Some(w) && w.request.id == p.id { s.chat.waits.insert(id, PermissionWaiter { request: p.clone(), ..w }) }
+    }
+    s.alerts.answered(p.id)
+    s.chat_beat(place, issues_of(p)?, .Asked(p.clone()))
+    json<PermissionDoc>(200, permission_doc(s.engine.state(), c.eff, p))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /api/v1/permissions/{id}/wait` where nothing can be held open, as over a loopback: one look.
+pub fn ServerState.permission_once(s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat } fails { ApiError } {
+    let (p, _) = s.permission_at(c, req, .Read)?
+    let _ = opt_number(query_of(req)?, "timeout")?
+    json<PermissionDoc>(200, PermissionDoc { timed_out: is_pending(p), ..permission_doc(s.engine.state(), c.eff, p) })
+}
+
+/// Starts wait `id` as `req` asks, or answers right away: with a decision that was made already, or
+/// a refusal.
+priv fn ServerState.open_permission(mut s: ServerState, id: u64, req: http.Request) -> Option<http.Response> needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    let (p, place) = s.permission_at(c, req, .Read)?
+    let asked = opt_number(query_of(req)?, "timeout")? ?? PERMISSION_TIMEOUT
+    if !is_pending(p) { return .Some(json<PermissionDoc>(200, permission_doc(s.engine.state(), c.eff, p))) }
+    let issues = issues_of(p)?
+    let own: u64 = 0
+    for w in s.chat.waits.values_view() { if w.cap == c.eff.cap { own += 1 } }
+    if own >= MAX_WAITS_EACH { fail ApiError.of(429, "too_many_waits", "this capability has ${MAX_WAITS_EACH} waits open, the most it may; end one first") }
+    if s.chat.waits.len() >= MAX_WAITS { fail ApiError.of(503, "too_many_waits", "too many callers are waiting; retry shortly") }
+    let now = drip.engine.Clock.now()
+    let session: Option<str> = if c.csrf is .Some(_) { session_id(req) } else { .None }
+    let secs = std.num.clamp(asked, MIN_PERMISSION_TIMEOUT, MAX_PERMISSION_TIMEOUT)
+    s.chat.waits.insert(id, PermissionWaiter { token: c.token.clone(), cap: c.eff.cap.clone(), session, request: p, stream: place.stream.clone(), issues, deadline: now + secs, beat_at: now + WAIT_BEAT })
+    .None
+}
+
+/// Who `w` belongs to as of now, if they may still read what they wait for.
+priv fn ServerState.still_waiting(s: ServerState, w: PermissionWaiter) -> Caller needs { drip.engine.Clock } fails { ApiError } {
+    let c = match w.session {
+        .Some(cookie) => s.session_caller(cookie)?,
+        .None => Caller { token: w.token.clone(), eff: s.grant(w.token)?, csrf: .None },
+    }
+    c.need(.Read)?
+    if !reaches(s.engine.state(), c.eff.scope, w.stream, w.issues) { fail ApiError.outside(c.eff.scope, "#${w.request.channel}") }
+    c
+}
+
+/// Writes what wait `id` has to say now, if anything; `.None` if it is no wait of this kind.
+///
+/// The status line went out with the first byte, so a caller who loses the right to know while
+/// waiting gets the refusal as the body of a `200`: an `error` document, and never a decision.
+priv fn ServerState.step_permission(mut s: ServerState, id: u64, mut out: std.bytes.Bytes) -> Option<http.PullStep> needs { drip.engine.Clock } {
+    let .Some(w) = s.chat.waits.get_cloned(id) else { return .None }
+    let now = drip.engine.Clock.now()
+    let c = match try s.still_waiting(w) {
+        .Ok(x) => x,
+        .Err(e) => {
+            out.push_str(std.json.encode<ErrorDoc>(error_doc(e)))
+            let _ = s.chat.waits.remove(id)
+            return .Some(.Done)
+        },
+    }
+    let pending = is_pending(w.request)
+    if !pending || now >= w.deadline {
+        out.push_str(std.json.encode<PermissionDoc>(PermissionDoc { timed_out: pending, ..permission_doc(s.engine.state(), c.eff, w.request) }))
+        let _ = s.chat.waits.remove(id)
+        return .Some(.Done)
+    }
+    if now >= w.beat_at {
+        // White space may stand before a document, and shows both ends that the other is there.
+        out.push_str("\n")
+        s.chat.waits.insert(id, PermissionWaiter { beat_at: now + WAIT_BEAT, ..w })
+    }
+    .Some(.Wait)
+}
+
+priv fn json_head() -> http.ResponseHead {
+    let head = stream_head()
+    head.headers.set("Content-Type", "application/json") ?? ()
+    head
+}
+
+/// The `http.Exchange` in scope, with the waits for a decision held open.
+pub layer PermissionWaits(h: view ServerHandle, running: view http.ServerHandle): http.Exchange
+    needs { http.Exchange, drip.store.Chat, drip.engine.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if !(req.method() is .Get) || !(matched(req) is .Some(.Chat(.AwaitPermission))) { return http.Exchange.handle(meta, mut req, body) }
+        let opened = Shared.with_mutex<ServerState, Result<Option<http.Response>, ApiError>>(h.state, { mut s: ServerState => try s.open_permission(meta.request_id, req) })
+        match move opened {
+            .Ok(.None) => .Pull { head: json_head(), flight: http.FlightId.new(meta.request_id) },
+            .Ok(.Some(r)) => .Reply(guarded(r)),
+            .Err(e) => .Reply(guarded(error_json(e))),
+        }
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step: Option<http.PullStep> = Shared.with_mutex<ServerState, Option<http.PullStep>>(h.state, { mut s: ServerState => s.step_permission(meta.request_id, mut out) })
+        match move step {
+            .Some(x) => if x is .Wait && running.is_stopping() { .Done } else { x },
+            .None => http.Exchange.pull(meta, flight, mut out),
+        }
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+            let _ = s.chat.waits.remove(meta.request_id)
+        })
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}
