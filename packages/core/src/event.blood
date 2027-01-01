@@ -382,6 +382,238 @@ pub fn header_hash(seq: u64, d: Draft, prev: merkle.Digest) -> merkle.Digest {
     digest_of(b)
 }
 
+// Inverse of header_bytes. Decode lengths in bytes, including for
+// labels containing Unicode, separators and embedded NULs.
+priv struct Header {
+    data: str
+    pos: u64 = 0
+}
+
+@derive(Copy, Show)
+pub struct InvalidHeader {}
+
+priv fn parse_number(s: str) -> u64 fails { InvalidHeader } {
+    std.num.parse_u64(s) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.digest(mut h: Header) -> merkle.Digest fails { InvalidHeader } {
+    merkle.Digest.from_hex(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.field(mut h: Header) -> str fails { InvalidHeader } {
+    let start = h.pos
+    let end = std.text.find_byte_in(h.data, start, h.data.len(), ':')
+    if end == h.data.len() { fail InvalidHeader {} }
+    let n = parse_number(h.data[start..end])?
+    let first = end + 1
+    if n >= h.data.len() - first { fail InvalidHeader {} }
+    let last = first + n
+    if !h.data.is_char_boundary(last) || h.data.byte(last) != ';' { fail InvalidHeader {} }
+    h.pos = last + 1
+    h.data[first..last].clone()
+}
+
+priv fn Header.num(mut h: Header) -> u64 fails { InvalidHeader } {
+    parse_number(h.field()?)?
+}
+
+priv fn Header.byte(mut h: Header) -> u8 fails { InvalidHeader } {
+    let n = h.num()?
+    if n > 255 { fail InvalidHeader {} }
+    n.to_u8()
+}
+
+priv fn Header.rights_bits(mut h: Header) -> u16 fails { InvalidHeader } {
+    let n = h.num()?
+    if n > 511 { fail InvalidHeader {} }
+    n.to_u16()
+}
+
+priv fn Header.present(mut h: Header) -> bool fails { InvalidHeader } {
+    match h.field()? {
+        "some" => true,
+        "none" => false,
+        _ => fail InvalidHeader {},
+    }
+}
+
+priv fn Header.labels(mut h: Header) -> Vec<Label> fails { InvalidHeader } {
+    let out: Vec<Label> = []
+    let n = h.num()?
+    for _ in 0..n {
+        let key = h.field()?
+        out.push(Label { key, value: h.field()? })
+    }
+    out
+}
+
+priv fn Header.principal(mut h: Header) -> drip.domain.PrincipalId fails { InvalidHeader } {
+    drip.domain.PrincipalId.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.cap(mut h: Header) -> drip.domain.CapId fails { InvalidHeader } {
+    drip.domain.CapId.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.stream(mut h: Header) -> drip.domain.StreamKey fails { InvalidHeader } {
+    drip.domain.StreamKey.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.node(mut h: Header) -> drip.domain.NodeKey fails { InvalidHeader } {
+    drip.domain.NodeKey.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.slug(mut h: Header) -> drip.domain.ViewSlug fails { InvalidHeader } {
+    drip.domain.ViewSlug.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.schema(mut h: Header) -> drip.domain.SchemaTag fails { InvalidHeader } {
+    drip.domain.SchemaTag.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.token_hash(mut h: Header) -> drip.domain.TokenHash fails { InvalidHeader } {
+    drip.domain.TokenHash.parse(h.field()?) catch { _ => fail InvalidHeader {} }
+}
+
+priv fn Header.optional_cap(mut h: Header) -> Option<drip.domain.CapId> fails { InvalidHeader } {
+    if h.present()? { .Some(h.cap()?) } else { .None }
+}
+
+priv fn Header.optional_node(mut h: Header) -> Option<drip.domain.NodeKey> fails { InvalidHeader } {
+    if h.present()? { .Some(h.node()?) } else { .None }
+}
+
+priv fn Header.kind(mut h: Header) -> EventKind fails { InvalidHeader } {
+    let tag = h.field()?
+    match tag {
+        "StreamCreated" => .StreamCreated { stream: h.stream()? },
+        "StreamArchived" => .StreamArchived { stream: h.stream()? },
+        "StreamUnarchived" => .StreamUnarchived { stream: h.stream()? },
+        "PrincipalCreated" => {
+            let principal = h.principal()?
+            let kind: drip.ocap.PrincipalKind = match h.field()? {
+                "person" => .Person,
+                "bot" => {
+                    let owner = h.principal()?
+                    let creator = h.principal()?
+                    .Bot { owner, creator, depth: h.byte()? }
+                },
+                _ => fail InvalidHeader {},
+            }
+            .PrincipalCreated { principal, kind }
+        },
+        "PrincipalRevoked" => .PrincipalRevoked { principal: h.principal()? },
+        "CapabilityMinted" => {
+            let cap = h.cap()?
+            let holder = h.principal()?
+            let parent = h.optional_cap()?
+            let streams: Option<str> = if h.present()? { .Some(h.field()?) } else { .None }
+            let scope = drip.ocap.CapScope.from_fields(streams, h.optional_node()?) catch { _ => fail InvalidHeader {} }
+            let rights = drip.ocap.CapRights.from_bits(h.rights_bits()?)
+            let max_bot_depth = h.byte()?
+            let expires_at: Option<u64> = if h.present()? { .Some(h.num()?) } else { .None }
+            .CapabilityMinted { cap, holder, parent, scope, rights, max_bot_depth, expires_at, token_hash: h.token_hash()? }
+        },
+        "CapabilityRevoked" => .CapabilityRevoked { cap: h.cap()? },
+        "NodeCreated" => {
+            let node = h.node()?
+            let parent = h.optional_node()?
+            .NodeCreated { node, parent, labels: h.labels()? }
+        },
+        "NodeUpdated" => {
+            let node = h.node()?
+            let set = h.labels()?
+            let clear: Vec<str> = []
+            let count = h.num()?
+            for _ in 0..count { clear.push(h.field()?) }
+            let retitled = match h.field()? {
+                "retitled" => true,
+                "same-title" => false,
+                _ => fail InvalidHeader {},
+            }
+            .NodeUpdated { node, set, clear, retitled }
+        },
+        "EdgeAdded" | "EdgeRemoved" => {
+            let from = h.node()?
+            let to = h.node()?
+            let kind: EdgeKind = match h.field()? {
+                "parent_of" => .ParentOf,
+                "blocks" => .Blocks,
+                _ => fail InvalidHeader {},
+            }
+            if tag == "EdgeAdded" { .EdgeAdded { from, to, kind } }
+            else { .EdgeRemoved { from, to, kind } }
+        },
+        "BlockAppended" => {
+            let node = h.node()?
+            .BlockAppended { node, schema: h.schema()? }
+        },
+        "ClaimAcquired" => {
+            let node = h.node()?
+            let holder = h.principal()?
+            let cap = h.cap()?
+            let lease = h.num()?
+            .ClaimAcquired { node, holder, cap, lease, expires_at: h.num()? }
+        },
+        "ClaimRenewed" => {
+            let node = h.node()?
+            let holder = h.principal()?
+            let lease = h.num()?
+            .ClaimRenewed { node, holder, lease, expires_at: h.num()? }
+        },
+        "ClaimReleased" => {
+            let node = h.node()?
+            let holder = h.principal()?
+            .ClaimReleased { node, holder, lease: h.num()? }
+        },
+        "PayloadRedacted" => .PayloadRedacted { payload: h.digest()? },
+        "ViewSaved" => .ViewSaved { slug: h.slug()? },
+        "ViewDeleted" => .ViewDeleted { slug: h.slug()? },
+        "GateDecided" => {
+            let gate = h.node()?
+            let approved = match h.field()? {
+                "approved" => true,
+                "rejected" => false,
+                _ => fail InvalidHeader {},
+            }
+            .GateDecided { gate, approved, subject_seq: h.num()? }
+        },
+        "GateUsed" => {
+            let gate = h.node()?
+            .GateUsed { gate, digest: h.digest()? }
+        },
+        "VerdictRecorded" => {
+            let node = h.node()?
+            let passed = match h.field()? {
+                "pass" => true,
+                "fail" => false,
+                _ => fail InvalidHeader {},
+            }
+            .VerdictRecorded { node, passed, subject_seq: h.num()? }
+        },
+        "PolicySaved" => .PolicySaved { stream: h.stream()? },
+        "PolicyCleared" => .PolicyCleared { stream: h.stream()? },
+        _ => fail InvalidHeader {},
+    }
+}
+
+/// Decode a v1 header, checking canonical spelling against the same bytes used for hashing.
+pub fn decode_header(data: str, hash: merkle.Digest, root: merkle.Digest) -> LogEvent fails { InvalidHeader } {
+    let h = Header { data: data.clone() }
+    if h.field()? != EVENT_DOMAIN { fail InvalidHeader {} }
+    let seq = h.num()?
+    let at = h.num()?
+    let actor = h.principal()?
+    let cap = h.optional_cap()?
+    let kind = h.kind()?
+    let payload_hash = h.digest()?
+    let prev_hash = h.digest()?
+    let event = LogEvent { seq, at, actor, cap, kind, payload_hash, prev_hash, hash, root }
+    let canonical = header_bytes(seq, event.draft(), prev_hash)
+    if canonical.view_of() != std.bytes.of_str(data) { fail InvalidHeader {} }
+    event
+}
+
 /// A fresh BLAKE3 Merkle accumulator for the log.
 pub fn new_hasher() -> merkle.RootHasher { merkle.RootHasher.new(merkle.HashAlg.Blake3) }
 
