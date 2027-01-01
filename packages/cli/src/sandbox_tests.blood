@@ -1,0 +1,267 @@
+/// Tests for the sandbox of `drip run`: the command lines as data, then real bwrap runs.
+namespace drip.cli
+
+/// Whether `want` stands in `argv` as it is, in one piece.
+priv fn has_run(argv: Vec<str>, want: Vec<str>) -> bool {
+    for i in 0..argv.len() {
+        if i + want.len() <= argv.len() && argv.slice(i, i + want.len()) == want { return true }
+    }
+    false
+}
+
+/// What `wrap_sandbox_command` refuses `spec` with.
+priv fn refused_spec(spec: SandboxSpec) -> CliError needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound } {
+    match try wrap_sandbox_command(spec, ["true"], []) {
+        .Ok(_) => fail std.NotFound {},
+        .Err(e) => e.clone(),
+    }
+}
+
+/// Puts a program called `name` into `dir`.
+priv fn fake_program(dir: str, name: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, "#!/bin/sh\n${script}\n")?
+    let _ = std.sys.Process.run(capture_command(["/bin/chmod", "755", path]))?
+}
+
+/// What `script` did in the sandbox of `spec`; the sandbox sees `vars` and the host's `PATH`.
+priv fn boxed(spec: SandboxSpec, vars: Vec<(str, str)>, script: str) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let env = vars.clone()
+    env.push(("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"))
+    let cmd = capture_command(wrap_sandbox_command(spec, ["bash", "-c", script.clone()], env)?)
+    cmd.env = .Some(["${v.0}=${v.1}" for v in env])
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Whether bwrap works here. Where it does not, as on some CI machines, asking for it must be refused.
+priv fn bwrap_works() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.NotFound } {
+    if bwrap_spec(SandboxSpec {}) is .Some(_) { return true }
+    assert refused_spec(SandboxSpec { mode: .Bwrap })?.code.starts_with("sandbox_")
+    false
+}
+
+test "a sandbox mode is one of five words" {
+    let good: Vec<(str, SandboxMode)> = [("auto", .Auto), ("bwrap", .Bwrap), ("podman", .Podman), ("docker", .Docker), ("none", .None)]
+    for g in good { assert SandboxMode.parse(g.0)? == g.1 }
+    for bad in ["", "Bwrap", "firejail"] { assert (try SandboxMode.parse(bad)) is .Err(e) && e.exit == Exit.Usage && e.message.contains("not '${bad}'") }
+}
+
+test "bwrap gets a read-only host, an empty /tmp, and then what may be written" {
+    let plain = SandboxSpec { mode: .Bwrap, workdir: "/w" }
+    assert build_bwrap_argv(plain, ["make", "--unshare-net"]) == [
+        "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent", "--unshare-pid",
+        "--bind", "/w", "/w", "--chdir", "/w", "--", "make", "--unshare-net",
+    ]
+    // Protected paths come last, since a later mount covers an earlier one.
+    let full = SandboxSpec {
+        offline: true, git_dir: .Some("/r/.git"), caches: ["/h/.blood"], extra_rw: ["/tmp/a", "/b"], read_only: ["/r/.git/hooks"], unshare_pid: false, drop_tmpdir: true, ..plain.clone()
+    }
+    assert build_bwrap_argv(full, ["make"]) == [
+        "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent", "--unshare-net",
+        "--bind", "/w", "/w", "--bind", "/r/.git", "/r/.git", "--bind", "/h/.blood", "/h/.blood", "--bind", "/tmp/a", "/tmp/a", "--bind", "/b", "/b",
+        "--ro-bind", "/r/.git/hooks", "/r/.git/hooks", "--unsetenv", "TMPDIR", "--chdir", "/w", "--", "make",
+    ]
+}
+
+test "a container gets the same paths, and variables by name only" {
+    let plain = SandboxSpec { mode: .Podman, workdir: "/w" }
+    assert build_container_argv("podman", plain, ["make", "-v"]) == [
+        "podman", "run", "--rm", "--init", "--interactive", "--security-opt", "label=disable", "--network=host", "-v", "/w:/w", "-w", "/w", SANDBOX_IMAGE, "make", "-v",
+    ]
+    let full = SandboxSpec { offline: true, git_dir: .Some("/r/.git"), extra_rw: ["/b"], read_only: ["/r/.git/hooks"], image: .Some("img:1"), env_names: ["DRIP_TOKEN"], ..plain.clone() }
+    assert build_container_argv("docker", full, ["make"]) == [
+        "docker", "run", "--rm", "--init", "--interactive", "--security-opt", "label=disable", "--network=none",
+        "-v", "/w:/w", "-v", "/r/.git:/r/.git", "-v", "/b:/b", "-v", "/r/.git/hooks:/r/.git/hooks:ro", "--env", "DRIP_TOKEN", "-w", "/w", "img:1", "make",
+    ]
+}
+
+test "no sandbox leaves the command alone" {
+    provide { std.sys.Host } {
+        assert wrap_sandbox_command(SandboxSpec {}, ["make", "-v"], [("DRIP_NODE", "ENG-1")])? == ["make", "-v"]
+        // Running with the network on would not be what was asked for.
+        assert refused_spec(SandboxSpec { offline: true })?.message.contains("--offline requires --sandbox")
+    }
+}
+
+test "the backend is the one asked for, or the first that works, or a refusal that says what to do" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-sb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let bin = std.path.join(base, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", bin.clone())])?) } {
+            let auto = SandboxSpec { mode: .Auto, workdir: base.clone() }
+            let missing: Vec<(SandboxMode, str)> = [(.Bwrap, "install bubblewrap"), (.Podman, "install podman"), (.Docker, "install docker"), (.Auto, "install bubblewrap (Linux), podman or docker")]
+            for m in missing {
+                let e = refused_spec(SandboxSpec { mode: m.0, workdir: base.clone() })?
+                assert e.exit == Exit.NotFound && e.code == "sandbox_not_found" && (e.hint ?? "").contains(m.1)
+            }
+            fake_program(bin, "docker", "exit 0")?
+            assert wrap_sandbox_command(auto, ["x"], [])?[0] == "docker"
+            fake_program(bin, "podman", "exit 0")?
+            assert wrap_sandbox_command(auto, ["x"], [])?[0] == "podman"
+
+            // Installed, but not allowed to make namespaces.
+            fake_program(bin, "bwrap", "exit 1")?
+            assert wrap_sandbox_command(auto, ["x"], [])?[0] == "podman"
+            assert refused_spec(SandboxSpec { mode: .Bwrap, workdir: base.clone() })?.code == "sandbox_unusable"
+
+            // Allowed all but a PID namespace.
+            fake_program(bin, "bwrap", "case \"$$*\" in *--unshare-pid*) exit 1;; esac")?
+            let weak = wrap_sandbox_command(auto, ["x"], [])?
+            assert weak[0] == "bwrap" && !weak.contains("--unshare-pid")
+            fake_program(bin, "bwrap", "exit 0")?
+            assert wrap_sandbox_command(auto, ["x"], [])?.contains("--unshare-pid")
+        }
+    }
+}
+
+test "a container gets DRIP_* and a TMPDIR it can see, and no path it cannot mount" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-sb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        fake_program(base, "podman", "exit 0")?
+        let odd = std.path.join(base, "a:b")
+        std.sys.Fs.make_dir_all(odd)?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", base.clone())])?) } {
+            let spec = SandboxSpec { mode: .Podman, workdir: base.clone() }
+            let argv = wrap_sandbox_command(spec, ["x"], [("DRIP_TOKEN", "s3cret"), ("PATH", "/bin"), ("TMPDIR", "${base}/t")])?
+            assert has_run(argv, ["--env", "DRIP_TOKEN", "--env", "TMPDIR", "-w", base.clone()])
+            assert !argv.contains("PATH") && !std.text.join(argv, " ").contains("s3cret")
+            assert !wrap_sandbox_command(spec, ["x"], [("TMPDIR", "/tmp/elsewhere")])?.contains("TMPDIR")
+            assert refused_spec(SandboxSpec { mode: .Podman, workdir: odd })?.message.contains("holds a ':'")
+        }
+    }
+}
+
+test "a path that would undo the sandbox is refused" {
+    provide { std.sys.Host } {
+        if bwrap_works()? {
+            for dir in ["/", "/tmp"] { assert refused_spec(SandboxSpec { mode: .Bwrap, workdir: dir.clone() })?.message.contains("cannot make ${dir} the writable directory") }
+            assert refused_spec(SandboxSpec { mode: .Bwrap, extra_rw: ["/"] })?.message.contains("nothing sandboxed")
+            assert refused_spec(SandboxSpec { mode: .Bwrap, extra_rw: ["/no/such/path"] })?.message.contains("--sandbox-rw '/no/such/path' does not exist")
+            assert refused_spec(SandboxSpec { mode: .Bwrap, workdir: "/no/such/dir" })?.code == "no_workdir"
+        }
+    }
+}
+
+test "live bwrap: /tmp is empty and its own, and only the listed paths can be written" {
+    provide { std.sys.Host } {
+        if bwrap_works()? {
+            let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-sb")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            // A file in the host's /tmp, which a sibling agent could have left there.
+            let host_tmp = std.r#test.TempDir.new_in("/tmp", "drip-sb-host")?
+            defer std.r#test.TempDir.close_quiet(move host_tmp)
+            let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+            let sibling = std.path.join(std.r#test.TempDir.path(host_tmp), "drip.toml")
+            std.sys.write_text(sibling, "stream = \"OTHER\"\n")?
+            for d in ["work", "extra", "outside", "home/.blood"] { std.sys.Fs.make_dir_all(std.path.join(base, d))? }
+            let spec = SandboxSpec { mode: .Bwrap, workdir: std.path.join(base, "work"), extra_rw: [std.path.join(base, "extra")] }
+            let env: Vec<(str, str)> = [("HOME", std.path.join(base, "home")), ("TMPDIR", std.r#test.TempDir.path(host_tmp).clone())]
+
+            // Nothing at all is in /tmp, so neither is /tmp/drip.toml.
+            let seen = boxed(spec, env, "ls -A /tmp; cat /tmp/drip.toml '${sibling}'")?
+            assert seen.stdout == "" && std.text.split(seen.stderr, "No such file").len() == 3
+
+            let probe = "${std.r#test.TempDir.path(host_tmp)}.probe"
+            let wrote = boxed(spec, env, "echo in > '${probe}' && cat '${probe}' && f=$$(mktemp) && echo $${f%/*}")?
+            assert wrote.stdout == "in\n/tmp\n" && !std.sys.Fs.exists(probe)?
+
+            let inside = boxed(spec, env, "pwd && echo a > a && echo b > ../extra/b && echo c > ../home/.blood/c")?
+            assert inside.stdout == "${base}/work\n" && inside.stderr == ""
+            assert std.sys.Fs.read_text(std.path.join(base, "work/a"))? == "a\n" && std.sys.Fs.read_text(std.path.join(base, "extra/b"))? == "b\n"
+            assert std.sys.Fs.read_text(std.path.join(base, "home/.blood/c"))? == "c\n"
+
+            for path in ["outside/f", "home/f", "f"] {
+                let out = boxed(spec, env, "echo x > ../${path}")?
+                assert status_of(out.status) != 0 && out.stderr.contains("Read-only file system")
+                assert !std.sys.Fs.exists(std.path.join(base, path))?
+            }
+        }
+    }
+}
+
+test "live bwrap: --offline cuts off the host's loopback, which is there without it" {
+    provide { std.sys.Host } {
+        if bwrap_works()? {
+            let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-sb")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let fd = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move fd)
+            let connect = "exec 3<>/dev/tcp/127.0.0.1/${std.sys.Net.local_port(fd)?} && echo connected"
+            let online = SandboxSpec { mode: .Bwrap, workdir: std.r#test.TempDir.path(tmp).clone() }
+            assert boxed(online, [], connect)?.stdout == "connected\n"
+            let offline = SandboxSpec { offline: true, ..online.clone() }
+            let cut = boxed(offline, [], connect)?
+            assert status_of(cut.status) != 0 && cut.stdout == "" && cut.stderr.contains("Connection refused")
+            // Not even an interface that could lead out.
+            assert boxed(offline, [], "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '")?.stdout == "lo\n"
+        }
+    }
+}
+
+test "drip run --sandbox commits on the worktree's branch but cannot plant a hook" {
+    provide { std.sys.Host } {
+        if bwrap_works()? {
+            let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            let tmp = std.r#test.TempDir.new_in("/var/tmp", "drip-sb")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+            let repo = std.path.join(base, "repo")
+            init_test_git_repo(repo)?
+            let env = std.sys.EnvMap.from([("PATH", host_path), ("HOME", base.clone())])?
+            provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+                let (h, root) = new_server()?
+                defer h.release()
+                provide { drip.server.DripApp(h), http.Call.Loopback, CwdInDir(repo, repo) } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                    let script = "echo \"$$DRIP_NODE $$TMPDIR\" > seen && git add seen && git commit -qm boxed && git branch side && ! touch ../../.git/hooks/post-commit 2>/dev/null && ! git config x.y z 2>/dev/null && ! rm .git 2>/dev/null"
+                    let r = cli_as(root, ["run", "ENG-1", "--worktree", "--sandbox", "bwrap", "--offline", "--", "/bin/sh", "-c", script])?
+                    assert r.status == 0 && r.err.contains("worktree drip/ENG-1: 1 commit ahead of HEAD, 0 dirty files")
+                    let wt = std.path.join(repo, ".worktrees/ENG-1")
+                    assert run_git(repo, ["show", "drip/ENG-1:seen"])?.stdout == "ENG-1 ${wt}/.blood/tmp\n"
+                    assert run_git(repo, ["rev-parse", "side"])?.stdout == run_git(repo, ["rev-parse", "drip/ENG-1"])?.stdout
+                    assert !std.sys.Fs.exists(std.path.join(repo, ".git/hooks/post-commit"))?
+
+                    // The exit status is still the command's.
+                    assert cli_as(root, ["run", "ENG-1", "--sandbox", "auto", "--", "/bin/sh", "-c", "exit 7"])?.status == 7
+                    assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.claim is .None
+                }
+            }
+        }
+    }
+}
+
+test "a sandbox that cannot be had is refused before the issue is claimed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let count = event_count(root)?
+                let bad: Vec<(Vec<str>, str)> = [
+                    (["--sandbox", "jail"], "not 'jail'"), (["--offline"], "--offline requires --sandbox"), (["--sandbox", "none", "--offline"], "--offline requires --sandbox"),
+                    (["--sandbox-rw", "/var/tmp"], "--sandbox-rw requires --sandbox"), (["--sandbox-image", "x"], "--sandbox-image requires --sandbox"),
+                    (["--sandbox", "bwrap", "--sandbox-image", "x"], "goes with podman or docker"), (["--sandbox", "podman", "--sandbox-image", "-x"], "invalid --sandbox-image"),
+                ]
+                for b in bad {
+                    let args: Vec<str> = ["run", "ENG-1", "--json-errors"]
+                    args.append_move(b.0.clone())
+                    args.append_move(["--", "/bin/true"])
+                    let e = refusal(cli_as(root, args)?)?
+                    assert e.exit == 2 && e.message.contains(b.1)
+                }
+                // The environment here has no PATH to find anything on.
+                let none = cli_as(root, ["run", "ENG-1", "--sandbox", "auto", "--", "/bin/true"])?
+                assert none.status == 3 && none.err.contains("hint: install bubblewrap")
+                assert cli_as(root, ["run", "ENG-1", "--sandbox", "none", "--", "/bin/true"])?.status == 0
+                assert event_count(root)? == count + 2
+            }
+        }
+    }
+}
