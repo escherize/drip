@@ -1,0 +1,97 @@
+namespace drip.web
+
+/// What `/settings` gets from the server, with everything about alerts that it may know if `full`.
+priv fn settings_page(full: bool) -> SettingsPage {
+    let status = NotifyStatus {
+        ntfy: .Stored, telegram: .Environment, public_url: .Some("https://drip.example"), public_source: .Stored, on_blocked: true, on_gate: false, on_review: true,
+        ping: .Some(PingReport { at: 1, answers: [Delivery { service: "ntfy", status: .Some(200) }, Delivery { service: "Telegram", status: .Some(401) }, Delivery { service: "Pager", status: .None }] }),
+    }
+    SettingsPage {
+        server: "https://drip.example", version: "9.9.9", events: 12, head: "aa11", root: "bb22", may_verify: full, dispatch: DispatchDefaults { harness: "codex", target: "bazzite" },
+        notify: if full { .Some(status) } else { .None }, notice: if full { .Some(.Ping) } else { .None },
+    }
+}
+
+test "a granter gets every form, and no stored secret" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let html = render_settings(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, founder_viewer(fx), settings_page(true), drip.engine.Clock.now()).as_str()
+        assert check_page(html) && check_no_dashes(html)
+        for action in [SETTINGS_NOTIFY_ACTION, SETTINGS_CLEAR_ACTION, SETTINGS_PING_ACTION, SETTINGS_DISPATCH_ACTION, SETTINGS_RUNNER_ACTION] { assert html.contains("action=\"${action}\"") }
+        assert html.contains("href=\"${BACKUP_PATH}\"") && html.contains("data-verify=\"\"") && html.contains("9.9.9") && html.contains("aa11") && html.contains("bb22")
+        // What came from the environment cannot be cleared here.
+        assert hits(html, "action=\"${SETTINGS_CLEAR_ACTION}\"") == 2 && !html.contains("value=\"telegram\"")
+        assert html.contains("Configured (••••)") && html.contains("by the server&#39;s environment")
+        for id in ["set-ntfy", "set-tg-token", "set-tg-chat"] {
+            let field = cut_out(html, "type=\"password\" id=\"${id}\"", ">")
+            assert !field.is_empty() && !field.contains("value=")
+        }
+        let boxes = cut_out(html, "Alert me about", "</fieldset>")
+        assert hits(boxes, " checked") == 2 && !cut_out(boxes, "name=\"on_gate\"", ">").contains("checked")
+        assert html.contains("ntfy answered HTTP 200") && html.contains("Telegram answered HTTP 401") && html.contains("Pager could not be reached")
+        assert cut_out(html, "id=\"set-harness\"", "</select>").contains("value=\"codex\" selected")
+        assert html.contains("drip login --url https://drip.example") && html.contains("drip mcp --profile worker-1")
+    }
+}
+
+test "a bot and a person without the grant see the server's health, and nothing to change it" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let reader = limited_viewer(mut fx, "reader", drip.ocap.CapScope.everywhere(), drip.ocap.CapRights { read: true })?
+        for v in [reader, bot_viewer(fx)] {
+            let html = render_settings(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, v, settings_page(false), drip.engine.Clock.now()).as_str()
+            assert check_page(html) && html.contains("9.9.9") && html.contains("id=\"setup-login\"") && html.contains("data-desktop-toggle")
+            assert !html.contains("action=\"/settings") && !html.contains(BACKUP_PATH) && !html.contains("••••") && !html.contains("data-verify=")
+            assert hits(html, "a person with the grant right on the whole workspace") == 3
+        }
+    }
+}
+
+test "the sidebar links to the settings, from every page" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let now = drip.engine.Clock.now()
+        let here = render_settings(fx.eng.state(), fx.eng.blobs(), [], founder_viewer(fx), settings_page(true), now).as_str()
+        assert cut_out(here, "href=\"/settings\"", "</a>").contains("aria-current=\"page\"")
+        let board = cut_out(render_board_view(fx.eng.state(), founder_viewer(fx), fx.stream, now).as_str(), "<nav class=\"rail\"", "</nav>")
+        assert board.contains("href=\"/settings\"") && !cut_out(board, "href=\"/settings\"", "</a>").contains("aria-current")
+        assert app_script().contains("put('/settings','Settings','Page')")
+    }
+}
+
+test "bots that may start workers are listed, with what they launched and when" {
+    provide { drip.engine.TestKernel } {
+        let fx = web_setup()?
+        let now = drip.engine.Clock.now()
+        // Of the two bots only the first may spawn more.
+        let rows = runner_rows(fx.eng.state(), fx.eng.blobs(), [], now)
+        assert rows.len() == 1 && rows[0].id == fx.bot.bot && rows[0].live && rows[0].seen == 0 && rows[0].harnesses.is_empty()
+        wblock(mut fx.eng, fx.bot.token, "DRIP-4", "comment@1", "Launched agy on bazzite (dispatch #3)")?
+        let after = runner_rows(fx.eng.state(), fx.eng.blobs(), fx.eng.events()?, now)
+        assert after[0].seen > 0 && after[0].harnesses == ["agy"]
+    }
+    assert launched("Launched codex on mac (dispatch #1)") == .Some("codex") && launched("Launched rm on mac") is .None && launched("codex") is .None
+}
+
+test "a runner's token is shown once, apart from the commands" {
+    let p = RunnerPass { token: "drip_bot_x", server: "https://drip.example", stream: drip.domain.StreamKey.parse("ENG")?, target: "mac", expires_at: .Some(99) }
+    let html = runner_minted_body(p, 1).as_str()
+    assert hits(html, "drip_bot_x") == 1
+    assert html.contains("drip runner --url https://drip.example --stream ENG --target mac --profile mac-runner")
+    assert html.contains("drip login --profile mac-runner --url https://drip.example")
+}
+
+test "desktop notifications need a yes, skip one's own news and never run text as code" {
+    let js = desktop_script()
+    for want in [
+        "'Notification' in window", "Notification.permission==='denied'", "Notification.requestPermission(", "'drip.desktop_notify'", "icon:'/favicon.svg',tag:key",
+        "window.focus()", "active()&&(document.hidden||get(ALWAYS))", "'/n/'+encodeURIComponent(key)", "if(f.actor===me)return;", "f.note.steered", "status==='in-review'", "f.gate.awaiting",
+    ] { assert js.contains(want) }
+    for bad in ["innerHTML", "onclick", "eval(", "</"] { assert !js.contains(bad) && !settings_script().contains(bad) }
+    assert app_bundle().contains(js)
+}
+
+test "what a form did is named by a word that the address cannot make up" {
+    for n in [SettingsNotice.Notify, .Cleared, .Ping, .Dispatch] { assert SettingsNotice.parse(n.name()) == .Some(n) }
+    assert SettingsNotice.parse("<b>") is .None && SettingsNotice.parse("") is .None
+}

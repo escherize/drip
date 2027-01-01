@@ -253,8 +253,9 @@ priv fn listen_config(addr: u32, port: u16) -> http.ServerConfig {
 priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge, notifier: Notifier)
     needs {
         std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
-        sql.sqlite.Sqlite, drip.engine.EventStore, drip.store.Checkpoints, drip.store.Media, drip.engine.Clock, drip.engine.IdGen, std.tasks.Tasks,
+        sql.Db, sql.sqlite.Sqlite, drip.engine.EventStore, drip.store.Checkpoints, drip.store.Media, drip.engine.Clock, drip.engine.IdGen, std.tasks.Tasks,
     } fails { ServeError } {
+    let settings = load_settings(settings_path(cfg.db_path))?
     let saved_token: Option<str> = .None
     if cfg.demo && (std.sys.Fs.exists(demo_token_path(cfg)) ?? false) {
         saved_token = .Some(std.sys.Fs.read_text(demo_token_path(cfg)) catch {
@@ -280,26 +281,29 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge, notifier
     if (try drip.store.Media.sweep_media()) is .Err(e) { std.sys.Stdio.eprintln("drip: cleaning up unfinished uploads failed: ${e.why}") }
     let activity = Activity.new(drip.engine.Clock.now())
     defer activity.release()
-    handle.alerts_on(notifier.is_on())
+    handle.configure(notifier, settings)
     let queue = alert_queue()
     defer queue.release()
     let served: Result<(), ServeError> = provide { std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited, http.DnsLookup } {
         scope {
             let sender = fork {
                 // The operator chose where alerts go, which may well be a machine of their own network.
-                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { if notifier.is_on() { notifier.run(queue) } }
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { send_alerts(queue) }
             }
-            // While it answers requests the server calls no host but GitHub: over HTTPS, at public addresses.
+            // While it answers requests the server calls two kinds of host: for a test ping whatever a
+            // person set up, and for sign-in GitHub, over HTTPS and at public addresses only.
             let ran: Result<(), ServeError> = try {
-                provide {
-                    http.ClientFetch(http.ClientFetchConfig.default()),
-                    DripApp(handle), DripApp.Github(handle), DripApp.Blobs(handle), DripExchange(handle, running), ActivityTrack(activity),
-                    Upkeep(handle, cfg.idle_timeout_secs, activity), PhoneAlerts(handle, queue),
-                    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
-                } {
-                    bound.run_on_signals(signals) catch {
-                        std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
-                        e => fail ServeError.Io { why: "routes: ${e}" },
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), DripApp(handle), DripApp.Settings(handle, cfg.db_path) } {
+                    provide {
+                        http.ClientFetch(http.ClientFetchConfig.default()),
+                        DripApp.Github(handle), DripApp.Blobs(handle), DripExchange(handle, running), ActivityTrack(activity),
+                        Upkeep(handle, cfg.idle_timeout_secs, activity), PhoneAlerts(handle, queue),
+                        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+                    } {
+                        bound.run_on_signals(signals) catch {
+                            std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
+                            e => fail ServeError.Io { why: "routes: ${e}" },
+                        }
                     }
                 }
             }

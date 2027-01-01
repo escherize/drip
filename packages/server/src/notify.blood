@@ -1,7 +1,8 @@
 /// drip.server — Phone alerts for the few things that wait for a person.
 ///
-/// Off unless the operator names a place to send them: `DRIP_NOTIFY_NTFY_URL`, or
-/// `DRIP_NOTIFY_TELEGRAM_TOKEN` with `DRIP_NOTIFY_TELEGRAM_CHAT_ID`. Three things are worth one: a
+/// Off unless somebody names a place to send them: the operator in `DRIP_NOTIFY_NTFY_URL`, or in
+/// `DRIP_NOTIFY_TELEGRAM_TOKEN` with `DRIP_NOTIFY_TELEGRAM_CHAT_ID`, or a person on `/settings`
+/// (`settings.blood`), which wins and counts from the next alert on. Three things are worth one: a
 /// holder who says they are blocked, a gate that now waits for a decision, and an issue that moved to
 /// review. They are noted while requests are served, picked up by the next tick if they are still
 /// so, and sent by a task of their own, so no request waits for a phone. Another alert of the same
@@ -42,13 +43,35 @@ pub struct Notifier {
 
 pub fn Notifier.is_on(n: Notifier) -> bool { n.ntfy is .Some(_) || n.telegram is .Some(_) }
 
-/// The http(s) URL in variable `name`. A refusal names the variable alone: its value may be a secret.
-priv fn url_var(name: str) -> Option<str> needs { std.sys.Env } fails { ServeError } {
-    let .Some(raw) = std.sys.Env.var_non_empty(name) else { return .None }
+/// `raw` as an http(s) URL.
+priv fn web_url(raw: str) -> Option<str> {
     let url = raw.trim()
     let host = url.strip_prefix("https://") ?? (url.strip_prefix("http://") ?? "")
-    if host.is_empty() || !is_plain(url) { fail ServeError.Config { why: "${name} must be an http(s) URL" } }
-    .Some(url.clone())
+    if host.is_empty() || !is_plain(url) { .None } else { .Some(url) }
+}
+
+/// `web_url` without a slash at the end, for links to be added to.
+priv fn base_url(raw: str) -> Option<str> {
+    let base = web_url(raw) ?? return .None
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    .Some(base)
+}
+
+/// `raw` as the token of a Telegram bot. It becomes part of a path.
+priv fn bot_token(raw: str) -> Option<str> {
+    let secret = raw.trim()
+    for i in 0..secret.len() {
+        let ch = secret.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != ':' && ch != '_' && ch != '-' { return .None }
+    }
+    if secret.is_empty() { .None } else { .Some(secret) }
+}
+
+/// Variable `name` as `parse` reads it. A refusal names the variable alone: its value may be a secret.
+priv fn url_var(name: str, parse: |str| -> Option<str>) -> Option<str> needs { std.sys.Env } fails { ServeError } {
+    let .Some(raw) = std.sys.Env.var_non_empty(name) else { return .None }
+    let .Some(url) = parse(raw) else { fail ServeError.Config { why: "${name} must be an http(s) URL" } }
+    .Some(url)
 }
 
 /// Whether `s` is visible ASCII throughout.
@@ -59,22 +82,12 @@ priv fn is_plain(s: str) -> bool {
 
 /// Reads `DRIP_NOTIFY_*` and `DRIP_PUBLIC_URL`.
 pub fn read_notifier() -> Notifier needs { std.sys.Env } fails { ServeError } {
-    let out = Notifier { ntfy: url_var("DRIP_NOTIFY_NTFY_URL")? }
-    if url_var("DRIP_PUBLIC_URL")? is .Some(u) {
-        let base = u.clone()
-        while base.ends_with("/") { base = base[..base.len() - 1].clone() }
-        out.public_url = .Some(base)
-    }
+    let out = Notifier { ntfy: url_var("DRIP_NOTIFY_NTFY_URL", web_url)?, public_url: url_var("DRIP_PUBLIC_URL", base_url)? }
     let token = std.sys.Env.var_non_empty("DRIP_NOTIFY_TELEGRAM_TOKEN")
     let chat = std.sys.Env.var_non_empty("DRIP_NOTIFY_TELEGRAM_CHAT_ID")
     if token is .Some(t) && chat is .Some(id) {
-        // It becomes part of a path.
-        let secret = t.trim()
-        for i in 0..secret.len() {
-            let ch = secret.byte(i)
-            if !std.text.is_ascii_alnum(ch) && ch != ':' && ch != '_' && ch != '-' { fail ServeError.Config { why: "DRIP_NOTIFY_TELEGRAM_TOKEN is not a bot token" } }
-        }
-        out.telegram = .Some(Telegram { token: secret.clone(), chat_id: id.trim().clone() })
+        let .Some(secret) = bot_token(t) else { fail ServeError.Config { why: "DRIP_NOTIFY_TELEGRAM_TOKEN is not a bot token" } }
+        out.telegram = .Some(Telegram { token: secret, chat_id: id.trim().clone() })
     } else if token is .Some(_) || chat is .Some(_) {
         fail ServeError.Config { why: "DRIP_NOTIFY_TELEGRAM_TOKEN and DRIP_NOTIFY_TELEGRAM_CHAT_ID must be set together" }
     }
@@ -162,7 +175,8 @@ priv fn ServerState.take_alerts(mut s: ServerState, now: u64) -> Vec<Alert> need
         }
         if x.told_at is .Some(t) && now < t + (if x.told == what { ALERT_REPEAT } else { ALERT_REST }) { continue }
         x.news = .None
-        if s.alert_of(x.kind, x.node, now) is .Some(a) {
+        // A kind that was turned off on `/settings` is no news, also when it was noted before.
+        if s.settings.wants(x.kind) && s.alert_of(x.kind, x.node, now) is .Some(a) {
             out.push(a)
             x.told = what
             x.told_at = .Some(now)
@@ -195,9 +209,6 @@ priv fn ServerState.alert_of(mut s: ServerState, kind: AlertKind, k: drip.domain
     }
 }
 
-/// Whether the server is to note what is worth an alert.
-pub fn ServerHandle.alerts_on(h: view ServerHandle, on: bool) { Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.alerts.on = on }) }
-
 /// `take_alerts`, for whoever sends them.
 pub fn ServerHandle.take_alerts(h: view ServerHandle) -> Vec<Alert> from {} needs { drip.engine.EventStore, drip.engine.Clock } {
     let now = drip.engine.Clock.now()
@@ -214,10 +225,13 @@ priv struct TelegramMessage {
     text: str
 }
 
+/// An alert about no issue, for trying the services out.
+priv fn test_alert() -> Alert { Alert { node: "", title: "drip test alert", text: "Alerts from this drip server reach you here." } }
+
 /// The requests that carry `a`, each with the name of the service it goes to.
 priv fn Notifier.requests(n: Notifier, a: Alert) -> Vec<(str, http.ClientRequest)> fails { http.InvalidHeader } {
     let link: Option<str> = match n.public_url {
-        .Some(base) => .Some("${base}/n/${a.node}"),
+        .Some(base) => .Some(if a.node.is_empty() { "${base}${drip.web.SETTINGS_PATH}" } else { "${base}/n/${a.node}" }),
         .None => .None,
     }
     let out: Vec<(str, http.ClientRequest)> = []
@@ -235,33 +249,48 @@ priv fn Notifier.requests(n: Notifier, a: Alert) -> Vec<(str, http.ClientRequest
     out
 }
 
-/// Sends `a` to every service, once. What goes wrong is said without the address, which is a secret.
-pub fn Notifier.send(n: Notifier, a: Alert) needs { http.Client, std.sys.Stdio } {
+/// Sends `a` to every service, once, and returns what each answered. Nothing in that tells the
+/// address, which is a secret.
+pub fn Notifier.send(n: Notifier, a: Alert) -> Vec<drip.web.Delivery> needs { http.Client } {
     let limits = http.ClientTimeout { connect_ms: 3000, headers_ms: 4000, total_ms: 5000, idle_ms: 3000 }
     let asks = (try n.requests(a)).ok() ?? []
+    let out: Vec<drip.web.Delivery> = []
     for (name, req) in asks {
-        let why: Option<str> = match try http.Client.execute(req.clone().with_timeout(limits).with_max_response_bytes(65_536)) {
-            .Ok(r) => if r.is_ok() { .None } else { .Some("it answered ${r.status}") },
-            .Err(_) => .Some("it could not be reached"),
+        let status: Option<u16> = match try http.Client.execute(req.clone().with_timeout(limits).with_max_response_bytes(65_536)) {
+            .Ok(r) => .Some(r.status),
+            .Err(_) => .None,
         }
-        if why is .Some(w) { std.sys.Stdio.eprintln("drip: warning: the phone alert about ${a.node} did not go out through ${name}: ${w}") }
+        out.push(drip.web.Delivery { service: name.clone(), status })
     }
+    out
+}
+
+/// An alert on its way, and where it was to go when it came up.
+pub struct Outgoing {
+    priv to: Notifier
+    priv alert: Alert
 }
 
 /// Hands the alerts of each tick to whoever reads `out`, and never waits for them.
-pub layer PhoneAlerts(h: view ServerHandle, out: view std.sync.Channel<Alert>): http.Ticker needs { http.Ticker, drip.engine.EventStore, drip.engine.Clock } {
+pub layer PhoneAlerts(h: view ServerHandle, out: view std.sync.Channel<Outgoing>): http.Ticker needs { http.Ticker, drip.engine.EventStore, drip.engine.Clock } {
     fn on_tick(now_ms: u64) -> http.TickAction {
-        for a in h.take_alerts() { let _ = out.try_send(a.clone()) }
+        let due = h.take_alerts()
+        if !due.is_empty() {
+            let to = h.notifier()
+            for alert in move due { let _ = out.try_send(Outgoing { to: to.clone(), alert }) }
+        }
         http.Ticker.on_tick(now_ms)
     }
 }
 
-pub fn alert_queue() -> std.sync.Channel<Alert> { std.sync.Channel.new<Alert>(ALERT_QUEUE) }
+pub fn alert_queue() -> std.sync.Channel<Outgoing> { std.sync.Channel.new<Outgoing>(ALERT_QUEUE) }
 
 /// Sends what comes through `queue` until it is closed or this task is cancelled.
-pub fn Notifier.run(n: Notifier, queue: view std.sync.Channel<Alert>) needs { http.Client, std.sys.Stdio } {
+pub fn send_alerts(queue: view std.sync.Channel<Outgoing>) needs { http.Client, std.sys.Stdio } {
     while !std.tasks.scope_cancelled() {
-        let .Ok(a) = try queue.recv() else { return }
-        n.send(a)
+        let .Ok(x) = try queue.recv() else { return }
+        for d in x.to.send(x.alert) {
+            if !d.is_ok() { std.sys.Stdio.eprintln("drip: warning: the phone alert about ${x.alert.node} did not go out through ${d.service}: it ${d.outcome()}") }
+        }
     }
 }

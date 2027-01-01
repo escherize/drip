@@ -147,7 +147,7 @@ const seed = async root => {
     ['dag-replay', `/s/ENG/dag?at=${at}`], ['agents-replay', `/v/agents?at=${at}`],
     ['issue', `/n/${main}`, opened], ['milestone', `/n/${mile}`], ['subtree-tree', `/n/${mile}`, p => p.locator('.subtree input[value="tree"]').evaluate(e => { e.click(); })],
     ['gate', `/n/${gates[0]}`, opened], ['gate-word', `/n/${gates[1]}`], ['gate-shut', `/n/${shut}`],
-    ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['docs', '/s/ENG/docs'], ['views', '/views'],
+    ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['docs', '/s/ENG/docs'], ['views', '/views'], ['settings', '/settings', opened],
     ...['board', 'list', 'dag', 'agents', 'log'].map(l => [`view-${l}`, `/v/every-${l}-with-a-long-slug`]),
     ['list-filtered', `/s/ENG/list?filter=area!%3Dnothing-at-all-like-this&filter=owner!%3D${WORD}&updated=6h`],
     ['key-board', '/s/INFRASTRUC/board'], ['key-list', '/s/INFRASTRUC/list'], ['key-dag', '/s/INFRASTRUC/dag'], ['key-issue', `/n/${wide}`],

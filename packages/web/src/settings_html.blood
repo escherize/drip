@@ -1,0 +1,700 @@
+namespace drip.web
+
+// `/settings`: the server's health and backup, runners, notifications and setup commands.
+//
+// Any viewer sees the health and the commands. What changes the server, and how its alerts are set
+// up, is drawn only when `drip.server` hands over a `NotifyStatus`, which it does for a person with
+// `grant` on the whole workspace. A stored secret never gets here: a `SettingSource` says whether
+// there is one.
+
+/// How long the token of a runner lasts unless the form says otherwise.
+pub const RUNNER_TTL_HOURS: u64 = 720
+
+/// The most runners listed.
+priv const RUNNERS_LISTED: u64 = 12
+
+/// Where the value of a setting comes from.
+@derive(Copy, Eq)
+pub enum SettingSource {
+    Unset
+    /// Saved on this page.
+    Stored
+    /// From the environment the server was started with.
+    Environment
+}
+
+/// What one service said to an alert. `status` is missing when it could not be reached.
+pub struct Delivery {
+    pub service: str
+    pub status: Option<u16>
+}
+
+pub fn Delivery.is_ok(d: Delivery) -> bool { d.status is .Some(code) && code >= 200 && code < 300 }
+
+pub fn Delivery.outcome(d: Delivery) -> str {
+    match d.status {
+        .Some(code) => "answered HTTP ${code}",
+        .None => "could not be reached",
+    }
+}
+
+/// How a test ping went.
+pub struct PingReport {
+    pub at: u64
+    pub answers: Vec<Delivery>
+}
+
+/// How phone alerts are set up. Of the secrets it knows only whether there are any.
+pub struct NotifyStatus {
+    pub ntfy: SettingSource
+    pub telegram: SettingSource
+    pub public_url: Option<str>
+    pub public_source: SettingSource
+    pub on_blocked: bool
+    pub on_gate: bool
+    pub on_review: bool
+    pub ping: Option<PingReport>
+}
+
+/// What a form of this page just did, named in the address by a word alone.
+@derive(Copy, Eq)
+pub enum SettingsNotice {
+    Notify
+    Cleared
+    Ping
+    Dispatch
+}
+
+pub fn SettingsNotice.name(n: SettingsNotice) -> str {
+    match n {
+        .Notify => "notify",
+        .Cleared => "cleared",
+        .Ping => "ping",
+        .Dispatch => "dispatch",
+    }
+}
+
+pub fn SettingsNotice.parse(raw: str) -> Option<SettingsNotice> {
+    for n in [SettingsNotice.Notify, .Cleared, .Ping, .Dispatch] { if n.name() == raw { return .Some(n) } }
+    .None
+}
+
+/// The id of the section it is about.
+pub fn SettingsNotice.section(n: SettingsNotice) -> str { if n == .Dispatch { "runners" } else { "notifications" } }
+
+pub struct SettingsPage {
+    /// `scheme://host` of this server, as the viewer reached it.
+    pub server: str
+    pub version: str
+    pub events: u64
+    pub head: str
+    pub root: str
+    /// Whether the viewer reads the whole log, which verifying it takes.
+    pub may_verify: bool
+    pub dispatch: DispatchDefaults
+    /// Only for who may change the settings.
+    pub notify: Option<NotifyStatus>
+    pub notice: Option<SettingsNotice>
+}
+
+// ---------------------------------------------------------------- the page
+
+pub fn render_settings(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], v: Viewer, p: SettingsPage, now: u64) -> SafeHtml {
+    let b: HtmlBuf = HtmlBuf.new()
+    page_head_cta(mut b, "Settings", "This server, its runners and its alerts.", .None)
+    b.open("div")
+    b.attr("class", "settings")
+    health_section(mut b, p)
+    runners_section(mut b, st, blobs, events, v, p, now)
+    notify_section(mut b, v, p, now)
+    setup_section(mut b, p)
+    b.close("div")
+    for js in [SETTINGS_JS, COPY_JS] {
+        b.open("script")
+        b.raw_trusted(js)
+        b.close("script")
+    }
+    app_page(st, v, AppNav { stream: .None, active: "settings", crumbs: ["Settings"] }, "Settings", b.finish())
+}
+
+priv fn set_section(mut b: HtmlBuf, id: str, title: str) {
+    b.open("section")
+    b.attr("class", "panel panel-pad set-section")
+    b.attr("id", id)
+    b.attr("aria-labelledby", "${id}-title")
+    b.open("h2")
+    b.attr("id", "${id}-title")
+    b.text(title)
+    b.close("h2")
+}
+
+priv fn said(mut b: HtmlBuf, p: SettingsPage, n: SettingsNotice, text: str) {
+    if p.notice != .Some(n) { return }
+    b.open("p")
+    b.attr("class", "callout")
+    b.attr("role", "status")
+    b.text(text)
+    b.close("p")
+}
+
+/// Says who may see or change what is left out.
+priv fn reserved(mut b: HtmlBuf, what: str) { b.elem("p", "hint", "${what} a person with the grant right on the whole workspace.") }
+
+/// A button that only works with a script, and is hidden until one runs.
+priv fn script_button(mut b: HtmlBuf, label: str, mark: str, cls: str) {
+    b.open("button")
+    b.attr("class", "btn ${cls}")
+    b.attr("type", "button")
+    b.attr(mark, "")
+    b.flag("hidden")
+    b.text(label)
+    b.close("button")
+}
+
+priv fn fact(mut b: HtmlBuf, name: str, value: str, mark: str) {
+    b.elem("dt", "", name)
+    b.open("dd")
+    b.attr("class", "mono")
+    if !mark.is_empty() { b.attr(mark, "") }
+    b.text(value)
+    b.close("dd")
+}
+
+/// `text` to copy. `id` is unique on the page.
+priv fn snippet(mut b: HtmlBuf, id: str, title: str, text: str) {
+    b.open("div")
+    b.attr("class", "set-snippet")
+    b.open("div")
+    b.attr("class", "set-line")
+    b.elem("h3", "", title)
+    b.open("button")
+    b.attr("class", "btn btn--sm")
+    b.attr("type", "button")
+    b.attr("data-copy-target", "#${id}")
+    b.attr("aria-label", "Copy: ${title}")
+    b.text("Copy")
+    b.close("button")
+    b.close("div")
+    b.open("pre")
+    b.attr("class", "callout mono")
+    b.attr("id", id)
+    b.text(text)
+    b.close("pre")
+    b.close("div")
+}
+
+// ---------------------------------------------------------------- health
+
+priv fn health_section(mut b: HtmlBuf, p: SettingsPage) {
+    set_section(mut b, "health", "Server health and backups")
+    b.open("dl")
+    b.attr("class", "kv")
+    fact(mut b, "Version", p.version, "")
+    fact(mut b, "Events", "${p.events}", "data-events")
+    fact(mut b, "Head", p.head, "data-head")
+    fact(mut b, "Merkle root", p.root, "data-root")
+    b.close("dl")
+    b.open("div")
+    b.attr("class", "btn-row")
+    if p.may_verify { script_button(mut b, "Verify log", "data-verify", "") }
+    if p.notify is .Some(_) {
+        b.open("a")
+        b.attr("class", "btn")
+        b.attr("href", BACKUP_PATH)
+        b.flag("download")
+        b.text("Download SQLite backup")
+        b.close("a")
+    }
+    b.close("div")
+    if p.may_verify {
+        b.open("p")
+        b.attr("class", "hint")
+        b.attr("role", "status")
+        b.attr("data-verify-say", "")
+        b.text("Replays every event and checks the hash chain.")
+        b.close("p")
+    }
+    if p.notify is .Some(_) { b.elem("p", "hint", "The backup holds the whole workspace, and none of the alert secrets below. Keep it private.") } else { reserved(mut b, "A backup can be downloaded by") }
+    b.close("section")
+}
+
+// ---------------------------------------------------------------- runners
+
+/// A bot that may start workers.
+priv struct RunnerRow {
+    id: drip.domain.PrincipalId
+    scope: str
+    live: bool
+    expires_at: Option<u64>
+    seen: u64
+    harnesses: Vec<str>
+}
+
+/// The harness that a comment of `drip runner` says it launched.
+priv fn launched(text: str) -> Option<str> {
+    let rest = text.strip_prefix("Launched ") ?? return .None
+    for h in HARNESSES { if rest.starts_with("${h} on ") { return .Some(h.clone()) } }
+    .None
+}
+
+/// The bots that hold a grant to spawn bots and are not revoked, those that still can first, then by
+/// when they last wrote to the log.
+priv fn runner_rows(st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], now: u64) -> Vec<RunnerRow> {
+    let rows: Map<drip.domain.PrincipalId, RunnerRow> = Map.new()
+    for p in st.principals() {
+        if !p.is_bot() || p.revoked { continue }
+        for c in st.caps_held_by(p.id) {
+            if c.max_bot_depth == 0 || !c.rights.spawn_bot || c.revoked { continue }
+            let live = (try drip.ocap.resolve(st, c.id, now)).is_ok()
+            if rows.get_view(p.id) is .Some(r) && (r.live || !live) { continue }
+            rows.insert(p.id.clone(), RunnerRow { id: p.id.clone(), scope: c.scope.label(), live, expires_at: c.expires_at, seen: 0, harnesses: [] })
+        }
+    }
+    for e in events {
+        let .Some(r) = rows.get_cloned(e.actor) else { continue }
+        r.seen = std.num.max(r.seen, e.at)
+        rows.insert(e.actor.clone(), r)
+    }
+    for n in st.nodes() {
+        for x in st.blocks_of(n.key) {
+            if x.schema.as_str() != "comment@1" { continue }
+            let .Some(r) = rows.get_cloned(x.author) else { continue }
+            if blobs.text(x.payload) is .Some(text) && launched(text) is .Some(h) && !r.harnesses.contains(h) {
+                r.harnesses.push(h)
+                rows.insert(x.author.clone(), r)
+            }
+        }
+    }
+    let out = rows.values()
+    out.sort_by({ a, b => if a.live != b.live { b.live.cmp(a.live) } else { b.seen.cmp(a.seen) } })
+    out
+}
+
+priv fn runner_list(mut b: HtmlBuf, st: drip.state.WorldState, rows: Vec<RunnerRow>, now: u64) {
+    b.elem("h3", "", "Runner bots")
+    if rows.is_empty() { return b.elem("p", "hint", "No bot here may start workers yet.") }
+    b.open("ul")
+    b.attr("class", "set-runners")
+    for i in 0..std.num.min(rows.len(), RUNNERS_LISTED) {
+        let r = rows[i]
+        b.open("li")
+        principal_pill(mut b, st, r.id)
+        b.elem("span", if r.live { "badge badge--green" } else { "badge" }, if r.live { "live" } else { "ended" })
+        b.elem("span", "mono", r.scope)
+        b.elem("span", "muted", if r.seen == 0 { "never seen" } else { "last seen ${fmt_rel(r.seen, now)}" })
+        b.elem("span", "muted", if r.harnesses.is_empty() { "no launches yet" } else { "launched ${std.text.join(r.harnesses, ", ")}" })
+        if r.live && r.expires_at is .Some(t) { b.elem("span", "muted", "expires ${fmt_rel(t, now)}") }
+        b.close("li")
+    }
+    b.close("ul")
+    if rows.len() > RUNNERS_LISTED { b.elem("p", "hint", "${rows.len() - RUNNERS_LISTED} more are under People and bots.") }
+}
+
+priv fn runners_section(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, events: [drip.event.LogEvent], v: Viewer, p: SettingsPage, now: u64) {
+    set_section(mut b, "runners", "Runners and dispatch")
+    said(mut b, p, .Dispatch, "Saved. The Run button starts with this now.")
+    if p.notify is .Some(_) {
+        form_open(mut b, SETTINGS_DISPATCH_ACTION, v, "form")
+        b.open("div")
+        b.attr("class", "form-inline")
+        select_field(mut b, "set-harness", "harness", "Default harness", plain_options([h.clone() for h in HARNESSES]), p.dispatch.harness)
+        input_field(mut b, target_field("set-target", "Default target machine"), p.dispatch.target, ANY_TARGET, false)
+        b.close("div")
+        b.elem("p", "hint", "What the Run button of an issue starts with. The target any is the first runner that hears it.")
+        submit_button(mut b, "Save defaults", "")
+        b.close("form")
+    } else {
+        b.open("dl")
+        b.attr("class", "kv")
+        fact(mut b, "Harness", p.dispatch.harness, "")
+        fact(mut b, "Target", p.dispatch.target, "")
+        b.close("dl")
+    }
+    runner_list(mut b, st, runner_rows(st, blobs, events, now), now)
+    b.elem("h3", "", "Mint a runner token")
+    if p.notify is .Some(_) { mint_form(mut b, st, v, now) } else { reserved(mut b, "Runner tokens are minted by") }
+    b.close("section")
+}
+
+priv fn target_field(id: str, label: str) -> Field {
+    shaped(fld(id, "target", label), "[A-Za-z0-9][A-Za-z0-9._\\-]{0,47}", "Up to 48 letters, digits, dots, dashes or underscores")
+}
+
+priv fn mint_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, now: u64) {
+    let .Ok(e) = try drip.ocap.resolve(st, v.cap, now) else { return }
+    // A runner hands out bots itself, so its own grant must not be the last.
+    if !e.rights.has(.SpawnBot) || e.max_bot_depth < 2 { return b.elem("p", "hint", "Your own grant must allow bots that spawn bots: the spawn_bot right and a bot depth of 2 or more.") }
+    let streams: Vec<str> = [s.key.as_str() for s in reachable_streams(st, .Some(e.clone())) if !s.archived]
+    if streams.is_empty() { return b.elem("p", "hint", "Create a stream first.") }
+    form_open(mut b, SETTINGS_RUNNER_ACTION, v, "form")
+    b.open("div")
+    b.attr("class", "form-inline")
+    select_field(mut b, "mint-stream", "stream", "Stream", plain_options(streams), streams[0])
+    input_field(mut b, target_field("mint-target", "Machine name"), "", "bazzite", true)
+    expires_field(mut b, "mint", e, now, RUNNER_TTL_HOURS)
+    b.close("div")
+    b.elem("p", "hint", "Makes a bot for one machine and one stream. Anyone who can write to that stream as a person can then start an agent on the machine.")
+    submit_button(mut b, "Mint runner token", "")
+    b.close("form")
+}
+
+/// The token of a runner that was just minted.
+pub struct RunnerPass {
+    pub token: str
+    pub server: str
+    pub stream: drip.domain.StreamKey
+    pub target: str
+    pub expires_at: Option<u64>
+}
+
+/// The token once, and the two commands that put it to use. The token is in neither of them, so it
+/// stays out of the history of the shell.
+pub fn runner_minted_body(p: RunnerPass, now: u64) -> SafeHtml {
+    let profile = "${p.target}-runner"
+    let b: HtmlBuf = HtmlBuf.new()
+    b.open("section")
+    b.attr("class", "pass-card pass-card--agent")
+    b.attr("aria-labelledby", "pass-kind")
+    b.open("div")
+    b.attr("class", "pass-head")
+    b.open("h2")
+    b.attr("id", "pass-kind")
+    b.text("Runner Pass")
+    b.close("h2")
+    b.elem("span", "pass-name", profile)
+    b.close("div")
+    b.open("dl")
+    b.attr("class", "pass-facts")
+    pass_fact(mut b, "Scope", "stream:${p.stream.as_str()}", "")
+    match p.expires_at {
+        .Some(t) => pass_fact(mut b, "Expires", fmt_rel(t, now), fmt_time(t)),
+        .None => pass_fact(mut b, "Expires", "never", ""),
+    }
+    pass_fact(mut b, "Depth", "1", "How many levels of child bots it may spawn")
+    b.close("dl")
+    b.open("pre")
+    b.attr("class", "pass-token mono")
+    b.attr("id", "pass-token")
+    b.text(p.token)
+    b.close("pre")
+    b.open("div")
+    b.attr("class", "btn-row")
+    copy_button(mut b, "Copy token", true, "data-copy-target", "#pass-token")
+    b.close("div")
+    b.open("p")
+    b.attr("class", "hint")
+    b.attr("role", "status")
+    b.attr("data-copy-status", "")
+    b.text("This token is not shown again.")
+    b.close("p")
+    b.close("section")
+    snippet(mut b, "runner-login", "1. On ${p.target}, save the token: paste it when asked", "drip login --profile ${profile} --url ${p.server}")
+    snippet(mut b, "runner-start", "2. Start the runner in the repository", "drip runner --url ${p.server} --stream ${p.stream.as_str()} --target ${p.target} --profile ${profile}")
+    b.open("script")
+    b.raw_trusted(copy_script())
+    b.close("script")
+    b.finish()
+}
+
+// ---------------------------------------------------------------- notifications
+
+priv fn notify_section(mut b: HtmlBuf, v: Viewer, p: SettingsPage, now: u64) {
+    set_section(mut b, "notifications", "Notifications")
+    b.elem("h3", "", "On this desktop")
+    b.open("p")
+    b.attr("class", "hint")
+    b.attr("role", "status")
+    b.attr("data-desktop-say", "")
+    b.text("Desktop notifications need a browser that runs scripts.")
+    b.close("p")
+    b.open("div")
+    b.attr("class", "btn-row")
+    script_button(mut b, "Enable desktop notifications", "data-desktop-toggle", "")
+    script_button(mut b, "Test desktop notification", "data-desktop-test", "")
+    b.close("div")
+    b.open("label")
+    b.attr("class", "check")
+    b.attr("data-desktop-more", "")
+    b.flag("hidden")
+    b.void_elem("input")
+    b.attr("type", "checkbox")
+    b.attr("data-desktop-always", "")
+    b.text("Also while I look at drip")
+    b.close("label")
+    b.elem("p", "hint", "For a blocked worker, a gate that waits for you, work in review and a bot's reply, while drip is open in a tab.")
+    b.elem("h3", "", "On a phone, also when no tab is open")
+    match p.notify {
+        .Some(n) => phone_forms(mut b, v, p, n, now),
+        .None => reserved(mut b, "Phone alerts are seen and set up by"),
+    }
+    b.close("section")
+}
+
+priv fn source_text(s: SettingSource) -> str {
+    match s {
+        .Unset => "Not set",
+        .Stored => "Configured (••••)",
+        .Environment => "Configured (••••) by the server's environment",
+    }
+}
+
+/// How one service is set up, and the button that forgets what was saved here.
+priv fn source_line(mut b: HtmlBuf, v: Viewer, name: str, what: str, s: SettingSource, text: str) {
+    b.open("div")
+    b.attr("class", "set-line")
+    b.open("p")
+    b.elem("b", "", name)
+    b.text(" ")
+    b.elem("span", "muted", text)
+    b.close("p")
+    if s == .Stored {
+        form_open(mut b, SETTINGS_CLEAR_ACTION, v, "")
+        hidden_field(mut b, "what", what)
+        b.open("button")
+        b.attr("class", "btn btn--sm btn--danger")
+        b.attr("type", "submit")
+        b.attr("aria-label", "Clear ${name}")
+        b.text("Clear")
+        b.close("button")
+        b.close("form")
+    }
+    b.close("div")
+}
+
+/// An input whose stored value is never shown.
+priv fn secret_field(mut b: HtmlBuf, f: Field, s: SettingSource, example: str) {
+    b.open("div")
+    b.attr("class", "field")
+    field_label(mut b, f.id, f.label)
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("type", "password")
+    b.attr("id", f.id)
+    b.attr("name", f.name)
+    b.attr("placeholder", if s == .Unset { example } else { "•••• (leave empty to keep)" })
+    b.attr("autocomplete", "new-password")
+    b.close("div")
+}
+
+priv fn trigger(mut b: HtmlBuf, name: str, label: str, checked: bool) {
+    b.open("label")
+    b.void_elem("input")
+    b.attr("type", "checkbox")
+    b.attr("name", name)
+    b.attr("value", "1")
+    if checked { b.flag("checked") }
+    b.text(label)
+    b.close("label")
+}
+
+priv fn phone_forms(mut b: HtmlBuf, v: Viewer, p: SettingsPage, n: NotifyStatus, now: u64) {
+    said(mut b, p, .Notify, "Saved. The next alert goes by this.")
+    said(mut b, p, .Cleared, "Cleared. What the server's environment says counts again, if anything.")
+    source_line(mut b, v, "ntfy", "ntfy", n.ntfy, source_text(n.ntfy))
+    source_line(mut b, v, "Telegram", "telegram", n.telegram, source_text(n.telegram))
+    source_line(mut b, v, "Public URL", "public_url", n.public_source, n.public_url.clone() ?? "Not set: alerts carry no link")
+    form_open(mut b, SETTINGS_NOTIFY_ACTION, v, "form")
+    secret_field(mut b, fld("set-ntfy", "ntfy_url", "ntfy topic URL"), n.ntfy, "https://ntfy.sh/a-topic-nobody-guesses")
+    b.open("div")
+    b.attr("class", "form-inline")
+    secret_field(mut b, fld("set-tg-token", "telegram_token", "Telegram bot token"), n.telegram, "123456:ABC-DEF")
+    secret_field(mut b, fld("set-tg-chat", "telegram_chat_id", "Telegram chat ID"), n.telegram, "123456789")
+    b.close("div")
+    let shown: str = if n.public_source == .Stored { n.public_url.clone() ?? "" } else { "" }
+    input_field(mut b, fld("set-public", "public_url", "Public URL, for links in alerts"), shown, n.public_url.clone() ?? p.server.clone(), false)
+    b.open("fieldset")
+    b.elem("legend", "label", "Alert me about")
+    b.open("div")
+    b.attr("class", "checks")
+    trigger(mut b, "on_blocked", "Worker blocked", n.on_blocked)
+    trigger(mut b, "on_gate", "Gate ready", n.on_gate)
+    trigger(mut b, "on_review", "In-review proof", n.on_review)
+    b.close("div")
+    b.close("fieldset")
+    submit_button(mut b, "Save", "btn--primary")
+    b.close("form")
+    if n.ntfy != .Unset || n.telegram != .Unset {
+        form_open(mut b, SETTINGS_PING_ACTION, v, "set-ping")
+        submit_button(mut b, "Send test ping", "")
+        b.close("form")
+    }
+    if n.ping is .Some(r) { ping_result(mut b, r, now) }
+}
+
+priv fn ping_result(mut b: HtmlBuf, r: PingReport, now: u64) {
+    b.open("ul")
+    b.attr("class", "set-runners")
+    b.attr("role", "status")
+    for d in r.answers {
+        b.open("li")
+        b.elem("span", if d.is_ok() { "badge badge--green" } else { "badge badge--red" }, if d.is_ok() { "sent" } else { "failed" })
+        b.text("${d.service} ${d.outcome()}")
+        b.elem("span", "muted", fmt_rel(r.at, now))
+        b.close("li")
+    }
+    b.close("ul")
+}
+
+// ---------------------------------------------------------------- setup
+
+priv fn setup_section(mut b: HtmlBuf, p: SettingsPage) {
+    set_section(mut b, "setup", "Access and quick setup")
+    b.open("div")
+    b.attr("class", "btn-row")
+    for l in [(AGENTS_PATH, "People and bots: see or revoke access"), ("${AGENTS_PATH}#invite-person", "Invite a person"), (WORKSPACE_PATH, "Streams")] {
+        b.open("a")
+        b.attr("class", "btn btn--sm")
+        b.attr("href", l.0)
+        b.text(l.1)
+        b.close("a")
+    }
+    b.close("div")
+    snippet(mut b, "setup-login", "Sign in from a terminal", "drip login --url ${p.server}")
+    snippet(mut b, "setup-mcp", "Give an agent a bot of its own over MCP", "drip login --profile worker-1 --url ${p.server}\nclaude mcp add drip -- drip mcp --profile worker-1")
+    snippet(mut b, "setup-agents", "For AGENTS.md", "## Work tracking\n\nIssues live in drip at ${p.server}. Run `drip status` for what is ready and `drip show KEY` before you start.\nClaim an issue with `drip claim KEY`, record proof with `drip note KEY proof@1 -`, and close it with `drip done KEY --fence N`.")
+    b.close("section")
+}
+
+// ---------------------------------------------------------------- scripts and styles
+
+/// The `Verify log` button. The page holds forms, so it is never reloaded for news: new events only
+/// count up.
+pub fn settings_script() -> str {
+    r##"(function(){
+var app=document.querySelector('.app'),btn=document.querySelector('[data-verify]'),say=document.querySelector('[data-verify-say]');
+var count=document.querySelector('[data-events]');
+if(app){app.setAttribute('data-live-patch','settings');}
+function put(mark,text){var el=document.querySelector('['+mark+']');if(el){el.textContent=text;}}
+window.addEventListener('drip:pulse',function(ev){
+  var n=Number(ev.detail.id);
+  if(count&&ev.detail.type==='pulse'&&ev.detail.id&&n>=Number(count.textContent)){
+    count.textContent=String(n+1);put('data-head','changed since: verify to see it');put('data-root','changed since: verify to see it');
+  }
+});
+if(!btn||!say||!window.fetch)return;
+btn.hidden=false;
+btn.addEventListener('click',function(){
+  btn.disabled=true;say.textContent='Verifying\u2026';
+  fetch('/api/v1/verify-log',{credentials:'same-origin',cache:'no-store'}).then(function(r){
+    return r.json().then(function(d){if(!r.ok)throw new Error(d&&d.error&&d.error.message||'HTTP '+r.status);return d;});
+  }).then(function(d){
+    say.textContent=d.ok?'Verified: '+d.len+' events, hash chain and Merkle root intact.':'The log does not verify.';
+    if(d.ok){put('data-events',String(d.len));put('data-head',d.head);put('data-root',d.root);}
+  }).catch(function(e){say.textContent='Could not verify the log: '+e.message;}).then(function(){btn.disabled=false;});
+});
+})();
+"##
+}
+
+/// Part of every app page: desktop notifications from what `pulse_script` hears, the bell in the top
+/// bar and the buttons of `/settings`.
+///
+/// Both the browser's permission and the reader's own yes, kept in `localStorage`, are needed. A
+/// notification is for a page nobody is looking at, unless the reader asked for them always. The
+/// tabs of one browser hear the same frames and use the same tag, so the system shows one. What the
+/// reader did themselves is no news, nor is what happened long before the page came back.
+priv fn desktop_script() -> str {
+    r##"(function(){
+var OPT='drip.desktop_notify',ALWAYS='drip.desktop_notify_always',OLD=600;
+var app=document.querySelector('.app'),me=app?app.getAttribute('data-me'):'';
+var can='Notification' in window,skew=0,stuck=null;
+var bell=document.querySelector('[data-bell]'),say=document.querySelector('[data-desktop-say]');
+var toggle=document.querySelector('[data-desktop-toggle]'),test=document.querySelector('[data-desktop-test]');
+var more=document.querySelector('[data-desktop-more]'),always=document.querySelector('[data-desktop-always]');
+function get(key){try{return window.localStorage.getItem(key)==='1';}catch(x){return false;}}
+function put(key,on){try{if(on){window.localStorage.setItem(key,'1');}else{window.localStorage.removeItem(key);}}catch(x){}}
+function granted(){return can&&Notification.permission==='granted';}
+function active(){return granted()&&get(OPT);}
+function show(title,body,key,path){
+  try{
+    var n=new Notification(title,{body:body,icon:'/favicon.svg',tag:key});
+    n.addEventListener('click',function(){window.focus();n.close();if(path){window.location.assign(path);}});
+    return true;
+  }catch(x){return false;}
+}
+function tell(key,title,body){
+  if(active()&&(document.hidden||get(ALWAYS))){show(title,body,key,'/n/'+encodeURIComponent(key));}
+}
+function blocked(list){
+  var now=new Map();
+  (list||[]).forEach(function(l){if(l.state==='blocked'){now.set(l.node+' '+l.fence,l);}});
+  if(stuck){now.forEach(function(l,id){if(!stuck.has(id)&&l.holder!==me){tell(l.node,l.node+' is blocked',l.detail||'The worker needs an answer.');}});}
+  stuck=now;
+}
+window.addEventListener('drip:pulse',function(ev){
+  var d=ev.detail,f=d.data;
+  if(d.type==='snapshot'){skew=f.now-Date.now()/1000;blocked(f.live);return;}
+  if(d.type==='presence'){blocked(f.live);return;}
+  if(d.type!=='pulse'||Date.now()/1000+skew-f.at>OLD)return;
+  if(f.gate){(f.gate.awaiting||[]).forEach(function(key){tell(key,key+' waits for your decision','A gate is ready.');});}
+  if(f.actor===me)return;
+  if(f.node&&f.node.status==='in-review'){tell(f.node.node,f.node.node+' is in review','Its proof is ready to read.');}
+  if(f.note&&f.note.steered){tell(f.note.node,'New reply on '+f.note.node,'A bot answered on the issue.');}
+});
+function draw(){
+  var on=active(),denied=can&&Notification.permission==='denied';
+  if(bell){
+    bell.hidden=!can||denied;bell.setAttribute('aria-pressed',String(on));
+    bell.title=on?'Desktop notifications are on':'Turn on desktop notifications';
+  }
+  if(!say)return;
+  say.textContent=!can?'This browser has no desktop notifications. Use a phone alert instead.':
+    window.isSecureContext===false?'Desktop notifications need HTTPS, or drip on localhost.':
+    denied?'This browser blocks notifications from drip. Allow them in its settings for this site, then load the page again.':
+    on?'On in this browser.':'Off in this browser.';
+  toggle.hidden=test.hidden=!can||denied;more.hidden=!on;
+  toggle.textContent=on?'Turn off desktop notifications':'Enable desktop notifications';
+  always.checked=get(ALWAYS);
+}
+// Older browsers hand the answer to a callback and return nothing.
+function ask(then){
+  if(granted()){then();return;}
+  var done=false;
+  function answer(){if(done)return;done=true;draw();if(granted()){then();}}
+  var p=Notification.requestPermission(answer);
+  if(p&&p.then){p.then(answer,answer);}
+}
+function flip(){
+  if(active()){put(OPT,false);draw();return;}
+  ask(function(){put(OPT,true);draw();});
+}
+if(bell){bell.addEventListener('click',flip);}
+if(say){
+  toggle.addEventListener('click',flip);
+  always.addEventListener('change',function(){put(ALWAYS,always.checked);});
+  test.addEventListener('click',function(){
+    ask(function(){say.textContent=show('drip','Desktop notifications work.','drip-test','')?'Sent. If nothing showed up, look at the notification settings of your system.':'This browser cannot show notifications from a page.';});
+  });
+}
+window.addEventListener('storage',function(e){if(e.key===OPT||e.key===ALWAYS){draw();}});
+draw();
+})();
+"##
+}
+
+pub fn settings_css() -> str {
+    r##".settings{display:grid;gap:var(--s-4);max-width:860px}
+.set-section{min-width:0;scroll-margin-top:calc(var(--topbar-h) + var(--s-3))}
+.set-section>h2{margin-bottom:var(--s-4);font-size:var(--fs-4)}
+.set-section h3{margin:var(--s-5) 0 var(--s-2);font-size:var(--fs-2)}
+.set-section>h2+h3{margin-top:0}
+.set-section>.btn-row{margin-top:var(--s-4)}
+.set-section .kv dd{min-width:0;overflow-wrap:anywhere}
+.set-section .check{margin-top:var(--s-3)}
+.set-section [hidden],.bell[hidden]{display:none}
+.set-line{display:flex;align-items:center;justify-content:space-between;gap:var(--s-3);min-height:32px}
+.set-line>:first-child{min-width:0;overflow-wrap:anywhere}
+.set-line+.form{margin-top:var(--s-4)}
+.set-ping{margin-top:var(--s-3)}
+.set-snippet{margin-top:var(--s-4)}
+.set-snippet h3{margin:0;font-size:var(--fs-2)}
+.set-snippet pre{margin:var(--s-2) 0 0;font-size:var(--fs-1)}
+.set-runners{display:grid;gap:var(--s-2);margin:var(--s-3) 0 0;padding:0;list-style:none;font-size:var(--fs-1)}
+.set-runners li{display:flex;flex-wrap:wrap;align-items:center;gap:4px var(--s-3)}
+.set-runners .mono{min-width:0;overflow-wrap:anywhere}
+.bell{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;border:0;border-radius:var(--r-2);background:transparent;color:var(--muted);cursor:pointer}
+.bell:hover{background:var(--panel-2);color:var(--text)}
+.bell[aria-pressed="true"]{color:var(--cyan)}
+@media (max-width:720px){.bell{display:none}}
+"##
+}

@@ -1,0 +1,376 @@
+/// drip.server — What people set on `/settings`, the backup they download there, and who may.
+///
+/// The settings belong to this server and not to the workspace, and some are secrets. So they never
+/// enter the event log, which is append-only and read by others, nor the database, which a backup
+/// copies: they stand in a JSON file of their own beside it, readable by its owner alone. Nothing
+/// here sends a secret back: `NotifyStatus` says only whether there is one, and where it came from.
+///
+/// There is no admin. `Caller.may_configure` asks for what the kernel knows: a person, whose
+/// capability covers the workspace and carries `grant`.
+namespace drip.server
+
+@derive(Copy, Eq)
+pub enum SettingsOp {
+    Page
+    Notify
+    Clear
+    TestPing
+    Dispatch
+    RunnerToken
+    Backup
+}
+
+// ---------------------------------------------------------------------------------------------
+// The settings
+// ---------------------------------------------------------------------------------------------
+
+/// The file. What is null was not set here, and the environment or a default stands.
+@derive(std.Json)
+pub struct SettingsDoc {
+    pub ntfy_url: Option<str> = .None
+    pub telegram_token: Option<str> = .None
+    pub telegram_chat_id: Option<str> = .None
+    pub public_url: Option<str> = .None
+    pub on_blocked: bool = true
+    pub on_gate: bool = true
+    pub on_review: bool = true
+    pub harness: Option<str> = .None
+    pub target: Option<str> = .None
+}
+
+pub struct SettingsState {
+    /// What the environment says.
+    priv env: Notifier = Notifier {}
+    priv doc: SettingsDoc = SettingsDoc {}
+    /// How the last test ping went, since the start.
+    priv ping: Option<drip.web.PingReport> = .None
+}
+
+/// Where the settings of the server on database `db_path` are.
+priv fn settings_path(db_path: str) -> str { "${db_path}.settings.json" }
+
+/// `raw` read by `parse`. A refusal says what was expected and not what was given, which may be a
+/// secret.
+priv fn read_as(raw: Option<str>, parse: |str| -> Option<str>, why: str) -> Option<str> fails { ApiError } {
+    let .Some(text) = raw else { return .None }
+    let .Some(x) = parse(text) else { fail ApiError.bad(why) }
+    .Some(x)
+}
+
+/// The id of a chat: a number, or `@name` of a channel.
+priv fn chat_id(raw: str) -> Option<str> {
+    let id = raw.trim()
+    if id.is_empty() || id.len() > 100 || !is_plain(id) { .None } else { .Some(id) }
+}
+
+priv fn known_harness(raw: str) -> Option<str> {
+    for h in drip.web.HARNESSES { if h == raw { return .Some(h.clone()) } }
+    .None
+}
+
+/// A machine's name as it may stand in a command and in the name of a profile.
+priv fn machine_name(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 48 || !std.text.is_ascii_alnum(t.byte(0)) { return .None }
+    for i in 0..t.len() {
+        let ch = t.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != '.' && ch != '_' && ch != '-' { return .None }
+    }
+    .Some(t)
+}
+
+priv const TARGET_RULE: str = "a target is 1 to 48 letters, digits, '.', '_' or '-', starting with a letter or digit"
+
+/// `d` with every value read as what it has to be.
+priv fn SettingsDoc.parsed(d: SettingsDoc) -> SettingsDoc fails { ApiError } {
+    if d.telegram_token.is_some() != d.telegram_chat_id.is_some() { fail ApiError.bad("the Telegram bot token and chat ID must be set together") }
+    SettingsDoc {
+        ntfy_url: read_as(d.ntfy_url, web_url, "the ntfy address must be an http(s) URL")?,
+        telegram_token: read_as(d.telegram_token, bot_token, "that is not a Telegram bot token")?,
+        telegram_chat_id: read_as(d.telegram_chat_id, chat_id, "that is not a Telegram chat ID")?,
+        public_url: read_as(d.public_url, base_url, "the public URL must be an http(s) URL")?,
+        on_blocked: d.on_blocked, on_gate: d.on_gate, on_review: d.on_review,
+        harness: read_as(d.harness, known_harness, "the harness must be one of ${std.text.join([h.clone() for h in drip.web.HARNESSES], ", ")}")?,
+        target: read_as(d.target, machine_name, TARGET_RULE)?,
+    }
+}
+
+/// Reads the file at `path`; without one nothing is set.
+priv fn load_settings(path: str) -> SettingsDoc needs { std.sys.Fs } fails { ServeError } {
+    if !(std.sys.Fs.exists(path) ?? true) { return SettingsDoc {} }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ServeError.Workspace { why: "cannot read ${path}" } }
+    // What is wrong with it may quote a secret.
+    let doc = std.json.decode<SettingsDoc>(text) catch { _ => fail ServeError.Workspace { why: "${path} does not hold the settings of a drip server; mend it or move it away" } }
+    doc.parsed() catch { e => fail ServeError.Workspace { why: "${path}: ${e.message}" } }
+}
+
+/// Where alerts go now: what was set here, and for the rest what the environment says.
+pub fn SettingsState.notifier(x: SettingsState) -> Notifier {
+    let n = x.env.clone()
+    if x.doc.ntfy_url is .Some(u) { n.ntfy = .Some(u.clone()) }
+    if x.doc.public_url is .Some(u) { n.public_url = .Some(u.clone()) }
+    if x.doc.telegram_token is .Some(token) && x.doc.telegram_chat_id is .Some(id) {
+        let t = n.telegram.clone() ?? Telegram { token: "", chat_id: "" }
+        n.telegram = .Some(Telegram { token: token.clone(), chat_id: id.clone(), ..t })
+    }
+    n
+}
+
+/// Whether people want alerts of `kind`.
+pub fn SettingsState.wants(x: SettingsState, kind: AlertKind) -> bool {
+    match kind {
+        .Blocked => x.doc.on_blocked,
+        .Gate => x.doc.on_gate,
+        .Review => x.doc.on_review,
+    }
+}
+
+/// What the Run form starts with.
+pub fn SettingsState.dispatch(x: SettingsState) -> drip.web.DispatchDefaults {
+    let usual = drip.web.DispatchDefaults {}
+    drip.web.DispatchDefaults { harness: x.doc.harness.clone() ?? usual.harness.clone(), target: x.doc.target.clone() ?? usual.target.clone() }
+}
+
+priv fn source_of(stored: bool, from_env: bool) -> drip.web.SettingSource { if stored { .Stored } else if from_env { .Environment } else { .Unset } }
+
+pub fn SettingsState.status(x: SettingsState) -> drip.web.NotifyStatus {
+    drip.web.NotifyStatus {
+        ntfy: source_of(x.doc.ntfy_url.is_some(), x.env.ntfy.is_some()),
+        telegram: source_of(x.doc.telegram_token.is_some(), x.env.telegram.is_some()),
+        public_url: x.notifier().public_url,
+        public_source: source_of(x.doc.public_url.is_some(), x.env.public_url.is_some()),
+        on_blocked: x.doc.on_blocked, on_gate: x.doc.on_gate, on_review: x.doc.on_review,
+        ping: x.ping.clone(),
+    }
+}
+
+/// Takes `doc` for the settings from now on.
+priv fn ServerState.adopt(mut s: ServerState, doc: SettingsDoc) {
+    s.settings.doc = doc.clone()
+    let on = s.settings.notifier().is_on()
+    // What came up while nobody was to be told is no news later.
+    if on != s.alerts.on { s.alerts = AlertState { on } }
+}
+
+/// Starts from what the environment and the file say.
+pub fn ServerHandle.configure(h: view ServerHandle, env: Notifier, doc: SettingsDoc) {
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState =>
+        s.settings.env = env.clone()
+        s.adopt(doc)
+    })
+}
+
+/// Where alerts go now.
+pub fn ServerHandle.notifier(h: view ServerHandle) -> Notifier { Shared.with_mutex<ServerState, Notifier>(h.state, { mut s: ServerState => s.settings.notifier() }) }
+
+/// Writes `doc` to `path`, and then goes by it. A new file is readable by its owner alone.
+priv fn ServerState.store_settings(mut s: ServerState, path: str, doc: SettingsDoc) needs { std.sys.Fs } fails { ApiError } {
+    let good = doc.parsed()?
+    std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(std.json.encode<SettingsDoc>(good)))) catch {
+        e => fail ApiError.of(500, "storage_error", "the settings could not be written: ${e.kind}"),
+    }
+    s.adopt(good)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who may
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `c` may configure the server: a person whose capability covers the workspace and carries
+/// `grant`.
+priv fn ServerState.may_configure(s: ServerState, c: Caller) -> bool {
+    c.eff.scope.is_everywhere() && c.eff.rights.has(.Grant) && s.engine.state().principal(c.eff.holder) is .Some(p) && !p.is_bot()
+}
+
+/// The caller of `req`, if they may configure the server.
+priv fn ServerState.configurer(s: ServerState, req: http.Request) -> Caller needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    if !s.may_configure(c) { fail ApiError.forbidden("only a person with the grant right on the whole workspace may do this") }
+    c
+}
+
+/// The caller and the fields of a form of `/settings`.
+priv fn ServerState.settings_form(s: ServerState, req: http.Request) -> (Caller, Vec<(str, str)>) needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.configurer(req)?
+    let form = form_of(req)?
+    c.check_csrf(value_of(form, "_csrf"))?
+    (c, form)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The page, and minting a runner
+// ---------------------------------------------------------------------------------------------
+
+/// What `DripApp` answers by itself. The rest needs `DripApp.Settings`.
+pub fn ServerState.answer_settings(mut s: ServerState, op: SettingsOp, req: http.Request) -> http.Response
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    match op {
+        .Page => match move (try s.settings_page(req)) {
+            .Ok(r) => r,
+            .Err(e) => if e.status == 401 { redirect(drip.web.with_next(drip.web.SIGNIN_PATH, target_of(req))) } else { error_page(e) },
+        },
+        .RunnerToken => page_or_error(try s.mint_runner(req)),
+        _ => {
+            let e = match try s.configurer(req) {
+                .Ok(_) => ApiError.of(501, "not_available", "this server keeps no settings"),
+                .Err(x) => x.clone(),
+            }
+            if op is .Backup { error_json(e) } else { error_page(e) }
+        },
+    }
+}
+
+priv fn ServerState.settings_page(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    if http.Form.get_cloned(q, "at") is .Some(_) { fail ApiError.of(501, "not_implemented", "the settings only show the present") }
+    s.sync_events()?
+    let now = drip.engine.Clock.now()
+    let st = s.engine.state()
+    let whole = read_unscoped(c.eff.scope)
+    let page = drip.web.SettingsPage {
+        server: origin_of(req), version: server_version(), events: st.seq(), head: st.head().to_hex(), root: st.root().to_hex(), may_verify: whole,
+        dispatch: s.settings.dispatch(), notify: if s.may_configure(c) { .Some(s.settings.status()) } else { .None },
+        notice: drip.web.SettingsNotice.parse(value_of(q, "done") ?? ""),
+    }
+    if whole { return html(200, drip.web.render_settings(st, s.engine.blobs(), s.event_log, c.viewer(), page, now)) }
+    let reach = drip.state.Reach.of(st, c.eff)
+    let proj = st.project(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE)
+    let events: Vec<drip.event.LogEvent> = [e.clone() for e in s.event_log if reach.sees_event(st, s.engine.blobs(), e)]
+    html(200, drip.web.render_settings(proj, s.engine.blobs(), events, c.viewer(), page, now))
+}
+
+/// Spawns a bot for `drip runner` on one machine, which may hand out bots of its own but none that
+/// can do so again.
+priv fn ServerState.mint_runner(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let (c, form) = s.settings_form(req)?
+    // A machine that nobody looks after any more loses its access by itself.
+    if value_of(form, "ttl_hours") is .None { form.push(("ttl_hours", "${drip.web.RUNNER_TTL_HOURS}")) }
+    let now = drip.engine.Clock.now()
+    let stream = read_stream(s.engine.state(), c.eff.scope, stream_key(value_of(form, "stream") ?? "")?)?.key
+    let .Some(target) = machine_name(value_of(form, "target") ?? "") else { fail ApiError.bad(TARGET_RULE) }
+    let ask = GrantAsk {
+        display: title_of("${target}-runner")?, scope: .Some(drip.ocap.CapScope.stream_only(stream)),
+        rights: drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true }, max_bot_depth: 1, ttl: typed_ttl(form, c, now)?,
+    }
+    let request = ask.request(c.eff, .BotSpawn, now)?
+    let doc = s.apply(c, .None, .SpawnBot { display: ask.display.clone(), request: request.clone() })?
+    let pass = drip.web.RunnerPass { token: doc.token ?? "", server: origin_of(req), stream, target, expires_at: request.expires_at }
+    secret_card("Runner token", drip.web.runner_minted_body(pass, now))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changing the settings
+// ---------------------------------------------------------------------------------------------
+
+priv fn settings_saved(n: drip.web.SettingsNotice) -> http.Response { redirect("${drip.web.SETTINGS_PATH}?done=${n.name()}#${n.section()}") }
+
+/// Field `name`, or `was` when it is empty.
+priv fn given_or(form: [(str, str)], name: str, was: Option<str>) -> Option<str> {
+    let v = value_of(form, name)
+    if v is .None { was.clone() } else { v }
+}
+
+/// The notification form. A secret left empty stays as it is, since the page cannot show it; the
+/// public URL is shown, so an empty one is taken out.
+priv fn ServerState.save_notify(mut s: ServerState, path: str, req: http.Request) -> http.Response needs { std.sys.Fs, drip.engine.Clock } fails { ApiError } {
+    let (_c, form) = s.settings_form(req)?
+    let was = s.settings.doc.clone()
+    let doc = SettingsDoc {
+        ntfy_url: given_or(form, "ntfy_url", was.ntfy_url),
+        telegram_token: given_or(form, "telegram_token", was.telegram_token),
+        telegram_chat_id: given_or(form, "telegram_chat_id", was.telegram_chat_id),
+        public_url: value_of(form, "public_url"),
+        on_blocked: value_of(form, "on_blocked") is .Some(_), on_gate: value_of(form, "on_gate") is .Some(_), on_review: value_of(form, "on_review") is .Some(_),
+        ..was
+    }
+    s.store_settings(path, doc)?
+    settings_saved(.Notify)
+}
+
+priv fn ServerState.clear_setting(mut s: ServerState, path: str, req: http.Request) -> http.Response needs { std.sys.Fs, drip.engine.Clock } fails { ApiError } {
+    let (_c, form) = s.settings_form(req)?
+    let doc = s.settings.doc.clone()
+    match value_of(form, "what") ?? "" {
+        "ntfy" => doc.ntfy_url = .None,
+        "telegram" => {
+            doc.telegram_token = .None
+            doc.telegram_chat_id = .None
+        },
+        "public_url" => doc.public_url = .None,
+        _ => fail ApiError.bad("what to clear must be 'ntfy', 'telegram' or 'public_url'"),
+    }
+    s.store_settings(path, doc)?
+    settings_saved(.Cleared)
+}
+
+priv fn ServerState.save_dispatch(mut s: ServerState, path: str, req: http.Request) -> http.Response needs { std.sys.Fs, drip.engine.Clock } fails { ApiError } {
+    let (_c, form) = s.settings_form(req)?
+    s.store_settings(path, SettingsDoc { harness: value_of(form, "harness"), target: value_of(form, "target"), ..s.settings.doc.clone() })?
+    settings_saved(.Dispatch)
+}
+
+/// Sends a test alert, and notes what the services answered for the page to show. The state is not
+/// locked while they are asked.
+priv fn test_ping(h: view ServerHandle, req: http.Request) -> http.Response needs { http.Client, drip.engine.Clock } fails { ApiError } {
+    let asked: Result<Notifier, ApiError> = Shared.with_mutex<ServerState, Result<Notifier, ApiError>>(h.state, { mut s: ServerState =>
+        try {
+            let _ = s.settings_form(req)?
+            s.settings.notifier()
+        }
+    })
+    let to = asked?
+    if !to.is_on() { fail ApiError.bad("set up ntfy or Telegram first") }
+    let report = drip.web.PingReport { at: drip.engine.Clock.now(), answers: to.send(test_alert()) }
+    Shared.with_mutex<ServerState, ()>(h.state, { mut s: ServerState => s.settings.ping = .Some(report.clone()) })
+    settings_saved(.Ping)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The backup
+// ---------------------------------------------------------------------------------------------
+
+/// A copy of the database as of now, made and verified in a file of its own, which is gone again
+/// when this returns. The settings are not in it.
+priv fn take_backup(db_path: str) -> Vec<u8> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let file = "${db_path}.download"
+    // What a server that died while it made one left behind.
+    std.sys.Fs.remove_tree(file) catch { e => fail no_backup("${e.kind}") }
+    defer std.sys.Fs.remove_tree(file) ?? ()
+    let _ = drip.store.backup_to(file) catch { e => fail no_backup(e.why) }
+    std.sys.Fs.read(file) catch { e => fail no_backup("${e.kind}") }
+}
+
+priv fn no_backup(why: str) -> ApiError { ApiError.of(500, "storage_error", "the backup could not be made: ${why}") }
+
+priv fn backup_answer(h: view ServerHandle, db_path: str, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, drip.engine.Clock } fails { ApiError } {
+    let asked: Result<Caller, ApiError> = Shared.with_mutex<ServerState, Result<Caller, ApiError>>(h.state, { mut s: ServerState => try s.configurer(req) })
+    let _ = asked?
+    http.Response.bytes(200, take_backup(db_path)?)
+        .with_content_type("application/x-sqlite3")
+        .with_header("Content-Disposition", "attachment; filename=\"drip-backup.db\"")
+}
+
+/// `DripApp`, plus the settings and the backup of the server on `db_path`. Its `http.Client` is for
+/// the test ping, which goes where a person said, maybe to a machine of their own network.
+pub layer DripApp.Settings(h: view ServerHandle, db_path: str): http.App
+    needs { http.App, http.Client, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, drip.engine.Clock } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(.Settings(op)) = matched(req) else { return http.App.handle(mut req) }
+        let path = settings_path(db_path)
+        match op {
+            .Page | .RunnerToken => http.App.handle(mut req),
+            .Backup => match move (try backup_answer(h, db_path, req)) {
+                .Ok(r) => guarded(r),
+                .Err(e) => guarded(error_json(e)),
+            },
+            .TestPing => guarded(page_or_error(try test_ping(h, req))),
+            .Notify => guarded(Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => page_or_error(try s.save_notify(path, req)) })),
+            .Clear => guarded(Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => page_or_error(try s.clear_setting(path, req)) })),
+            .Dispatch => guarded(Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState => page_or_error(try s.save_dispatch(path, req)) })),
+        }
+    }
+    ..
+}

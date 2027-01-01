@@ -1,0 +1,332 @@
+/// `/settings` and the backup over the real router: who may, what is kept and where, and that no
+/// secret comes back out.
+namespace drip.server
+
+/// The id of the form fields no response and no event may ever repeat.
+priv const SECRETS: [str; 3] = ["s3cret-topic", "77:s3cret_token", "4242424242"]
+
+priv const NOTIFY_FORM: str = "ntfy_url=https%3A%2F%2Fntfy.example%2Fs3cret-topic&telegram_token=77%3As3cret_token&telegram_chat_id=4242424242&public_url=https%3A%2F%2Fdrip.example%2F&on_blocked=1&on_gate=1&on_review=1"
+
+priv fn tells(text: str) -> bool { SECRETS.any { x => text.contains(x) } }
+
+/// Whether `text` stands somewhere in `bytes`.
+priv fn holds(bytes: [u8], text: str) -> bool {
+    let want = std.bytes.of_str(text)
+    if bytes.len() < want.len() { return false }
+    for i in 0..bytes.len() - want.len() + 1 { if bytes[i] == want[0] && bytes[i..i + want.len()] == want { return true } }
+    false
+}
+
+/// Every path of `/settings/*`, with a form it would take.
+priv fn setting_forms() -> Vec<(str, str)> {
+    [
+        (drip.web.SETTINGS_NOTIFY_ACTION, NOTIFY_FORM), (drip.web.SETTINGS_CLEAR_ACTION, "what=ntfy"), (drip.web.SETTINGS_PING_ACTION, ""),
+        (drip.web.SETTINGS_DISPATCH_ACTION, "harness=codex&target=bazzite"), (drip.web.SETTINGS_RUNNER_ACTION, "stream=ENG&target=bazzite"),
+    ]
+}
+
+/// Sends `body` to `path` as the session `cookie`, with its anti-forgery token.
+priv fn submit(path: str, cookie: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let csrf = csrf_in(page("/settings", cookie)?)
+    form(path, cookie, "_csrf=${drip.web.url_encode(csrf)}&${body}")?
+}
+
+test "only a person with grant on the whole workspace may change settings, mint a runner or take a backup" {
+    provide { std.sys.Host } {
+        provide { MediaKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-settings-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let (h, root) = founded()?
+            defer h.release()
+            provide { http.Client.Stub(nobody()), DripApp(h), DripApp.Settings(h, db), http.Call.Loopback } {
+                plant_tree(root)?
+                let all = "\"read\",\"write\",\"claim\",\"spawn_issue\",\"spawn_bot\",\"grant\""
+                let others = [
+                    // A bot with all there is to have, then people without grant or without the workspace.
+                    bot(root, "mighty", "*", all, 3)?.token ?? "",
+                    invited(root, "Plain", "*", "\"read\",\"write\",\"claim\",\"spawn_bot\"")?.0,
+                    invited(root, "Local", "stream:ENG", all)?.0,
+                ]
+                let before = log_len(root)?
+                for token in others {
+                    assert !token.is_empty()
+                    let cookie = signed_in(token)?
+                    let seen = page("/settings", cookie)?
+                    assert seen.status == 200
+                    assert seen.text.contains("Server health") && seen.text.contains("drip login --url http://local")
+                    assert !seen.text.contains("action=\"/settings") && !seen.text.contains(drip.web.BACKUP_PATH)
+                    for f in setting_forms() {
+                        assert submit(f.0, cookie, f.1)?.status == 403
+                        assert api_form(f.0, token, f.1)? == 403
+                    }
+                    assert api(.Get, "/backup", token, "")?.status == 403
+                }
+                assert log_len(root)? == before && !std.sys.Fs.exists(settings_path(db))?
+
+                // The one who may still needs the token of their own forms.
+                let cookie = signed_in(root)?
+                for f in setting_forms() { assert form(f.0, cookie, f.1)?.status == 403 }
+                assert !std.sys.Fs.exists(settings_path(db))?
+                assert page("/settings", cookie)?.text.contains("href=\"${drip.web.BACKUP_PATH}\"")
+            }
+        }
+    }
+}
+
+/// Stands in for a network that nothing here may call.
+priv fn nobody() -> http.ClientStubConfig { http.ClientStubConfig.empty() }
+
+/// The status of a form sent with a bearer token.
+priv fn api_form(path: str, token: str, body: str) -> u16 needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post("http://local${path}").with_text_body(body).with_header("Content-Type", "application/x-www-form-urlencoded")?.with_bearer(token)?
+    http.Call.execute(req)?.status
+}
+
+test "saved secrets stay in a private file, out of every page and of the log, and count at once" {
+    provide { std.sys.Host } {
+        provide { MediaKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-settings-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let (h, root) = founded()?
+            defer h.release()
+            h.configure(Notifier { public_url: .Some("https://env.example") }, SettingsDoc {})
+            provide { http.Client.Stub(nobody()), DripApp(h), DripApp.Settings(h, db), http.Call.Loopback } {
+                plant_tree(root)?
+                let cookie = signed_in(root)?
+                let first = page("/settings", cookie)?.text
+                assert first.contains("Not set") && !first.contains("Send test ping") && !h.notifier().is_on()
+                let before = log_len(root)?
+
+                let r = submit(drip.web.SETTINGS_NOTIFY_ACTION, cookie, NOTIFY_FORM)?
+                assert r.status == 303 && r.location == "/settings?done=notify#notifications"
+                let n = h.notifier()
+                assert n.ntfy == .Some("https://ntfy.example/s3cret-topic") && n.public_url == .Some("https://drip.example")
+                assert n.telegram is .Some(t) && t.token == "77:s3cret_token" && t.chat_id == "4242424242"
+
+                // The page says only that they are there, also to whoever set them.
+                let after = page("/settings?done=notify", cookie)?.text
+                assert after.contains("Configured (••••)") && after.contains("Saved.") && after.contains("Send test ping") && !tells(after)
+                for path in ["/log", "/control", "/agents", "/n/ENG-4", "/s/ENG/board"] { assert !tells(page(path, cookie)?.text) }
+                for path in ["/log", "/verify-log", "/pulse", "/whoami", "/agents"] { assert !tells(api(.Get, path, root, "")?.text) }
+                // Nothing was logged, and nothing is in the store that a backup copies.
+                assert log_len(root)? == before
+                let bytes = sql.sqlite.Sqlite.export_bytes()?
+                for x in SECRETS { assert !holds(bytes, x) }
+                // No one else on the machine can read the file.
+                assert (std.sys.Fs.stat(settings_path(db))?.mode & 0o077) == 0
+                assert load_settings(settings_path(db))?.telegram_token == .Some("77:s3cret_token")
+
+                // An empty secret keeps the one there is; an empty box turns an alert off.
+                assert submit(drip.web.SETTINGS_NOTIFY_ACTION, cookie, "ntfy_url=&public_url=&on_gate=1")?.status == 303
+                assert h.notifier().ntfy == .Some("https://ntfy.example/s3cret-topic") && h.notifier().public_url == .Some("https://env.example")
+                let kept = load_settings(settings_path(db))?
+                assert !kept.on_blocked && kept.on_gate && !kept.on_review
+
+                // A refusal does not repeat what it refuses, and changes nothing.
+                for bad in ["ntfy_url=ftp%3A%2F%2Fs3cret-topic", "telegram_token=s3cret-topic%2F..%2Fx", "public_url=s3cret-topic"] {
+                    let no = submit(drip.web.SETTINGS_NOTIFY_ACTION, cookie, bad)?
+                    assert no.status == 400 && !tells(no.text)
+                }
+                for what in ["ntfy", "telegram"] { assert submit(drip.web.SETTINGS_CLEAR_ACTION, cookie, "what=${what}")?.status == 303 }
+                assert !h.notifier().is_on() && !tells(std.sys.Fs.read_text(settings_path(db))?)
+                assert submit(drip.web.SETTINGS_PING_ACTION, cookie, "")?.status == 400
+            }
+        }
+    }
+}
+
+test "what was set here wins over the environment, field by field" {
+    let env = Notifier { ntfy: .Some("https://env.example/t"), telegram: .Some(Telegram { token: "1:env", chat_id: "1", api: "http://mock" }) }
+    let x = SettingsState { env, doc: SettingsDoc { telegram_token: .Some("2:set"), telegram_chat_id: .Some("2"), on_gate: false } }
+    let n = x.notifier()
+    assert n.ntfy == .Some("https://env.example/t") && n.telegram is .Some(t) && t.token == "2:set" && t.chat_id == "2" && t.api == "http://mock"
+    assert x.wants(.Blocked) && !x.wants(.Gate) && x.wants(.Review)
+    let s = x.status()
+    assert s.ntfy == .Environment && s.telegram == .Stored && s.public_source == .Unset
+}
+
+test "an alert that was turned off does not ring, and turning alerts on tells no old news" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let env = Notifier { ntfy: .Some("https://ntfy.example/t") }
+            h.configure(env, SettingsDoc { on_review: false })
+            assert due(h).is_empty()
+            put_status("ENG-3", root, "in-review")?
+            assert due(h).is_empty()
+            h.configure(env, SettingsDoc {})
+            put_status("ENG-3", root, "todo")?
+            put_status("ENG-3", root, "in-review")?
+            assert due(h) == ["ENG-3 is ready for review"]
+        }
+    }
+}
+
+/// Runs the mock phone on the server that comes through `handed`, until it is shut down.
+priv fn serve_phone(handed: view std.sync.Channel<http.BoundServer>, got: view Shared<Mutex<Vec<str>>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(server) = try handed.recv() else { return false }
+    provide { MockPhone(got, 202) } {
+        provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let ran: Option<()> = try server.run()
+            ran is .Some(_)
+        }
+    }
+}
+
+/// Sends a ping to the phone at `base`, and one to where nothing listens.
+priv fn ping_twice(root: str, base: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let cookie = signed_in(root)?
+    let topic = drip.web.url_encode("${base}/topic")
+    assert submit(drip.web.SETTINGS_NOTIFY_ACTION, cookie, "ntfy_url=${topic}&public_url=https%3A%2F%2Fdrip.example&on_gate=1")?.status == 303
+    let r = submit(drip.web.SETTINGS_PING_ACTION, cookie, "")?
+    assert r.status == 303 && r.location == "/settings?done=ping#notifications"
+    let shown = page("/settings?done=ping", cookie)?.text
+    assert shown.contains("ntfy answered HTTP 202") && !shown.contains("/topic") && !shown.contains(base)
+    assert submit(drip.web.SETTINGS_NOTIFY_ACTION, cookie, "ntfy_url=http%3A%2F%2F127.0.0.1%3A1%2Fs3cret-topic")?.status == 303
+    assert submit(drip.web.SETTINGS_PING_ACTION, cookie, "")?.status == 303
+    let dead = page("/settings", cookie)?.text
+    assert dead.contains("ntfy could not be reached") && !tells(dead) && !dead.contains("127.0.0.1")
+}
+
+test "a test ping reaches the phone, and the page says what it answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { MediaKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-settings-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let (h, root) = founded()?
+            defer h.release()
+            let got = Shared.new_mutex<Vec<str>>([])
+            defer Shared.release_mutex(move got)
+            let (bound, running) = http.BoundServer.bind(listen_config(http.LOOPBACK, 0))?
+            defer running.release()
+            let base = "http://127.0.0.1:${bound.port()}"
+            let theirs = running.share()
+            defer theirs.release()
+            let handed = std.sync.Channel.new<http.BoundServer>(1)
+            defer std.sync.Channel.close_drain(move handed, { move x: http.BoundServer => x.close() })
+            match handed.try_send(move bound) {
+                .Ok(_) => {},
+                .Err(.Closed(b)) => b.close(),
+                .Err(.Full(b)) => b.close(),
+            }
+            scope {
+                let phone = fork { serve_phone(handed, got) }
+                let went: Option<()> = try {
+                    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                        provide { DripApp(h), DripApp.Settings(h, db), http.Call.Loopback } { ping_twice(root, base)? }
+                    }
+                }
+                theirs.shutdown()
+                assert std.tasks.Task.join(move phone) is .Ok(true)
+                assert went is .Some(_)
+            }
+            let heard = Shared.with_mutex<Vec<str>, Vec<str>>(got, { mut v: Vec<str> => v.clone() })
+            assert heard.len() == 1 && heard[0].starts_with("0 drip test alert https://drip.example/settings ")
+        }
+    }
+}
+
+test "the backup is a database of its own that holds the whole log" {
+    provide { std.sys.Host } {
+        provide { MediaKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-settings-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let at = std.r#test.TempDir.path(dir)
+            let db = std.path.join(at, "w.db")
+            let (h, root) = founded()?
+            defer h.release()
+            provide { http.Client.Stub(nobody()), DripApp(h), DripApp.Settings(h, db), http.Call.Loopback } {
+                plant_tree(root)?
+                let r = http.Call.execute(http.ClientRequest.get("http://local${drip.web.BACKUP_PATH}").with_bearer(root)?.with_max_response_bytes(8_388_608))?
+                assert r.status == 200 && r.header("content-type") == .Some("application/x-sqlite3")
+                assert r.header("content-disposition") == .Some("attachment; filename=\"drip-backup.db\"")
+                let bytes = r.bytes()
+                assert bytes[..16] == b"SQLite format 3\x00"
+                // The temporary file is gone, and a second download works.
+                assert std.sys.Fs.list(at)?.is_empty()
+                assert http.Call.execute(http.ClientRequest.get("http://local${drip.web.BACKUP_PATH}").with_bearer(root)?.with_max_response_bytes(8_388_608))?.status == 200
+                let copy = std.path.join(at, "copy.db")
+                std.sys.Fs.write(copy, std.slice.to_vec(bytes))?
+                let events: i64 = provide { sql.sqlite.Open(copy, .{}) } { sql"SELECT COUNT(*) FROM events".scalar<i64>()? }
+                assert events.to_u64() == log_len(root)?
+            }
+        }
+    }
+}
+
+test "a minted runner gets one stream, one more level of bots and thirty days" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let r = submit(drip.web.SETTINGS_RUNNER_ACTION, cookie, "stream=ENG&target=bazzite")?
+            assert r.status == 200
+            assert r.text.contains("drip runner --url http://local --stream ENG --target bazzite --profile bazzite-runner")
+            let token = between(r.text, "id=\"pass-token\">", "</pre>")
+            let me = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", token, "")?.text)?
+            assert me.scope == "stream:ENG" && me.max_bot_depth == 1 && me.expires_at is .Some(t) && t == drip.engine.Clock.now() + 720 * 3600
+            // It can hand out a worker, and that one nothing more; nor can it reach the settings.
+            let worker = bot(token, "w", "subtree:ENG-4", "\"read\",\"claim\"", 0)?
+            assert worker.token is .Some(_)
+            assert api(.Get, "/backup", token, "")?.status == 403
+            assert page("/settings", cookie)?.text.contains("bazzite-runner")
+            for bad in ["stream=ENG&target=a%20b", "stream=ENG", "stream=NOPE&target=x"] { assert submit(drip.web.SETTINGS_RUNNER_ACTION, cookie, bad)?.status >= 400 }
+        }
+    }
+}
+
+test "the Run form starts with the saved harness and machine" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            h.configure(Notifier {}, SettingsDoc { harness: .Some("codex"), target: .Some("bazzite") })
+            let run = between(page("/n/ENG-4", signed_in(root)?)?.text, "data-dispatch", "</form>")
+            assert run.contains("value=\"codex\" selected") && run.contains("name=\"target\" value=\"bazzite\"")
+        }
+    }
+}
+
+test "a settings file that cannot be read stops the start and is not quoted" {
+    provide { std.sys.MemFs } {
+        assert load_settings("/w.json")?.ntfy_url is .None
+        for bad in ["{\"ntfy_url\":\"s3cret-topic\"}", "{\"telegram_token\":\"77:s3cret_token\"}", "s3cret-topic"] {
+            std.sys.Fs.write("/w.json", std.slice.to_vec(std.bytes.of_str(bad)))?
+            assert (try load_settings("/w.json")) is .Err(.Workspace { why }) && why.contains("/w.json") && !tells(why)
+        }
+    }
+}
+
+test "a frame says that a bot answered a person, and not what" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let token = bot(root, "w", "stream:ENG", "\"read\",\"write\"", 0)?.token ?? ""
+            let say = "{\"schema\":\"comment@1\",\"body\":\"hello there\"}"
+            let quiet = noted(h, token, say)?
+            assert quiet is .Some(n) && n.node == "ENG-4" && !n.steered
+            assert noted(h, root, say)? is .None
+            assert noted(h, token, say)? is .Some(n) && n.steered
+        }
+    }
+}
+
+/// What the frame of a block that `by` adds to ENG-4 says of it.
+priv fn noted(h: view ServerHandle, by: str, body: str) -> Option<NoteBeat>
+    needs { http.Call, drip.engine.EventStore } fails { http.ClientError, http.InvalidHeader } {
+    assert api(.Post, "/nodes/ENG-4/blocks", by, body)?.status == 201
+    Shared.with_mutex<ServerState, Option<NoteBeat>>(h.state, { mut s: ServerState =>
+        if (try s.sync_events()).is_err() { return .None }
+        note_beat(s.engine.state(), s.event_log[s.event_log.len() - 1])
+    })
+}
