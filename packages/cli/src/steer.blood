@@ -1,0 +1,165 @@
+/// drip.cli — `drip run --on-message`: hands what people write on an issue to whoever works on it.
+///
+/// While the command of `drip run` runs, a second task holds one `GET /api/v1/wait` open on the
+/// issue. Each `comment@1` or `decision@1` that someone else adds runs the message command once.
+/// Nothing here can stop the command that holds the lease: what goes wrong is a warning.
+namespace drip.cli
+
+/// Where `drip run` finds the message command when `--on-message` is not given.
+priv const ON_MESSAGE_ENV: str = "DRIP_ON_MESSAGE"
+
+/// What the names of the variables that describe a message start with.
+priv const MESSAGE_ENV: str = "DRIP_MESSAGE_"
+
+/// How long one message command may take. The messages after it wait until it is done.
+priv const MESSAGE_LIMIT_SECS: u64 = 120
+
+/// The longest pause before asking a server again that did not answer, in seconds.
+priv const LONGEST_RETRY: u64 = 30
+
+/// What to run for each message, and where the watch begins.
+priv struct MessageHook {
+    key: str
+    cmd: str
+    /// The environment and directory of the command that works on the issue.
+    env: Vec<(str, str)>
+    cwd: str
+    /// The principal that holds the lease, whose own notes are no message to it.
+    me: str
+    /// The event that granted the lease. Only what came after it counts.
+    from: u64
+}
+
+/// The message command `inv` or the environment names, if any.
+priv fn message_command(inv: Invocation) -> Option<str> needs { std.sys.Env } fails { CliError } {
+    let .Some(raw) = inv.value("--on-message") else { return std.sys.Env.var_non_empty(ON_MESSAGE_ENV) }
+    if raw.trim().is_empty() { fail CliError.usage("--on-message must not be empty") }
+    .Some(raw)
+}
+
+/// Whether `b` is a message for the holder `me` that came after event `after`.
+priv fn is_message(b: drip.server.BlockDoc, me: str, after: u64) -> bool {
+    b.seq > after && b.author != me && !b.redacted && b.body is .Some(_) && (b.schema == "comment@1" || b.schema == "decision@1")
+}
+
+/// The environment of the command that handles `b`. The message is only ever data here: no shell
+/// reads it as code.
+priv fn message_env(hook: MessageHook, b: drip.server.BlockDoc, author: str) -> Vec<str> {
+    let out: Vec<str> = ["${v.0}=${v.1}" for v in hook.env if !v.0.starts_with(MESSAGE_ENV)]
+    // A variable cannot hold a NUL. Stdin has the text as it is.
+    let text = b.body ?? ""
+    out.push("${MESSAGE_ENV}SEQ=${b.seq}")
+    out.push("${MESSAGE_ENV}AUTHOR=${author}")
+    out.push("${MESSAGE_ENV}SCHEMA=${b.schema}")
+    out.push("${MESSAGE_ENV}TEXT=${std.text.replace(text, "\0", "")}")
+    out
+}
+
+/// Runs the message command for `b`, and returns what went wrong, if anything. It ends early when
+/// the command that holds the lease does.
+priv fn deliver(hook: MessageHook, b: drip.server.BlockDoc, author: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", hook.cmd.clone()]
+    cmd.cwd = hook.cwd.clone()
+    cmd.env = .Some(message_env(hook, b, author))
+    cmd.timeout_ns = MESSAGE_LIMIT_SECS * NANOS
+    // Stdout belongs to the command that runs. In a group of its own, all it started ends with it.
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { e => return .Some("it did not start: ${e.kind}") }
+    // It need not read its stdin. Any other trouble shows in how it ends.
+    child.write_all(std.bytes.of_str(b.body ?? "")) ?? ()
+    child.close_stdin()
+    loop {
+        match try child.wait_within(SLICE_NS) {
+            .Ok(.Some(_)) => {
+                let exit = child.close_exit() catch { e => return .Some("lost track of it: ${e.kind}") }
+                let status = status_of(exit)
+                return if status == 0 { .None } else { .Some("it ended with status ${status}") }
+            },
+            .Ok(.None) => if std.tasks.scope_cancelled() {
+                child.abort()
+                return .None
+            },
+            .Err(e) => {
+                child.abort()
+                return .Some(if e.kind is .TimedOut { "it took longer than ${MESSAGE_LIMIT_SECS}s" } else { "${e.kind}" })
+            },
+        }
+    }
+}
+
+/// Waits for the issue to change after event `after`, and returns its blocks since then with the
+/// event to go on from; `.None` when the wait ended without news.
+priv fn next_blocks(s: Server, key: str, after: u64) -> Option<(Vec<drip.server.BlockDoc>, u64)> needs { http.Call, std.tasks.Tasks } fails { CliError } {
+    let secs = drip.server.MAX_WAIT_TIMEOUT
+    match ending_of(s.hold("/wait?mode=node&node=${key}&after=${after}&timeout=${secs}", secs)?)? {
+        .Match(doc) => {
+            let blocks = decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key}/blocks?after=${after}")?)?
+            let newest = std.num.max(after, doc.seq)
+            for b in blocks { newest = std.num.max(newest, b.changed_seq()) }
+            .Some((blocks, newest))
+        },
+        .Timeout => .None,
+        .Cut => {
+            pause(1)
+            .None
+        },
+    }
+}
+
+/// Sleeps for `secs` seconds, or until this task is cancelled.
+priv fn pause(secs: u64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.seconds(secs.to_i64())) ?? () }
+
+/// Runs the message command for each message, in order and once, until this task is cancelled or the
+/// server says for good that `s` may no longer read the issue.
+priv fn watch_messages(s: Server, hook: MessageHook, json_errors: bool) needs { http.Call, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let after = hook.from
+    let names: Map<str, str> = Map.new()
+    let retry: u64 = 1
+    while !std.tasks.scope_cancelled() {
+        match try next_blocks(s, hook.key, after) {
+            .Ok(.Some((blocks, newest))) => {
+                for b in blocks {
+                    if !is_message(b, hook.me, after) || std.tasks.scope_cancelled() { continue }
+                    if !names.contains(b.author) { names = names_of(s) }
+                    if deliver(hook, b, names.get_cloned(b.author) ?? b.author) is .Some(why) {
+                        warn(Note.of("message_not_delivered", "the --on-message command failed for the ${b.schema} at seq=${b.seq} on ${hook.key}: ${why}"), json_errors)
+                    }
+                }
+                after = newest
+                retry = 1
+            },
+            .Ok(.None) => retry = 1,
+            .Err(e) => {
+                // A wait that was cut short because the command ended is no trouble.
+                if std.tasks.scope_cancelled() { return }
+                let final = is_final(e)
+                // Once for each outage, since this can go on for as long as the command does.
+                if final || retry == 1 {
+                    let next = if final { "messages no longer reach the command" } else { "trying again" }
+                    warn(Note.of("messages_not_watched", "cannot watch ${hook.key} for messages: ${e.message}; ${next}"), json_errors)
+                }
+                if final { return }
+                pause(retry)
+                retry = std.num.min(retry * 2, LONGEST_RETRY)
+            },
+        }
+    }
+}
+
+/// `attend`, with the messages on the issue going to `hook` for as long as `child` runs. Only `main`
+/// may start threads, so it hands this to `entry`.
+priv fn attend_steered(s: Server, l: HeldLease, hook: MessageHook, mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, json_errors: bool) -> std.sys.Exit
+    needs {
+        http.Call, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks,
+    } fails { std.sys.IoError } {
+    scope {
+        let watch = fork {
+            // `http.Call` stays on its own thread, so the watch has connections of its own.
+            provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient } { watch_messages(s, hook, json_errors) }
+        }
+        let ended = try attend(s, l, mut child, signals, json_errors)
+        std.tasks.Task.cancel(move watch)
+        ended?
+    }
+}

@@ -218,6 +218,47 @@ assert_contains "$out" "BLOOD_JOBS=4" "hc explicit --blood-jobs"
 assert_contains "$out" "--permission-mode auto --model claude-opus-5-5" "hc claude explicit --model"
 assert_contains "$out" 'hc send t88 "custom-tab:' "hc explicit --hc-report"
 
+# 4b. --hc mode: messages from drip reach the worker in its tab (drip run --on-message)
+assert_contains "$out" " --on-message " "hc passes --on-message to drip run"
+assert_contains "$out" "HC_BIN=${mock_bin}/hc" "hc passes the resolved hc binary to the message command"
+# shellcheck disable=SC2016
+assert_contains "$out" 'drip note "$DRIP_NODE" comment@1 -' "hc prompt tells the worker how to reply to a person"
+legacy_out=$("${base_env[@]}" bash "$script" DRIP-261 --harness claude --dry-run)
+assert_not_contains "$legacy_out" "--on-message" "without --hc no message command is passed"
+
+# Run the message command just as drip run does, and look at the one argument hc gets.
+msg_args_file="${fixture}/hc-msg-args"
+cat > "${fixture}/hc-run-args" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${1:-}" = "run" ]; then
+  while [ $# -gt 0 ] && [ "$1" != "--on-message" ]; do shift; done
+  printf '%s' "${2:-}" > "$MSG_CMD_FILE"
+else
+  printf '%s\0' "$@" > "$MSG_ARGS_FILE"
+fi
+MOCK
+chmod +x "${fixture}/hc-run-args"
+mkdir -p "${fixture}/msg-work"
+(
+  cd -- "${fixture}/msg-work"
+  "${base_env[@]}" HC_BIN="${fixture}/hc-run-args" MSG_CMD_FILE="${fixture}/msg-cmd" \
+    bash "$script" DRIP-261 --harness claude --hc --no-worktree --hc-space sp_test >/dev/null
+)
+run_message() {
+  env -i "PATH=/usr/bin:/bin" "HC_BIN=${fixture}/hc-run-args" "MSG_ARGS_FILE=${msg_args_file}" "$@" \
+    DRIP_NODE=DRIP-261 DRIP_MESSAGE_SEQ=77 DRIP_MESSAGE_AUTHOR='Ada (@ada)' DRIP_MESSAGE_SCHEMA=comment@1 \
+    DRIP_MESSAGE_TEXT="$hostile" /bin/sh -c "$(cat "${fixture}/msg-cmd")"
+}
+hostile="stop \$(touch ${fixture}/pwned) \`touch ${fixture}/pwned\` '\"; touch ${fixture}/pwned"$'\r\n-- ✓ 100%s \\n\x03\x1b[201~\x7f'
+run_message HC_TERMINAL_ID=t42
+mapfile -d '' -t msg_args < "$msg_args_file"
+assert_eq "${#msg_args[@]}" "3" "the message is a single argument to hc send"
+assert_eq "${msg_args[0]} ${msg_args[1]}" "send t42" "the message goes to the worker's own tab"
+want_text="stop \$(touch ${fixture}/pwned) \`touch ${fixture}/pwned\` '\"; touch ${fixture}/pwned"$'\n-- ✓ 100%s \\n[201~'
+assert_eq "${msg_args[2]}" "[drip] Message from Ada (@ada) on DRIP-261 (comment@1, seq 77):"$'\n\n'"$want_text" "the message arrives as written, without control characters"
+if [ -e "${fixture}/pwned" ]; then fail "a shell ran the message text"; else pass "no shell runs the message text"; fi
+assert_fails "the message command fails without a tab to send to" run_message
+
 # 5. --hc mode: codex (default gpt-6.2-sol, all spawn sandbox flags, dry-run must NOT touch config.toml)
 common_git_dir=$(git -C "$repo_root" rev-parse --git-common-dir)
 if [[ "$common_git_dir" != /* ]]; then
