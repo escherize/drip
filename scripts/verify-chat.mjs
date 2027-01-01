@@ -2,7 +2,8 @@
 //
 // Talks in the chats from the CLI and from a real browser at once, against a compiled drip binary
 // with a database of its own in a temporary directory: channels, threads, diffs, promotion, the
-// permission that holds `drip permit` until a person presses a button, the palette, and Back.
+// permission that holds `drip permit` until a person presses a button, the palette, and Back. Also
+// plays the bars and the keyboard of a phone over the chats, and measures the board at that size.
 //
 //   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/verify-chat.mjs --bin ./drip
 //
@@ -66,6 +67,7 @@ try {
   // ---- from the CLI
   await drip(root, ['stream', 'ENG', 'Engineering']);
   await drip(root, ['new', 'Zanzibar import fails', '--stream', 'ENG']);
+  await drip(root, ['new', 'Waits alone', '--stream', 'ENG', '--label', 'status=backlog']);
   const agent = (await json(root, ['spawn', 'agent', '--rights', 'read,write'])).token;
   await drip(root, ['chat', 'channel', 'new', 'product-strategy']);
   const top = (await json(root, ['chat', 'say', 'product-strategy', 'First brainstorm'])).id;
@@ -107,6 +109,68 @@ try {
     await p.context().close();
     ok(`every chat page opens at ${viewport.width}x${viewport.height}, no wider than the window`);
   }
+
+  // ---- a phone
+  // Chromium has neither the bars of Safari, which make 100dvh less than 100vh, nor a keyboard that
+  // lies over the page, so both are played here.
+  const BARS = 120, KEYS = 336;
+  for (const c of ['product-strategy', 'eng']) for (const i of [1, 2, 3, 4, 5, 6, 7, 8]) await drip(root, ['chat', 'say', c, `Line ${i} of a talk that is longer than the screen of a phone, so that it has to scroll`]);
+  const q = await open({ width: 390, height: 844 }, { hasTouch: true, isMobile: true });
+  await q.addInitScript(() => {
+    const fake = Object.assign(new EventTarget(), { height: innerHeight, width: innerWidth, scale: 1, offsetTop: 0, offsetLeft: 0 });
+    Object.defineProperty(window, 'visualViewport', { value: fake });
+  });
+  let played = 0;
+  await q.route(/\/assets\/.*\.css/, async r => {
+    const got = await r.fetch(), css = await got.text();
+    played += css.split('100dvh').length - 1;
+    await r.fulfill({ response: got, body: css.replaceAll('100dvh', `calc(100vh - ${BARS}px)`) });
+  });
+  const look = () => q.evaluate(() => {
+    const box = s => { const r = document.querySelector(s).getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+    const feed = document.querySelector('.chat-feed');
+    window.scrollTo(0, 500);
+    return { scrolled: window.scrollY, page: document.documentElement.scrollHeight - innerHeight, app: box('.app'), bar: box('.topbar'), pick: box('.chat-switch'), head: box('.chat-head'), feed: box('.chat-feed'), last: box('.chat-feed>:last-child'), write: box('.chat-main .chat-compose'), rail: box('.rail'), left: feed.scrollHeight - feed.scrollTop - feed.clientHeight };
+  });
+  const keyboard = (height, scale = 1) => q.evaluate(([h, s]) => { Object.assign(visualViewport, { height: h, scale: s }); visualViewport.dispatchEvent(new Event('resize')); }, [height, scale]);
+  const fits = (at, app, end, what) => {
+    const near = (x, y) => Math.abs(x - y) < 1, all = `${what}: ${JSON.stringify(at)}`;
+    assert(at.scrolled === 0 && at.page <= 0, `the page scrolls ${all}`);
+    assert(near(at.app.height, app), `the app is not ${app} high ${all}`);
+    assert(near(at.bar.top, 0) && near(at.pick.top, at.bar.bottom) && near(at.head.top, at.pick.bottom) && near(at.feed.top, at.head.bottom), `the head is not under the bar ${all}`);
+    assert(near(at.write.bottom, end) && near(at.feed.bottom, at.write.top), `the composer does not end at ${end} ${all}`);
+    assert(at.feed.height > 80 && at.left < 2 && at.last.bottom <= at.feed.bottom + 1, `the last message is out of sight ${all}`);
+  };
+  for (const path of ['/chat/product-strategy', '/chat/eng']) {
+    await q.goto(base + path); await q.locator('.chat-row').first().waitFor();
+    assert(played > 0, 'no style sheet uses 100dvh');
+    const calm = await look();
+    fits(calm, 844 - BARS, 844 - BARS - 56, path);
+    await q.locator('.chat-main textarea').tap(); await keyboard(844 - KEYS);
+    const typing = await look();
+    fits(typing, 844 - KEYS, 844 - KEYS, `${path} with the keyboard`); assert.equal(typing.rail.height, 0);
+    await shot(q, `keyboard${path.replaceAll('/', '-')}`);
+    await keyboard(844); fits(await look(), 844 - BARS, 844 - BARS - 56, `${path} after the keyboard`);
+    // Zoomed in twofold, half of the page is in sight, and no keyboard is there.
+    await keyboard(422, 2); assert.equal((await look()).rail.height, 56, 'a zoom passes for the keyboard');
+  }
+  await q.context().close();
+  ok(`on a phone the composer ends at the rail or at the keyboard, and only the messages scroll`);
+
+  const k = await open({ width: 390, height: 844 }, { hasTouch: true, isMobile: true });
+  await k.goto(`${base}/s/ENG/board`);
+  const board = await k.evaluate(() => {
+    const strip = document.querySelector('[data-board-columns]');
+    return {
+      rows: new Set([...strip.querySelectorAll('a')].map(a => Math.round(a.getBoundingClientRect().top))).size, page: document.documentElement.scrollWidth - innerWidth,
+      empty: [...document.querySelectorAll('.col')].map(c => Math.round(c.getBoundingClientRect().bottom - c.querySelector('.col-body').lastElementChild.getBoundingClientRect().bottom)),
+    };
+  });
+  await shot(k, 'board-phone');
+  assert.equal(board.rows, 1, 'the columns to show take more than one row'); assert(board.page <= 0);
+  assert(board.empty.length > 2 && board.empty.every(n => n < 20), `columns are longer than their cards: ${board.empty}`);
+  await k.context().close();
+  ok('on a phone the board has one row of columns to pick, and no column is longer than its cards');
 
   const p = await open({ width: 1440, height: 900 });
   const here = () => p.evaluate(() => location.pathname + location.search);

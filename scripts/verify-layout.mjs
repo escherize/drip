@@ -34,7 +34,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? 'playwright');
 
 const SIZES = option('--sizes')?.split(',').map(s => s.split('x').map(Number)) ?? [[768, 1024], [822, 1040], [960, 900], [1280, 800], [1440, 900], [390, 844]];
 // Boxes made to scroll sideways, or that a reader pans.
-const SCROLLERS = '.board,.ms-row,.chat-switch,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.tl-scroll,.tl-tabs,.rail,.rail *,input,textarea,select';
+const SCROLLERS = '.board,.lens-bar .dag-levels,.ms-row,.chat-switch,.table-wrap,.md-code pre,.diff-view,.dag-wrap,.tl-scroll,.tl-tabs,.rail,.rail *,input,textarea,select';
 
 const work = mkdtempSync(join(tmpdir(), 'verify-layout.')), base = `http://127.0.0.1:${port}`;
 const server = spawn(resolve(bin), ['up', '--db', join(work, 'drip.db'), '--port', port], { env: { HOME: work, PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });

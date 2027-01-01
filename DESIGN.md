@@ -165,7 +165,7 @@ One binary keeps two planes. Plane A is the event log above: what was decided an
 - **Permissions.** `drip permit`, also as the `PreToolUse` hook of Claude Code, asks and waits. Only a `Person` with `write` on the whole channel decides, once; that the decider is a person is a fact about the principal, so no capability passes it to a bot. The command is shown whole, with characters that hide or reorder text spelled out. `allow_session` is for the caller to remember, since the server asks each time.
 - **Into the log.** The one way from Plane B to Plane A is to promote a thread to an issue: an ordinary `CreateNode` with the caller's own authority, and a transcript as its description.
 - **Loops.** After 12 messages in a row without a person, bots have to wait for one, and no bot may call `@here` or `@channel`.
-- **Pages.** `/chat`, `/chat/{channel}` and `/s/{stream}/chat`, with `?thread=ID` and `&tab=changes`. None of them redirects a reader who is signed in, and the script draws nothing itself: after a `chat` or `permission` event it asks for the same address again and takes over the rows that changed.
+- **Pages.** `/chat`, `/chat/{channel}` and `/s/{stream}/chat`, with `?thread=ID` and `&tab=changes`. None of them redirects a reader who is signed in, and the script draws nothing itself: after a `chat` or `permission` event it asks for the same address again and takes over the rows that changed. The app is exactly as high as the window there and only the messages scroll; while a phone's keyboard is open, the script gives it the height of `visualViewport`.
 
 ---
 
