@@ -15,7 +15,7 @@ Do not rely on memorized flags—query the binary and server directly:
 - `drip whoami --json` — principal, scope, rights, expiry, and delegation depth (`--check TARGET` explains access to one issue or stream).
 - `drip --help` — full command list on one screen; `drip <cmd> --help` — exact flags, JSON schemas (`new`, `view`, `gate`, `verify`, `note`, `run`), and exit codes.
 - Always pass `--json` and `--json-errors` in scripts. On failures, read the `hint` field before retrying; on incremental reads (`show`, `inbox`, `log`), follow the `next:` cursor (`updated_seq` / `cursor` / `next_after` in JSON).
-- Without a shell (or for profile-isolated workers), use `drip mcp --profile NAME` (up to 20 right-filtered `drip_*` tools; status edits and file uploads remain CLI-only via `drip edit` and `drip attach-file`).
+- Without a shell (or for profile-isolated workers), use `drip mcp --profile NAME` (at most 8 right-filtered tools: `drip_query`, `drip_create`, `drip_edit`, `drip_claim`, `drip_note`, `drip_verify`, `drip_gate`, `drip_spawn`; file uploads remain CLI-only via `drip attach-file`).
 
 ## Kernel model & invariants
 
