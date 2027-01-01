@@ -1,0 +1,413 @@
+/// Tests for presence and phone alerts. They share the harness of `server_tests.blood` and
+/// `pulse_tests.blood`.
+namespace drip.server
+
+/// What a presence report says.
+priv fn says(fence: u64, state: str, detail: str) -> str { "{\"fence\":${fence},\"state\":\"${state}\",\"detail\":\"${detail}\"}" }
+
+priv fn report(key: str, token: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { api(.Post, "/nodes/${key}/presence", token, body)? }
+
+/// What is live for `token`, as `ENG-4 working running the tests`.
+priv fn live_now(token: str) -> Vec<str> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/presence", token, "")?
+    assert r.status == 200 && r.kind == "application/json"
+    live_in(r.text)?
+}
+
+priv fn live_in(text: str) -> Vec<str> fails { std.json.Bad } { ["${x.node} ${x.state} ${x.detail}".trim() for x in std.json.decode<LiveDoc>(text)?.live] }
+
+/// The lists in the `presence` events of `body`.
+priv fn told_live(body: str) -> Vec<Vec<str>> fails { std.json.Bad } {
+    let out: Vec<Vec<str>> = []
+    for x in sent_in(body) { if x.event == "presence" { out.push(live_in(x.data)?) } }
+    out
+}
+
+/// Takes `key` as `token`, and returns the fence.
+priv fn taken(key: str, token: str) -> u64 needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let c = api(.Post, "/nodes/${key}/claim", token, "{\"ttl\":3600}")?.applied()?.claim
+    assert c is .Some(_)
+    if c is .Some(l) { l.fence } else { 0 }
+}
+
+priv const WORKER_RIGHTS: str = "\"read\",\"write\",\"claim\""
+
+// ---------------------------------------------------------------------------------------------
+// Presence
+// ---------------------------------------------------------------------------------------------
+
+test "only the holder of the live lease, under its fence, says how an issue goes" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let worker = bot(root, "worker", "stream:ENG", WORKER_RIGHTS, 0)?.token ?? ""
+            let other = bot(root, "other", "stream:ENG", WORKER_RIGHTS, 0)?.token ?? ""
+            let reader = bot(root, "reader", "stream:ENG", "\"read\"", 0)?.token ?? ""
+            let away = bot(root, "away", "subtree:ENG-3", WORKER_RIGHTS, 0)?.token ?? ""
+            let early = report("ENG-4", worker, says(1, "working", ""))?
+            assert early.status == 409 && early.code() == "not_claimed"
+            let fence = taken("ENG-4", worker)?
+            let before = log_len(root)?
+
+            let ok = report("ENG-4", worker, says(fence, "working", "running the tests"))?
+            assert ok.status == 200
+            let doc = std.json.decode<PresenceDoc>(ok.text)?
+            assert doc.node == "ENG-4" && doc.fence == fence && doc.state == "working" && doc.detail == "running the tests" && doc.since > 0
+            let refused: Vec<(str, str, u16, str)> = [
+                (worker.clone(), says(fence - 1, "blocked", "x"), 409, "stale_fence"),
+                (worker.clone(), says(fence + 1, "blocked", "x"), 409, "stale_fence"),
+                (other, says(fence, "blocked", "x"), 409, "not_holder"),
+                // Not even the founder speaks for the holder.
+                (root.clone(), says(fence, "blocked", "x"), 409, "not_holder"),
+                (reader, says(fence, "blocked", "x"), 403, "missing_right"),
+                (away, says(fence, "blocked", "x"), 403, "out_of_scope"),
+                (worker.clone(), says(fence, "asleep", "x"), 400, "invalid_request"),
+                (worker.clone(), "{\"fence\":${fence}}", 400, "invalid_request"),
+                (worker.clone(), "{\"state\":\"blocked\"}", 400, "fence_required"),
+                (worker.clone(), "{\"fence\":${fence},\"state\":\"blocked\",\"mood\":\"x\"}", 400, "unknown_field"),
+            ]
+            for r in refused {
+                let no = report("ENG-4", r.0, r.1)?
+                assert no.status == r.2
+                if r.3 != "missing_right" { assert no.code() == r.3 }
+            }
+            assert report("ENG-99", root, says(1, "working", ""))?.status == 404
+            assert live_now(root)? == ["ENG-4 working running the tests"]
+            // Nothing of all that is in the log.
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "a detail is one clean line of at most 140 characters" {
+    assert short_detail("  a\nb\t\u{1b}[31mc ") == "a b  [31mc"
+    assert short_detail("é".repeat(140)) == "é".repeat(140)
+    let cut = short_detail("é".repeat(141))
+    assert cut == "${"é".repeat(139)}…"
+    assert short_detail("") == ""
+}
+
+test "presence lasts 30 seconds after the last heartbeat and no longer than the lease" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let fence = taken("ENG-4", root)?
+            let seq = log_len(root)?
+            assert report("ENG-4", root, says(fence, "working", "a"))?.status == 200
+            drip.engine.ClockControl.advance(29)
+            assert live_now(root)? == ["ENG-4 working a"]
+            // A heartbeat buys another 30 seconds, and does not restart the state.
+            let again = std.json.decode<PresenceDoc>(report("ENG-4", root, says(fence, "working", "b"))?.text)?
+            assert drip.engine.Clock.now() - again.since == 29
+            drip.engine.ClockControl.advance(29)
+            assert live_now(root)? == ["ENG-4 working b"]
+            drip.engine.ClockControl.advance(1)
+            assert live_now(root)?.is_empty()
+            for _ in 0..50u64 { assert report("ENG-4", root, says(fence, "working", "c"))?.status == 200 }
+            assert log_len(root)? == seq
+
+            assert api(.Post, "/nodes/ENG-4/release", root, "{\"fence\":${fence}}")?.status == 200
+            assert live_now(root)?.is_empty()
+            let next = taken("ENG-4", root)?
+            // The new lease says nothing until its holder does, and the old one is a zombie.
+            assert live_now(root)?.is_empty() && report("ENG-4", root, says(fence, "working", ""))?.code() == "stale_fence"
+            assert report("ENG-4", root, says(next, "waiting", "for CI"))?.status == 200 && live_now(root)? == ["ENG-4 waiting for CI"]
+            assert api(.Post, "/nodes/ENG-4/complete", root, "{\"fence\":${next}}")?.status == 200
+            assert live_now(root)?.is_empty()
+
+            // A lease that runs out before the heartbeat does takes it along.
+            assert api(.Post, "/nodes/ENG-3/claim", root, "{\"ttl\":10}")?.status == 200
+            let short = api(.Get, "/nodes/ENG-3", root, "")?
+            let f = std.json.decode<NodeDoc>(short.text)?.claim
+            assert f is .Some(c) && report("ENG-3", root, says(c.fence, "working", ""))?.status == 200 && live_now(root)?.len() == 1
+            drip.engine.ClockControl.advance(10)
+            assert live_now(root)?.is_empty()
+        }
+    }
+}
+
+test "a bare sign of life keeps what the holder said last" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let fence = taken("ENG-4", root)?
+            let alive = "{\"fence\":${fence},\"state\":\"working\",\"keep\":true}"
+            assert report("ENG-4", root, alive)?.status == 200 && live_now(root)? == ["ENG-4 working"]
+            assert report("ENG-4", root, says(fence, "blocked", "which region?"))?.status == 200
+            for _ in 0..6u64 {
+                drip.engine.ClockControl.advance(20)
+                assert report("ENG-4", root, alive)?.status == 200 && live_now(root)? == ["ENG-4 blocked which region?"]
+            }
+            assert report("ENG-4", root, says(fence, "working", ""))?.status == 200 && live_now(root)? == ["ENG-4 working"]
+        }
+    }
+}
+
+test "a stream hears of presence in its scope, once for each change, and when it ends" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let apart = bot(root, "apart", "subtree:ENG-3", "\"read\"", 0)?.token ?? ""
+            let fence = taken("ENG-4", root)?
+            listen(h, 1, root, .None)?
+            listen(h, 2, apart, .None)?
+            assert opening(heard(h, 1)?)?.live.is_empty()
+            let _ = heard(h, 2)?
+            assert report("ENG-4", root, says(fence, "working", "a"))?.status == 200
+            let first = heard(h, 1)?
+            assert told_live(first)? == [["ENG-4 working a"]] && pulses(first)?.is_empty()
+            // The same again is no news, and what is out of scope never is.
+            assert report("ENG-4", root, says(fence, "working", "a"))?.status == 200
+            assert heard(h, 1)? == "" && heard(h, 2)? == ""
+            assert live_now(apart)?.is_empty() && pulse_now(apart)?.live.is_empty() && pulse_now(root)?.live.len() == 1
+            // Whoever comes later finds it in the snapshot.
+            listen(h, 3, root, .None)?
+            assert opening(heard(h, 3)?)?.live.len() == 1
+            assert report("ENG-4", root, says(fence, "blocked", "b"))?.status == 200
+            assert told_live(heard(h, 1)?)? == [["ENG-4 blocked b"]]
+            drip.engine.ClockControl.advance(30)
+            let none: Vec<str> = []
+            assert told_live(heard(h, 1)?)? == [none.clone()] && told_live(heard(h, 2)?)?.is_empty()
+            assert report("ENG-4", root, says(fence, "working", ""))?.status == 200
+            let _ = heard(h, 1)?
+            assert api(.Post, "/nodes/ENG-4/release", root, "{\"fence\":${fence}}")?.status == 200
+            let over = heard(h, 1)?
+            assert told_live(over)? == [none.clone()] && pulses(over)?.len() >= 1
+        }
+    }
+}
+
+test "the board and the control room show who is blocked, to those who may see it" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cookie = signed_in(root)?
+            let worker = bot(root, "worker", "stream:ENG", WORKER_RIGHTS, 0)?.token ?? ""
+            let fence = taken("ENG-4", worker)?
+            let quiet = std.json.decode<NeedsDoc>(page("/control?count=1", cookie)?.text)?.needs
+            assert report("ENG-4", worker, says(fence, "blocked", "drop <b>table</b>?"))?.status == 200
+            assert std.json.decode<NeedsDoc>(page("/control?count=1", cookie)?.text)?.needs == quiet + 1
+            for path in ["/control", "/s/ENG"] {
+                let text = page(if path == "/s/ENG" { drip.web.board_path(drip.domain.StreamKey.parse("ENG")?) } else { path }, cookie)?.text
+                assert text.contains("blocked · drop &lt;b&gt;table&lt;/b&gt;?") && !text.contains("drop <b>")
+            }
+            drip.engine.ClockControl.advance(30)
+            assert !page("/control", cookie)?.text.contains("drop &lt;b&gt;")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phone alerts
+// ---------------------------------------------------------------------------------------------
+
+/// The titles of the alerts due now.
+priv fn due(h: view ServerHandle) -> Vec<str> needs { drip.engine.EventStore, drip.engine.Clock } { [a.title.clone() for a in h.take_alerts()] }
+
+test "an alert goes out for what waits for a person, once, and only while it does" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let fence = taken("ENG-4", root)?
+            put_status("ENG-3", root, "in-review")?
+            assert report("ENG-4", root, says(fence, "blocked", ""))?.status == 200
+            // Off, nothing is noted; and what was so before it was turned on is no news.
+            assert due(h).is_empty()
+            h.alerts_on(true)
+            assert due(h).is_empty()
+
+            assert report("ENG-4", root, says(fence, "working", ""))?.status == 200 && due(h).is_empty()
+            assert report("ENG-4", root, says(fence, "blocked", "which region?"))?.status == 200
+            let first = h.take_alerts()
+            assert first.len() == 1 && first[0].title == "ENG-4 is blocked" && first[0].text.ends_with(": which region?")
+            // Heartbeats, and flapping between two states, do not ring again.
+            for _ in 0..40u64 {
+                assert report("ENG-4", root, says(fence, "blocked", "which region?"))?.status == 200
+                assert due(h).is_empty()
+                assert report("ENG-4", root, says(fence, "working", ""))?.status == 200
+                assert due(h).is_empty()
+                drip.engine.ClockControl.advance(5)
+            }
+            // Another question does, once the first has rested, and only if it still stands.
+            assert report("ENG-4", root, says(fence, "blocked", "which key?"))?.status == 200 && due(h).is_empty()
+            for _ in 0..5u64 {
+                drip.engine.ClockControl.advance(20)
+                assert report("ENG-4", root, says(fence, "blocked", "which key?"))?.status == 200
+            }
+            assert due(h) == ["ENG-4 is blocked"] && due(h).is_empty()
+            assert report("ENG-4", root, says(fence, "blocked", "and now?"))?.status == 200
+            drip.engine.ClockControl.advance(ALERT_REST)
+            assert due(h).is_empty()
+
+            put_status("ENG-3", root, "todo")?
+            put_status("ENG-3", root, "in-review")?
+            assert due(h) == ["ENG-3 is ready for review"] && due(h).is_empty()
+            // A new title is no second review.
+            assert api(.Patch, "/nodes/ENG-3", root, "{\"title\":\"Renamed\"}")?.status == 200 && due(h).is_empty()
+        }
+    }
+}
+
+test "an alert goes out when nothing but a person holds a gate up" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            h.alerts_on(true)
+            assert due(h).is_empty()
+            let gate = api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Ship it\",\"labels\":{\"kind\":\"gate\"}}")?.applied()?.node ?? ""
+            let alerts = h.take_alerts()
+            assert alerts.len() == 1 && alerts[0].title == "${gate} needs your approval" && alerts[0].text == "Ship it"
+            // One that waits for work rings when the work is done.
+            block_on("ENG-4", gate, root)?
+            drip.engine.ClockControl.advance(ALERT_REPEAT)
+            assert due(h).is_empty()
+            put_status("ENG-4", root, "done")?
+            assert due(h) == ["${gate} needs your approval"] && due(h).is_empty()
+        }
+    }
+}
+
+/// Reads the settings in `vars`; the refusal, if there is one.
+priv fn notifier_of(vars: Vec<(str, str)>) -> Result<Notifier, str> {
+    let env = std.sys.EnvMap.from(vars) catch { _ => return .Err("bad test") }
+    provide { std.sys.Env.Fixed(env) } {
+        match try read_notifier() {
+            .Ok(n) => .Ok(n),
+            .Err(.Config { why }) => .Err(why),
+            .Err(_) => .Err("?"),
+        }
+    }
+}
+
+test "alerts are off until they are set up, and a refused setting is not repeated" {
+    assert notifier_of([]) is .Ok(n) && !n.is_on()
+    assert notifier_of([("DRIP_PUBLIC_URL", "https://drip.example/")]) is .Ok(n) && !n.is_on() && n.public_url == .Some("https://drip.example")
+    assert notifier_of([("DRIP_NOTIFY_NTFY_URL", "https://ntfy.example/t")]) is .Ok(n) && n.is_on()
+    assert notifier_of([("DRIP_NOTIFY_TELEGRAM_TOKEN", "1:se_cret-X"), ("DRIP_NOTIFY_TELEGRAM_CHAT_ID", "-42")]) is .Ok(n) && n.is_on()
+    let refused: Vec<Vec<(str, str)>> = [
+        [("DRIP_NOTIFY_NTFY_URL", "ftp://s3cret")], [("DRIP_NOTIFY_NTFY_URL", "https://s3cret\nx")], [("DRIP_PUBLIC_URL", "s3cret")],
+        [("DRIP_NOTIFY_TELEGRAM_TOKEN", "s3cret")], [("DRIP_NOTIFY_TELEGRAM_CHAT_ID", "s3cret")],
+        [("DRIP_NOTIFY_TELEGRAM_TOKEN", "s3cret/../x"), ("DRIP_NOTIFY_TELEGRAM_CHAT_ID", "1")],
+    ]
+    for vars in refused {
+        assert notifier_of(vars.clone()) is .Err(why) && why.contains("DRIP_") && !why.contains("s3cret")
+    }
+}
+
+/// Stands in for ntfy and for Telegram: keeps what it is sent, and answers `status`.
+priv layer MockPhone(got: view Shared<Mutex<Vec<str>>>, status: u16): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/topic", 0, http.RoutePolicy {})?
+        b.add(.Post, "/bot1:s3cret/sendMessage", 1, http.RoutePolicy {})?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let line = "${req.route_id} ${req.header("title") ?? "-"} ${req.header("click") ?? "-"} ${std.text.from_utf8_slice(req.body_bytes()) ?? "?"}"
+        Shared.with_mutex<Vec<str>, ()>(got, { mut v: Vec<str> => v.push(line) })
+        http.Response.text(status, "{}")
+    }
+}
+
+/// Ticks `h` through `PhoneAlerts`, as the server does, after each step of `busy_hour`, with a mock phone on a
+/// loopback port that answers `status`. Returns what the phone got and what stderr says.
+priv fn phoned(h: view ServerHandle, root: str, fence: u64, status: u16, steps: u64) -> (Vec<str>, str)
+    needs { http.Call, drip.engine.ClockControl, std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, drip.engine.EventStore, drip.engine.Clock }
+    fails { std.sys.IoError, std.Malformed, http.ClientError, http.InvalidHeader } {
+    let got = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move got)
+    let queue = alert_queue()
+    defer queue.release()
+    h.alerts_on(true)
+    provide { http.Ticker.None } {
+        provide { PhoneAlerts(h, queue) } {
+            for i in 0..steps {
+                busy_hour(fence, root, i)?
+                assert http.Ticker.on_tick(i) is .Continue
+            }
+        }
+    }
+    // Closed, it still gives out what it holds.
+    queue.close()
+    let (bound, running) = http.BoundServer.bind(listen_config(http.LOOPBACK, 0))?
+    defer running.release()
+    let base = "http://127.0.0.1:${bound.port()}"
+    let notifier = Notifier {
+        ntfy: .Some("${base}/topic"), telegram: .Some(Telegram { token: "1:s3cret", chat_id: "42", api: base.clone() }), public_url: .Some("https://drip.example"),
+    }
+    let theirs = running.share()
+    defer theirs.release()
+    scope {
+        let sender = fork {
+            provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { notifier.run(queue) }
+            theirs.shutdown()
+        }
+        provide { MockPhone(got, status) } {
+            provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let ran: Option<()> = try bound.run()
+                assert ran is .Some(_)
+            }
+        }
+        assert std.tasks.Task.join(move sender) is .Ok(_)
+    }
+    (Shared.with_mutex<Vec<str>, Vec<str>>(got, { mut v: Vec<str> => v.clone() }), std.sys.Stdio.Capture.stderr_text()?)
+}
+
+/// Has the holder of ENG-4 say they are blocked, over and over, and sends ENG-3 to review.
+priv fn busy_hour(fence: u64, root: str, i: u64) needs { http.Call, drip.engine.ClockControl } fails { http.ClientError, http.InvalidHeader } {
+    if i == 0 { return }
+    assert report("ENG-4", root, says(fence, "blocked", "which região?"))?.status == 200
+    if i == 3 { put_status("ENG-3", root, "in-review")? }
+    drip.engine.ClockControl.advance(10)
+}
+
+test "a mock phone rings for a blocked worker and for a review, and not for the heartbeats after" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, drip.engine.TestKernel } {
+            let (h, root) = founded()?
+            defer h.release()
+            provide { DripApp(h), http.Call.Loopback } {
+                plant_tree(root)?
+                let fence = taken("ENG-4", root)?
+                let titles = [api(.Get, "/nodes/ENG-4", root, "")?, api(.Get, "/nodes/ENG-3", root, "")?]
+                let four = std.json.decode<NodeDoc>(titles[0].text)?.title
+                let three = std.json.decode<NodeDoc>(titles[1].text)?.title
+                let (got, said) = phoned(h, root, fence, 200, 20)?
+                assert got.len() == 4 && said == ""
+                assert got[0].starts_with("0 ENG-4 is blocked https://drip.example/n/ENG-4 ${four}\n") && got[0].ends_with(": which região?")
+                assert got[1].starts_with("1 - - {\"chat_id\":\"42\",\"text\":\"ENG-4 is blocked\\n${four}") && got[1].contains("https://drip.example/n/ENG-4")
+                assert got[2] == "0 ENG-3 is ready for review https://drip.example/n/ENG-3 ${three}"
+                assert got[3].starts_with("1 - - ") && got[3].contains("ENG-3 is ready for review")
+            }
+        }
+    }
+}
+
+test "an alert that fails is said without the address it went to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, drip.engine.TestKernel } {
+            let (h, root) = founded()?
+            defer h.release()
+            provide { DripApp(h), http.Call.Loopback } {
+                plant_tree(root)?
+                let fence = taken("ENG-4", root)?
+                let (got, said) = phoned(h, root, fence, 500, 2)?
+                assert got.len() == 2 && std.text.lines(said).len() == 2
+                assert said.contains("through ntfy: it answered 500") && said.contains("through Telegram: it answered 500")
+                assert !said.contains("s3cret") && !said.contains("/topic") && !said.contains("127.0.0.1")
+            }
+        }
+    }
+}

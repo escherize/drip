@@ -1,0 +1,112 @@
+/// Tests for `drip presence` and for the heartbeat of `drip run`, with real commands.
+namespace drip.cli
+
+/// What is live on the server, as `ENG-1 blocked which region?`.
+priv fn live_lines(root: str) -> Vec<str> needs { http.Call } fails { CliError } {
+    let doc = decoded<drip.server.LiveDoc>(Server.at("http://local", .Some(root.clone()))?.get("/presence")?)?
+    ["${x.node} ${x.state} ${x.detail}".trim() for x in doc.live]
+}
+
+test "the presence command comes from --presence-cmd, else from DRIP_PRESENCE_CMD" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_PRESENCE_CMD", "from env")])?) } {
+        assert presence_command(invocation(["run", "ENG-1", "--presence-cmd", "from flag", "--", "x"])?)? == .Some("from flag")
+        assert presence_command(invocation(["run", "ENG-1", "--", "x", "--presence-cmd", "y"])?)? == .Some("from env")
+        assert (try presence_command(invocation(["run", "ENG-1", "--presence-cmd", " ", "--", "x"])?)) is .Err(e) && e.exit == Exit.Usage
+    }
+    provide { std.sys.Env.Empty } { assert presence_command(invocation(["run", "ENG-1", "--", "x"])?)? is .None }
+}
+
+test "the first line of a presence command is a state and a few words" {
+    assert presence_said("blocked  which region?\nmore") == .Some(("blocked", "which region?"))
+    assert presence_said("\n working \n") == .Some(("working", "")) && presence_said("waiting for CI") == .Some(("waiting", "for CI"))
+    for raw in ["", "idle", "Working", "blocked? yes"] { assert presence_said(raw) is .None }
+}
+
+test "drip presence reports under the lease, and refuses what is not one" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let .Some(lease) = applied(cli_as(root, ["claim", "ENG-1", "--json"])?)?.claim else { fail std.NotFound {} }
+                let before = event_count(root)?
+                let r = cli_as(root, ["presence", "eng-1", "--fence", "${lease.fence}", "--state", "blocked", "--detail", "which region?"])?
+                assert r.status == 0 && r.out == "ENG-1 is blocked · which region? (for 30s)\n" && live_lines(root)? == ["ENG-1 blocked which region?"]
+                let doc = std.json.decode<drip.server.PresenceDoc>(cli_as(root, ["presence", "ENG-1", "--fence", "${lease.fence}", "--state", "working", "--json"])?.out)?
+                assert doc.state == "working" && doc.detail == ""
+                assert cli_as(root, ["presence", "ENG-1", "--fence", "${lease.fence + 1}", "--state", "working"])?.status == 4
+                assert cli_as(root, ["presence", "ENG-1", "--state", "working"])?.status == 2
+                for s in ["asleep", ""] { assert cli_as(root, ["presence", "ENG-1", "--fence", "${lease.fence}", "--state", s.clone()])?.status == 2 }
+                assert cli_as(root, ["presence", "ENG-1", "--fence", "${lease.fence}"])?.status == 2
+                assert event_count(root)? == before
+            }
+        }
+    }
+}
+
+/// Runs a command for about 0.5 s with `more` options of `drip run`, and returns what was sent to the
+/// presence route, which answers `status`.
+priv fn beats_of(status: u16, more: Vec<str>) -> (Ran, Vec<str>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+        // Each look at the clock is 3 s later than the one before.
+        std.sys.Clock.Test.set_step(std.time.seconds(3))
+        let claim = "{\"node\":\"ENG-1\",\"holder\":\"p_a\",\"cap\":\"cap_a\",\"lease\":1,\"fence\":9,\"expires_at\":99}"
+        http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/claim", 200, "{\"seq\":9,\"replayed\":false,\"node\":\"ENG-1\",\"claim\":${claim}}")
+        http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/presence", status, "{\"error\":{\"code\":\"x\",\"message\":\"why\"}}")
+        http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/release", 200, "{\"seq\":10,\"replayed\":false}")
+        let args: Vec<str> = ["run", "ENG-1", "--ttl", "1h"]
+        for m in more { args.push(m.clone()) }
+        for a in ["--", "/bin/sleep", "1.5"] { args.push(a.clone()) }
+        let r = cli_as(STRANGER, args)?
+        let sent: Vec<str> = []
+        for q in http.ClientStubCtrl.requests() { if q.url.ends_with("/presence") && q.body is .Json { data } { sent.push(data.clone()) } }
+        (r, sent)
+    }
+}
+
+test "drip run sends a heartbeat now and then, and says nothing of one that fails" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let (r, sent) = beats_of(200, [])?
+            assert r.status == 0 && r.out == "" && r.err == ""
+            assert sent.len() >= 2 && sent[0] == "{\"fence\":9,\"state\":\"working\",\"detail\":\"\",\"keep\":true}"
+            // A server that is out of reach is tried again; one that does not know the route is not.
+            let (r, sent) = beats_of(503, [])?
+            assert r.status == 0 && r.err == "" && !sent.is_empty()
+            let (r, sent) = beats_of(404, [])?
+            assert r.status == 0 && r.err == "" && sent.len() == 1
+        }
+    }
+}
+
+test "--presence-cmd speaks for the command, and one that fails leaves the sign of life" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let (r, sent) = beats_of(200, ["--presence-cmd", "echo \"blocked $$DRIP_NODE?\""])?
+            assert r.status == 0 && r.out == "" && r.err == "" && !sent.is_empty()
+            for b in sent { assert b == "{\"fence\":9,\"state\":\"blocked\",\"detail\":\"ENG-1?\",\"keep\":false}" }
+            for cmd in ["exit 3", "echo nonsense", "echo blocked; exit 1"] {
+                let (r, sent) = beats_of(200, ["--presence-cmd", cmd.clone()])?
+                assert r.status == 0 && r.out == "" && !sent.is_empty() && sent[0].contains("\"keep\":true")
+            }
+        }
+    }
+}
+
+test "a heartbeat is not in the log, and ends with the lease" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let before = event_count(root)?
+                assert cli_as(root, ["run", "ENG-1", "--", "/bin/sleep", "0.5"])?.status == 0
+                // Claimed, started and released: the heartbeat is none of these, and ended with the lease.
+                assert event_count(root)? == before + 3 && live_lines(root)?.is_empty()
+            }
+        }
+    }
+}

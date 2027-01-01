@@ -178,17 +178,18 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { ServeError } {
 ///
 /// `read_auth_bridge` says which environment variables turn on identity sign-in.
 pub fn serve(asked: ServerConfig)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     // The lock and SQLite's side files stand next to the real file, whatever link names it.
     let db_path = std.sys.Fs.resolve(asked.db_path) catch { e => fail ServeError.Workspace { why: "${asked.db_path}: ${e.kind}" } }
     let cfg = ServerConfig { db_path, ..asked.clone() }
     let addr = bind_addr(cfg.host)?
     let _ = founder_title(cfg)?
     let auth = read_auth_bridge(cfg.host)?
+    let notifier = read_notifier()?
     for n in auth.notes { std.sys.Stdio.eprintln("drip: ${n}") }
     // Each server answers from its own copy of the state, so two on one log would contradict each
     // other. The operating system drops the lock with the process, however it ends.
-    let locked: Result<Result<(), ServeError>, std.sys.IoError> = try std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) { try serve_locked(cfg, addr, auth.bridge) }
+    let locked: Result<Result<(), ServeError>, std.sys.IoError> = try std.sys.Fs.with_lock(lock_path(cfg), .ExclusiveNonBlocking) { try serve_locked(cfg, addr, auth.bridge, notifier) }
     match move locked {
         .Ok(ran) => match move ran {
             .Ok(_) => {},
@@ -204,11 +205,11 @@ pub fn serve(asked: ServerConfig)
 /// Held by the one server of a database for as long as it runs.
 priv fn lock_path(cfg: ServerConfig) -> str { "${cfg.db_path}.lock" }
 
-priv fn serve_locked(cfg: ServerConfig, addr: u32, auth: AuthBridge)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { ServeError } {
+priv fn serve_locked(cfg: ServerConfig, addr: u32, auth: AuthBridge, notifier: Notifier)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     create_private(cfg.db_path)?
     let ran: Result<(), ServeError> = try {
-        provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } { try serve_workspace(cfg, addr, auth) }
+        provide { sql.sqlite.Open(cfg.db_path, .{}), drip.store.SqliteStore, Clock.Live, IdGen.Live } { try serve_workspace(cfg, addr, auth, notifier) }
     } catch {
         e => fail ServeError.Workspace { why: "${cfg.db_path}: ${e}" },
     }
@@ -249,10 +250,10 @@ priv fn listen_config(addr: u32, port: u16) -> http.ServerConfig {
     http.ServerConfig { addr, port, config: http.Config { max_headers: 128, max_head: 32_768 }, tick_ms: .Some(1000) }
 }
 
-priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
+priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge, notifier: Notifier)
     needs {
         std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
-        sql.sqlite.Sqlite, drip.engine.EventStore, drip.store.Checkpoints, drip.store.Media, drip.engine.Clock, drip.engine.IdGen,
+        sql.sqlite.Sqlite, drip.engine.EventStore, drip.store.Checkpoints, drip.store.Media, drip.engine.Clock, drip.engine.IdGen, std.tasks.Tasks,
     } fails { ServeError } {
     let saved_token: Option<str> = .None
     if cfg.demo && (std.sys.Fs.exists(demo_token_path(cfg)) ?? false) {
@@ -279,18 +280,35 @@ priv fn serve_workspace(cfg: ServerConfig, addr: u32, auth: AuthBridge)
     if (try drip.store.Media.sweep_media()) is .Err(e) { std.sys.Stdio.eprintln("drip: cleaning up unfinished uploads failed: ${e.why}") }
     let activity = Activity.new(drip.engine.Clock.now())
     defer activity.release()
-    // GitHub is the only host this server ever calls: over HTTPS, at public addresses.
-    provide {
-        std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        DripApp(handle), DripApp.Github(handle), DripApp.Blobs(handle), DripExchange(handle, running), ActivityTrack(activity),
-        Upkeep(handle, cfg.idle_timeout_secs, activity),
-        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
-    } {
-        bound.run_on_signals(signals) catch {
-            std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
-            e => fail ServeError.Io { why: "routes: ${e}" },
+    handle.alerts_on(notifier.is_on())
+    let queue = alert_queue()
+    defer queue.release()
+    let served: Result<(), ServeError> = provide { std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited, http.DnsLookup } {
+        scope {
+            let sender = fork {
+                // The operator chose where alerts go, which may well be a machine of their own network.
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { if notifier.is_on() { notifier.run(queue) } }
+            }
+            // While it answers requests the server calls no host but GitHub: over HTTPS, at public addresses.
+            let ran: Result<(), ServeError> = try {
+                provide {
+                    http.ClientFetch(http.ClientFetchConfig.default()),
+                    DripApp(handle), DripApp.Github(handle), DripApp.Blobs(handle), DripExchange(handle, running), ActivityTrack(activity),
+                    Upkeep(handle, cfg.idle_timeout_secs, activity), PhoneAlerts(handle, queue),
+                    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+                } {
+                    bound.run_on_signals(signals) catch {
+                        std.sys.IoError { path, kind } => fail ServeError.Io { why: "serving: ${path} ${kind}" },
+                        e => fail ServeError.Io { why: "routes: ${e}" },
+                    }
+                }
+            }
+            queue.close()
+            std.tasks.Task.cancel(move sender)
+            ran
         }
     }
+    served?
     let _ = handle.checkpoint()
     if (try drip.store.checkpoint_wal(true)) is .Err(e) { std.sys.Stdio.eprintln("drip: wal flush failed: ${e.why}") }
     std.sys.Stdio.eprintln("drip: stopped")
