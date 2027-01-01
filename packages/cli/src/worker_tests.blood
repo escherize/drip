@@ -1,0 +1,633 @@
+/// Tests for `drip worker` (stateless multi-machine pull daemon) and `drip checkpoint` registration.
+///
+/// Covers argument parsing, `--match` splitting (comma-separated and repeatable), help text,
+/// and real loopback HTTP integration against `drip.server` (label routing, concurrent racing
+/// workers, lease release on failure/signal, `--max-jobs`, and `--worktree` + `TMPDIR`).
+namespace drip.cli
+
+/// Decodes NDJSON `WorkerJobDoc` lines printed by `drip worker --json`.
+priv fn worker_jobs(out: str) -> Vec<WorkerJobDoc> fails { std.json.Bad } {
+    let jobs: Vec<WorkerJobDoc> = []
+    for line in std.text.lines(out) {
+        if line.trim().is_empty() { continue }
+        jobs.push(std.json.decode<WorkerJobDoc>(line)?)
+    }
+    jobs
+}
+
+/// Shell snippet that marks `$DRIP_NODE` done via `POST /api/v1/nodes/$DRIP_NODE/complete`
+/// using the worker-exported `DRIP_URL`, `DRIP_TOKEN`, `DRIP_NODE`, and `DRIP_FENCE`.
+priv const SH_COMPLETE_NODE: str = "curl -fsS -X POST \"$$DRIP_URL/api/v1/nodes/$$DRIP_NODE/complete\" -H \"Authorization: Bearer $$DRIP_TOKEN\" -H \"Content-Type: application/json\" -d \"{\\\"fence\\\":$$DRIP_FENCE}\" > /dev/null"
+
+/// Shell snippet that updates `$DRIP_NODE` status to `in-review` without releasing the lease,
+/// proving `drip worker` releases the claim cleanly on exit 0 while keeping `in-review`.
+priv const SH_SET_IN_REVIEW: str = "curl -fsS -X PATCH \"$$DRIP_URL/api/v1/nodes/$$DRIP_NODE\" -H \"Authorization: Bearer $$DRIP_TOKEN\" -H \"Content-Type: application/json\" -d \"{\\\"labels\\\":{\\\"status\\\":\\\"in-review\\\"},\\\"fence\\\":$$DRIP_FENCE}\" > /dev/null"
+
+// ---------------------------------------------------------------------------------------------
+// Argument parsing & help tests
+// ---------------------------------------------------------------------------------------------
+
+test "worker parses all flags, comma-separated and repeatable --match, and preserves child tail" {
+    let inv = invocation([
+        "worker",
+        "--stream", "eng",
+        "--match", "os=linux,gpu=1",
+        "--match", "area=cli|docs",
+        "--ttl", "20m",
+        "--wait", "45s",
+        "--max-jobs", "3",
+        "--worktree",
+        "--worktree-dir", "/tmp/wts",
+        "--base", "main",
+        "--cleanup",
+        "--sandbox", "bwrap",
+        "--offline",
+        "--sandbox-rw", "/var/cache/blood",
+        "--sandbox-rw", "/tmp/extra",
+        "--sandbox-image", "drip-dev:latest",
+        "--push-wip",
+        "--",
+        "/bin/sh", "-c", "echo --json -h", "--flag",
+    ])?
+    assert inv.op == Op.Worker && inv.operands.is_empty()
+    assert inv.tail == ["/bin/sh", "-c", "echo --json -h", "--flag"]
+    assert !switch_given(["worker", "--once", "--", "cmd", "--json"], "--json")
+
+    let cfg = parse_worker_config(inv)?
+    assert cfg.stream is .Some(st) && st.as_str() == "ENG"
+    assert cfg.under is .None
+    assert cfg.labels == ["os=linux", "gpu=1", "area=cli|docs"]
+    assert cfg.ttl == 1200 && cfg.wait_secs == 45 && cfg.wait_raw == "45s"
+    assert !cfg.once && cfg.max_jobs == .Some(3)
+    assert cfg.worktree && cfg.worktree_base == "main" && cfg.worktree_dir == .Some("/tmp/wts") && cfg.worktree_cleanup
+    assert cfg.sandbox == SandboxMode.Bwrap && cfg.sandbox.as_str() == "bwrap"
+    assert cfg.offline && cfg.sandbox_rw == ["/var/cache/blood", "/tmp/extra"]
+    assert cfg.sandbox_image == .Some("drip-dev:latest")
+    assert cfg.push_wip && cfg.cmd == ["/bin/sh", "-c", "echo --json -h", "--flag"]
+
+    // Defaults: --once defaults wait to 0s; daemon mode defaults wait to 30s and ttl to 15m.
+    let once_cfg = parse_worker_config(invocation(["worker", "--once", "--", "/bin/true"])?)?
+    assert once_cfg.once && once_cfg.wait_secs == 0 && once_cfg.ttl == 900 && once_cfg.sandbox == SandboxMode.None
+    let daemon_cfg = parse_worker_config(invocation(["worker", "--", "/bin/true"])?)?
+    assert !daemon_cfg.once && daemon_cfg.wait_secs == 30 && daemon_cfg.ttl == 900
+    let zero_wait = parse_worker_config(invocation(["worker", "--wait", "0s", "--", "/bin/true"])?)?
+    assert zero_wait.wait_secs == 0
+    let zero_bare = parse_worker_config(invocation(["worker", "--wait", "0", "--", "/bin/true"])?)?
+    assert zero_bare.wait_secs == 0
+
+    // All valid sandbox modes parse cleanly.
+    for m in ["auto", "bwrap", "podman", "docker", "none", "BWRAP"] {
+        let sc = parse_worker_config(invocation(["worker", "--sandbox", m.clone(), "--", "/bin/true"])?)?
+        assert sc.sandbox.as_str() == std.text.lower(m)
+    }
+}
+
+test "worker rejects malformed flags, bad --match predicates, and conflicting options" {
+    let parse_bad: Vec<(Vec<str>, str)> = [
+        (["worker"], "missing CMD... after '--'"),
+        (["worker", "--"], "missing CMD..."),
+        (["worker", "--", ""], "missing CMD..."),
+        (["worker", "/bin/true"], "put '--' before the command"),
+        (["worker", "-v", "--", "/bin/true"], "unknown option '-v'"),
+    ]
+    for b in parse_bad {
+        assert (try parse(b.0)) is .Err(e) && e.exit == Exit.Usage && e.message.contains(b.1)
+    }
+
+    let cfg_bad: Vec<(Vec<str>, str)> = [
+        (["worker", "--once", "--max-jobs", "2", "--", "/bin/true"], "--once and --max-jobs"),
+        (["worker", "--max-jobs", "0", "--", "/bin/true"], "--max-jobs must be a positive integer"),
+        (["worker", "--ttl", "3s", "--", "/bin/true"], "--ttl must be at least 4s"),
+        (["worker", "--wait", "soon", "--", "/bin/true"], "--wait"),
+        (["worker", "--match", "nope", "--", "/bin/true"], "KEY=VALUE"),
+        (["worker", "--match", "os=", "--", "/bin/true"], "KEY=VALUE"),
+        (["worker", "--match", "os=linux,", "--", "/bin/true"], "empty predicate"),
+        (["worker", "--match", "", "--", "/bin/true"], "must not be empty"),
+        (["worker", "--stream", "OPS", "--under", "ENG-1", "--", "/bin/true"], "is not in stream OPS"),
+        (["worker", "--worktree-dir", "/tmp/w", "--", "/bin/true"], "--worktree-dir requires --worktree"),
+        (["worker", "--base", "main", "--", "/bin/true"], "--base requires --worktree"),
+        (["worker", "--cleanup", "--", "/bin/true"], "--cleanup requires --worktree"),
+        (["worker", "--sandbox", "firecracker", "--", "/bin/true"], "--sandbox must be auto, bwrap, podman, docker or none"),
+        (["worker", "--sandbox-rw", " ", "--", "/bin/true"], "--sandbox-rw must not be empty"),
+        (["worker", "--sandbox-image", " ", "--", "/bin/true"], "--sandbox-image must not be empty"),
+    ]
+    for b in cfg_bad {
+        let inv = invocation(b.0)?
+        assert (try parse_worker_config(inv)) is .Err(e) && e.exit == Exit.Usage && e.message.contains(b.1)
+    }
+}
+
+test "worker and checkpoint help text covers all flags, usage, and exit codes" {
+    let wh = help_text("worker")
+    assert wh.contains("Usage: drip worker ") && wh.contains(" -- CMD...\n")
+    for flag_name in [
+        "--stream", "--under", "--match", "--ttl", "--wait", "--once", "--max-jobs",
+        "--worktree", "--worktree-dir", "--base", "--cleanup",
+        "--sandbox", "--offline", "--sandbox-rw", "--sandbox-image", "--push-wip",
+    ] {
+        assert wh.contains(flag_name)
+    }
+
+    let ch = help_text("checkpoint")
+    assert ch.contains("Usage: drip checkpoint [KEY]")
+    for flag_name in ["--fence", "--summary", "--next-step", "--branch", "--remote", "--push", "--show", "--idem"] {
+        assert ch.contains(flag_name)
+    }
+}
+
+test "checkpoint parses explicit and env-backed arguments and --show reads checkpoint@1 blocks" {
+    provide { std.sys.Host } {
+        let env = std.sys.EnvMap.from([("DRIP_NODE", "ENG-1"), ("DRIP_FENCE", "42")])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), drip.engine.TestKernel } {
+            let ask_env = parse_checkpoint_ask(invocation(["checkpoint", "--summary", "done", "--next-step", "test", "--push"])?)?
+            assert ask_env.key.as_str() == "ENG-1" && ask_env.fence == .Some(42)
+            assert ask_env.branch == "drip/wip/ENG-1" && ask_env.remote == "origin" && ask_env.push && !ask_env.show
+            assert ask_env.summary == .Some("done") && ask_env.next_step == .Some("test")
+
+            let ask_explicit = parse_checkpoint_ask(invocation(["checkpoint", "eng-2", "--fence", "9", "--branch", "wip/custom", "--remote", "priv"])?)?
+            assert ask_explicit.key.as_str() == "ENG-2" && ask_explicit.fence == .Some(9)
+            assert ask_explicit.branch == "wip/custom" && ask_explicit.remote == "priv"
+
+            assert (try parse_checkpoint_ask(invocation(["checkpoint", "ENG-1", "--show", "--push"])?)) is .Err(e) && e.exit == Exit.Usage
+            assert (try parse_checkpoint_ask(invocation(["checkpoint", "ENG-1", "--branch", "-bad"])?)) is .Err(e) && e.exit == Exit.Usage
+            assert (try parse_checkpoint_ask(invocation(["checkpoint", "ENG-1", "--remote", "-bad"])?)) is .Err(e) && e.exit == Exit.Usage
+
+            // End-to-end --show against loopback server.
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Resumable task"])?.status == 0
+                assert cli_as(root, ["checkpoint", "ENG-1", "--show"])?.status == 3
+                let payload = "{\"branch\":\"drip/wip/ENG-1\",\"head_sha\":\"abc123\",\"summary\":\"halfway\",\"next_step\":\"finish\"}"
+                assert cli_as(root, ["note", "ENG-1", "checkpoint@1", payload])?.status == 0
+                let shown = cli_as(root, ["checkpoint", "ENG-1", "--show"])?
+                assert shown.status == 0 && shown.out.contains("ENG-1 checkpoint@1") && shown.out.contains("abc123")
+                let shown_json = cli_as(root, ["checkpoint", "ENG-1", "--show", "--json"])?
+                assert shown_json.status == 0 && std.json.decode<drip.server.BlockDoc>(shown_json.out)?.schema == "checkpoint@1"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real loopback HTTP tests against drip.server
+// ---------------------------------------------------------------------------------------------
+
+/// Runs `worker_entry` directly (without `entry()`'s `sql.sqlite` reachability) against `url`,
+/// safe to invoke inside concurrent `fork` tasks.
+priv fn worker_url(url: str, token: str, args: Vec<str>) -> Ran
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let full: Vec<str> = ["--url", url.clone(), "--token", token.clone()]
+    for a in args { full.push(a.clone()) }
+    let as_json = switch_given(full, "--json")
+    let json_errors = switch_given(full, "--json-errors")
+    let status: u8 = match try parse(full) {
+        .Ok(.Run(inv)) => match try worker_entry(inv, as_json) {
+            .Ok(r) => r.status,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(error_line(e, json_errors))
+                e.exit.status()
+            },
+        },
+        .Ok(_) => 2,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_line(e, json_errors))
+            e.exit.status()
+        },
+    }
+    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+test "worker --match os=linux claims only os=linux issue, skips os=macos, and exits 5 when none match" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-worker-match")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let seen = std.path.join(std.r#test.TempDir.path(tmp), "seen.txt")
+
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                    assert cli_as(root, ["new", "MacOS build", "--label", "os=macos"])?.status == 0
+                    assert cli_as(root, ["new", "Linux CLI task", "--label", "os=linux", "--label", "area=cli"])?.status == 0
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+
+                let (served, passed) = scope {
+                    let client = fork {
+                        let env = std.sys.EnvMap.from([("PATH", host_path.clone()), ("DRIP_PROFILE", "stale"), ("DRIP_TOKEN", "drip_stale_env_token")])?
+                        let ok = provide {
+                            std.sys.Stdio.Capture, std.sys.Env.Fixed(env),
+                            tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                        } {
+                            let ran: Option<bool> = try {
+                                // Child records env vars and moves issue to in-review (leaving claim open for worker to release).
+                                let child_cmd = "printf '%s\\n%s\\n%s\\n%s\\n%s\\n' \"$$DRIP_NODE\" \"$$DRIP_FENCE\" \"$$DRIP_URL\" \"$$DRIP_TOKEN\" \"$${DRIP_PROFILE:-UNSET}\" > \"$$0\" && ${SH_SET_IN_REVIEW}"
+                                let r1 = worker_url(url, root, [
+                                    "worker", "--once", "--match", "os=linux,area=cli|docs", "--json",
+                                    "--", "/bin/sh", "-c", child_cmd, seen.clone(),
+                                ])?
+                                assert r1.status == 0 && r1.err == ""
+                                let jobs = worker_jobs(r1.out)?
+                                assert jobs.len() == 1
+                                assert jobs[0].node == "ENG-2" && jobs[0].ok && jobs[0].exit_code == 0 && jobs[0].released
+
+                                // Verify exported env vars.
+                                let env_lines = std.text.lines(std.sys.Fs.read_text(seen)?)
+                                assert env_lines == ["ENG-2", "${jobs[0].fence}", url.clone(), root.clone(), "UNSET"]
+
+                                // Second --once with --match os=linux skips os=macos and exits 5 (nothing_ready).
+                                let r2 = worker_url(url, root, ["worker", "--once", "--match", "os=linux", "--json-errors", "--", "/bin/true"])?
+                                let err = refusal(r2)?
+                                assert err.exit == 5 && err.code == "nothing_ready"
+                                true
+                            }
+                            ran ?? false
+                        }
+                        theirs.shutdown()
+                        ok
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let cli_ok = match std.tasks.Task.join(move client) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    (srv_ok, cli_ok)
+                }
+                assert served && passed
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    let d2 = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-2", "--json"])?.out)?
+                    assert d2.node.status == "in-review" && d2.node.claim is .None
+                    let d1 = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                    assert d1.node.status == "backlog" && d1.node.ready && d1.node.claim is .None
+                }
+            }
+        }
+    }
+}
+
+test "two workers racing over 2 ready issues claim disjoint issues with zero double-claim" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                    assert cli_as(root, ["new", "Parallel task A"])?.status == 0
+                    assert cli_as(root, ["new", "Parallel task B"])?.status == 0
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+
+                let (served, claimed) = scope {
+                    let coordinator = fork {
+                        let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
+                        // Hold each lease for 250ms while completing so both workers overlap live.
+                        let child_cmd = "sleep 0.25 && ${SH_COMPLETE_NODE}"
+                        let pair = scope {
+                            let w1 = fork {
+                                provide {
+                                    std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()),
+                                    tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                                } {
+                                    let r: Option<str> = try {
+                                        let res = worker_url(url, root, ["worker", "--once", "--json", "--", "/bin/sh", "-c", child_cmd.clone()])?
+                                        assert res.status == 0
+                                        let jobs = worker_jobs(res.out)?
+                                        assert jobs.len() == 1 && jobs[0].ok && !jobs[0].released
+                                        jobs[0].node.clone()
+                                    }
+                                    r ?? ""
+                                }
+                            }
+                            let w2 = fork {
+                                provide {
+                                    std.sys.Stdio.Capture, std.sys.Env.Fixed(env.clone()),
+                                    tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                                } {
+                                    let r: Option<str> = try {
+                                        let res = worker_url(url, root, ["worker", "--once", "--json", "--", "/bin/sh", "-c", child_cmd.clone()])?
+                                        assert res.status == 0
+                                        let jobs = worker_jobs(res.out)?
+                                        assert jobs.len() == 1 && jobs[0].ok && !jobs[0].released
+                                        jobs[0].node.clone()
+                                    }
+                                    r ?? ""
+                                }
+                            }
+                            let a = match std.tasks.Task.join(move w1) {
+                                .Ok(v) => v,
+                                .Err(_) => "",
+                            }
+                            let b = match std.tasks.Task.join(move w2) {
+                                .Ok(v) => v,
+                                .Err(_) => "",
+                            }
+                            (a, b)
+                        }
+                        theirs.shutdown()
+                        pair
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let pair = match std.tasks.Task.join(move coordinator) {
+                        .Ok(v) => v,
+                        .Err(_) => ("", ""),
+                    }
+                    (srv_ok, pair)
+                }
+                assert served
+                let (n1, n2) = claimed
+                assert !n1.is_empty() && !n2.is_empty() && n1 != n2
+                assert (n1 == "ENG-1" && n2 == "ENG-2") || (n1 == "ENG-2" && n2 == "ENG-1")
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    for k in ["ENG-1", "ENG-2"] {
+                        let doc = std.json.decode<IssueDoc>(cli_as(root, ["show", k.clone(), "--json"])?.out)?
+                        assert doc.node.status == "done" && doc.node.claim is .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "failed or signalled child releases lease cleanly so a second worker immediately claims and completes it" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                    assert cli_as(root, ["new", "Retryable task"])?.status == 0
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+
+                let (served, passed) = scope {
+                    let client = fork {
+                        let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
+                        let ok = provide {
+                            std.sys.Stdio.Capture, std.sys.Env.Fixed(env),
+                            tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                        } {
+                            let ran: Option<bool> = try {
+                                // Worker 1 fails with non-zero exit 7 -> releases lease cleanly and reports structured JSON.
+                                let r1 = worker_url(url, root, ["worker", "--once", "--json", "--", "/bin/sh", "-c", "exit 7"])?
+                                assert r1.status == 0 && r1.err == ""
+                                let j1 = worker_jobs(r1.out)?
+                                assert j1.len() == 1 && j1[0].node == "ENG-1" && !j1[0].ok && j1[0].exit_code == 7 && j1[0].released && j1[0].signal is .None
+
+                                // Worker 1b killed by SIGKILL -> releases lease cleanly and reports signal=9.
+                                let r_sig = worker_url(url, root, ["worker", "--once", "--json", "--", "/bin/sh", "-c", "kill -9 $$$$"])?
+                                assert r_sig.status == 0 && r_sig.err == ""
+                                let jsig = worker_jobs(r_sig.out)?
+                                assert jsig.len() == 1 && jsig[0].node == "ENG-1" && !jsig[0].ok && jsig[0].exit_code == 137 && jsig[0].signal == .Some(9) && jsig[0].released
+
+                                // Worker 2 immediately claims the same issue with a newer fence and completes it.
+                                let r2 = worker_url(url, root, ["worker", "--once", "--json", "--", "/bin/sh", "-c", SH_COMPLETE_NODE])?
+                                assert r2.status == 0 && r2.err == ""
+                                let j2 = worker_jobs(r2.out)?
+                                assert j2.len() == 1 && j2[0].node == "ENG-1" && j2[0].ok && j2[0].exit_code == 0 && j2[0].fence > jsig[0].fence
+                                true
+                            }
+                            ran ?? false
+                        }
+                        theirs.shutdown()
+                        ok
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let cli_ok = match std.tasks.Task.join(move client) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    (srv_ok, cli_ok)
+                }
+                assert served && passed
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    let after2 = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                    assert after2.node.status == "done" && after2.node.claim is .None
+                }
+            }
+        }
+    }
+}
+
+test "worker --max-jobs 2 drains exactly 2 issues and stops without waiting" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                    for t in ["First", "Second", "Third"] {
+                        assert cli_as(root, ["new", t.clone()])?.status == 0
+                    }
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+
+                let (served, passed) = scope {
+                    let client = fork {
+                        let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
+                        let ok = provide {
+                            std.sys.Stdio.Capture, std.sys.Env.Fixed(env),
+                            tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                        } {
+                            let ran: Option<bool> = try {
+                                // Default --wait is 30s, so stopping immediately proves --max-jobs 2 stops after 2 jobs.
+                                let res = worker_url(url, root, ["worker", "--max-jobs", "2", "--json", "--", "/bin/sh", "-c", SH_COMPLETE_NODE])?
+                                assert res.status == 0 && res.err == ""
+                                let jobs = worker_jobs(res.out)?
+                                assert jobs.len() == 2
+                                assert jobs[0].node == "ENG-1" && jobs[0].ok
+                                assert jobs[1].node == "ENG-2" && jobs[1].ok
+                                true
+                            }
+                            ran ?? false
+                        }
+                        theirs.shutdown()
+                        ok
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let cli_ok = match std.tasks.Task.join(move client) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    (srv_ok, cli_ok)
+                }
+                assert served && passed
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?.node.status == "done"
+                    assert std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-2", "--json"])?.out)?.node.status == "done"
+                    let third = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-3", "--json"])?.out)?
+                    assert third.node.status == "backlog" && third.node.ready && third.node.claim is .None
+                }
+            }
+        }
+    }
+}
+
+test "worker --worktree isolates git worktree and TMPDIR, cleans up on --cleanup, and --wait uses /wait" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-worker-wt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let repo = std.path.join(base, "repo")
+        init_test_git_repo(repo)?
+        let seen = std.path.join(base, "seen.txt")
+
+        let env = std.sys.EnvMap.from([("PATH", host_path), ("TMPDIR", "/tmp")])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), std.sys.Clock.Test, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback, CwdInDir(repo, repo) } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                assert cli_as(root, ["new", "Worktree worker task"])?.status == 0
+
+                let expected_wt = std.path.join(std.path.join(repo, ".worktrees"), "ENG-1")
+                let expected_tmp = std.path.join(std.path.join(expected_wt, ".blood"), "tmp")
+                let child = "printf '%s\\n%s\\n%s\\n%s\\n' \"$$(pwd)\" \"$$DRIP_WORKTREE\" \"$$DRIP_BRANCH\" \"$$TMPDIR\" > \"$$0\" && echo ok > wt.txt && git add wt.txt && git commit -q -m 'worker commit'"
+                let r = cli_as(root, [
+                    "worker", "--once", "--worktree", "--base", "main", "--cleanup", "--push-wip", "--json",
+                    "--", "/bin/sh", "-c", child, seen.clone(),
+                ])?
+                assert r.status == 0
+                let jobs = worker_jobs(r.out)?
+                assert jobs.len() == 1 && jobs[0].node == "ENG-1" && jobs[0].ok && jobs[0].released
+                assert jobs[0].worktree == .Some(expected_wt.clone()) && jobs[0].branch == .Some("drip/ENG-1")
+                assert std.text.lines(std.sys.Fs.read_text(seen)?) == [expected_wt.clone(), expected_wt.clone(), "drip/ENG-1", expected_tmp]
+                assert !(std.sys.Fs.exists(expected_wt)?)
+                assert run_git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/drip/ENG-1"])?.ok
+
+                // Mark ENG-1 done, then verify --once --wait 1s waits via /wait and exits 5 with timeout.
+                assert cli_as(root, ["edit", "ENG-1", "--status", "done"])?.status == 0
+                let late = refusal(cli_as(root, ["worker", "--once", "--wait", "1s", "--json-errors", "--", "/bin/true"])?)?
+                assert late.exit == 5 && late.code == "timeout" && late.message.contains("within 1s")
+            }
+        }
+    }
+}
+
+test "worker --under filters subtree, --wait 0s drains cleanly, and plain text prints clear status" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                    assert cli_as(root, ["new", "Outside task"])?.status == 0
+                    assert cli_as(root, ["new", "Epic"])?.status == 0
+                    assert cli_as(root, ["new", "Subtask 1", "--parent", "ENG-2"])?.status == 0
+                    assert cli_as(root, ["new", "Subtask 2", "--parent", "ENG-2"])?.status == 0
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+
+                let (served, passed) = scope {
+                    let client = fork {
+                        let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
+                        let ok = provide {
+                            std.sys.Stdio.Capture, std.sys.Env.Fixed(env),
+                            tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                        } {
+                            let ran: Option<bool> = try {
+                                // --wait 0s drains all ready issues under ENG-2 (ENG-3, ENG-4, then ENG-2 itself) and exits 0.
+                                let res = worker_url(url, root, ["worker", "--under", "ENG-2", "--wait", "0s", "--", "/bin/sh", "-c", SH_COMPLETE_NODE])?
+                                assert res.status == 0 && res.err == ""
+                                assert res.out.contains("job ENG-3  fence=") && res.out.contains("job ENG-4  fence=") && res.out.contains("job ENG-2  fence=")
+                                assert !res.out.contains("ENG-1")
+
+                                // Queue under ENG-2 is now empty -> --wait 0s exits 5.
+                                let empty = worker_url(url, root, ["worker", "--under", "ENG-2", "--wait", "0s", "--json-errors", "--", "/bin/true"])?
+                                assert refusal(empty)?.exit == 5
+                                true
+                            }
+                            ran ?? false
+                        }
+                        theirs.shutdown()
+                        ok
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let cli_ok = match std.tasks.Task.join(move client) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    (srv_ok, cli_ok)
+                }
+                assert served && passed
+                provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    let outside = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                    assert outside.node.status == "backlog" && outside.node.ready
+                    let epic = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-2", "--json"])?.out)?
+                    assert epic.node.status == "done"
+                }
+            }
+        }
+    }
+}
+
+test "worker stops child command if lease renewal fails with final lease loss" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            std.sys.Clock.Test.set_step(std.time.seconds(2))
+            let claim = "{\"node\":\"ENG-1\",\"holder\":\"p_a\",\"cap\":\"cap_a\",\"lease\":1,\"fence\":9,\"expires_at\":99}"
+            http.ClientStubCtrl.on_post("/api/v1/claim-ready", 200, "{\"seq\":9,\"replayed\":false,\"node\":\"ENG-1\",\"claim\":${claim}}")
+            http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/renew", 409, "{\"error\":{\"code\":\"stale_fence\",\"message\":\"fence expired\"}}")
+            http.ClientStubCtrl.on_post("/api/v1/nodes/ENG-1/release", 409, "{\"error\":{\"code\":\"not_claimed\",\"message\":\"gone\"}}")
+
+            let r = cli_as(STRANGER, ["worker", "--once", "--ttl", "4s", "--json", "--", "/bin/sleep", "10"])?
+            assert r.status == 0
+            assert r.err.contains("the lease on ENG-1 (fence=9) was lost: fence expired; stopping command")
+            let jobs = worker_jobs(r.out)?
+            assert jobs.len() == 1 && jobs[0].node == "ENG-1" && !jobs[0].ok && jobs[0].lease_lost && jobs[0].signal == .Some(15)
+        }
+    }
+}

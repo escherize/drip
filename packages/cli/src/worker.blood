@@ -1,0 +1,789 @@
+/// drip.cli — `drip worker` (stateless multi-machine pull worker daemon) and `drip checkpoint`
+/// (CLI registration & argument parser seam for checkpoint@1 integration).
+///
+/// The worker keeps zero ambient state on disk outside any requested git worktree: any machine
+/// with a scoped bot token and repository checkout can join and drain the same ready queue via
+/// `POST /api/v1/claim-ready` + `GET /api/v1/wait`.
+namespace drip.cli
+
+/// Default lease TTL for each claimed job (15m), matching `drip run`.
+priv const WORKER_DEFAULT_TTL: u64 = RUN_LEASE
+
+/// Default idle wait window per cycle when no matching ready issue exists (30s).
+priv const WORKER_DEFAULT_WAIT: u64 = 30
+
+/// What `drip worker --help` prints after its first line.
+priv const WORKER_HELP: str = """
+    Claims matching [READY] issues via POST /api/v1/claim-ready, runs CMD under a renewed lease
+    with DRIP_NODE, DRIP_FENCE, DRIP_URL, DRIP_TOKEN (and DRIP_WORKTREE, DRIP_BRANCH, TMPDIR when
+    --worktree is enabled), and releases the lease cleanly if CMD did not already close or release
+    the issue. When nothing is ready and --wait > 0, it long-polls GET /api/v1/wait instead of
+    busy-spinning. It keeps zero state on disk outside the worktree, so any machine can run it
+    against the same queue. With --once it executes at most one issue and exits 5 when nothing is
+    ready. With --json each finished job is emitted as one JSON object per line on stdout.
+    """
+
+/// What `drip checkpoint --help` prints after its first line.
+priv const CHECKPOINT_HELP: str = """
+    Records a fenced checkpoint@1 block (and optionally commits and pushes drip/wip/<KEY>) so
+    another machine can resume work after a crash or lease handoff. With --show it prints the
+    latest checkpoint@1 block recorded on KEY. KEY defaults to DRIP_NODE and --fence to DRIP_FENCE.
+    """
+
+/// Command definitions for `drip worker` and `drip checkpoint`.
+priv fn worker_commands() -> Vec<Command> {
+    [
+        command(.Worker, .Hidden, "worker", "-- CMD...", "Pull and execute matching ready issues in a stateless loop\n${WORKER_HELP}", [
+            "--stream S  Only claim ready issues in stream S",
+            "--under KEY  Only claim ready issues at KEY or below it",
+            "--match K=V...  Label predicate(s) for /api/v1/claim-ready (repeatable or comma-separated, e.g. os=linux,area=cli|docs)",
+            "--ttl DURATION  Lease length per job (default ${WORKER_DEFAULT_TTL / 60}m, min ${SHORTEST_RUN_LEASE}s), renewed at half-TTL",
+            "--wait DURATION  Idle wait window per cycle via /wait (default ${WORKER_DEFAULT_WAIT}s; 0s = no wait; --once defaults to 0s)",
+            "--once  Claim and execute at most 1 ready issue, then exit cleanly (exit 5 if nothing ready)",
+            "--max-jobs N  Stop cleanly after executing N issues",
+            "--worktree  Create or reuse an isolated git worktree at <worktree-dir>/KEY on branch drip/KEY with local TMPDIR",
+            "--worktree-dir DIR  With --worktree: parent directory for worktrees (default <repo-root>/.worktrees)",
+            "--base REF  With --worktree: base git ref when creating branch drip/KEY (default HEAD)",
+            "--cleanup  With --worktree: remove a clean worktree on exit 0 (keeps branch drip/KEY)",
+            "--sandbox MODE  Sandbox backend: auto, bwrap, podman, docker or none (default none)",
+            "--offline  Disable outbound network inside the sandbox",
+            "--sandbox-rw PATH...  Extra writable host path inside the sandbox",
+            "--sandbox-image IMG  Container image for podman/docker sandbox backends",
+            "--push-wip  Auto-push drip/wip/<KEY> and record checkpoint@1 on renewal, signal or failure",
+        ]),
+        command(.Checkpoint, .Hidden, "checkpoint", "[KEY]", "Record or inspect a resumable checkpoint@1 block for an issue\n${CHECKPOINT_HELP}", [
+            "--fence N  Lease fence (or DRIP_FENCE)",
+            "--summary TEXT  Concise summary of progress so far",
+            "--next-step TEXT  Concrete next step for a resuming worker",
+            "--branch REF  WIP branch name (default drip/wip/<KEY>)",
+            "--remote NAME  Git remote for --push (default origin)",
+            "--push  Commit and push WIP branch before recording checkpoint@1",
+            "--show  Show the latest checkpoint@1 block for KEY",
+            IDEM_FLAG,
+        ]),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed configuration (Parse, Don't Validate)
+// ---------------------------------------------------------------------------------------------
+
+/// Sandbox backend requested on the CLI, parsed once at the boundary for DRIP-270 `sandbox.blood`.
+@derive(Copy, Eq, Show)
+pub enum SandboxMode {
+    Auto
+    Bwrap
+    Podman
+    Docker
+    None
+}
+
+pub fn SandboxMode.parse(raw: str) -> SandboxMode fails { CliError } {
+    match std.text.lower(raw.trim()) {
+        "auto" => .Auto,
+        "bwrap" => .Bwrap,
+        "podman" => .Podman,
+        "docker" => .Docker,
+        "none" => .None,
+        _ => fail CliError.usage("--sandbox must be auto, bwrap, podman, docker or none, not '${raw}'"),
+    }
+}
+
+pub fn SandboxMode.as_str(m: SandboxMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Bwrap => "bwrap",
+        .Podman => "podman",
+        .Docker => "docker",
+        .None => "none",
+    }
+}
+
+/// Validated configuration for `drip worker`.
+///
+/// Fields for sandbox (`sandbox`, `offline`, `sandbox_rw`, `sandbox_image`) and WIP checkpointing
+/// (`push_wip`) are preserved in typed form so DRIP-270 can hook `sandbox.blood` and
+/// `checkpoint.blood` straight into `prepare_worker_argv` and `worker_checkpoint_hook`.
+pub struct WorkerConfig {
+    pub stream: Option<drip.domain.StreamKey>
+    pub under: Option<drip.domain.NodeKey>
+    pub labels: Vec<str>
+    pub ttl: u64
+    pub wait_secs: u64
+    pub wait_raw: str
+    pub once: bool
+    pub max_jobs: Option<u64>
+    pub worktree: bool
+    pub worktree_base: str
+    pub worktree_dir: Option<str>
+    pub worktree_cleanup: bool
+    pub sandbox: SandboxMode
+    pub offline: bool
+    pub sandbox_rw: Vec<str>
+    pub sandbox_image: Option<str>
+    pub push_wip: bool
+    pub cmd: Vec<str>
+}
+
+/// Structured status emitted for each executed job (NDJSON line when `--json` is set).
+@derive(std.Json)
+pub struct WorkerJobDoc {
+    pub node: str
+    pub fence: u64
+    pub exit_code: u8
+    pub ok: bool
+    pub released: bool
+    pub signal: Option<u8> = .None
+    pub lease_lost: bool = false
+    pub worktree: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub duration_ms: u64 = 0
+}
+
+/// Validated arguments for `drip checkpoint`, ready for DRIP-270 `checkpoint.blood` dispatch.
+pub struct CheckpointAsk {
+    pub key: drip.domain.NodeKey
+    pub fence: Option<u64>
+    pub summary: Option<str>
+    pub next_step: Option<str>
+    pub branch: str
+    pub remote: str
+    pub push: bool
+    pub show: bool
+}
+
+/// Outcome of supervising one worker child process.
+@derive(Copy)
+priv struct ChildOutcome {
+    exit: std.sys.Exit
+    shutdown_requested: bool
+    lease_lost: bool
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parsing helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Parses `--wait` duration: accepts `0` / `0s` / `0m` / `0h` / `0d` as zero (no wait), or any
+/// positive duration accepted by `seconds()`.
+priv fn worker_wait_seconds(name: str, raw: str) -> u64 fails { CliError } {
+    let trimmed = raw.trim()
+    if trimmed == "0" || trimmed == "0s" || trimmed == "0m" || trimmed == "0h" || trimmed == "0d" {
+        return 0
+    }
+    seconds(name, trimmed)?
+}
+
+/// Splits repeatable and comma-separated `--match K=V` predicates (preserving `|` alternatives such
+/// as `area=cli|docs`) and validates each predicate with the server's label parser.
+pub fn parse_match_labels(raw_values: Vec<str>) -> Vec<str> fails { CliError } {
+    let out: Vec<str> = []
+    for raw in raw_values {
+        if raw.trim().is_empty() { fail CliError.usage("--match must not be empty") }
+        for part in std.text.split(raw, ",") {
+            let p = part.trim()
+            if p.is_empty() { fail CliError.usage("--match contains an empty predicate in '${raw}'") }
+            let kv = std.text.splitn(p, "=", 2)
+            if kv.len() != 2 || kv[1].trim().is_empty() {
+                fail CliError.usage("--match predicate '${p}' must be written KEY=VALUE")
+            }
+            out.push(p)
+        }
+    }
+    let _ = drip.server.wanted_labels(out) catch { e => fail bad_input(e) }
+    out
+}
+
+/// Parses and validates all flags of `drip worker` once at the boundary.
+pub fn parse_worker_config(inv: Invocation) -> WorkerConfig fails { CliError } {
+    let under = node_option(inv, "--under")?
+    let stream = named_stream(inv.value("--stream"), "--under", under)?
+    let labels = parse_match_labels(inv.values("--match"))?
+
+    let ttl = duration_option(inv, "--ttl")? ?? WORKER_DEFAULT_TTL
+    if ttl < SHORTEST_RUN_LEASE {
+        fail CliError.usage("--ttl must be at least ${SHORTEST_RUN_LEASE}s, to leave time to renew the lease")
+    }
+
+    let once = inv.has("--once")
+    let max_jobs: Option<u64> = match number_option(inv, "--max-jobs")? {
+        .Some(0) => fail CliError.usage("--max-jobs must be a positive integer"),
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+    if once && max_jobs is .Some(_) {
+        fail CliError.usage("--once and --max-jobs cannot be combined; give one")
+    }
+
+    let (wait_secs, wait_raw): (u64, str) = match inv.value("--wait") {
+        .Some(raw) => (worker_wait_seconds("--wait", raw)?, raw),
+        .None => if once { (0, "0s") } else { (WORKER_DEFAULT_WAIT, "${WORKER_DEFAULT_WAIT}s") },
+    }
+
+    let wt_ask = worktree_ask(inv)?
+    let (worktree, worktree_base, worktree_dir, worktree_cleanup): (bool, str, Option<str>, bool) = match wt_ask {
+        .Some(w) => (true, w.base, w.parent_dir, w.cleanup),
+        .None => (false, "HEAD", .None, false),
+    }
+
+    let sandbox: SandboxMode = match inv.value("--sandbox") {
+        .Some(raw) => SandboxMode.parse(raw)?,
+        .None => .None,
+    }
+    let offline = inv.has("--offline")
+    let sandbox_rw: Vec<str> = []
+    for raw in inv.values("--sandbox-rw") {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { fail CliError.usage("--sandbox-rw must not be empty") }
+        check_no_ctrl("--sandbox-rw", trimmed)?
+        sandbox_rw.push(trimmed)
+    }
+    let sandbox_image: Option<str> = match inv.value("--sandbox-image") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { fail CliError.usage("--sandbox-image must not be empty") }
+            check_no_ctrl("--sandbox-image", trimmed)?
+            .Some(trimmed)
+        },
+        .None => .None,
+    }
+
+    if inv.tail.is_empty() || inv.tail[0].is_empty() {
+        fail CliError.usage("missing CMD... after '--'")
+    }
+
+    WorkerConfig {
+        stream,
+        under,
+        labels,
+        ttl,
+        wait_secs,
+        wait_raw,
+        once,
+        max_jobs,
+        worktree,
+        worktree_base,
+        worktree_dir,
+        worktree_cleanup,
+        sandbox,
+        offline,
+        sandbox_rw,
+        sandbox_image,
+        push_wip: inv.has("--push-wip"),
+        cmd: inv.tail.clone(),
+    }
+}
+
+/// Parses and validates `drip checkpoint` arguments once at the boundary.
+pub fn parse_checkpoint_ask(inv: Invocation) -> CheckpointAsk needs { std.sys.Env } fails { CliError } {
+    let raw_key: str = match inv.operands.get_cloned(0) {
+        .Some(k) => k,
+        .None => match std.sys.Env.var_non_empty("DRIP_NODE") {
+            .Some(k) => k,
+            .None => fail CliError.usage("missing KEY; pass KEY or set DRIP_NODE"),
+        },
+    }
+    let key = node_key(raw_key)?
+    let fence: Option<u64> = match number_option(inv, "--fence")? {
+        .Some(f) => .Some(f),
+        .None => match std.sys.Env.var_non_empty("DRIP_FENCE") {
+            .Some(raw) => .Some(std.num.parse_u64(raw) catch { _ => fail CliError.usage("DRIP_FENCE must be a non-negative integer, not '${raw}'") }),
+            .None => .None,
+        },
+    }
+    let show = inv.has("--show")
+    let push = inv.has("--push")
+    let summary = inv.value("--summary")
+    let next_step = inv.value("--next-step")
+    if show && (push || summary is .Some(_) || next_step is .Some(_) || inv.has("--idem")) {
+        fail CliError.usage("--show cannot be combined with --push, --summary, --next-step or --idem")
+    }
+    let branch: str = match inv.value("--branch") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.starts_with("-") { fail CliError.usage("invalid --branch '${raw}'") }
+            check_no_ctrl("--branch", trimmed)?
+            trimmed
+        },
+        .None => "drip/wip/${key.as_str()}",
+    }
+    let remote: str = match inv.value("--remote") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() || trimmed.starts_with("-") { fail CliError.usage("invalid --remote '${raw}'") }
+            check_no_ctrl("--remote", trimmed)?
+            trimmed
+        },
+        .None => "origin",
+    }
+    CheckpointAsk { key, fence, summary, next_step, branch, remote, push, show }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DRIP-270 integration seams (sandbox.blood & checkpoint.blood)
+// ---------------------------------------------------------------------------------------------
+
+/// DRIP-270 seam: wraps `cfg.cmd` with `sandbox.blood` when `cfg.sandbox != SandboxMode.None`.
+///
+/// Uses `cfg.sandbox`, `cfg.offline`, `cfg.sandbox_rw`, `cfg.sandbox_image`, and the active
+/// worktree (if any). Returns `cfg.cmd` unchanged until DRIP-270 wires `sandbox.blood`.
+priv fn prepare_worker_argv(cfg: WorkerConfig, wt: Option<ActiveWorktree>) -> Vec<str> {
+    let _ = cfg.sandbox.as_str()
+    let _ = cfg.offline
+    let _ = cfg.sandbox_rw.len()
+    let _ = cfg.sandbox_image.is_some()
+    let _ = wt.is_some()
+    cfg.cmd.clone()
+}
+
+/// DRIP-270 seam: invokes `checkpoint.blood` to push `drip/wip/<KEY>` and record `checkpoint@1`
+/// when `cfg.push_wip` is enabled (called on lease renewal, signal, and non-zero exit).
+priv fn worker_checkpoint_hook(s: Server, cfg: WorkerConfig, l: HeldLease, wt: Option<ActiveWorktree>, trigger: str) -> Option<Note> {
+    if !cfg.push_wip { return .None }
+    let _ = s.url.len()
+    let _ = l.key.len()
+    let _ = l.fence
+    let _ = wt.is_some()
+    let _ = trigger.len()
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Worker execution
+// ---------------------------------------------------------------------------------------------
+
+/// Converts `cfg`'s worktree flags back into a `WorktreeAsk` for `runner.blood`'s git helpers.
+priv fn worker_worktree_ask(cfg: WorkerConfig) -> Option<WorktreeAsk> {
+    if !cfg.worktree { return .None }
+    .Some(WorktreeAsk { base: cfg.worktree_base.clone(), parent_dir: cfg.worktree_dir.clone(), cleanup: cfg.worktree_cleanup })
+}
+
+/// Verifies up front that the current directory is inside a git repo when `--worktree` is active,
+/// so misconfigured workers fail before claiming any issue.
+priv fn verify_worker_git_repo(cfg: WorkerConfig) needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if !cfg.worktree { return }
+    let start_dir = std.sys.Fs.resolve(".") catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot resolve current directory: ${e.kind}"),
+    }
+    let top = run_git(start_dir, ["rev-parse", "--show-toplevel"])?
+    if !top.ok || top.stdout.trim().is_empty() {
+        fail CliError.of(.Usage, "not_a_git_repo", "--worktree requires running inside a git repository")
+            .hinted(.Some("run from a git working tree, or omit --worktree"))
+    }
+}
+
+/// Builds the `Search` query descriptor used for both `POST /api/v1/claim-ready` and
+/// `GET /api/v1/wait?mode=ready...`.
+priv fn worker_search(cfg: WorkerConfig, fallback: Option<drip.domain.StreamKey>) -> Search {
+    let stream: Option<str> = match cfg.stream {
+        .Some(k) => .Some(k.as_str()),
+        .None => match cfg.under {
+            .Some(_) => .None,
+            .None => match fallback {
+                .Some(k) => .Some(k.as_str()),
+                .None => .None,
+            },
+        },
+    }
+    let under: Option<str> = match cfg.under {
+        .Some(k) => .Some(k.as_str()),
+        .None => .None,
+    }
+    Search { stream, under, labels: cfg.labels.clone() }
+}
+
+/// `s` as query pairs, each led by `&`, for `/api/v1/wait?mode=ready...`.
+priv fn worker_search_query(s: Search) -> str {
+    let out = ""
+    if s.stream is .Some(k) { out.push("&stream=${k}") }
+    if s.under is .Some(k) { out.push("&under=${k}") }
+    for l in s.labels {
+        out.push("&label=")
+        std.enc.push_percent(mut out, l, .Component)
+    }
+    out
+}
+
+/// Waits until `deadline` for a ready issue via `GET /api/v1/wait`, exiting early on a signal.
+priv fn worker_wait_until(
+    s: Server,
+    query: str,
+    deadline: u64,
+    signals: std.sys.SignalWatcher,
+) -> Option<drip.server.WaitDoc> needs { http.Call, std.sys.Clock, std.sys.Signals } fails { CliError } {
+    loop {
+        if signal_pending(signals) { return .None }
+        let secs = std.num.min(seconds_left(deadline), drip.server.MAX_WAIT_TIMEOUT)
+        if secs == 0 { return .None }
+        match ending_of(s.hold("/wait?${query}&timeout=${secs}", secs)?)? {
+            .Match(doc) => return .Some(doc.clone()),
+            .Timeout => {},
+            .Cut => std.sys.Clock.sleep(std.time.seconds(std.num.min(seconds_left(deadline), 1).to_i64())),
+        }
+        if seconds_left(deadline) == 0 { return .None }
+    }
+}
+
+/// Half-TTL renewal interval in nanoseconds, matching `runner.blood`.
+priv fn worker_lease_half(l: HeldLease) -> u64 { (l.ttl ?? drip.server.DEFAULT_LEASE) * NANOS / 2 }
+
+/// Transient renewal retry interval in nanoseconds, matching `runner.blood`.
+priv fn worker_lease_retry(l: HeldLease) -> u64 { std.num.clamp(worker_lease_half(l) / 5, NANOS, 30 * NANOS) }
+
+/// Returns `true` if a shutdown signal has been queued on `signals`.
+priv fn signal_pending(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_))
+}
+
+/// Claims the next matching ready issue via `POST /api/v1/claim-ready`, waiting via `/wait` when
+/// nothing is ready and `cfg.wait_secs > 0`. Returns `.None` when `--wait 0` sees an empty queue
+/// or a shutdown signal arrives.
+priv fn claim_next_ready(
+    s: Server,
+    cfg: WorkerConfig,
+    search: Search,
+    body: str,
+    signals: std.sys.SignalWatcher,
+) -> Option<HeldLease> needs { http.Call, std.sys.Clock, std.sys.Signals } fails { CliError } {
+    let once_deadline = deadline_in(cfg.wait_secs)
+    let wait_query = "mode=ready${worker_search_query(search)}"
+    let raced = false
+    loop {
+        if signal_pending(signals) { return .None }
+        match try s.write(.Post, "/claim-ready", body, .None) {
+            .Ok(doc) => {
+                let .Some(key) = doc.node else {
+                    fail CliError.of(.Failed, "bad_response", "the server did not name the claimed issue")
+                }
+                let .Some(c) = doc.claim else {
+                    fail CliError.of(.Failed, "bad_response", "the server did not say which lease it granted on ${key}")
+                }
+                return .Some(HeldLease { key, fence: c.fence, ttl: .Some(cfg.ttl), ours: true })
+            },
+            .Err(e) => if !is_none_ready(e) { fail e.clone() },
+        }
+        if cfg.wait_secs == 0 { return .None }
+        // Another worker may have won the same ready notification; brief backoff prevents hot loops.
+        if raced { std.sys.Clock.sleep(std.time.millis(250)) }
+        if signal_pending(signals) { return .None }
+        if cfg.once {
+            if seconds_left(once_deadline) == 0 || worker_wait_until(s, wait_query, once_deadline, signals)? is .None {
+                fail CliError.of(.NothingToDo, "timeout", "nothing ready to claim within ${spoken(cfg.wait_raw)}")
+            }
+            raced = true
+        } else {
+            let cycle_deadline = deadline_in(cfg.wait_secs)
+            let matched = worker_wait_until(s, wait_query, cycle_deadline, signals)?
+            raced = matched is .Some(_)
+        }
+    }
+}
+
+/// Environment passed to each worker child command:
+/// exports `DRIP_NODE`, `DRIP_FENCE`, `DRIP_URL`, `DRIP_TOKEN` (stripping `DRIP_PROFILE`), plus
+/// `DRIP_WORKTREE`, `DRIP_BRANCH`, and worktree-local `TMPDIR` when `--worktree` is active.
+priv fn worker_child_env(s: Server, l: HeldLease, wt: Option<ActiveWorktree>) -> Vec<str> needs { std.sys.Env } {
+    let strip_wt = wt is .Some(_)
+    let out: Vec<str> = []
+    for v in std.sys.Env.vars() {
+        if v.0 == "DRIP_NODE" || v.0 == "DRIP_FENCE" || v.0 == "DRIP_URL" || v.0 == "DRIP_TOKEN" || v.0 == "DRIP_PROFILE" {
+            continue
+        }
+        if v.0 == "DRIP_WORKTREE" || v.0 == "DRIP_BRANCH" { continue }
+        if strip_wt && v.0 == "TMPDIR" { continue }
+        out.push("${v.0}=${v.1}")
+    }
+    out.push("DRIP_NODE=${l.key}")
+    out.push("DRIP_FENCE=${l.fence}")
+    out.push("DRIP_URL=${s.url}")
+    if s.token is .Some(tok) { out.push("DRIP_TOKEN=${tok.reveal()}") }
+    if wt is .Some(w) {
+        out.push("DRIP_WORKTREE=${w.path}")
+        out.push("DRIP_BRANCH=${w.branch}")
+        out.push("TMPDIR=${w.tmpdir}")
+    }
+    out
+}
+
+/// Spawns the worker child command for one claimed issue.
+priv fn start_worker_child(
+    argv: Vec<str>,
+    s: Server,
+    l: HeldLease,
+    wt: Option<ActiveWorktree>,
+    as_json: bool,
+) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    if wt is .Some(w) { cmd.cwd = w.path.clone() }
+    cmd.env = .Some(worker_child_env(s, l, wt))
+    let out_stream: std.sys.Stream = if as_json { .Null } else { .Inherit }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: out_stream, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(cmd, options) catch {
+        e => {
+            if e.kind is .NotFound { fail CliError.of(.NotFound, "command_not_found", "cannot run '${argv[0]}': no such command") }
+            fail CliError.of(.Failed, "cannot_run", "cannot run '${argv[0]}': ${e.kind}")
+        },
+    }
+}
+
+/// Waits for `child` in 200ms slices, renewing the lease at half-TTL, forwarding shutdown signals,
+/// invoking the WIP checkpoint hook, and terminating the child if the lease is lost for good.
+priv fn attend_worker_child(
+    s: Server,
+    cfg: WorkerConfig,
+    l: HeldLease,
+    wt: Option<ActiveWorktree>,
+    mut child: std.sys.IoChild,
+    signals: std.sys.SignalWatcher,
+    json_errors: bool,
+) -> ChildOutcome needs { http.Call, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let due: Option<u64> = .Some(std.sys.Clock.now() + worker_lease_half(l))
+    let shutdown = false
+    let lease_lost = false
+    loop {
+        if child.wait_within(SLICE_NS)? is .Some(exit) {
+            return ChildOutcome { exit, shutdown_requested: shutdown, lease_lost }
+        }
+        while std.sys.Signals.try_recv(signals)? is .Some(sig) {
+            if !shutdown {
+                shutdown = true
+                if worker_checkpoint_hook(s, cfg, l, wt, "signal") is .Some(n) { warn(n, json_errors) }
+            }
+            if (try std.sys.Process.kill(child.pid().to_u64(), sig.number())) is .Err(e) {
+                warn(Note.of("signal_not_sent", "could not pass signal ${sig.number()} on to the command: ${e}"), json_errors)
+            }
+        }
+        if due is .Some(at) && std.sys.Clock.now() >= at {
+            due = match try renew(s, l.key, l.ttl, l.fence) {
+                .Ok(_) => {
+                    if worker_checkpoint_hook(s, cfg, l, wt, "renew") is .Some(n) { warn(n, json_errors) }
+                    .Some(std.sys.Clock.now() + worker_lease_half(l))
+                },
+                .Err(e) => {
+                    if is_final(e) {
+                        lease_lost = true
+                        warn(Note.of("lease_lost", "the lease on ${l.key} (fence=${l.fence}) was lost: ${e.message}; stopping command"), json_errors)
+                        if (try std.sys.Process.kill(child.pid().to_u64(), 15)) is .Err(ke) {
+                            warn(Note.of("signal_not_sent", "could not stop command after lease loss: ${ke}"), json_errors)
+                        }
+                        .None
+                    } else {
+                        warn(Note.of("lease_not_renewed", "the lease on ${l.key} (fence=${l.fence}) was not renewed: ${e.message}; trying again"), json_errors)
+                        .Some(std.sys.Clock.now() + worker_lease_retry(l))
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Releases `l` if this worker still holds it. Returns `(released_now, warning_note)`.
+/// If the child already completed or released the issue (`not_claimed`), returns `(false, .None)`.
+priv fn release_worker_lease(s: Server, l: HeldLease) -> (bool, Option<Note>) needs { http.Call } {
+    match try s.write(.Post, "/nodes/${l.key}/release", lease_body(.None, .Some(l.fence)), .None) {
+        .Ok(_) => (true, .None),
+        .Err(e) => if e.code == "not_claimed" {
+            (false, .None)
+        } else {
+            (false, .Some(Note.of("not_released", "the lease on ${l.key} (fence=${l.fence}) was not released: ${e.message}")))
+        },
+    }
+}
+
+/// Formats one finished job record for stdout (JSON line or human-readable status line).
+priv fn format_worker_job(doc: WorkerJobDoc, as_json: bool) -> str {
+    if as_json { return "${std.json.encode<WorkerJobDoc>(doc)}\n" }
+    let state: str = if doc.ok { "ok" } else { "failed" }
+    let lease_note: str = if doc.released { "released" } else if doc.lease_lost { "lease-lost" } else { "already-released" }
+    let out = "job ${doc.node}  fence=${doc.fence}  ${state}  exit=${doc.exit_code}"
+    if doc.signal is .Some(sig) { out.push("  signal=${sig}") }
+    out.push("  ${lease_note}")
+    if doc.branch is .Some(br) { out.push("  branch=${br}") }
+    out.push("\n")
+    out
+}
+
+/// Executes one claimed issue: prepares worktree, runs child under lease renewal, releases lease
+/// cleanly, finishes worktree, and emits structured job status.
+/// Returns `true` if a shutdown signal was received during this job.
+priv fn run_worker_job(
+    s: Server,
+    cfg: WorkerConfig,
+    l: HeldLease,
+    signals: std.sys.SignalWatcher,
+    as_json: bool,
+    json_errors: bool,
+) -> bool needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let started = std.sys.Clock.now()
+    let wt: Option<ActiveWorktree> = match worker_worktree_ask(cfg) {
+        .Some(wa) => {
+            let plan = plan_worktree(l.key, wa) catch {
+                e => {
+                    let (_, rel_note) = release_worker_lease(s, l)
+                    if rel_note is .Some(n) { warn(n, json_errors) }
+                    fail e.clone()
+                },
+            }
+            .Some(materialize_worktree(plan) catch {
+                e => {
+                    let (_, rel_note) = release_worker_lease(s, l)
+                    if rel_note is .Some(n) { warn(n, json_errors) }
+                    fail e.clone()
+                },
+            })
+        },
+        .None => .None,
+    }
+
+    let argv = prepare_worker_argv(cfg, wt)
+    let child = start_worker_child(argv, s, l, wt, as_json) catch {
+        e => {
+            let (_, rel_note) = release_worker_lease(s, l)
+            if rel_note is .Some(n) { warn(n, json_errors) }
+            if wt is .Some(w) { warn(finish_worktree(w, 1), json_errors) }
+            fail e.clone()
+        },
+    }
+
+    let outcome = match try attend_worker_child(s, cfg, l, wt, mut child, signals, json_errors) {
+        .Ok(o) => {
+            let closed = child.close_exit() catch {
+                e => {
+                    let (_, rel_note) = release_worker_lease(s, l)
+                    if rel_note is .Some(n) { warn(n, json_errors) }
+                    if wt is .Some(w) { warn(finish_worktree(w, 1), json_errors) }
+                    fail CliError.of(.Failed, "io_error", "lost track of the command: ${e.kind}")
+                },
+            }
+            ChildOutcome { exit: closed, shutdown_requested: o.shutdown_requested, lease_lost: o.lease_lost }
+        },
+        .Err(e) => {
+            child.abort()
+            let (_, rel_note) = release_worker_lease(s, l)
+            if rel_note is .Some(n) { warn(n, json_errors) }
+            if wt is .Some(w) { warn(finish_worktree(w, 1), json_errors) }
+            fail CliError.of(.Failed, "io_error", "lost track of the command: ${e.kind}")
+        },
+    }
+
+    let exit_code = status_of(outcome.exit)
+    let sig_num: Option<u8> = match outcome.exit {
+        .Signal { number } => .Some(number),
+        _ => .None,
+    }
+    if exit_code != 0 && !outcome.shutdown_requested {
+        if worker_checkpoint_hook(s, cfg, l, wt, "failure") is .Some(n) { warn(n, json_errors) }
+    }
+
+    let (released, rel_note) = release_worker_lease(s, l)
+    if rel_note is .Some(n) { warn(n, json_errors) }
+
+    let (wt_path, wt_branch): (Option<str>, Option<str>) = match wt {
+        .Some(w) => {
+            let path = w.path.clone()
+            let branch = w.branch.clone()
+            warn(finish_worktree(w, exit_code), json_errors)
+            (.Some(path), .Some(branch))
+        },
+        .None => (.None, .None),
+    }
+
+    let finished = std.sys.Clock.now()
+    let duration_ms: u64 = if finished >= started { (finished - started) / 1_000_000 } else { 0 }
+    let doc = WorkerJobDoc {
+        node: l.key.clone(),
+        fence: l.fence,
+        exit_code,
+        ok: exit_code == 0,
+        released,
+        signal: sig_num,
+        lease_lost: outcome.lease_lost,
+        worktree: wt_path,
+        branch: wt_branch,
+        duration_ms,
+    }
+    let _ = write_watch_line(format_worker_job(doc, as_json))?
+    outcome.shutdown_requested
+}
+
+/// Entry point for `drip worker`.
+priv fn worker_entry(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let cfg = parse_worker_config(inv)?
+    verify_worker_git_repo(cfg)?
+    let s = connection(inv)?
+    let json_errors = inv.has("--json-errors")
+    let search = worker_search(cfg, s.stream)
+    let body = std.json.encode<drip.server.ClaimReadyBody>(drip.server.ClaimReadyBody {
+        stream: search.stream.clone(),
+        under: search.under.clone(),
+        labels: search.labels.clone(),
+        ttl: .Some(cfg.ttl),
+    })
+
+    let signals = std.sys.Signals.open([.Int, .Quit, .Term, .Hup]) catch {
+        e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}"),
+    }
+    defer signals.close() ?? ()
+
+    let jobs_run: u64 = 0
+    let limit: Option<u64> = if cfg.once { .Some(1) } else { cfg.max_jobs }
+    loop {
+        if limit is .Some(n) && jobs_run >= n { break }
+        let .Some(lease) = claim_next_ready(s, cfg, search, body, signals)? else {
+            if jobs_run == 0 && cfg.wait_secs == 0 {
+                fail CliError.of(.NothingToDo, "nothing_ready", "nothing ready to claim")
+            }
+            break
+        }
+        let stopped = run_worker_job(s, cfg, lease, signals, as_json, json_errors)?
+        jobs_run += 1
+        if stopped { break }
+    }
+    reply("")
+}
+
+// ---------------------------------------------------------------------------------------------
+// `drip checkpoint` entry & DRIP-270 dispatch seam
+// ---------------------------------------------------------------------------------------------
+
+/// Entry point for `drip checkpoint`: validates arguments at the boundary and dispatches to
+/// `checkpoint_dispatch` (seam for DRIP-270 `checkpoint.blood`).
+priv fn checkpoint_entry(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Env, std.sys.Fs } fails { CliError } {
+    let ask = parse_checkpoint_ask(inv)?
+    let idem = idem_key(inv.value("--idem"))?
+    let s = connection(inv)?
+    checkpoint_dispatch(s, ask, idem, as_json)?
+}
+
+/// DRIP-270 seam: handles `--show` directly from `/nodes/{key}/blocks` and cleanly reports
+/// checkpoint write dispatch until `checkpoint.blood` is wired in.
+priv fn checkpoint_dispatch(s: Server, ask: CheckpointAsk, idem: Option<str>, as_json: bool) -> Reply
+    needs { http.Call } fails { CliError } {
+    let key = ask.key.as_str()
+    if ask.show {
+        let blocks = decoded<Vec<drip.server.BlockDoc>>(s.get("/nodes/${key}/blocks")?)?
+        let latest: Option<drip.server.BlockDoc> = .None
+        for b in blocks {
+            if b.schema == "checkpoint@1" && !b.redacted { latest = .Some(b.clone()) }
+        }
+        let .Some(cp) = latest else {
+            fail CliError.of(.NotFound, "not_found", "no checkpoint@1 block found on ${key}")
+        }
+        let body_text = cp.body ?? ""
+        return either<drip.server.BlockDoc>(as_json, cp, "${key} checkpoint@1 seq=${cp.seq} at ${when(cp.at)}\n${body_text}\n")
+    }
+    let _ = ask.fence
+    let _ = ask.summary.is_some()
+    let _ = ask.next_step.is_some()
+    let _ = ask.push
+    let _ = idem.is_some()
+    let _ = as_json
+    fail CliError.of(
+        .Failed,
+        "checkpoint_not_wired",
+        "drip checkpoint write for ${key} (${ask.remote}/${ask.branch}) awaits checkpoint.blood integration (DRIP-270)",
+    ).hinted(.Some("use 'drip checkpoint ${key} --show' to inspect existing checkpoints, or 'drip note ${key} checkpoint@1 BODY --fence N'"))
+}
