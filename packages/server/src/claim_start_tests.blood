@@ -1,0 +1,75 @@
+/// Integration tests for what a claim does to the status of the issue it takes.
+namespace drip.server
+
+/// Makes an issue with `labels`, as JSON, and returns its key.
+priv fn with_labels(root: str, labels: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/streams/ENG/nodes", root, "{\"title\":\"Work\",\"labels\":{${labels}}}")?
+    assert r.status == 201
+    r.applied()?.node ?? ""
+}
+
+test "claiming moves an issue from backlog, todo or no status to in-progress, and from nowhere else" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let cases: Vec<(str, str)> = [
+                ("", "in-progress"), ("\"status\":\"backlog\"", "in-progress"), ("\"status\":\"todo\"", "in-progress"),
+                ("\"status\":\"in-progress\"", "in-progress"), ("\"status\":\"in-review\"", "in-review"), ("\"status\":\"paused\"", "paused"),
+            ]
+            for (labels, want) in cases {
+                let k = with_labels(root, labels)?
+                let was = node_of(k, root)?
+                let doc = api(.Post, "/nodes/${k}/claim", root, "{\"ttl\":60}")?.applied()?
+                let now = node_of(k, root)?
+                assert now.status == want && now.claim is .Some(c) && doc.claim is .Some(l) && c.fence == l.fence && l.fence == doc.seq
+                // The answer has the version the claim left, and work that is under way is not touched.
+                assert doc.updated_seq == .Some(now.updated_seq) && (now.updated_seq == was.updated_seq) == (was.status == want)
+            }
+            for status in ["done", "cancelled"] {
+                let k = with_labels(root, "\"status\":\"${status}\"")?
+                assert api(.Post, "/nodes/${k}/claim", root, "{}")?.status == 409 && node_of(k, root)?.status == status
+            }
+        }
+    }
+}
+
+test "claim-ready and the claim button move the issue on too, and a renewal does not" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let .Some(lease) = api(.Post, "/claim-ready", root, "{}")?.applied()?.claim else { fail ApiError.not_found("no claim") }
+            assert node_of(lease.node, root)?.status == "in-progress"
+            // The holder may put it back, and keeping the lease alive leaves it there.
+            assert api(.Patch, "/nodes/${lease.node}", root, "{\"labels\":{\"status\":\"todo\"},\"fence\":${lease.fence}}")?.status == 200
+            assert api(.Post, "/nodes/${lease.node}/renew", root, "{\"ttl\":90,\"fence\":${lease.fence}}")?.status == 200
+            assert node_of(lease.node, root)?.status == "todo"
+            let k = with_labels(root, "\"status\":\"todo\"")?
+            let cookie = signed_in(root)?
+            assert form("/n/${k}/claim", cookie, "ttl=60&_csrf=${csrf_in(page("/n/${k}", cookie)?)}")?.status == 303
+            assert node_of(k, root)?.status == "in-progress" && page("/n/${k}", cookie)?.text.contains("You are working on this.")
+        }
+    }
+}
+
+test "a claim stands where its holder or the stream's policy does not let the status move" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            // Without the write right nothing is written.
+            let taker = bot(root, "taker", "stream:ENG", "\"read\",\"claim\"", 0)?.token ?? ""
+            assert api(.Post, "/nodes/ENG-4/claim", taker, "{}")?.status == 200
+            let held = node_of("ENG-4", root)?
+            assert held.status == "backlog" && held.claim is .Some(_)
+            // Nor is a status the stream does not have.
+            assert api(.Put, "/streams/ENG/policy", root, "{\"statuses\":[\"todo\",\"doing\",\"done\"]}")?.status == 200
+            let k = with_labels(root, "\"status\":\"todo\"")?
+            assert api(.Post, "/nodes/${k}/claim", root, "{}")?.status == 200 && node_of(k, root)?.status == "todo"
+        }
+    }
+}

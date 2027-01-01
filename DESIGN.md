@@ -129,6 +129,10 @@ A file is stored once in the `media_blobs` table of the same database, under the
 
 An update that leaves the title and every label of an issue as they are appends no event. It is authorized, fenced and checked against `expected_node_seq` like any other first, and against the head of the stored log, so that an engine that is behind never calls an edit unchanged. The answer has `unchanged: true` and the issue's current `updated_seq`. Its idempotency key is filed, so that a late retry cannot undo what came after it.
 
+### Claiming starts the work
+
+The server follows a new claim with an ordinary fenced update that sets `status=in-progress`, when the issue was in `backlog`, in `todo` or had no status. The CLI, MCP, workers and the web all claim through it, so none of them has to. Any other status stays, `in-review` above all. This is policy, so the kernel's claim does not know of it: the claim stands, and the status stays, when the caller lacks the `write` right, when the stream's policy has no `in-progress`, or when a guard refuses the move. Renewing, releasing and a lease running out never change the status.
+
 ### Events added in v0.5
 
 `GateDecided` holds the gate, the answer and the `subject_seq`; its comment is a redactable payload, so scrubbing the comment never changes what was decided. `GateUsed` is described above. v0.4 cannot open a log that holds either one. All other events keep their v0.4 bytes and hashes.
