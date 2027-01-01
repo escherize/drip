@@ -5,6 +5,8 @@
 # Delegates isolated git worktree creation/reuse (`--worktree`), ephemeral subtree-scoped leaf
 # capability minting (`--as-bot "<harness>-<KEY>"`), worktree-local TMPDIR, lease renewal, and
 # cleanup to `drip run`, and optionally launches interactive herdr (`hc`) worker tabs via `--hc`.
+# In such a tab, what people write on the issue while the worker runs is typed to it
+# (`drip run --on-message`).
 
 set -euo pipefail
 
@@ -15,7 +17,8 @@ Usage: scripts/drip-work.sh KEY --harness claude|codex|agy|omp|cmd [OPTIONS]
 Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot --worktree`.
 By default harnesses run unattended inside the isolated worktree; pass --interactive to keep
 interactive prompts, or pass --hc to launch an interactive herdr (`hc`) worker tab with
-spawn-compliant flags, BLOOD_CC/BLOOD_JOBS, and worktree-local TMPDIR. Write the worker's job in the
+spawn-compliant flags, BLOOD_CC/BLOOD_JOBS, and worktree-local TMPDIR. Comments and decisions that
+others add to the issue then reach the worker in its tab. Write the worker's job in the
 issue's description (body@1); an issue without one is refused.
 
 PATH automatically prepends <repo-root>/.drip, ~/.blood/bin, ~/.local/bin, mise node/shims,
@@ -180,6 +183,13 @@ detect_hc_space() {
     fi
   fi
 }
+
+# What `drip run --on-message` runs in a worker tab, with /bin/sh: it types the message into the tab.
+# The text comes from the environment and goes on as one argument, so no shell reads it as code.
+# Control characters are dropped, because in a terminal they would be keys such as Ctrl-C or Esc.
+# shellcheck disable=SC2016
+hc_message_sh='text=$(printf "[drip] Message from %s on %s (%s, seq %s):\n\n%s" "$DRIP_MESSAGE_AUTHOR" "$DRIP_NODE" "$DRIP_MESSAGE_SCHEMA" "$DRIP_MESSAGE_SEQ" "$DRIP_MESSAGE_TEXT" | tr -d "\000-\010\013-\037\177")
+exec "${HC_BIN:-hc}" send "${HC_TERMINAL_ID:?is not set, so the message has no tab to go to}" "$text"'
 
 trust_codex_worktree() {
   local target=$1
@@ -592,6 +602,12 @@ Additional instructions:
 ${extra_prompt}"
 fi
 
+if [ "$hc_mode" -eq 1 ]; then
+  task_prompt="${task_prompt}
+
+If a \`[drip] Message from ...\` arrives mid-run, a person is steering you from drip: read it, act on it, and reply with \`drip note \"\$DRIP_NODE\" comment@1 -\` (text on stdin) so they see it live in drip."
+fi
+
 if [ "$hc_mode" -eq 1 ] && [ -n "$hc_report" ]; then
   task_prompt="${task_prompt}
 
@@ -709,6 +725,7 @@ if [ -n "$ttl" ]; then run_argv+=(--ttl "$ttl"); fi
 if [ -n "$cap_ttl" ]; then run_argv+=(--cap-ttl "$cap_ttl"); fi
 if [ -n "$rights" ]; then run_argv+=(--rights "$rights"); fi
 if [ "$keep_bot" -eq 1 ]; then run_argv+=(--keep-bot); fi
+if [ "$hc_mode" -eq 1 ]; then run_argv+=(--on-message "$hc_message_sh"); fi
 run_argv+=(-- "${harness_argv[@]}")
 
 if [ "$dry_run" -eq 0 ]; then
@@ -762,6 +779,7 @@ if [ "$hc_mode" -eq 1 ]; then
     fi
   fi
   env_argv+=("PATH=${PATH}")
+  env_argv+=("HC_BIN=$(type -P "$hc_bin" 2>/dev/null || printf '%s' "$hc_bin")")
 
   hc_argv=(
     "$hc_bin" run

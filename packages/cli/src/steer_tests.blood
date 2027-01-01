@@ -1,0 +1,134 @@
+/// Tests for `drip run --on-message`, with real commands against a real server on a loopback port.
+namespace drip.cli
+
+/// What the worker of the test does: it posts as itself, then as the person who steers it, and waits
+/// for each message to come back through the message command.
+priv const WORKER_SH: str = r##"
+set -eu
+post() { curl -fsS -X POST "$DRIP_URL/api/v1/nodes/$DRIP_NODE/blocks" -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d @"$STEER_DIR/$2.json" > /dev/null; }
+heard() { i=0; while [ ! -e "$STEER_DIR/$1.done" ]; do i=$((i+1)); [ "$i" -lt 100 ] || exit 70; sleep 0.05; done; }
+[ -z "${DRIP_ON_MESSAGE:-}" ] || exit 71
+post "$DRIP_TOKEN" own
+post "$STEER_HUMAN" comment
+heard 1
+post "$STEER_HUMAN" decision
+heard 2
+post "$DRIP_TOKEN" own
+post "$STEER_HUMAN" last
+heard 3
+"##
+
+/// The message command of the test: it keeps what it was given, and fails for the second message.
+priv const HOOK_SH: str = r##"
+n=$(( $(ls "$STEER_DIR" | grep -c '[.]done$') + 1 ))
+cat > "$STEER_DIR/$n.stdin"
+printf %s "$DRIP_MESSAGE_TEXT" > "$STEER_DIR/$n.text"
+printf '%s\n' "$DRIP_NODE" "$DRIP_MESSAGE_SEQ" "$DRIP_MESSAGE_AUTHOR" "$DRIP_MESSAGE_SCHEMA" > "$STEER_DIR/$n.facts"
+echo noise
+: > "$STEER_DIR/$n.done"
+[ "$n" != 2 ] || exit 3
+"##
+
+@derive(std.Json)
+priv struct NoteJson {
+    schema: str
+    body: str
+}
+
+priv fn note_of(seq: u64, schema: str, author: str) -> drip.server.BlockDoc {
+    drip.server.BlockDoc { seq, schema: schema.clone(), author: author.clone(), at: 1, payload: "", redacted: false, body: .Some("x") }
+}
+
+test "only a new comment or decision of someone else is a message" {
+    assert is_message(note_of(8, "comment@1", "p_ada"), "p_bot", 7) && is_message(note_of(8, "decision@1", "p_ada"), "p_bot", 7)
+    assert !is_message(note_of(7, "comment@1", "p_ada"), "p_bot", 7)
+    assert !is_message(note_of(8, "comment@1", "p_bot"), "p_bot", 7)
+    for schema in ["proof@1", "body@1", "finding@1", "handoff@1"] { assert !is_message(note_of(8, schema, "p_ada"), "p_bot", 7) }
+    // An old note that was redacted shows up among the new ones.
+    let gone = note_of(8, "comment@1", "p_ada")
+    gone.redacted = true
+    assert !is_message(gone, "p_bot", 7)
+}
+
+test "the message command comes from --on-message, else from DRIP_ON_MESSAGE" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_ON_MESSAGE", "from env")])?) } {
+        assert message_command(invocation(["run", "ENG-1", "--on-message", "from flag", "--", "x"])?)? == .Some("from flag")
+        assert message_command(invocation(["run", "ENG-1", "--", "x", "--on-message", "y"])?)? == .Some("from env")
+        assert (try message_command(invocation(["run", "ENG-1", "--on-message", " ", "--", "x"])?)) is .Err(e) && e.exit == Exit.Usage
+    }
+    provide { std.sys.Env.Empty } { assert message_command(invocation(["run", "ENG-1", "--", "x"])?)? is .None }
+}
+
+test "a message reaches its command as data, without what an outer message left" {
+    let hook = MessageHook { key: "ENG-1", cmd: "", env: [("DRIP_NODE", "ENG-1"), ("DRIP_MESSAGE_TEXT", "stale")], cwd: "", me: "p_bot", from: 1 }
+    let b = note_of(8, "comment@1", "p_ada")
+    b.body = .Some("a\0b\n$$(x)")
+    assert message_env(hook, b, "Ada") == ["DRIP_NODE=ENG-1", "DRIP_MESSAGE_SEQ=8", "DRIP_MESSAGE_AUTHOR=Ada", "DRIP_MESSAGE_SCHEMA=comment@1", "DRIP_MESSAGE_TEXT=ab\n$$(x)"]
+}
+
+test "--on-message hears people while the command runs, but not the past, nor the worker itself" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-steer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        // Text that would do harm if a shell ever read it.
+        let hostile = "stop; $$(touch ${dir}/pwned) `touch ${dir}/pwned` \"'\n\n* second line ✓\n"
+        for n in [("own", "comment@1", "on it"), ("comment", "comment@1", hostile.clone()), ("decision", "decision@1", "use SQLite"), ("last", "comment@1", "thanks")] {
+            std.sys.write_text("${dir}/${n.0}.json", std.json.encode<NoteJson>(NoteJson { schema: n.1.clone(), body: n.2.clone() }))?
+        }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h) } {
+                let before: u64 = provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Steer me"])?.status == 0
+                    assert cli_as(root, ["note", "ENG-1", "comment@1", "said before the claim"])?.status == 0
+                    event_count(root)?
+                }
+                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                defer running.release()
+                let url = "http://127.0.0.1:${bound.port()}"
+                let theirs = running.share()
+                defer theirs.release()
+                let (served, passed) = scope {
+                    let client = fork {
+                        let ok: Option<bool> = try {
+                            let env = std.sys.EnvMap.from([("PATH", host_path.clone()), ("STEER_DIR", dir.clone()), ("STEER_HUMAN", root.clone())])?
+                            provide {
+                                std.sys.Stdio.Capture, std.sys.Env.Fixed(env), tls.Unaudited, http.DnsLookup, http.ClientFetch(transport()), http.Call.FromClient,
+                            } {
+                                let inv = invocation(["--url", url.clone(), "--token", root.clone(), "run", "ENG-1", "--as-bot", "worker", "--on-message", HOOK_SH, "--", "/bin/sh", "-c", WORKER_SH])?
+                                let r = run_leased(inv, { s, l, hook, mut child, signals, json_errors => try attend_steered(s, l, hook, mut child, signals, json_errors) })?
+                                let warned = std.text.lines(std.sys.Stdio.Capture.stderr_text()?)
+                                // The second message command failed: one warning, and the command went on.
+                                r.status == 0 && warned.len() == 1 && warned[0].contains("the --on-message command failed for the decision@1") && warned[0].ends_with("it ended with status 3")
+                            }
+                        }
+                        theirs.shutdown()
+                        ok ?? false
+                    }
+                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let ran: Option<()> = try bound.run()
+                        ran is .Some(_)
+                    }
+                    let cli_ok = match std.tasks.Task.join(move client) {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                    (srv_ok, cli_ok)
+                }
+                assert served && passed
+                let seqs: Vec<u64> = []
+                for want in [("1", "comment@1", hostile), ("2", "decision@1", "use SQLite"), ("3", "comment@1", "thanks")] {
+                    assert std.sys.Fs.read_text("${dir}/${want.0}.stdin")? == want.2 && std.sys.Fs.read_text("${dir}/${want.0}.text")? == want.2
+                    let facts = std.text.lines(std.sys.Fs.read_text("${dir}/${want.0}.facts")?)
+                    assert facts.len() == 4 && facts[0] == "ENG-1" && facts[3] == want.1 && !facts[2].is_empty() && facts[2] != "worker"
+                    seqs.push(std.num.parse_u64(facts[1])?)
+                }
+                assert before <= seqs[0] && seqs[0] < seqs[1] && seqs[1] < seqs[2]
+                assert !std.sys.Fs.exists("${dir}/4.done")? && !std.sys.Fs.exists("${dir}/pwned")?
+            }
+        }
+    }
+}
