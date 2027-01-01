@@ -1,0 +1,106 @@
+/// Loopback tests of the request-head limits the server listens with (DRIP-293).
+namespace drip.server
+
+/// What Chrome sends with the sign-in form, and what Fly.io's proxy adds to it: 47 headers, and 12 KiB of cookies
+/// left by other apps on the same domain.
+priv fn proxied_headers() -> Vec<str> {
+    [
+        "Host: drip.example",
+        "Content-Type: application/x-www-form-urlencoded",
+        "Connection: close",
+        "Cache-Control: max-age=0",
+        "sec-ch-ua: \"Chromium\";v=\"143\", \"Brave\";v=\"143\", \"Not A(Brand\";v=\"24\"",
+        "sec-ch-ua-mobile: ?0",
+        "sec-ch-ua-platform: \"macOS\"",
+        "sec-ch-ua-platform-version: \"15.0.0\"",
+        "sec-ch-ua-arch: \"arm\"",
+        "sec-ch-ua-bitness: \"64\"",
+        "sec-ch-ua-model: \"\"",
+        "sec-ch-ua-full-version-list: \"Chromium\";v=\"143.0.0.0\"",
+        "sec-ch-prefers-color-scheme: dark",
+        "Origin: https://drip.example",
+        "Upgrade-Insecure-Requests: 1",
+        "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/143.0.0.0 Safari/537.36",
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Sec-GPC: 1",
+        "Accept-Language: en-US,en;q=0.9",
+        "Sec-Fetch-Site: same-origin",
+        "Sec-Fetch-Mode: navigate",
+        "Sec-Fetch-User: ?1",
+        "Sec-Fetch-Dest: document",
+        "Referer: https://drip.example/signin",
+        "Accept-Encoding: gzip, deflate, br, zstd",
+        "Priority: u=0, i",
+        "DNT: 1",
+        "Cookie: other=${std.text.repeat("c", 12_288)}",
+        "X-Request-Start: t=1767225600000000",
+        "X-Forwarded-For: 203.0.113.7, 66.241.124.1",
+        "X-Forwarded-Proto: https",
+        "X-Forwarded-Port: 443",
+        "X-Forwarded-Ssl: on",
+        "X-Forwarded-Host: drip.example",
+        "X-Real-IP: 203.0.113.7",
+        "Forwarded: for=203.0.113.7;proto=https",
+        "Via: 2 fly.io",
+        "Fly-Client-IP: 203.0.113.7",
+        "Fly-Forwarded-Port: 443",
+        "Fly-Forwarded-Proto: https",
+        "Fly-Forwarded-Ssl: on",
+        "Fly-Region: sjc",
+        "Fly-Request-Id: 01KDVJ0000000000000000000-sjc",
+        "Fly-Traceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-00",
+        "Fly-Tracestate: ",
+        "Traceparent: 00-0123456789abcdef0123456789abcdef-0123456789abcdef-00",
+    ]
+}
+
+/// The whole response to a raw request with these headers.
+priv fn answer(port: u16, line: str, headers: Vec<str>, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let c = dial(port, "${line} HTTP/1.1\r\n${std.text.join(headers, "\r\n")}\r\nContent-Length: ${body.len()}\r\n\r\n${body}")?
+    defer std.sys.Net.close_quiet(move c)
+    read_to(c, mut std.bytes.Bytes.new(), "")?
+}
+
+test "a browser behind a reverse proxy signs in, and a head over the limits is still refused" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h) } {
+            let (bound, running) = http.BoundServer.bind(listen_config(http.LOOPBACK, 0))?
+            defer running.release()
+            let port = bound.port()
+            let theirs = running.share()
+            defer theirs.release()
+            let usual = proxied_headers()
+            assert usual.len() + 1 == 47
+            let crowded = usual.clone()
+            for i in 0..100 { crowded.push("X-Extra-${i}: 1") }
+            let (served, said) = scope {
+                let client = fork {
+                    let r: Option<Vec<str>> = try {
+                        [
+                            answer(port, "POST /session", usual, "token=${root}")?,
+                            answer(port, "GET /api/v1/health", usual, "")?,
+                            answer(port, "GET /api/v1/health", crowded, "")?,
+                        ]
+                    }
+                    theirs.shutdown()
+                    r ?? []
+                }
+                let ok = provide { DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                    let ran: Option<()> = try bound.run()
+                    ran is .Some(_)
+                }
+                let heard: Vec<str> = match std.tasks.Task.join(move client) {
+                    .Ok(v) => v,
+                    .Err(_) => [],
+                }
+                (ok, heard)
+            }
+            assert served && said.len() == 3
+            assert said[0].starts_with("HTTP/1.1 303 ") && said[0].contains("__Host-drip_session=")
+            assert said[1].starts_with("HTTP/1.1 200 ")
+            assert said[2].starts_with("HTTP/1.1 431 ")
+        }
+    }
+}

@@ -87,7 +87,7 @@ fly logs --app "$APP" --no-tail
 export NEW=https://$APP.fly.dev
 read -rs TOKEN                           # paste your token; it is not shown
 
-curl -fsS "$NEW/api/v1/health"           # {"status":"ok","version":"0.10.6"}
+curl -fsS "$NEW/api/v1/health"           # {"status":"ok","version":"0.10.7"}
 curl -sI "http://$APP.fly.dev/"          # a redirect to https://
 
 # The same event count, head and root as in step 4
