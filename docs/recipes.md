@@ -15,6 +15,20 @@ A recipe takes one outcome and works it end to end. Each command in a recipe was
 | [Enforce independent verification with deterministic oracles and optional review panels](recipes/independent-verification.md) | A primary deterministic CI/eval oracle (`scripts/drip-verify-ci.sh`, `--rights read,verify`) on `--verify` issues plus an optional `--verifiers N` review panel; a builder blocked from closing `--verify` issues, stripping `verify`, or forging `verdict@1`; `self_verification` and `descendant_verification` refusals; `FAIL` veto, `subject_seq` invalidation, and auto-close unblocking downstream work; and live pass drop on `drip revoke`. |
 | [Run parallel coding agents in isolated git worktrees](recipes/parallel-worktrees.md) | Per-issue worktrees (`drip run KEY --as-bot NAME --worktree`), `scripts/drip-work.sh` for Claude Code / Codex / AGY / omp, deterministic CI verification via `scripts/drip-verify-ci.sh`, and clean branch merge + `--cleanup`. |
 
+## Recover a worker after a crash
+
+Run one matching issue with `drip worker --stream CORE --match team=web --once --worktree --sandbox auto --push-wip -- ./build-issue`. For a bounded batch, replace `--once` with `--max-jobs 5`. For a specific issue, use `drip run CORE-42 --sandbox bwrap --offline -- ./build-issue`.
+
+While holding the lease, review the files to publish and save a recovery point from the worktree:
+
+```sh
+drip checkpoint CORE-42 --fence "$DRIP_FENCE" --summary "Parser handles empty input" --next "Run the integration tests" --push
+```
+
+The push publishes a snapshot on `origin` at `drip/wip/CORE-42` before recording `checkpoint@1`. Without `--push`, the note lists dirty paths but their contents stay local.
+
+After a crash, wait for the old lease to expire, claim `CORE-42` again and inspect `drip show CORE-42`. In a clean checkout run `drip checkpoint CORE-42 --resume`. Check the restored SHA against the card and continue from **Next** with the new fence.
+
 ## Planned
 
 | Recipe | drip already has | Missing |
