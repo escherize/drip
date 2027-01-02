@@ -168,6 +168,11 @@ priv struct ChatDraw {
     person: bool
     /// A person who may write here, which a permission takes.
     decides: bool
+    /// The names of the bots, less those that a person has too, and the names of the people.
+    bots: Set<str>
+    people: Set<str>
+    /// The Captains of the channels in the rail, as they are mentioned.
+    captains: Set<str>
     /// Where the channel's own page is.
     base: str
     now: u64
@@ -183,7 +188,14 @@ pub fn render_chat_page(st: drip.state.WorldState, v: Viewer, p: ChatPage, now: 
     for c in p.channels { if c.channel == name { about = c.clone() } }
     let may_write: bool = allows(grant, .Write)
     let person: bool = st.principal(v.principal) is .Some(who) && !who.is_bot()
+    let (bots, people, captains): (Set<str>, Set<str>, Set<str>) = (Set.new(), Set.new(), Set.new())
+    for who in st.principals() { if !who.is_bot() { let _ = people.insert(who.display.clone()) } }
+    for who in st.principals() { if who.is_bot() && !people.contains(who.display) { let _ = bots.insert(who.display.clone()) } }
+    for c in p.channels { if !c.default_agent.is_empty() { let _ = captains.insert(mention_of(c.default_agent)) } }
     let draw = ChatDraw {
+        bots,
+        people,
+        captains,
         streams: [s.key.as_str() for s in reachable_streams(st, grant)],
         channels: [c.channel.clone() for c in p.channels],
         person,
@@ -535,7 +547,8 @@ priv fn feed_rows(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: ChatD
         let until: u64 = std.num.max(since, m.created_at)
         decided_rows(mut b, permissions, heads, since, until, c.now)
         since = until
-        message_row(mut b, st, c, m, in_thread)
+        let shape: RowShape = if in_thread { .Whole } else { row_shape(st, c, m, permissions) }
+        if shape == .Strip { worker_strip(mut b, st, c, m) } else { message_row(mut b, st, c, m, in_thread, shape == .Folds) }
         if in_thread { continue }
         for p in permissions { if p.is_pending() && p.thread_id == .Some(m.id.clone()) { permission_card(mut b, v, c.decides, p, .None, c.now) } }
     }
@@ -567,9 +580,126 @@ priv fn chat_time(mut b: HtmlBuf, t: u64, now: u64) {
     b.close("span")
 }
 
-priv fn message_row(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, m: ChatMessageView, in_thread: bool) {
+/// How much of a message the channel shows. A thread always shows all of it.
+@derive(Copy, Eq)
+priv enum RowShape {
+    Whole
+    /// Its first lines, with a button for the rest.
+    Folds
+    /// One line that leads to its thread.
+    Strip
+}
+
+/// What a person wrote, and what waits for a person, is always whole. So is what somebody wrote whom
+/// the reader's state does not know, as it may be a person.
+priv fn row_shape(st: drip.state.WorldState, c: ChatDraw, m: ChatMessageView, permissions: Vec<ChatPermissionView>) -> RowShape {
+    let named: bool = is_worker_name(m.author_name)
+    if !c.bots.contains(m.author_name) && (!named || c.people.contains(m.author_name)) { return .Whole }
+    for p in permissions { if p.is_pending() && p.thread_id == .Some(m.id.clone()) { return .Whole } }
+    if m.issue is .Some(k) && waits_at_gate(st, c, k) { return .Whole }
+    // A Captain writes about issues too, and is no worker on them.
+    let captain: bool = c.captains.contains(mention_of(m.author_name))
+    if launched_on(m.body) is .Some(_) || (!captain && (named || m.issue is .Some(_))) { return .Strip }
+    if is_long(m.body) { .Folds } else { .Whole }
+}
+
+/// Whether `name` is one that `drip run` gives a worker, such as `claude-DRIP-42`.
+priv fn is_worker_name(name: str) -> bool {
+    for lead in ["claude-", "codex-", "agy-"] {
+        if name.starts_with(lead) { return (try drip.domain.NodeKey.parse(name[lead.len()..])).is_ok() }
+    }
+    false
+}
+
+/// The issue of a worker whose thread `body` starts, if it says that and no more. `is_launch_ping` in
+/// `drip.server` reads the same words.
+priv fn launched_on(body: str) -> Option<drip.domain.NodeKey> {
+    let said: str = body.trim()
+    for harness in ["claude", "codex", "agy"] {
+        let lead = "Started ${harness} worker on "
+        if said.starts_with(lead) { return (try drip.domain.NodeKey.parse(said[lead.len()..])).ok() }
+    }
+    .None
+}
+
+/// Whether `body` takes more than about three lines. The script measures, and takes the button away
+/// where the window is wide enough for all of it.
+priv fn is_long(body: str) -> bool {
+    let n: u64 = 0
+    for line in body.lines() { if !line.trim().is_empty() { n += 1 } }
+    n > 3 || body.trim().len() > 240
+}
+
+/// A worker's message as one line: the state of its issue, who, what, when, and how many answered. The
+/// link lies over all of it, and only the issue has one of its own.
+priv fn worker_strip(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, m: ChatMessageView) {
+    let launched = launched_on(m.body)
+    let issue: Option<drip.domain.NodeKey> = if m.issue is .Some(_) { m.issue.clone() } else { launched.clone() }
+    let all: str = about_text(m.body)
+    let line: str = ""
+    for raw in m.body.lines() {
+        line = about_text(raw)
+        if !line.is_empty() { break }
+    }
+    // The key stands beside it as a link.
+    if launched is .Some(k) && issue == .Some(k.clone()) { line = std.text.replace(line, " on ${k.as_str()}", "") }
+    if line.is_empty() { line = if m.tools.is_empty() { "Open thread" } else { m.tools[0].label.clone() } }
     b.open("article")
-    b.attr("class", "chat-row")
+    b.attr("class", "chat-row chat-strip")
+    b.attr("data-key", "m-${m.id}")
+    if !(issue is .Some(k) && issue_dot(mut b, st, c, k)) {
+        b.open("i")
+        b.attr("class", "chat-dot")
+        b.close("i")
+    }
+    b.elem("b", "", short_name(m.author_name))
+    b.open("a")
+    b.attr("class", "chat-open")
+    b.attr("href", chat_thread_path(c.base, m.id))
+    b.attr("data-chat-link", "1")
+    b.attr("data-opens", m.id)
+    b.attr("title", if all.is_empty() { line.clone() } else { all })
+    b.text(line)
+    b.close("a")
+    if issue is .Some(k) {
+        b.open("a")
+        b.attr("class", "chat-issue")
+        b.attr("href", node_path(k))
+        if in_reach(st, c, k) && st.node(k) is .Some(n) { b.attr("title", "${n.title} (${n.status()})") }
+        b.text("#${k.as_str()}")
+        b.close("a")
+    }
+    b.open("span")
+    b.attr("class", "chat-time")
+    b.attr("data-ago", "${m.created_at}")
+    b.attr("title", fmt_time(m.created_at))
+    b.text(brief_ago(m.created_at, c.now))
+    b.close("span")
+    if m.reply_count > 0 {
+        let said: str = if m.reply_count == 1 { "1 reply" } else { "${m.reply_count} replies" }
+        b.open("span")
+        b.attr("class", "chat-count")
+        b.attr("role", "img")
+        b.attr("aria-label", said)
+        b.attr("title", said)
+        b.text("${m.reply_count}")
+        b.close("span")
+    }
+    b.close("article")
+}
+
+/// `now`, `5m`, `3h` or `2d`: how long ago `t` was, in one unit. `brief` in `chat_script` does the same.
+priv fn brief_ago(t: u64, now: u64) -> str {
+    let s: u64 = now - std.num.min(t, now)
+    if s < 60 { return "now" }
+    if s < 3600 { return "${s / 60}m" }
+    if s < 86400 { return "${s / 3600}h" }
+    "${s / 86400}d"
+}
+
+priv fn message_row(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, m: ChatMessageView, in_thread: bool, folds: bool) {
+    b.open("article")
+    b.attr("class", if folds { "chat-row chat-folds" } else { "chat-row" })
     b.attr("data-key", "m-${m.id}")
     b.open("p")
     b.attr("class", "chat-by")
@@ -581,6 +711,15 @@ priv fn message_row(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, m: C
         let body: HtmlBuf = HtmlBuf.new()
         chat_text_html(mut body, m.body, c.streams, c.channels)
         b.html(with_issue_dots(st, c, body.finish()))
+    }
+    if folds {
+        b.open("button")
+        b.attr("class", "chat-more")
+        b.attr("type", "button")
+        b.attr("data-chat-fold-btn", m.id)
+        b.attr("aria-expanded", "false")
+        b.text("Show more")
+        b.close("button")
     }
     for t in m.tools { tool_line(mut b, t) }
     if m.issue is .Some(k) { gate_card(mut b, st, c, k) }
@@ -623,6 +762,16 @@ priv fn in_reach(st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey)
     c.grant is .Some(e) && drip.ocap.covers(st, e.scope, .Node(k.clone())) && st.node(k) is .Some(_)
 }
 
+/// A dot in the colour of the status of `k`, and whether there is one: not for an issue out of reach.
+priv fn issue_dot(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) -> bool {
+    if !in_reach(st, c, k) { return false }
+    let .Some(n) = st.node(k) else { return false }
+    b.open("i")
+    b.attr("class", "chat-dot ${std.text.replace(status_class(n.status()), "dot--", "is-")}")
+    b.close("i")
+    true
+}
+
 /// `#DRIP-42` with a dot in the colour of its status.
 priv fn issue_link(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) {
     b.open("a")
@@ -630,9 +779,7 @@ priv fn issue_link(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, k: dr
     b.attr("href", node_path(k))
     if in_reach(st, c, k) && st.node(k) is .Some(n) {
         b.attr("title", "${n.title} (${n.status()})")
-        b.open("i")
-        b.attr("class", "chat-dot ${std.text.replace(status_class(n.status()), "dot--", "is-")}")
-        b.close("i")
+        let _ = issue_dot(mut b, st, c, k)
     }
     b.text("#${k.as_str()}")
     b.close("a")
@@ -671,10 +818,13 @@ priv fn with_issue_dots(st: drip.state.WorldState, c: ChatDraw, move html: SafeH
 
 // ---------------------------------------------------------------- what waits for a person
 
+/// Whether `k` is a gate that the viewer may see and that awaits its decision.
+priv fn waits_at_gate(st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) -> bool { in_reach(st, c, k) && st.undecided_gates().contains(k) }
+
 /// A gate that awaits its decision. It is decided on its own page, beside the evidence: nobody
 /// approves what they have not seen.
 priv fn gate_card(mut b: HtmlBuf, st: drip.state.WorldState, c: ChatDraw, k: drip.domain.NodeKey) {
-    if !in_reach(st, c, k) || !st.undecided_gates().contains(k) { return }
+    if !waits_at_gate(st, c, k) { return }
     let .Some(n) = st.node(k) else { return }
     b.open("section")
     b.attr("class", "chat-ask")
