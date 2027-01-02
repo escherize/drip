@@ -1,0 +1,71 @@
+/// drip.server — The docs as HTML: the library at `/docs`, and one doc at `/docs/{slug}`.
+///
+/// Who reads what is decided as in the API (`docs.blood`), and `drip.web` draws what is gathered here.
+/// The public files for agents, such as `/docs/skill.md`, come first: no name of a doc holds a dot.
+namespace drip.server
+
+@derive(Copy, Eq)
+pub enum DocPageOp {
+    Library
+    Reader
+}
+
+/// The stream that a doc belongs to, as the pages take it.
+priv fn doc_stream(raw: Option<str>) -> Option<drip.domain.StreamKey> {
+    let .Some(k) = raw else { return .None }
+    (try drip.domain.StreamKey.parse(k)).ok()
+}
+
+/// Every doc that `c` may read and that holds each word of `asked`, whatever stream is filtered for:
+/// the page does that itself, as it offers a filter for each stream it finds.
+priv fn ServerState.library(s: ServerState, c: Caller, asked: str) -> Vec<drip.web.WorkspaceDocSummary> needs { drip.store.Docs } fails { ApiError } {
+    if asked.len() > MAX_QUERY_BYTES { fail ApiError.bad("q must be at most ${MAX_QUERY_BYTES} bytes") }
+    let words = drip.search.terms_of(asked)
+    // Somebody who types only signs looks for something, and finds nothing.
+    if words.is_empty() && !asked.is_empty() { return [] }
+    let found = drip.store.Docs.docs(drip.store.DocQuery { words, streams: doc_streams(c, .None) }) catch { e => fail from_store(e) }
+    [drip.web.WorkspaceDocSummary { slug: d.slug.clone(), title: d.title.clone(), stream_key: doc_stream(d.stream_key), author_name: d.author_name.clone(), revision: d.revision, updated_at: seconds_of(d.updated_at) } for d in found]
+}
+
+priv fn ServerState.reader(s: ServerState, c: Caller, req: http.Request) -> drip.web.WorkspaceDocView needs { drip.store.Chat, drip.store.Docs } fails { ApiError } {
+    let d = s.doc_at(c, req, .Read)?
+    let (source_channel, source_id) = s.source_seen(c, d)?
+    let source_thread_id: Option<str> = match source_id {
+        .Some(id) => .Some("${id}"),
+        .None => .None,
+    }
+    drip.web.WorkspaceDocView {
+        slug: d.slug.clone(), title: d.title.clone(), body: d.body.clone(), stream_key: doc_stream(d.stream_key), author_name: d.author_name.clone(),
+        source_channel: source_channel ?? "", source_thread_id, revision: d.revision, created_at: seconds_of(d.created_at), updated_at: seconds_of(d.updated_at),
+    }
+}
+
+/// `GET /docs`, with `?q=` and `?stream=`, and `GET /docs/{slug}`.
+priv fn ServerState.doc_page(s: ServerState, op: DocPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.need(.Read)?
+    let q = query_of(req)?
+    if http.Form.get_cloned(q, "at") is .Some(_) { fail ApiError.of(501, "not_implemented", "the docs only show the present") }
+    let p = drip.web.WorkspaceDocsPage {}
+    match op {
+        .Library => {
+            p.query = (http.Form.get_cloned(q, "q") ?? "").trim()
+            p.filter = drip.web.WorkspaceDocsFilter.parse(http.Form.get_cloned(q, "stream") ?? "")
+            p.docs = s.library(c, p.query)?
+        },
+        .Reader => p.doc = .Some(s.reader(c, req)?),
+    }
+    let now = drip.engine.Clock.now()
+    let v = drip.web.Viewer { channels: s.rail_links(c)?, ..c.viewer() }
+    let st = s.engine.state()
+    if read_unscoped(c.eff.scope) { return html(200, drip.web.render_workspace_docs_page(st, v, p, now)) }
+    let proj = st.project(s.engine.blobs(), drip.state.Reach.of(st, c.eff), c.eff.holder, OUT_OF_SCOPE)
+    html(200, drip.web.render_workspace_docs_page(proj, v, p, now))
+}
+
+pub fn ServerState.answer_doc_page(s: ServerState, op: DocPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } {
+    match move (try s.doc_page(op, req)) {
+        .Ok(r) => r,
+        .Err(e) => if e.status == 401 { redirect(drip.web.with_next(drip.web.SIGNIN_PATH, target_of(req))) } else { error_page(e) },
+    }
+}

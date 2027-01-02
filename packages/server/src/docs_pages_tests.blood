@@ -1,0 +1,152 @@
+/// The docs as HTML over the real router and a real SQLite store: the addresses, who gets which page,
+/// and what a browser may send. They share the harness of `chat_http_tests.blood`.
+namespace drip.server
+
+/// What `chat_script` and `docs_script` send: a cookie, and the token of the page if there is one.
+priv fn browser_sends(method: http.Method, path: str, cookie: str, csrf: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, "http://local/api/v1${path}").with_header("Cookie", cookie)?
+    if !csrf.is_empty() { req = req.with_header(CSRF_HEADER, csrf)? }
+    if !body.is_empty() { req = req.with_json_body(body) }
+    Reply.of(http.Call.execute(req)?)?
+}
+
+test "the library and a doc have pages with a rail, and the public files below /docs stay" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } { assert page("/docs", signed_in(root)?)?.status == 501 && page("/docs/x", "")?.status == 303 }
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            for (slug, stream) in [("plan", ""), ("spec", "ENG"), ("pager", "OPS"), ("skill", "")] { assert new_doc(root, slug, stream, "## One\n\napple\n\n## Two\n\npie")?.status == 201 }
+            let cookie = signed_in(root)?
+            for path in ["/docs", "/docs?stream=ENG&q=apple", "/docs/spec", "/docs/skill"] {
+                assert page(path, "")?.status == 303 && page(path, "")?.location == signin_to(path)
+                for r in [page(path, cookie)?, fragment(path, cookie)?] {
+                    assert r.status == 200 && r.location.is_empty() && r.kind.starts_with("text/html") && r.text.contains("data-docs=\"1\"")
+                    assert !r.text.contains("<script>") && !r.text.contains(" style=\"") && rail_of(r) == ["hq", "eng", "ops"]
+                }
+            }
+            // The filter hides rows, and leaves the way to every stream that has a doc.
+            let some = page("/docs?stream=ENG", cookie)?.text
+            assert some.contains("href=\"/docs/spec\"") && !some.contains("href=\"/docs/plan\"") && some.contains("href=\"/docs?stream=OPS\"")
+            let own = page("/docs?stream=workspace", cookie)?.text
+            assert own.contains("href=\"/docs/plan\"") && !own.contains("href=\"/docs/spec\"")
+            for q in ["nothing-like-it", "%21"] { assert page("/docs?q=${q}", cookie)?.text.contains("No doc matches.") }
+            assert page("/docs?q=", cookie)?.text.contains("href=\"/docs/pager\"")
+            let one = page("/docs/spec", cookie)?.text
+            assert one.contains("About spec") && one.contains("class=\"doc-toc\"") && one.contains("data-revision=\"1\"") && !one.contains("doc-source")
+            assert page("/docs/nope", cookie)?.status == 404 && page("/docs?at=3", cookie)?.status == 501 && page("/docs/spec?at=3", cookie)?.status == 501
+
+            // The files for agents need no account, and no doc stands in front of one.
+            for doc in drip.web.all_agent_docs() {
+                let r = page("/docs/${doc.rel_path}", "")?
+                assert r.status == 200 && r.text == doc.content
+            }
+            assert page("/docs/recipes/nope.md", "")?.status == 404
+        }
+    }
+}
+
+test "a page shows the docs that its reader may read, and says where one came from only to who may know" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            for (slug, stream) in [("plan", ""), ("spec", "ENG"), ("pager", "OPS")] { assert new_doc(root, slug, stream, "x")?.status == 201 }
+            let top = said(root, "hq", "kept", "")?
+            assert api(.Post, "/chat/messages/${top.id}/save-doc", root, "{\"stream_key\":\"ENG\"}")?.status == 201
+            let eng = signed_in(bot(root, "eng", "stream:ENG", RW, 0)?.token ?? "")?
+            let leaf = signed_in(bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? "")?
+            let writer = signed_in(bot(root, "writer", "*", "\"write\"", 0)?.token ?? "")?
+            for who in [eng.clone(), leaf.clone()] {
+                let all = page("/docs", who)?
+                assert all.status == 200 && all.text.contains("href=\"/docs/spec\"") && !all.text.contains("/docs/plan") && !all.text.contains("/docs/pager")
+                // Out of reach and not there look the same.
+                for slug in ["plan", "pager", "nope"] { assert page("/docs/${slug}", who)?.status == 403 }
+                let kept = page("/docs/kept", who)?
+                assert kept.status == 200 && !kept.text.contains("doc-source")
+            }
+            assert page("/docs/kept", signed_in(root)?)?.text.contains("href=\"/chat/hq?thread=${top.id}\"")
+            // A subtree reads, and gets nothing to write with.
+            assert page("/docs/spec", eng)?.text.contains("data-doc-edit") && !page("/docs/spec", leaf)?.text.contains("data-doc-edit")
+            assert page("/docs", writer)?.status == 403
+        }
+    }
+}
+
+test "a browser changes docs, captains and floors with its cookie and token, and not without the token" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let _ = bot(root, "captain", "*", RW, 0)?
+            let top = said(root, "eng", "about engines", "")?
+            assert new_doc(root, "spec", "ENG", "x")?.status == 201
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/docs/spec", cookie)?)
+            assert !csrf.is_empty() && csrf == csrf_in(page("/chat/eng", cookie)?)
+            let writes: Vec<(http.Method, str, str)> = [
+                (.Put, "/docs/spec", "{\"body\":\"y\"}"), (.Patch, "/chat/channels/eng", "{\"default_agent\":\"captain\"}"),
+                (.Patch, "/chat/threads/${top.id}", "{\"thread_owner\":\"captain\"}"), (.Delete, "/docs/spec", ""),
+            ]
+            for (method, path, body) in writes { for token in ["", "wrong"] { assert browser_sends(method, path, cookie, token, body)?.code() == "csrf" } }
+            let before = page("/chat/eng?thread=${top.id}", cookie)?.text
+            assert doc_in(api(.Get, "/docs/spec", root, "")?)?.body == "x" && before.contains("No captain") && !before.contains("chat-floor")
+            for (method, path, body) in writes {
+                assert browser_sends(method, path, cookie, csrf, body)?.status == 200
+                if method == .Put { assert page("/docs/spec", cookie)?.text.contains("data-revision=\"2\"") }
+            }
+            assert page("/docs/spec", cookie)?.status == 404
+            // The chat page shows both, and the form that hands the floor back.
+            let after = page("/chat/eng?thread=${top.id}", cookie)?.text
+            assert after.contains("Captain: @captain") && after.contains("Floor: @captain") && after.contains("data-chat-floor=\"${top.id}\"")
+            // Another site cannot, even with both.
+            let forged = http.ClientRequest.new(.Patch, "http://local/api/v1/chat/channels/eng").with_header("Cookie", cookie)?.with_header(CSRF_HEADER, csrf)?.with_header("Sec-Fetch-Site", "cross-site")?.with_json_body("{\"default_agent\":\"\"}")
+            assert Reply.of(http.Call.execute(forged)?)?.code() == "csrf"
+        }
+    }
+}
+
+test "a thread of a stream is saved for the stream and for the whole workspace" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"DRIP\",\"title\":\"Drip\"}")?.status == 201
+            let top = said(root, "drip", "How we ship", "")?
+            let path = "/chat/messages/${top.id}/save-doc"
+            for (slug, more, stream) in [("left-out", "", "DRIP"), ("named", ",\"stream_key\":\"DRIP\"", "DRIP"), ("everybody", ",\"stream_key\":\"\"", "")] {
+                let d = doc_in(api(.Post, path, root, "{\"slug\":\"${slug}\"${more}}")?)?
+                assert (d.stream_key ?? "") == stream && d.source_channel == .Some("drip") && d.source_thread_id == .Some(top.id) && d.body.contains("How we ship")
+            }
+            assert doc_names(root, "?stream=DRIP")? == ["left-out", "named"] && doc_names(root, "")? == ["everybody", "left-out", "named"]
+        }
+    }
+}
+
+test "a stream is told of a channel's new captain once, and only who reads the whole channel" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let _ = bot(root, "captain", "*", RW, 0)?
+            let (eng, leaf, ops) = (bot(root, "eng", "stream:ENG", RW, 0)?.token ?? "", bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? "", bot(root, "ops", "stream:OPS", RW, 0)?.token ?? "")
+            for (id, token) in [(1u64, root.clone()), (2u64, eng), (3u64, leaf), (4u64, ops)] {
+                listen(h, id, token, .None)?
+                let _ = heard(h, id)?
+            }
+            for _ in 0..2u64 { assert captain_of("eng", root, "captain")?.default_agent == .Some("captain") }
+            for (id, told) in [(1u64, 1u64), (2u64, 1u64), (3u64, 0u64), (4u64, 0u64)] {
+                let news = [x.data.clone() for x in sent_in(heard(h, id)?) if x.event == "channel"]
+                assert news.len() == told
+                for data in news {
+                    let d = std.json.decode<ChannelDoc>(data)?
+                    assert d.channel == "eng" && d.default_agent == .Some("captain")
+                }
+            }
+        }
+    }
+}

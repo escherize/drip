@@ -152,6 +152,13 @@ const seed = async root => {
   await api(`/permissions/${(await mayI()).id}/decide`, { decision: 'deny', note: BODY });
   await mayI();
   for (const thread_id of [undefined, head.id]) await api('/permissions', { channel: 'hq', tool_name: 'a_tool_with_quite_a_long_name', command: `git push ${URL_LONG}`, thread_id });
+  // Docs: a long title, every kind of block, headings for the contents, and one saved from a thread.
+  const slug = 'a-doc-with-the-longest-address-that-a-doc-can-have-in-the-layout';
+  await api('/docs', { slug, title: `${TITLE} in ${WORD}`, stream_key: 'ENG', body: `${BODY}\n\n## ${TITLE}\n\n${BODY}\n\n### \`${WORD}\`\n\n${BODY}\n\n## Short\n\nThe end.` });
+  await api('/docs', { slug: 'empty', title: 'Nothing yet', body: '' });
+  const saved = await api(`/chat/messages/${head.id}/save-doc`, { slug: 'saved-thread', stream_key: '' });
+  await api('/chat/channels/hq', { default_agent: 'worker-drip-103-with-a-name-that-goes-on-and-on-without-a-space' }, 'PATCH');
+  await api(`/chat/threads/${head.id}`, { thread_owner: 'worker-drip-103-with-a-name-that-goes-on-and-on-without-a-space' }, 'PATCH');
   const { seq } = await api(`/verify-log`, undefined, 'GET').then(x => ({ seq: x.seq ?? x.events ?? 40 }));
   const at = Math.max(2, seq - 6);
   // All at once, and again for those inside: a list of the closed ones changes as they open.
@@ -172,6 +179,8 @@ const seed = async root => {
     ['list-filtered', `/s/ENG/list?filter=area!%3Dnothing-at-all-like-this&filter=owner!%3D${WORD}&updated=6h`],
     ['chat', '/chat'], ['chat-hq', '/chat/hq', opened], ['chat-thread', `/chat/hq?thread=${head.id}`, opened], ['chat-changes', `/chat/hq?thread=${head.id}&tab=changes`],
     ['chat-stream', '/s/ENG/chat', opened], ['chat-long', `/chat/${talk.slice(0, 48)}`, opened], ['chat-empty', '/chat/nothing-said-yet'],
+    ['library', '/docs'], ['library-form', '/docs', opened], ['library-stream', '/docs?stream=ENG'], ['library-none', `/docs?q=${WORD}-nowhere`],
+    ['doc', `/docs/${slug}`], ['doc-delete', `/docs/${slug}`, opened], ['doc-edit', `/docs/${slug}`, p => p.locator('button[data-doc-toggle]').first().click()], ['doc-empty', '/docs/empty'], ['doc-saved', `/docs/${saved.slug}`],
     ['key-board', '/s/INFRASTRUC/board'], ['key-list', '/s/INFRASTRUC/list'], ['key-dag', '/s/INFRASTRUC/dag'], ['key-issue', `/n/${wide}`],
     ['dag-full', '/s/ENG/dag', p => p.getByRole('button', { name: 'Full view' }).click()],
     ['palette', '/s/ENG/list', async p => { await p.locator('[data-palette-open]').click(); await p.locator('.palette-item').first().waitFor(); }],
