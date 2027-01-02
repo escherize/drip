@@ -212,6 +212,17 @@ trust_codex_worktree() {
   printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$rd" >> "$codex_cfg"
 }
 
+# The git directory of the worktree `dir`, where its index and HEAD are: <repo>/.git/worktrees/<name>.
+# Before the worktree exists (--dry-run), the name git will normally pick.
+worktree_git_dir() {
+  local dir=$1
+  if [ -e "${dir}/.git" ]; then
+    git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null || true
+  elif [ "$no_worktree" -eq 0 ]; then
+    printf '%s/worktrees/%s\n' "$codex_git_dir" "$(basename -- "$dir")"
+  fi
+}
+
 # `s` as a JSON string.
 json_str() {
   local s=$1
@@ -223,6 +234,8 @@ json_str() {
 }
 
 # The Claude Code settings that route its permission prompts to drip chat: permit_settings PERMIT_CMD DIFF_CMD.
+# They also allow routine local git without asking. Anything else, such as push, reset or clean, is
+# left to the permission mode. Forced branch changes match `git branch*`, so `ask`, which wins, names them.
 # PermissionRequest runs only when Claude Code is about to ask a person; PreToolUse would run on every
 # call. An allowance alone answers neither a question nor a plan, so those two stay in the terminal.
 permit_settings() {
@@ -232,6 +245,27 @@ permit_settings() {
   fi
   cat <<JSON
 {
+  "permissions": {
+    "allow": [
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git show*)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git branch*)",
+      "Bash(git rev-parse*)"
+    ],
+    "ask": [
+      "Bash(git branch -D*)",
+      "Bash(git branch * -D*)",
+      "Bash(git branch -M*)",
+      "Bash(git branch * -M*)",
+      "Bash(git branch -f*)",
+      "Bash(git branch * -f*)",
+      "Bash(git branch *--force*)"
+    ]
+  },
   "hooks": {
     "PermissionRequest": [{
       "matcher": "^(?!(AskUserQuestion|ExitPlanMode)$)",
@@ -707,6 +741,37 @@ if [ "$hc_mode" -eq 1 ] && [ -n "$hc_report" ]; then
 Report when done or blocked: \`hc send ${hc_report} \"${hc_name}: <status and commit sha>\"\`."
 fi
 
+if [ "$dry_run" -eq 0 ]; then
+  type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
+  if [ "$allow_empty_body" -eq 0 ]; then require_issue_body; fi
+fi
+
+# The worktree comes before the harness command, because Codex is told the git directory it really got.
+if [ "$hc_mode" -eq 1 ]; then
+  hc_tmpdir="${hc_cwd}/.blood/tmp"
+  if [ "$dry_run" -eq 0 ]; then
+    if [ "$no_worktree" -eq 0 ] && [ "$custom_existing_worktree" -eq 0 ]; then
+      if [ -e "$hc_cwd" ]; then
+        [ -d "$hc_cwd" ] && [ -e "${hc_cwd}/.git" ] || die "worktree path '${hc_cwd}' exists and is not a git worktree"
+      else
+        mkdir -p "$worktree_dir"
+        if git -C "$main_repo_root" show-ref --verify --quiet "refs/heads/drip/${key}"; then
+          git -C "$main_repo_root" worktree add "$hc_cwd" "drip/${key}" >&2
+        else
+          git -C "$main_repo_root" worktree add -b "drip/${key}" "$hc_cwd" "${base_ref:-HEAD}" >&2
+        fi
+      fi
+      hc_cwd=$(cd -- "$hc_cwd" && pwd -P)
+      hc_tmpdir="${hc_cwd}/.blood/tmp"
+    fi
+    mkdir -p "$hc_tmpdir"
+    export TMPDIR="$hc_tmpdir"
+    if [ "$harness" = "codex" ]; then
+      trust_codex_worktree "$hc_cwd"
+    fi
+  fi
+fi
+
 codex_cmd=()
 harness_argv=()
 if [ "$hc_mode" -eq 1 ]; then
@@ -720,13 +785,21 @@ if [ "$hc_mode" -eq 1 ]; then
     codex)
       resolve_codex_cmd 1
       codex_git_dir=${common_git_dir:-${main_repo_root}/.git}
+      # Codex's workspace-write sandbox follows the worktree's .git file and mounts the directory it names
+      # read-only, even inside a writable --add-dir of the shared .git. Only naming that very directory as
+      # a writable root lifts this (seen with codex-cli 0.178.0); without it `git add` cannot lock the index.
+      codex_git_dirs=(--add-dir "$codex_git_dir")
+      codex_worktree_git_dir=$(worktree_git_dir "$hc_cwd")
+      if [ -n "$codex_worktree_git_dir" ] && [ "$codex_worktree_git_dir" != "$codex_git_dir" ]; then
+        codex_git_dirs+=(--add-dir "$codex_worktree_git_dir")
+      fi
       harness_argv=(
         "${codex_cmd[@]}"
         --no-daemon
         -m "$model"
         -s workspace-write
         -c sandbox_workspace_write.network_access=true
-        --add-dir "$codex_git_dir"
+        "${codex_git_dirs[@]}"
         --add-dir "${main_repo_root}/.blood"
         --add-dir "${HOME}/.blood"
         --add-dir "${HOME}/.cache"
@@ -825,35 +898,7 @@ if [ "$keep_bot" -eq 1 ]; then run_argv+=(--keep-bot); fi
 if [ "$hc_mode" -eq 1 ]; then run_argv+=(--on-message "$hc_message_sh"); fi
 run_argv+=(-- "${harness_argv[@]}")
 
-if [ "$dry_run" -eq 0 ]; then
-  type -P "$drip_bin" >/dev/null || [ -x "$drip_bin" ] || die "drip binary '$drip_bin' not found"
-  if [ "$allow_empty_body" -eq 0 ]; then require_issue_body; fi
-fi
-
 if [ "$hc_mode" -eq 1 ]; then
-  hc_tmpdir="${hc_cwd}/.blood/tmp"
-  if [ "$dry_run" -eq 0 ]; then
-    if [ "$no_worktree" -eq 0 ] && [ "$custom_existing_worktree" -eq 0 ]; then
-      if [ -e "$hc_cwd" ]; then
-        [ -d "$hc_cwd" ] && [ -e "${hc_cwd}/.git" ] || die "worktree path '${hc_cwd}' exists and is not a git worktree"
-      else
-        mkdir -p "$worktree_dir"
-        if git -C "$main_repo_root" show-ref --verify --quiet "refs/heads/drip/${key}"; then
-          git -C "$main_repo_root" worktree add "$hc_cwd" "drip/${key}" >&2
-        else
-          git -C "$main_repo_root" worktree add -b "drip/${key}" "$hc_cwd" "${base_ref:-HEAD}" >&2
-        fi
-      fi
-      hc_cwd=$(cd -- "$hc_cwd" && pwd -P)
-      hc_tmpdir="${hc_cwd}/.blood/tmp"
-    fi
-    mkdir -p "$hc_tmpdir"
-    export TMPDIR="$hc_tmpdir"
-    if [ "$harness" = "codex" ]; then
-      trust_codex_worktree "$hc_cwd"
-    fi
-  fi
-
   env_argv=(env)
   if [ "$harness" = "claude" ]; then
     env_argv+=(
