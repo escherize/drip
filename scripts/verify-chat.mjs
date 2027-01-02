@@ -4,7 +4,8 @@
 // with a database of its own in a temporary directory: channels, threads, diffs, promotion, the
 // permission that holds `drip permit` until a person presses a button, the palette, and Back. Then, at
 // the size of a desktop and of a phone: a board made with its channel, the Captain picker and a Captain
-// spawned from it, Quote, the decisions and messages out of sight, drafts, refusals and Escape. Also
+// spawned from it, Quote, the decisions and messages out of sight, drafts, refusals and Escape, and the
+// messages of bots: a Captain's that folds, and a worker's that is one line. Also
 // plays the bars and the keyboard of a phone over the chats, and measures the board at that size.
 //
 //   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/verify-chat.mjs --bin ./drip
@@ -503,6 +504,73 @@ try {
     ok(`${name}: the head of a channel says live who is at work and who waits, and is quiet when nobody is`);
   }
 
+  // ---- what bots say is folded, and what a person says is not
+  const captain = (await json(root, ['spawn', 'fold-hq', '--stream', 'ENG', '--rights', 'read,write'])).token;
+  const smith = (await json(root, ['spawn', `claude-${leaf}`, '--under', leaf, '--rights', 'read,write,claim'])).token;
+  await drip(root, ['chat', 'channel', 'new', 'folds', '--stream', 'ENG']);
+  const turned = await fetch(`${base}/api/v1/chat/channels/folds`, { method: 'PATCH', headers: { Authorization: `Bearer ${root}`, 'Content-Type': 'application/json' }, body: '{"default_agent":"fold-hq"}' });
+  assert.equal(turned.status, 200);
+  const essay = who => `## ${who} reports\n\n${[1, 2, 3, 4, 5, 6].map(i => `Paragraph ${i} of ${who}, which goes on for long enough to be wider than a phone is.`).join('\n\n')}\n\n- an item\n\n\`\`\`\nsome code\n\`\`\`\n\nThe end of ${who}.`;
+  await drip(root, ['chat', 'say', 'folds', '-'], essay('Person'));
+  await drip(captain, ['chat', 'say', 'folds', 'Short and whole']);
+  const told = await json(captain, ['chat', 'say', 'folds', '-', '--issue', leaf], essay('Captain'));
+  const began = await json(smith, ['chat', 'say', 'folds', `Started claude worker on ${leaf}`, '--issue', leaf]);
+  await drip(smith, ['chat', 'reply', 'folds', String(began.id), '-'], essay('Worker'));
+  for (const [name, viewport, more] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }, { hasTouch: true, isMobile: true }]]) {
+    const a = await open(viewport, more), phone = name === 'phone', press = x => phone ? x.tap() : x.click();
+    const main = a.locator('.chat-main .chat-feed'), side = a.locator('[data-chat-drawer]');
+    const narrow = async what => {
+      const over = await a.evaluate(() => [document.documentElement, ...document.querySelectorAll('.chat-feed,.chat-row')].map(x => x.scrollWidth - x.clientWidth).filter(n => n > 0));
+      assert.deepEqual(over, [], `${what} is too wide at ${name}`);
+    };
+    await a.goto(`${base}/chat/folds`);
+    const long = main.locator('.chat-folds'), text = long.locator('.md'), button = long.locator('.chat-more');
+    await button.waitFor(); await narrow('the folded feed'); await shot(a, `folds-${name}`);
+    assert.equal(await long.count(), 1); assert.equal(await main.locator('.chat-more').count(), 1);
+    const high = async x => (await x.boundingBox()).height, folded = await high(text);
+    assert(folded > 40 && folded < 100, `a folded message is ${folded}px high at ${name}`);
+    const whole = await main.locator('.chat-row', { hasText: 'The end of Person.' }).locator('.md').evaluate(x => x.scrollHeight - x.clientHeight);
+    assert(whole <= 0, 'what a person wrote is cut');
+    assert.equal(await button.textContent(), 'Show more');
+    await press(button); assert.equal(await button.textContent(), 'Show less'); assert.equal(await button.getAttribute('aria-expanded'), 'true');
+    const all = await high(text); assert(all > 3 * folded && await text.evaluate(x => x.scrollHeight - x.clientHeight) <= 1, `unfolded it is ${all}px high`);
+    await narrow('the unfolded feed'); await shot(a, `unfolded-${name}`);
+    // It stays open as its row is drawn anew, here with a reply more.
+    await a.waitForTimeout(500);
+    await drip(root, ['chat', 'reply', 'folds', String(told.id), `Thanks from ${name}`]);
+    await long.locator('.chat-replies', { hasText: phone ? '2 replies' : '1 reply' }).waitFor();
+    assert.equal(await button.textContent(), 'Show less'); assert.equal(await high(text), all);
+    await press(button); assert.equal(await button.textContent(), 'Show more'); assert.equal(await high(text), folded);
+    const top = await long.evaluate(x => x.getBoundingClientRect().top - x.parentNode.getBoundingClientRect().top);
+    assert(top >= -1, `the folded message is ${-top}px above what is in sight`);
+
+    // A worker takes one line, which opens its thread; the issue in it leads to the issue.
+    const strip = main.locator('.chat-strip'); assert.equal(await strip.count(), 1);
+    const line = await high(strip); assert(phone ? line >= 44 && line <= 48 : line <= 32, `the row of a worker is ${line}px high`);
+    const tops = await strip.evaluate(x => [...x.children].map(k => { const r = k.getBoundingClientRect(); return (r.top + r.bottom) / 2; }));
+    assert(Math.max(...tops) - Math.min(...tops) < 4, `the row of a worker has more than one line: ${tops}`);
+    assert.equal(await strip.locator('.chat-open').textContent(), 'Started claude worker'); assert.equal(await strip.locator('.chat-open').getAttribute('title'), `Started claude worker on ${leaf}`);
+    assert.match(await strip.locator('.chat-time').textContent(), /^(now|\d+m)$/); assert.equal(await strip.locator('.chat-count').textContent(), '1');
+    // Anywhere on the row, here at its right end.
+    const wide = (await strip.boundingBox()).width, spot = { x: wide - 4, y: line / 2 };
+    await (phone ? strip.tap({ position: spot }) : strip.click({ position: spot }));
+    await side.getByText('The end of Worker.').waitFor();
+    assert.equal(await a.evaluate(() => location.search), `?thread=${began.id}`);
+    assert.equal(await side.locator('.chat-row').count(), 2); assert.equal(await side.locator('.chat-strip,.chat-folds,.chat-more').count(), 0);
+    await side.getByRole('link', { name: 'Changes' }).waitFor(); await narrow('the thread of a worker'); await shot(a, `worker-thread-${name}`);
+    await press(side.locator('.chat-close')); await side.waitFor({ state: 'hidden' });
+    await press(strip.locator('.chat-issue')); await a.waitForURL(`**/n/${leaf}`); await a.goBack(); await strip.waitFor();
+
+    // While a permission waits in its thread the row is a whole message, with the card below it.
+    await a.waitForTimeout(500);
+    const waits = start(smith, ['permit', '--tool', 'Bash', '--cmd', PUSH, '--channel', 'folds', '--thread', String(began.id), '--timeout', '30']);
+    const ask = main.locator('.chat-ask', { hasText: PUSH }); await ask.waitFor();
+    assert.equal(await strip.count(), 0); await narrow('the feed with a decision'); await shot(a, `worker-asks-${name}`);
+    await press(ask.getByRole('button', { name: 'Allow once' })); assert.equal((await waits.done).code, 0); await strip.waitFor();
+    await a.context().close();
+    ok(`${name}: a Captain's long message unfolds and folds in place, a worker is one line that opens its thread, and people and decisions stay whole`);
+  }
+
   // ---- the palette
   await p.goto(`${base}/n/ENG-1`);
   await p.keyboard.press('Control+k');
@@ -525,8 +593,9 @@ try {
   const len = x => x.len ?? x.events ?? x.seq;
   // Promotion wrote the issue, and at each size there came a stream and four bots, one of them revoked.
   // For who is at work there came two issues and a bot, and at each size a lease taken and given back.
+  // For what is folded there came two bots.
   // Everything else said and decided wrote nothing.
-  assert(Number.isInteger(len(after)) && len(after) - len(before) <= 2 + 2 * (1 + 4 * 2 + 1) + 4 + 2 * 3, `${JSON.stringify(before)} ${JSON.stringify(after)}`);
+  assert(Number.isInteger(len(after)) && len(after) - len(before) <= 2 + 2 * (1 + 4 * 2 + 1) + 4 + 2 * 3 + 4, `${JSON.stringify(before)} ${JSON.stringify(after)}`);
   ok(`the log verifies: ${JSON.stringify(after)}`);
 
   assert.deepEqual(errors, []);
