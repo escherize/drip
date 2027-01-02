@@ -2,7 +2,9 @@
 //
 // Talks in the chats from the CLI and from a real browser at once, against a compiled drip binary
 // with a database of its own in a temporary directory: channels, threads, diffs, promotion, the
-// permission that holds `drip permit` until a person presses a button, the palette, and Back. Also
+// permission that holds `drip permit` until a person presses a button, the palette, and Back. Then, at
+// the size of a desktop and of a phone: a board made with its channel, the Captain picker and a Captain
+// spawned from it, Quote, the decisions and messages out of sight, drafts, refusals and Escape. Also
 // plays the bars and the keyboard of a phone over the chats, and measures the board at that size.
 //
 //   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/verify-chat.mjs --bin ./drip
@@ -295,6 +297,159 @@ try {
   assert.equal((await mine.done).code, 5);
   ok('a bot cannot decide, and a request that nobody answers times out with 5');
 
+  // ---- what a person does next, at both sizes
+  for (const [name, viewport, more] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }, { hasTouch: true, isMobile: true }]]) {
+    const a = await open(viewport, more), phone = name === 'phone', slug = phone ? 'pocket' : 'misc', KEY = slug.toUpperCase();
+    const side = a.locator('[data-chat-drawer]'), pick = a.locator('.chat-captain'), write = a.locator('.chat-main [data-chat-compose] textarea');
+    const addr = () => a.evaluate(() => location.pathname + location.search);
+    const seen = async (box, what) => {
+      const r = await box.boundingBox();
+      assert(r && r.x >= 0 && r.y >= 0 && r.x + r.width <= viewport.width && r.y + r.height <= viewport.height, `${what} is cut off at ${name}: ${JSON.stringify(r)}`);
+      return r;
+    };
+    /// Does what the server is to refuse with `code`, which a browser also writes to its console.
+    const refused = async (code, act) => {
+      const from = errors.length; await act();
+      const news = errors.splice(from);
+      assert(news.length > 0 && news.every(x => x.includes(String(code))), `expected only ${code}: ${news.join('; ')}`);
+    };
+
+    // The board comes with the channel, and its option names it while the name is typed.
+    await a.goto(`${base}/chat/hq#new-chat`);
+    if (!await a.locator('#new-chat').evaluate(x => x.open)) await a.locator('#new-chat>summary').click();
+    const made = a.locator('#chat-stream option[value=new]');
+    assert.equal(await made.textContent(), '+ Create new board');
+    await a.fill('#chat-slug', 'eng'); assert.equal(await made.textContent(), 'Use the board ENG');
+    // A refusal stands in the form.
+    const fail = a.locator('#new-chat .chat-error');
+    await refused(409, async () => { await a.getByRole('button', { name: 'Create chat' }).click(); await fail.waitFor(); });
+    assert.match(await fail.textContent(), /#eng is taken/); assert.equal(await a.locator('[data-chat-say]').textContent(), '');
+    await shot(a, `new-chat-refused-${name}`);
+    await a.fill('#chat-slug', slug); assert.equal(await fail.count(), 0); assert.equal(await made.textContent(), `+ Create new board (${KEY})`);
+    await a.selectOption('#chat-stream', 'new'); await shot(a, `new-board-${name}`);
+    await a.getByRole('button', { name: 'Create chat' }).click();
+    await a.locator('.chat-main h1', { hasText: `#${slug}` }).waitFor();
+    assert.equal(await a.locator('.chat-board').getAttribute('href'), `/s/${KEY}/board`);
+    assert((await json(root, ['streams'])).some(x => x.key === KEY), `no stream ${KEY}`);
+    ok(`${name}: a channel and its board are made in one step, and a taken name is refused in the form`);
+
+    // Only bots that can act here now are offered, and a new one is made in place.
+    await json(root, ['spawn', `leaf-${slug}`, '--under', 'ENG-1', '--rights', 'read,write']);
+    const gone = await json(root, ['spawn', `gone-${slug}`, '--rights', 'read,write']); await drip(root, ['revoke', gone.cap]);
+    await a.reload(); await pick.locator('>summary').click();
+    const names = await pick.locator('.chat-pick-list button').allTextContents();
+    assert(names.includes('@agent') && !names.some(x => /leaf|gone/.test(x)), `the picker offers ${names}`);
+    assert.equal(await pick.locator('>summary').evaluate(x => x.getClientRects().length), 1);
+    await pick.getByText('+ Spawn captain').click(); await seen(pick.locator('.chat-pick'), 'the picker');
+    const handle = pick.locator('#spawn-handle');
+    assert.equal(await handle.inputValue(), `${slug}-hq`); await shot(a, `captain-${name}`);
+    await handle.fill('agent');
+    await refused(409, async () => { await pick.getByRole('button', { name: 'Spawn captain' }).click(); await pick.locator('.chat-error').waitFor(); });
+    await handle.fill(`${slug}-hq`); await pick.getByRole('button', { name: 'Spawn captain' }).click();
+    const pass = a.locator('[data-chat-pass]'), setup = pass.locator('pre');
+    await pass.waitFor(); await pick.locator('>summary', { hasText: `Captain: @${slug}-hq` }).waitFor();
+    const text = await setup.textContent(), token = text.match(/\ndrip_\S+/)[0].trim();
+    assert.match(text, new RegExp(`^drip login --url ${base} --profile bot-${slug}-hq <<'EOF'\n[^\n]+\nEOF\ndrip captain --channel ${slug} --profile bot-${slug}-hq --on-message '`));
+    await shot(a, `captain-token-${name}`);
+    await a.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await pass.getByRole('button', { name: 'Copy' }).click(); await pass.getByRole('button', { name: 'Copied' }).waitFor();
+    assert.equal((await a.evaluate(() => navigator.clipboard.readText())).replaceAll('\r', ''), text);
+    // News does not take the token away, and the bot is who it says, where it says.
+    await drip(token, ['chat', 'say', slug, '## The **plan**\n\nFirst line of it\nand a second', '--json']);
+    await a.locator('.chat-row', { hasText: 'First line of it' }).waitFor(); assert(await pass.isVisible());
+    assert.notEqual((await start(token, ['chat', 'say', 'hq', 'x']).done).code, 0, 'a captain of one stream writes to another channel');
+    await pass.getByRole('button', { name: 'Dismiss' }).click(); assert.equal(await setup.textContent(), '');
+    ok(`${name}: the picker offers only live bots in scope, and a captain is spawned, set and started with one copy`);
+
+    // The longest names leave each other room.
+    const long = `a-channel-with-the-longest-name-there-can-be-${name}`.slice(0, 48);
+    await drip(root, ['chat', 'channel', 'new', long, '--title', 'A topic that is longer than any phone is wide, and then some']);
+    await a.goto(`${base}/chat/${long}`); await pick.locator('>summary').click(); await pick.getByText('+ Spawn captain').click();
+    await handle.fill(`the-captain-with-a-name-just-as-long-${name}`); await pick.getByRole('button', { name: 'Spawn captain' }).click(); await pass.waitFor();
+    const head = await a.locator('.chat-main>.chat-head').boundingBox(); assert(head.height < 110, `the head is ${head.height}px high`);
+    await shot(a, `long-names-${name}`); await a.goto(`${base}/chat/${slug}`);
+
+    // Quote: out of a message of the channel into its thread, and then out of the thread.
+    const mark = async (row, to) => {
+      await row.locator('.md').evaluate((md, last) => {
+        const r = document.createRange(), end = last ? md.lastElementChild : md;
+        r.setStart(md.lastElementChild, 0); r.setEnd(end, end.childNodes.length);
+        // As a triple click does, into the next element.
+        if (!last) r.setEndAfter(md);
+        getSelection().removeAllRanges(); getSelection().addRange(r);
+      }, to);
+      const b = a.locator('[data-chat-quote]'); await b.waitFor(); await seen(b, 'Quote'); return b;
+    };
+    const box = side.locator('[data-chat-compose] textarea');
+    const first = a.locator('.chat-main .chat-row', { hasText: 'First line of it' });
+    let b = await mark(first, false); await shot(a, `quote-${name}`);
+    await (phone ? b.tap() : b.click()); await box.waitFor();
+    await a.waitForFunction(() => document.activeElement?.closest('[data-chat-drawer]'));
+    assert.equal(await box.inputValue(), '> First line of it\n> and a second\n\n'); assert(await b.isHidden());
+    await box.press('End'); await box.pressSequentially('Agreed');
+    b = await mark(side.locator('.chat-row').first(), true); await (phone ? b.tap() : b.click());
+    const both = '> First line of it\n> and a second\n\nAgreed\n\n> First line of it\n> and a second\n\n';
+    assert.equal(await box.inputValue(), both);
+    // The drafts of both boxes outlive the page.
+    await a.reload(); await box.waitFor(); assert.equal(await box.inputValue(), both);
+    assert.match(await a.title(), /: The plan \| drip$/);
+    ok(`${name}: Quote puts what is selected into the thread, and the draft outlives a reload`);
+
+    // Escape closes the menu first and then the thread; a click elsewhere closes only the menu.
+    const menu = side.locator('.chat-save'), at = await addr();
+    await menu.locator('summary').click(); await seen(menu.locator('.form'), 'Save as Doc'); await a.keyboard.press('Escape');
+    assert(!await menu.evaluate(x => x.open)); assert.equal(await addr(), at); assert(await side.isVisible());
+    await menu.locator('summary').click(); await side.locator('.chat-feed').click({ position: { x: 5, y: 5 } });
+    assert(!await menu.evaluate(x => x.open)); assert(await side.isVisible());
+    // A slug that is taken is refused inside the form.
+    await menu.locator('summary').click(); await a.fill('#save-title', `Plan of ${slug}`); await a.fill('#save-slug', `plan-${slug}`);
+    await drip(root, ['docs', 'write', `plan-${slug}`, '--title', 'Taken', 'x']);
+    await refused(409, async () => { await menu.getByRole('button', { name: 'Save doc' }).click(); await menu.locator('.chat-error').waitFor(); });
+    await shot(a, `save-refused-${name}`);
+    await a.fill('#save-slug', `plan-of-${slug}`); await menu.getByRole('button', { name: 'Save doc' }).click();
+    await a.waitForURL(`**/docs/plan-of-${slug}`); await a.goto(base + at);
+    const saved = side.getByRole('link', { name: `Saved as Plan of ${slug}` });
+    assert.equal(await saved.getAttribute('href'), `/docs/plan-of-${slug}`); await shot(a, `saved-${name}`);
+    await box.focus(); await a.keyboard.press('Escape'); await side.waitFor({ state: 'hidden' }); assert.equal(await addr(), `/chat/${slug}`);
+    await pick.locator('>summary').click(); await a.keyboard.press('Escape'); assert(!await pick.evaluate(x => x.open));
+    ok(`${name}: Escape closes menus and then the thread, refusals stay in their form, and the thread leads to its doc`);
+
+    // A decision above and messages below what is in sight.
+    await write.fill('half a thought');
+    const ask = await json(root, ['chat', 'say', slug, 'Work for the agent']);
+    const waits = start(agent, ['permit', '--tool', 'Bash', '--cmd', PUSH, '--channel', slug, '--thread', String(ask.id), '--timeout', '40']);
+    const ask1 = a.locator('.chat-ask', { hasText: PUSH }); await ask1.waitFor();
+    for (let i = 1; i <= 16; i++) await drip(root, ['chat', 'say', slug, `Line ${i} of a talk that goes on below the card`]);
+    await a.locator('.chat-row', { hasText: 'Line 16 of' }).waitFor();
+    const due = a.locator('[data-chat-due]'), newer = a.locator('[data-chat-newer=main]');
+    await due.waitFor(); assert.match(await due.textContent(), /^1 decision waiting/); assert(await newer.isHidden());
+    await shot(a, `due-${name}`); await due.click();
+    await a.waitForFunction(() => { const c = document.querySelector('.chat-ask[data-key]').getBoundingClientRect(), f = document.querySelector('.chat-feed').getBoundingClientRect(); return c.top >= f.top && c.top < f.bottom; });
+    await due.waitFor({ state: 'hidden' });
+    await drip(root, ['chat', 'say', slug, 'News from below']); await newer.waitFor(); await shot(a, `newer-${name}`);
+    await newer.click(); await newer.waitFor({ state: 'hidden' });
+    assert(await a.locator('.chat-main .chat-feed').evaluate(f => f.scrollHeight - f.scrollTop - f.clientHeight < 2));
+    await due.click(); await due.waitFor({ state: 'hidden' });
+    if (phone) {
+      const small = await a.evaluate(() => [...document.querySelectorAll('.chat-main :is(.chat-ask button,.chat-compose button)')].map(x => x.getBoundingClientRect().height).filter(h => h < 44));
+      assert.deepEqual(small, [], 'buttons that are too small for a thumb');
+    } else {
+      const gap = await a.evaluate(() => { const r = [...document.querySelectorAll('.chat-main .chat-row')].at(-1), md = r.querySelector('.md').getBoundingClientRect(); return r.getBoundingClientRect().bottom - md.bottom; });
+      assert(gap < 12, `an empty line of ${gap}px is under each message`);
+      const row = a.locator('.chat-main .chat-row', { hasText: 'Line 1 of' }), reply = row.locator('.chat-replies');
+      await row.hover(); assert.equal(await reply.evaluate(x => getComputedStyle(x).opacity), '1');
+    }
+    await ask1.getByRole('button', { name: 'Allow once' }).click(); assert.equal((await waits.done).code, 0);
+    await a.reload(); assert.equal(await write.inputValue(), 'half a thought');
+    // The changes of a thread have one line for each file.
+    await a.goto(`${base}${thread}&tab=changes`);
+    assert.deepEqual(await side.locator('.diff-file').allTextContents(), ['src/plan.txt']); await shot(a, `diff-${name}`);
+    if (phone) { const x = await side.locator('.chat-close').boundingBox(); assert(x.width >= 44 && x.height >= 44); }
+    assert(await a.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 0);
+    await a.context().close();
+    ok(`${name}: a decision above and messages below the view are a tap away, and a draft of the channel stays`);
+  }
+
   // ---- the palette
   await p.goto(`${base}/n/ENG-1`);
   await p.keyboard.press('Control+k');
@@ -315,8 +470,9 @@ try {
   const after = await json(root, ['log', '--verify']);
   assert(after.ok !== false && before.ok !== false);
   const len = x => x.len ?? x.events ?? x.seq;
-  // Promotion wrote the issue; everything else said and decided wrote nothing.
-  assert(Number.isInteger(len(after)) && len(after) - len(before) <= 2, `${JSON.stringify(before)} ${JSON.stringify(after)}`);
+  // Promotion wrote the issue, and at each size there came a stream and four bots, one of them revoked.
+  // Everything else said and decided wrote nothing.
+  assert(Number.isInteger(len(after)) && len(after) - len(before) <= 2 + 2 * (1 + 4 * 2 + 1), `${JSON.stringify(before)} ${JSON.stringify(after)}`);
   ok(`the log verifies: ${JSON.stringify(after)}`);
 
   assert.deepEqual(errors, []);

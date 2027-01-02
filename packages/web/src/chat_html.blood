@@ -112,6 +112,13 @@ pub struct ChatThreadView {
     pub diff: Option<ChatDiffView> = .None
     /// Who has the floor: the bot that answers in the thread, or nothing.
     pub thread_owner: str = ""
+    /// The doc it was saved as, if the viewer may read one.
+    pub saved: Option<ChatSavedDoc> = .None
+}
+
+pub struct ChatSavedDoc {
+    pub slug: str
+    pub title: str
 }
 
 /// Everything `render_chat_page` draws besides the workspace itself.
@@ -129,6 +136,8 @@ pub struct ChatPage {
     /// The permissions asked for in the channel, decided ones too.
     pub permissions: Vec<ChatPermissionView> = []
     pub thread: Option<ChatThreadView> = .None
+    /// The names of the bots that may be made its Captain: those that can act in it now.
+    pub captains: Vec<str> = []
 }
 
 // ---------------------------------------------------------------- the page
@@ -176,11 +185,13 @@ pub fn render_chat_page(st: drip.state.WorldState, v: Viewer, p: ChatPage, now: 
     b.attr("class", "chat-main")
     b.attr("aria-label", if name.is_empty() { "Chats" } else { "#${name}" })
     channel_switch(mut b, p, name)
-    channel_head(mut b, st, v, about, may_write)
+    channel_head(mut b, v, about, p.captains, may_write, may_spawn(grant))
+    if may_write && may_spawn(grant) { captain_pass(mut b) }
     if may_write { new_chat_form(mut b, st, v, grant, name.is_empty()) }
     if name.is_empty() {
         b.elem("p", "chat-empty", "No chats yet.")
     } else {
+        decisions_bar(mut b)
         b.open("div")
         b.attr("class", "chat-feed")
         b.attr("data-chat-feed", "main")
@@ -191,6 +202,7 @@ pub fn render_chat_page(st: drip.state.WorldState, v: Viewer, p: ChatPage, now: 
         if p.messages.is_empty() && p.permissions.is_empty() { notice_row(mut b, "empty", "No messages yet.") }
         feed_rows(mut b, st, v, draw, p.messages, p.permissions, false)
         b.close("div")
+        newer_pill(mut b, "main")
         composer(mut b, v, may_write, name, .None)
     }
     b.close("section")
@@ -200,16 +212,45 @@ pub fn render_chat_page(st: drip.state.WorldState, v: Viewer, p: ChatPage, now: 
     b.attr("role", "status")
     b.attr("data-chat-say", "1")
     b.close("p")
+    if may_write { hidden_button(mut b, "btn btn--sm chat-quote", "data-chat-quote", "1", "Quote") }
     b.close("div")
     b.open("script")
     b.raw_trusted(CHAT_JS)
     b.close("script")
     let crumbs: Vec<str> = if name.is_empty() { ["Chats"] } else { ["Chats", "#${name}"] }
     let title: str = match p.thread {
-        .Some(t) => "#${name}: ${clip_text(first_line(t.root.body), 60)}",
+        .Some(t) => "#${name}: ${clip_text(unmarked(unheaded(first_line(t.root.body))), 60)}",
         .None => if name.is_empty() { "Chats" } else { "#${name}" },
     }
     app_page(st, w, AppNav { stream: p.stream.clone(), active: "chat:${name}", crumbs }, title, b.finish())
+}
+
+/// A button that `chat_script` shows when there is something to do with it.
+priv fn hidden_button(mut b: HtmlBuf, cls: str, mark: str, value: str, label: str) {
+    b.open("button")
+    b.attr("class", cls)
+    b.attr("type", "button")
+    b.attr(mark, value)
+    b.flag("hidden")
+    b.text(label)
+    b.close("button")
+}
+
+/// Lies over the top of the messages while a permission that waits is further up, and leads there. The
+/// script counts them, since only it knows what is in sight.
+priv fn decisions_bar(mut b: HtmlBuf) {
+    b.open("div")
+    b.attr("class", "chat-float chat-float--top")
+    hidden_button(mut b, "chat-due", "data-chat-due", "1", "Decisions waiting")
+    b.close("div")
+}
+
+/// Lies over the foot of the messages `feed` once there are new ones below what is in sight.
+priv fn newer_pill(mut b: HtmlBuf, feed: str) {
+    b.open("div")
+    b.attr("class", "chat-float")
+    hidden_button(mut b, "btn btn--sm chat-newer", "data-chat-newer", feed, "New messages ↓")
+    b.close("div")
 }
 
 priv fn first_line(text: str) -> str { text.trim().split("\n")[0].trim().clone() }
@@ -253,36 +294,82 @@ priv fn mention_of(name: str) -> str {
     at_name(if handle.is_empty() { shown } else { handle })
 }
 
-/// The bots that may be made Captain: the names of all that are live, in order.
-priv fn captain_names(st: drip.state.WorldState) -> Vec<str> {
-    let seen: Set<str> = Set.new()
-    let out: Vec<str> = []
-    for p in st.principals() {
-        if !p.is_bot() || (try drip.ocap.principal_live(st, p.id)).is_err() { continue }
-        if seen.insert(p.display.clone()) { out.push(p.display.clone()) }
-    }
-    out.sort()
-    out
-}
+/// Whether the viewer may create a bot that answers in a channel they may write all of.
+priv fn may_spawn(grant: Option<drip.ocap.Effective>) -> bool { grant is .Some(e) && e.rights.has(.SpawnBot) && e.max_bot_depth > 0 }
 
-/// The Captain of a channel, in words. For who may write it unfolds into the bots to choose from.
-priv fn captain_control(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: ChatChannelView, may_write: bool) {
+/// The Captain of a channel, in words. For who may write it unfolds into the bots to choose from, and
+/// for who may create bots into the way to a new one.
+priv fn captain_control(mut b: HtmlBuf, v: Viewer, c: ChatChannelView, bots: Vec<str>, may_write: bool, spawns: bool) {
     let now: str = if c.default_agent.is_empty() { "No captain" } else { "Captain: ${mention_of(c.default_agent)}" }
     if !may_write {
         if !c.default_agent.is_empty() { b.elem("span", "chat-captain", now) }
         return
     }
+    let action: str = "${CHAT_CHANNELS_ACTION}/${url_encode(c.channel)}"
     b.open("details")
     b.attr("class", "chat-captain")
     b.open("summary")
     b.attr("title", "The Captain answers when a message names nobody")
     b.text(now)
     b.close("summary")
-    chat_form(mut b, "${CHAT_CHANNELS_ACTION}/${url_encode(c.channel)}", v, "chat-pick", "data-chat-captain", c.channel)
+    b.open("div")
+    b.attr("class", "chat-pick")
+    chat_form(mut b, action, v, "chat-pick-list", "data-chat-captain", c.channel)
     captain_option(mut b, "", "No captain", c.default_agent.is_empty())
-    for name in captain_names(st) { captain_option(mut b, name, mention_of(name), mention_of(name) == mention_of(c.default_agent)) }
+    for name in bots { captain_option(mut b, name, mention_of(name), mention_of(name) == mention_of(c.default_agent)) }
+    b.close("form")
+    if bots.is_empty() { b.elem("p", "chat-pick-none", "No live bots in scope") }
+    if spawns { spawn_fold(mut b, action, v, c) }
+    b.close("div")
+    b.close("details")
+}
+
+/// Creates a bot for the channel and makes it the Captain, in one go.
+priv fn spawn_fold(mut b: HtmlBuf, action: str, v: Viewer, c: ChatChannelView) {
+    b.open("details")
+    b.attr("class", "chat-spawn")
+    b.elem("summary", "", "+ Spawn captain")
+    chat_form(mut b, action, v, "form", "data-chat-spawn", c.channel)
+    input_field(mut b, shaped(fld("spawn-handle", "spawn_captain", "Handle"), "[a-z0-9][a-z0-9\\-]{0,47}", "Lowercase letters, digits and dashes"), if c.channel == "hq" { "hq" } else { clip_handle("${c.channel}-hq") }, "", true)
+    b.elem("p", "hint", match c.stream_key {
+        .Some(s) => "A bot for stream ${s.as_str()} only, with no more rights than yours.",
+        .None => "A bot for the whole workspace, with no more rights than yours.",
+    })
+    submit_button(mut b, "Spawn captain", "btn--primary btn--sm")
     b.close("form")
     b.close("details")
+}
+
+/// The end of `handle`, which says what the bot is, within the 48 bytes a handle may have.
+priv fn clip_handle(handle: str) -> str { if handle.len() <= 48 { handle.clone() } else { "${handle[..45]}-hq" } }
+
+/// Where `chat_script` shows the token of a Captain just created. It is no part of what the page takes
+/// over from the server, which never tells the token again.
+priv fn captain_pass(mut b: HtmlBuf) {
+    b.open("section")
+    b.attr("class", "chat-pass")
+    b.attr("aria-label", "New captain")
+    b.attr("data-chat-pass", "1")
+    b.flag("hidden")
+    b.open("p")
+    b.elem("b", "", "")
+    b.text(" is the captain. Run this where it is to listen. The token is not shown again.")
+    b.close("p")
+    b.open("pre")
+    b.attr("tabindex", "0")
+    b.close("pre")
+    b.open("div")
+    b.attr("class", "btn-row")
+    for (mark, label, cls) in [("data-pass-copy", "Copy", "btn btn--primary btn--sm"), ("data-pass-close", "Dismiss", "btn btn--sm")] {
+        b.open("button")
+        b.attr("class", cls)
+        b.attr("type", "button")
+        b.attr(mark, "1")
+        b.text(label)
+        b.close("button")
+    }
+    b.close("div")
+    b.close("section")
 }
 
 priv fn captain_option(mut b: HtmlBuf, value: str, label: str, on: bool) {
@@ -295,7 +382,7 @@ priv fn captain_option(mut b: HtmlBuf, value: str, label: str, on: bool) {
     b.close("button")
 }
 
-priv fn channel_head(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: ChatChannelView, may_write: bool) {
+priv fn channel_head(mut b: HtmlBuf, v: Viewer, c: ChatChannelView, bots: Vec<str>, may_write: bool, spawns: bool) {
     b.open("header")
     b.attr("class", "chat-head")
     b.attr("data-chat-part", "head")
@@ -309,7 +396,7 @@ priv fn channel_head(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: Ch
         b.close("h1")
     }
     if !c.title.is_empty() && c.title != c.channel { b.elem("span", "chat-topic", c.title) }
-    if !c.channel.is_empty() { captain_control(mut b, st, v, c, may_write) }
+    if !c.channel.is_empty() { captain_control(mut b, v, c, bots, may_write, spawns) }
     if c.stream_key is .Some(s) {
         b.open("a")
         b.attr("class", "chat-board")
@@ -337,6 +424,8 @@ priv fn new_chat_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, gran
     input_field(mut b, shaped(fld("chat-slug", "slug", "Name"), "[a-z0-9\\-]{1,48}", "Lowercase letters, digits and dashes"), "", "product-strategy", true)
     input_field(mut b, fld("chat-title", "title", "Topic (optional)"), "", "What it is for", false)
     let boards: Vec<(str, str)> = [("none", "No board")]
+    // The script adds the key that it makes of the name. No stream has a key in lower case.
+    if grant is .Some(e) && drip.ocap.covers(st, e.scope, .Workspace) { boards.push(("new", "+ Create new board")) }
     boards.append_move(move writable_streams(st, grant))
     select_field(mut b, "chat-stream", "stream_key", "Board", boards, "none")
     submit_button(mut b, "Create chat", "")
@@ -688,6 +777,13 @@ priv fn thread_drawer(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: C
     b.attr("title", "Close thread")
     b.text("×")
     b.close("a")
+    if t.saved is .Some(d) {
+        b.open("a")
+        b.attr("class", "chat-saved")
+        b.attr("href", workspace_doc_path(d.slug))
+        b.text("Saved as ${d.title}")
+        b.close("a")
+    }
     if !t.thread_owner.is_empty() { floor_line(mut b, v, t, may_write) }
     b.close("header")
     if changes {
@@ -704,6 +800,7 @@ priv fn thread_drawer(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: C
         let asked: Vec<ChatPermissionView> = [x.clone() for x in p.permissions if x.thread_id == .Some(t.root.id.clone())]
         feed_rows(mut b, st, v, c, all, asked, true)
         b.close("div")
+        newer_pill(mut b, "thread")
         composer(mut b, v, may_write, about.channel, .Some(t.root.id.clone()))
     }
     b.close("aside")
@@ -781,7 +878,7 @@ priv fn promote_control(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c:
     b.elem("summary", "btn btn--sm", "→ Create issue")
     chat_form(mut b, action, v, "form", "data-chat-promote", root.id)
     select_field(mut b, "promote-stream", "stream", "Stream", open, open[0].0)
-    input_field(mut b, fld("promote-title", "title", "Title"), clip_text(first_line(root.body), 120), "", false)
+    input_field(mut b, fld("promote-title", "title", "Title"), clip_text(unheaded(first_line(root.body)), 120), "", false)
     submit_button(mut b, "Create issue", "btn--primary btn--sm")
     b.close("form")
     b.close("details")
@@ -799,7 +896,7 @@ priv fn thread_changes(mut b: HtmlBuf, t: ChatThreadView, now: u64) {
             chat_time(mut b, d.updated_at, now)
             b.text(d.files_summary)
             b.close("p")
-            if d.diff_text.trim().is_empty() { b.elem("p", "chat-empty", "No changes yet.") } else { render_diff(mut b, d.diff_text) }
+            if d.diff_text.trim().is_empty() { b.elem("p", "chat-empty", "No changes yet.") } else { render_changes(mut b, d.diff_text) }
         },
         .None => b.elem("p", "chat-empty", "No changes yet."),
     }

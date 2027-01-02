@@ -90,6 +90,8 @@ pub struct ChannelBody {
     pub slug: str
     pub title: str = ""
     pub stream_key: Option<str> = .None
+    /// Create the stream `stream_key` too, unless it is there already.
+    pub create_stream: bool = false
 }
 
 /// What to change; what is left out stays.
@@ -100,6 +102,26 @@ pub struct ChannelPatch {
     pub title: Option<str> = .None
     /// The name or handle of somebody live; empty for no captain.
     pub default_agent: Option<str> = .None
+    /// The handle of a bot to create and make the captain. The answer is then a `SpawnedCaptainDoc`.
+    pub spawn_captain: Option<str> = .None
+}
+
+/// A bot just created as the captain of a channel. Its token is in no other answer and no event.
+@derive(std.Json)
+pub struct SpawnedCaptainDoc {
+    pub channel: str
+    pub default_agent: str
+    pub principal: str
+    pub cap: str
+    pub scope: str
+    pub rights: Vec<str>
+    pub max_bot_depth: u64
+    pub expires_at: Option<u64>
+    pub token: str
+    /// The name to save the token under, which `setup` uses.
+    pub profile: str
+    /// Shell commands that save the token and start to listen.
+    pub setup: str
 }
 
 @derive(std.Json)
@@ -562,12 +584,31 @@ pub fn ServerState.home_for(s: ServerState, c: Caller, raw: Option<str>, what: s
     stream
 }
 
+priv fn channel_exists(slug: str) -> ApiError { ApiError.of(409, "channel_exists", "the name #${slug} is taken") }
+
+/// Creates the stream that `b` names for its channel `slug`, unless it is there. The name of the channel
+/// is looked at first, so that no stream is left behind by a channel that cannot be.
+priv fn ServerState.create_board(mut s: ServerState, c: Caller, b: ChannelBody, slug: str) needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Chat } fails { ApiError } {
+    let .Some(raw) = given(b.stream_key) else { fail ApiError.bad("create_stream needs the key of the new stream in 'stream_key'") }
+    let key = stream_key(std.text.ascii_upper_str(raw))?
+    if !covers_channel(s.engine.state(), c.eff.scope, .None) {
+        // Somebody kept to this stream may still have it linked; `home_for` decides.
+        if s.engine.state().stream(key) is .Some(_) && c.eff.scope.allows_stream(key) { return }
+        fail ApiError.outside(c.eff.scope, key.as_str()).hinted("A new stream takes a scope of the whole workspace")
+    }
+    if s.engine.state().stream(key) is .Some(_) { return }
+    let held = drip.store.Chat.channel(slug) catch { e => fail from_store(e) }
+    if slug == HQ || held is .Some(_) || s.stream_called(slug) is .Some(_) { fail channel_exists(slug) }
+    let _ = s.apply(c, .None, .CreateStream { key, title: title_of(given(.Some(b.title.clone())) ?? slug)? })?
+}
+
 /// `POST /api/v1/chat/channels`. A channel without a stream takes a right to write everywhere, like
 /// every message in it.
-priv fn ServerState.create_channel(s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+priv fn ServerState.create_channel(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Chat } fails { ApiError } {
     c.need(.Write)?
     let b = body_of<ChannelBody>(req)?
     let slug = slug_of(b.slug)?
+    if b.create_stream { s.create_board(c, b, slug)? }
     let stream = s.home_for(c, b.stream_key, "channel")?
     let title = if b.title.trim().is_empty() { "" } else { title_of(b.title)?.as_str() }
     let x = Channel { slug, title, stream }
@@ -577,26 +618,81 @@ priv fn ServerState.create_channel(s: ServerState, c: Caller, req: http.Request)
     let row = drip.store.ChatChannel {
         slug: x.slug.clone(), title: x.title.clone(), stream_key: opt_stream(x.stream), created_by: c.eff.holder.as_str(), created_at: drip.domain.utc(drip.engine.Clock.now()),
     }
-    if !free || !(drip.store.Chat.add_channel(row) catch { e => fail from_store(e) }) { fail ApiError.of(409, "channel_exists", "the name #${x.slug} is taken") }
+    if !free || !(drip.store.Chat.add_channel(row) catch { e => fail from_store(e) }) { fail channel_exists(x.slug) }
     let stats = drip.store.Chat.channel_stats() catch { e => fail from_store(e) }
     json<ChannelDoc>(201, channel_doc(x, stats))
 }
 
+/// What the captain of a channel may do at most; each right only if its creator has it.
+priv const CAPTAIN_RIGHTS: drip.ocap.CapRights = drip.ocap.CapRights { read: true, write: true, claim: true, spawn_issue: true, spawn_bot: true }
+
+/// `raw` as the handle of a new bot, which goes into a shell command as it is.
+priv fn bot_handle(raw: str) -> str fails { ApiError } {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name.starts_with("@") { name = name[1..].clone() }
+    let good = !name.is_empty() && name.len() <= MAX_SLUG && !name.starts_with("-")
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { good = false }
+    }
+    if !good { fail ApiError.bad("a handle has 1 to ${MAX_SLUG} letters, digits and dashes, such as 'misc-hq'") }
+    name
+}
+
+/// Creates bot `raw` for channel `x`. It reaches the stream of the channel, or without one the whole
+/// workspace, and may create bots that create none. Whatever `c` may not do, it may not either: the
+/// kernel checks that once more.
+priv fn ServerState.spawn_captain(mut s: ServerState, c: Caller, x: Channel, raw: str, origin: str) -> SpawnedCaptainDoc
+    needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    c.need(.SpawnBot)?
+    let handle = bot_handle(raw)?
+    // Messages are routed by name, and the first of two bots of one name would get them.
+    if live_called(s.engine.state(), handle, drip.engine.Clock.now()) is .Some(_) {
+        fail ApiError.of(409, "handle_taken", "@${handle} is there already").hinted("Pick it as the captain, or give the new bot another handle")
+    }
+    let scope = match x.stream {
+        .Some(k) => drip.ocap.CapScope.stream_only(k),
+        .None => drip.ocap.CapScope.everywhere(),
+    }
+    let rights = CAPTAIN_RIGHTS.intersect(c.eff.rights)
+    let max_bot_depth: u8 = if c.eff.max_bot_depth > 1 { 1 } else { 0 }
+    let request = drip.ocap.CapRequest { scope: scope.clone(), rights, max_bot_depth, expires_at: c.eff.expires_at, kind: .BotSpawn }
+    let done = s.apply(c, .None, .SpawnBot { display: title_of(handle)?, request })?
+    let token = done.token ?? ""
+    let profile = "bot-${handle}"
+    let hook = "hc send ${handle} \"[#$$DRIP_CHAT_CHANNEL thread $$DRIP_CHAT_THREAD msg $$DRIP_CHAT_ID] $$DRIP_CHAT_AUTHOR: $$DRIP_CHAT_TEXT\""
+    SpawnedCaptainDoc {
+        channel: x.slug.clone(), default_agent: handle, principal: done.principal ?? "", cap: done.cap ?? "", scope: scope.label(), rights: std.text.split(rights.names(), ","), max_bot_depth: max_bot_depth.to_u64(), expires_at: c.eff.expires_at, token: token.clone(), profile: profile.clone(),
+        // The token comes on stdin: an argument shows in the list of processes.
+        setup: "drip login --url ${origin} --profile ${profile} <<'EOF'\n${token}\nEOF\ndrip captain --channel ${x.slug} --profile ${profile} --on-message '${hook}'",
+    }
+}
+
 /// `PATCH /api/v1/chat/channels/{channel}`. Open pages are told, so that they show the new captain.
-priv fn ServerState.patch_channel(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+priv fn ServerState.patch_channel(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen, drip.store.Chat } fails { ApiError } {
     let x = s.open_channel(c, segment(req, 0), .None, .None)?
     let b = body_of<ChannelPatch>(req)?
+    if b.spawn_captain is .Some(_) && b.default_agent is .Some(_) { fail ApiError.bad("give default_agent or spawn_captain, not both") }
     let now = drip.engine.Clock.now()
     let found = drip.store.Chat.channel(x.slug) catch { e => fail from_store(e) }
     // Without a title of its own, one of a stream goes on to show the title that stream has.
     let row = found ?? drip.store.ChatChannel { slug: x.slug.clone(), stream_key: opt_stream(x.stream), created_by: c.eff.holder.as_str(), created_at: drip.domain.utc(now) }
     if b.title is .Some(t) { row.title = if t.trim().is_empty() { "" } else { title_of(t)?.as_str() } }
     if b.default_agent is .Some(name) { row.default_agent = s.somebody("default_agent", name, now)? }
-    if b.title is .Some(_) || b.default_agent is .Some(_) { drip.store.Chat.put_channel(row) catch { e => fail from_store(e) } }
+    let made: Option<SpawnedCaptainDoc> = .None
+    if b.spawn_captain is .Some(name) {
+        let bot = s.spawn_captain(c, x, name, origin_of(req))?
+        row.default_agent = .Some(bot.default_agent.clone())
+        made = .Some(bot)
+    }
+    if b.title is .Some(_) || b.default_agent is .Some(_) || made is .Some(_) {
+        drip.store.Chat.put_channel(row) catch { e => fail if made is .Some(bot) { from_store(e).hinted("@${bot.default_agent} is created, but it is not the captain. Revoke it with: drip revoke ${bot.principal}") } else { from_store(e) } }
+    }
     let (after, _) = s.stored(row)?
     let stats = drip.store.Chat.channel_stats() catch { e => fail from_store(e) }
     let doc = channel_doc(after, stats)
     if after.title != x.title || after.default_agent != x.default_agent { s.chat_beat(x, [], .Changed(doc.clone())) }
+    if made is .Some(bot) { return json<SpawnedCaptainDoc>(201, bot) }
     json<ChannelDoc>(200, doc)
 }
 
