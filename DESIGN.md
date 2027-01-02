@@ -185,6 +185,26 @@ The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, s
   - `log`: live SSE tail of the hash-chained event log + Merkle root audit bar
 - **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view <slug>`.
 
+### High Information Density
+
+Every mark on a page should tell the reader something that is true of this item now. Where a list would repeat a generic word ("DAG", "Graph", "Open") on each row, it shows the thing itself, small: a glyph or sparkline drawn from the live state, after Tufte's word-sized graphics. Density comes from replacing such words and not from adding marks, so a page gets calmer as it says more.
+
+- **Live data only.** A glyph is a picture of the state and never an ornament. If it would look the same on every row, it is an icon and carries nothing.
+- **Shape first, then colour.** Structure is told by form and state by the colours the large view uses, so that what is learned in one place reads in the other.
+- **Small, and exact in words.** A glyph fits the line it stands in. It may leave parts out, but draws none that do not exist. The link around it has the full counts as `aria-label` and `title`, and the glyph itself is `aria-hidden`.
+- **The reader's reach holds.** It counts and draws nothing that the reader may not see.
+
+The example to follow is the **miniature DAG glyph** (`packages/web/src/dag_glyph.blood`), 28 by 18 units, which stands for the word "DAG" on the links in the chat's `N working` list and under "Working now" on the agents page:
+
+| Around the root | Drawn as |
+| --- | --- |
+| one issue | a single dot |
+| a chain of `blocks` or of only children | up to five dots in a row, cut around the focus and running on past the edge when longer |
+| two to four parts | the root over its parts |
+| five or more parts, or parts of parts | the root over two rows, those in focus and at work first |
+
+Amber is being worked on, cyan is ready, red is blocked, muted is done and hollow is open but none of these. A ring marks the issue that the row is about. One look tells the shape of the work, how far it is, and where this worker stands in it.
+
 ### Critical path
 
 `drip.analysis` finds the longest chain of open issues joined by `blocks` edges, and for each open issue how many others wait for it, directly or through others. Every edge counts as one: drip keeps no estimates, so this is a chain of issues and not a forecast in days. Closed issues are on no path, and ties go to the key that sorts first, so the same graph always gives the same answer. A `pkg/verify` model compares it with an independent oracle on every acyclic graph of four nodes.
