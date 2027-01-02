@@ -271,7 +271,7 @@ main_repo_root=${common_git_dir%/.git}
 out=$("${base_env[@]}" HC_TERMINAL_ID=t1vb bash "$script" DRIP-261 --harness codex --hc --dry-run)
 assert_contains "$out" "--label agent.kind=codex --label drip.issue=DRIP-261" "hc codex labels"
 assert_contains "$out" "--no-daemon -m gpt-6.2-sol -s workspace-write -c sandbox_workspace_write.network_access=true" "hc codex sandbox and default model flags"
-assert_contains "$out" "--add-dir ${common_git_dir} --add-dir ${main_repo_root}/.blood --add-dir ${fake_home}/.blood --add-dir ${fake_home}/.cache --add-dir /tmp -a on-request --dangerously-bypass-hook-trust" "hc codex --add-dir and approval flags"
+assert_contains "$out" "--add-dir ${common_git_dir} --add-dir ${common_git_dir}/worktrees/DRIP-261 --add-dir ${main_repo_root}/.blood --add-dir ${fake_home}/.blood --add-dir ${fake_home}/.cache --add-dir /tmp -a on-request --dangerously-bypass-hook-trust" "hc codex --add-dir and approval flags"
 assert_not_contains "$out" "-u ANTHROPIC_API_KEY" "hc codex does not strip Anthropic keys"
 assert_contains "$out" "codex_trust: " "hc codex dry-run reports planned trust"
 if [ ! -e "${fake_home}/.codex/config.toml" ]; then
@@ -351,6 +351,47 @@ fi
 )
 trust_count=$(grep -cF "[projects.\"${work_canon}\"]" "$codex_cfg" || true)
 assert_eq "$trust_count" "1" "hc codex pre-trust is idempotent (no duplicate entry)"
+
+# 7b. Codex may write the git directory of its own worktree, which its sandbox protects unless it is named.
+#     The launcher runs from a throwaway repository where git cannot call that directory DRIP-261.
+git_repo="$(cd -- "$fixture" && pwd -P)/gitrepo"
+mkdir -p "${git_repo}/scripts"
+cp "$script" "${git_repo}/scripts/"
+git -C "$git_repo" init -q
+git -C "$git_repo" config user.name t
+git -C "$git_repo" config user.email t@example.com
+git -C "$git_repo" commit -q --allow-empty -m start
+git -C "$git_repo" worktree add -q --detach "${git_repo}/elsewhere/DRIP-261"
+"${base_env[@]}" MOCK_HC_ARGS_FILE="$hc_args_file" \
+  bash "${git_repo}/scripts/drip-work.sh" DRIP-261 --harness codex --hc >/dev/null 2>&1
+git_wt="${git_repo}/.worktrees/DRIP-261"
+git_wt_dir=$(git -C "$git_wt" rev-parse --absolute-git-dir)
+assert_not_contains "${git_wt_dir}/" "/worktrees/DRIP-261/" "the fixture's worktree got another name from git"
+mapfile -t codex_dirs < <(grep -A1 -x -e '--add-dir' "$hc_args_file" | grep -v -x -e '--add-dir' -e '--')
+assert_eq "${codex_dirs[*]:0:2}" "${git_repo}/.git ${git_wt_dir}" "hc codex may write the shared .git and the worktree's own git directory"
+
+# With a real codex, commit in its sandbox with those directories. TMPDIR and /tmp are always writable
+# there and would hide a missing one, so both are left out. This needs no login.
+codex_sandbox=(env -C "$git_wt" "CODEX_HOME=${fixture}/codex-home" codex sandbox -c 'sandbox_mode="workspace-write"'
+  -c sandbox_workspace_write.exclude_slash_tmp=true -c sandbox_workspace_write.exclude_tmpdir_env_var=true
+  -c "sandbox_workspace_write.writable_roots=[\"${codex_dirs[0]}\",\"${codex_dirs[1]}\"]" --)
+mkdir -p "${fixture}/codex-home"
+if "${codex_sandbox[@]}" true >/dev/null 2>&1; then
+  if out=$("${codex_sandbox[@]}" sh -c 'echo x > new.txt && git status && git add new.txt && git diff --cached && git commit -m sandboxed' 2>&1) &&
+    [ "$(git -C "$git_wt" log -1 --format=%s)" = sandboxed ]; then
+    pass "git add and git commit work in codex's own sandbox"
+  else
+    fail "git add and git commit in codex's own sandbox"
+    printf '%s\n' "$out" >&2
+  fi
+  if "${codex_sandbox[@]}" touch "${git_repo}/outside" 2>/dev/null; then
+    fail "codex's sandbox let a write out of the worktree"
+  else
+    pass "codex's sandbox still keeps the rest of the repository read-only"
+  fi
+else
+  printf 'SKIP: no codex whose sandbox runs here\n'
+fi
 
 # Verify claude live env stripping actually removes Anthropic keys
 claude_env_check="${fixture}/claude-env.txt"
@@ -536,6 +577,12 @@ assert_eq "$(setting PermissionRequest timeout)" "330" "the hook outlives the 30
 # shellcheck disable=SC2016
 assert_eq "$(setting PermissionRequest matcher)" '^(?!(AskUserQuestion|ExitPlanMode)$)' "questions and plans stay in the terminal"
 assert_not_contains "$(cat "$chat_settings")" "PreToolUse" "no hook runs on every tool call"
+# permissions LIST prints the rules of permissions.LIST, joined with commas.
+permissions() {
+  python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))["permissions"][sys.argv[2]]))' "$chat_settings" "$1"
+}
+assert_eq "$(permissions allow)" "Bash(git status*),Bash(git diff*),Bash(git log*),Bash(git show*),Bash(git add *),Bash(git commit *),Bash(git branch*),Bash(git rev-parse*)" "claude may run routine local git, and nothing else, without asking"
+assert_contains "$(permissions ask)" "Bash(git branch -D*)" "forced branch changes still ask"
 : > "$chat_log"
 env "CHAT_LOG=${chat_log}" sh -c "$(setting PermissionRequest command)"
 assert_eq "$(cat "$chat_log")" "permit --hook --channel drip --issue DRIP-261 --timeout 300 --thread 42" "the hook command survives JSON and the shell, and asks in the thread"
