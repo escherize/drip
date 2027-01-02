@@ -7,9 +7,11 @@ namespace drip.cli
 /// What `drip run --help` says after its first line.
 priv const RUN_HELP: str = """
     It claims KEY, starts CMD with DRIP_NODE and DRIP_FENCE set, renews the lease while CMD runs, and
-    gives it back when CMD ends. With --as-bot NAME it mints an ephemeral leaf bot scoped to
+    gives it back when CMD ends. CMD never gets your token: drip mints an ephemeral leaf bot scoped to
     subtree:KEY (depth 0), runs CMD with DRIP_TOKEN and DRIP_URL set (and DRIP_PROFILE stripped),
     holds the lease as that bot, and revokes the bot capability on exit unless --keep-bot is given.
+    --as-bot NAME names the bot. A caller that is a leaf bot itself can mint none, so CMD runs as that
+    bot. --same-identity runs CMD as you instead, which --fence, for a lease you hold, also needs.
     With --worktree it creates or reuses a git worktree at <worktree-dir>/KEY on branch drip/KEY,
     runs CMD inside it with DRIP_WORKTREE, DRIP_BRANCH, and TMPDIR (defaulting to
     <worktree>/.blood/tmp unless already set) set, and prints a summary on exit (removing
@@ -37,25 +39,40 @@ priv const RUN_LEASE: u64 = 900
 /// Default capability lifetime for `--as-bot`, in seconds (2h).
 priv const DEFAULT_BOT_CAP_TTL: u64 = 7200
 
+/// The most that a bot nobody asked for lives, in seconds (24h): a command may take long, and the bot
+/// is revoked when it ends, so this only bounds what a killed `drip run` leaves behind.
+priv const UNNAMED_BOT_CAP_TTL: u64 = 86_400
+
 /// Time stamps are whole seconds, so anything shorter could run out before its renewal counts.
 priv const SHORTEST_RUN_LEASE: u64 = 4
 
 /// How long to wait for the command before looking at signals and the lease again.
 priv const SLICE_NS: u64 = 200_000_000
 
-/// Validated `--as-bot` request, parsed before any network call.
+/// Validated request for a bot, parsed before any network call.
 priv struct BotAsk {
     display: drip.domain.NonEmptyTitle
     rights: Vec<str>
-    cap_ttl: u64
+    /// `.None` lets the capability live as long as the caller's.
+    cap_ttl: Option<u64>
     keep: bool
 }
 
-/// An ephemeral attenuated leaf bot minted for one `drip run --as-bot` invocation.
+/// Who the command of `drip run` acts as.
+priv enum RunAs {
+    /// The caller, by choice.
+    Caller
+    /// A leaf bot of its own: `named` if `--as-bot` asked for it. One that was not asked for gives way
+    /// to a caller that is a leaf bot already.
+    Bot { ask: BotAsk, named: bool }
+}
+
+/// The leaf bot that the command of one `drip run` acts as.
 priv struct EphemeralBot {
     server: Server
     token: drip.domain.RawToken
     cap: str
+    /// Whether it outlives the command, as `--keep-bot` asks and as a caller that is the bot itself does.
     keep: bool
 }
 
@@ -138,7 +155,7 @@ priv fn take_lease(s: Server, key: str, ttl: Option<u64>, fence: Option<u64>, js
     let before = (try node_doc_of(s, key)).ok()
     let secs = ttl ?? RUN_LEASE
     let doc = s.write(.Post, "/nodes/${key}/claim", lease_body(.Some(secs), .None), .None) catch {
-        e => fail if e.message.starts_with("you already hold") { e.hinted(.Some("to run CMD under the lease you hold: drip run ${key} --fence N -- CMD")) } else { e.clone() },
+        e => fail if e.message.starts_with("you already hold") { e.hinted(.Some("to run CMD under the lease you hold: drip run ${key} --same-identity --fence N -- CMD")) } else { e.clone() },
     }
     let .Some(c) = doc.claim else { fail unnamed_lease(key) }
     if before is .Some(n) && blocked_note(s, n) is .Some(why) { warn(why, json_errors) }
@@ -149,30 +166,70 @@ priv fn renew(s: Server, key: str, ttl: Option<u64>, fence: u64) -> drip.server.
     s.write(.Post, "/nodes/${key}/renew", lease_body(ttl, .Some(fence)), .None)?
 }
 
-/// Validates `--as-bot` and its dependent options before any network call.
-priv fn bot_ask(inv: Invocation, ttl: Option<u64>, fence: Option<u64>) -> Option<BotAsk> fails { CliError } {
-    let .Some(raw_name) = inv.value("--as-bot") else {
-        for f in ["--rights", "--cap-ttl", "--keep-bot"] {
-            if inv.has(f) { fail CliError.usage("${f} requires --as-bot") }
+/// Validates who the command on `key` is to run as, before any network call.
+priv fn run_as(inv: Invocation, key: str, ttl: Option<u64>, fence: Option<u64>) -> RunAs fails { CliError } {
+    if inv.has("--same-identity") {
+        for f in ["--as-bot", "--rights", "--cap-ttl", "--keep-bot"] {
+            if inv.has(f) { fail CliError.usage("${f} is about a bot, and --same-identity mints none") }
         }
-        return .None
+        return .Caller
     }
-    if fence is .Some(_) { fail CliError.usage("--as-bot cannot be combined with --fence") }
-    let display = title_of(raw_name.trim())?
+    let given = inv.value("--as-bot")
+    if fence is .Some(_) {
+        for f in ["--as-bot", "--rights", "--cap-ttl", "--keep-bot"] {
+            if inv.has(f) { fail CliError.usage("${f} cannot be combined with --fence") }
+        }
+    }
+    let display = title_of((given ?? "run-${key}").trim())?
     let rights: Vec<str> = []
     for r in std.text.split(inv.value("--rights") ?? DEFAULT_RIGHTS, ",") {
         if !r.trim().is_empty() { rights.push(r.trim()) }
     }
     let parsed_rights = drip.server.rights_of(rights) catch { e => fail bad_input(e) }
     if !parsed_rights.claim {
-        fail CliError.usage("--as-bot requires the 'claim' right (default: ${DEFAULT_RIGHTS})")
+        fail CliError.usage("the bot that runs CMD requires the 'claim' right (default: ${DEFAULT_RIGHTS})")
     }
-    let cap_ttl = duration_option(inv, "--cap-ttl")? ?? DEFAULT_BOT_CAP_TTL
+    let cap_ttl = duration_option(inv, "--cap-ttl")?
+    if cap_ttl is .None && given is .Some(_) { cap_ttl = .Some(DEFAULT_BOT_CAP_TTL) }
     let lease_secs = ttl ?? RUN_LEASE
-    if cap_ttl < lease_secs {
-        fail CliError.usage("--cap-ttl (${cap_ttl}s) must be at least lease --ttl (${lease_secs}s)")
+    if cap_ttl is .Some(t) && t < lease_secs {
+        fail CliError.usage("--cap-ttl (${t}s) must be at least lease --ttl (${lease_secs}s)")
     }
-    .Some(BotAsk { display, rights, cap_ttl, keep: inv.has("--keep-bot") })
+    .Bot { ask: BotAsk { display, rights, cap_ttl, keep: inv.has("--keep-bot") }, named: given is .Some(_) }
+}
+
+/// The bot that the command on `key` runs as; `.None` if it runs as the caller, who chose that.
+priv fn bot_for(s: Server, key: str, who: RunAs, fence: Option<u64>, chosen: bool, json_errors: bool) -> Option<EphemeralBot>
+    needs { http.Call, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let .Bot { ask, named } = who else { return .None }
+    if named { return .Some(mint_bot(s, key, ask, json_errors)?) }
+    let me = whoami_doc(s)?
+    if me.is_bot && me.max_bot_depth == 0 && !chosen {
+        // Passed on outright: a command left to find a token by itself might find a person's.
+        let .Some(token) = s.token.clone() else { fail CliError.of(.Unauthenticated, "unauthenticated", "no token") }
+        return .Some(EphemeralBot { server: s.clone(), token, cap: me.cap.clone(), keep: true })
+    }
+    if fence is .Some(_) {
+        fail CliError.usage("--fence is for a lease of your own, which a new bot cannot use")
+            .hinted(.Some("to run CMD as you, with your own token, add --same-identity; or release the issue and leave out --fence"))
+    }
+    let bounded = ask.clone()
+    if ask.cap_ttl is .None {
+        let now = (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000_000).to_u64()
+        // An hour to spare, for a server whose clock is not this one's.
+        let sooner = me.expires_at is .Some(end) && end < now + UNNAMED_BOT_CAP_TTL + 3600
+        if !sooner { bounded.cap_ttl = .Some(UNNAMED_BOT_CAP_TTL) }
+    }
+    .Some(mint_bot(s, key, bounded, json_errors) catch {
+        e => fail if e.exit is .Conflict { e.hinted(.Some("CMD runs as a leaf bot minted for it, which you may not do here; to run it as you, with your own token, add --same-identity")) } else { e.clone() },
+    })
+}
+
+/// `e`, the refusal of a lease on `key` to a bot, with what to do if it is the caller `s` who holds it.
+priv fn held_by_caller(s: Server, key: str, e: CliError) -> CliError needs { http.Call } {
+    if !(e.exit is .Conflict) { return e.clone() }
+    let mine = (try whoami_doc(s)) is .Ok(me) && (try node_doc_of(s, key)) is .Ok(n) && n.claim is .Some(c) && c.holder == me.principal
+    if mine { e.hinted(.Some("you hold that lease yourself; to run CMD under it, as you: drip run ${key} --same-identity --fence N -- CMD")) } else { e.clone() }
 }
 
 /// Revokes capability `cap` via caller `s`, unless `keep` is true.
@@ -191,7 +248,7 @@ priv fn mint_bot(s: Server, key: str, ask: BotAsk, json_errors: bool) -> Ephemer
         scope: .Some("subtree:${key}"),
         rights: ask.rights.clone(),
         max_bot_depth: 0,
-        ttl: .Some(ask.cap_ttl),
+        ttl: ask.cap_ttl,
     })
     let doc = s.write(.Post, "/bots", body, .None)?
     let .Some(cap) = doc.cap else { fail CliError.of(.Failed, "bad_response", "the server did not say which capability it minted for the ephemeral bot") }
@@ -603,7 +660,7 @@ priv fn run_leased(inv: Invocation, steered: |Server, HeldLease, MessageHook, mu
     if ttl is .Some(t) && t < SHORTEST_RUN_LEASE { fail CliError.usage("--ttl must be at least ${SHORTEST_RUN_LEASE}s, to leave time to renew the lease") }
     let fence = number_option(inv, "--fence")?
     if inv.has("--result") && !inv.has("--done") { fail CliError.usage("--result goes with --done") }
-    let ask = bot_ask(inv, ttl, fence)?
+    let who = run_as(inv, key, ttl, fence)?
     let wt_ask = worktree_ask(inv)?
     let sandbox = sandbox_ask(inv)?
     let on_message = message_command(inv)?
@@ -616,10 +673,8 @@ priv fn run_leased(inv: Invocation, steered: |Server, HeldLease, MessageHook, mu
     // Before the command starts, which has stdin from then on.
     let result = result_of(inv)?
     let json_errors = inv.has("--json-errors")
-    let bot: Option<EphemeralBot> = match ask {
-        .Some(a) => .Some(mint_bot(s, key, a, json_errors)?),
-        .None => .None,
-    }
+    let chosen = inv.has("--rights") || inv.has("--cap-ttl") || inv.has("--keep-bot")
+    let bot = bot_for(s, key, who, fence, chosen, json_errors)?
     let act = match bot {
         .Some(b) => b.server.clone(),
         .None => s.clone(),
@@ -627,7 +682,7 @@ priv fn run_leased(inv: Invocation, steered: |Server, HeldLease, MessageHook, mu
     let l = take_lease(act, key, ttl, fence, json_errors) catch {
         e => {
             if revoke_bot(s, bot) is .Some(why) { warn(why, json_errors) }
-            fail e.clone()
+            fail if bot is .Some(_) { held_by_caller(s, key, e) } else { e.clone() }
         },
     }
     let wt: Option<ActiveWorktree> = match wt_plan {

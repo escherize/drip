@@ -53,8 +53,18 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Checkpoint => return checkpoint_entry(inv, as_json)?,
         _ => {},
     }
-    let s = connection(inv)?
-    let idem = idem_key(inv.value("--idem"))?
+    let full = with_ambient(inv)?
+    let s = connection(full)?
+    dispatch(s, full, idem_key(full.value("--idem"))?, as_json) catch {
+        e => fail if full.has("--fence") && !inv.has("--fence") && (e.code == "not_claimed" || e.code == "stale_fence") {
+            e.hinted(.Some("the fence is that of DRIP_FENCE, and its lease has ended; claim the issue again, or unset DRIP_FENCE to write without a lease"))
+        } else { e.clone() },
+    }
+}
+
+/// Runs a command that asks the server `s`.
+priv fn dispatch(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { CliError } {
     match inv.op {
         .ChannelSet | .ThreadOwner | .SaveDoc | .Channels | .ChannelNew | .ChatList | .Say | .Reply | .Promote | .Diff => chat(s, inv, as_json)?,
         .DocsList | .DocsShow | .DocsWrite | .DocsRemove => workspace_docs(s, inv, as_json)?,
@@ -71,7 +81,8 @@ pub fn run(inv: Invocation, as_json: bool) -> Reply
         .Link | .Unlink => edge(s, inv, idem, as_json)?,
         .Note => note(s, inv, idem, as_json)?,
         .AttachFile => attach_file(s, inv, idem, as_json)?,
-        .Claim | .Release => if inv.has("--ready") { claim_ready(s, inv, idem, as_json)? } else { lease(s, inv, idem, as_json)? },
+        .Release => release(s, inv, idem, as_json)?,
+        .Claim => if inv.has("--ready") { claim_ready(s, inv, idem, as_json)? } else { lease(s, inv, idem, as_json)? },
         .Wait => wait(s, inv, as_json)?,
         .Inbox => inbox(s, inv, as_json)?,
         .Presence => presence(s, inv, as_json)?,
@@ -131,6 +142,29 @@ priv fn node_option(inv: Invocation, name: str) -> Option<drip.domain.NodeKey> f
         .Some(raw) => .Some(node_key(raw)?),
         .None => .None,
     }
+}
+
+/// `inv` with the issue and the fence of the lease it runs under, `DRIP_NODE` and `DRIP_FENCE`, where a
+/// command that writes under a lease was given none.
+priv fn with_ambient(inv: Invocation) -> Invocation needs { std.sys.Env } fails { CliError } {
+    let out = inv.clone()
+    if !(inv.op is .Edit | .Note | .AttachFile | .Release | .Done) { return out }
+    let here: Option<str> = std.sys.Env.var_non_empty("DRIP_NODE")
+    if out.operands[0] == HERE {
+        let .Some(raw) = here else { fail CliError.usage("missing KEY: name the issue, or set DRIP_NODE to it") }
+        let key = node_key(raw) catch { e => fail e.retold("DRIP_NODE: ${e.message}") }
+        out.operands[0] = key.as_str()
+    }
+    if inv.has("--fence") { return out }
+    // Steering notes need no fence, and one from a lease that has ended would have them refused.
+    if inv.op == .Note {
+        let tag: str = if out.operands.len() > 2 { out.operands[1].clone() } else { COMMENT }
+        if (try drip.domain.SchemaTag.parse(tag)) is .Ok(t) && drip.engine.is_note(t) { return out }
+    }
+    // The fence in the environment belongs to the issue there, and to no other.
+    let same = here is .Some(raw) && (try node_key(raw)) is .Ok(a) && (try node_key(out.operands[0])) is .Ok(b) && a == b
+    if same && fence_in_env()? is .Some(f) { out.given.push(("--fence", "${f}")) }
+    out
 }
 
 /// The stream an invocation names: outright in `raw`, or through the issue given to option `flag`.
@@ -275,13 +309,8 @@ priv fn expiry(at: Option<u64>) -> str {
     }
 }
 
-/// `k` with a suffix for the second write of a two-step command.
-priv fn second_key(k: Option<str>) -> Option<str> {
-    match k {
-        .Some(x) => .Some("${x}#block"),
-        .None => .None,
-    }
-}
+/// `step_key` of the block that a command adds.
+priv fn second_key(k: Option<str>) -> Option<str> { step_key(k, "block") }
 
 // ---------------------------------------------------------------------------------------------
 // Server, streams
@@ -394,8 +423,7 @@ priv fn stream_act(inv: Invocation) -> StreamAct fails { CliError } {
         return .List { all: inv.has("--all") }
     }
     if inv.operands.len() == 1 { fail CliError.usage("missing NAME: 'drip stream KEY NAME' creates a stream, and 'drip stream --default KEY' saves your default") }
-    only(inv, "stream KEY NAME", 2, ["--accent", "--idem"])?
-    if inv.value("--accent") is .Some(raw) { check_accent(raw)? }
+    only(inv, "stream KEY NAME", 2, ["--idem"])?
     .Create { key: stream_key(inv.operands[0])?, title: title_of(inv.operands[1])? }
 }
 
@@ -403,7 +431,7 @@ priv fn stream(inv: Invocation, as_json: bool) -> Reply needs { http.Call, std.s
     match stream_act(inv)? {
         .Default(key) => profile_stream(inv, key, as_json)?,
         .List { all } => stream_list(connection(inv)?, all, as_json)?,
-        .Create { key, title } => stream_create(connection(inv)?, key, title, inv.value("--accent"), idem_key(inv.value("--idem"))?, as_json)?,
+        .Create { key, title } => stream_create(connection(inv)?, key, title, idem_key(inv.value("--idem"))?, as_json)?,
         .Archive(key) => stream_set_archived(connection(inv)?, key, true, idem_key(inv.value("--idem"))?, as_json)?,
         .Unarchive(key) => stream_set_archived(connection(inv)?, key, false, idem_key(inv.value("--idem"))?, as_json)?,
     }
@@ -418,22 +446,11 @@ priv fn stream_set_archived(s: Server, key: drip.domain.StreamKey, archive: bool
     either<drip.server.AppliedDoc>(as_json, doc, text)
 }
 
-priv fn stream_create(s: Server, key: drip.domain.StreamKey, title: drip.domain.NonEmptyTitle, accent: Option<str>, idem: Option<str>, as_json: bool) -> Reply
+priv fn stream_create(s: Server, key: drip.domain.StreamKey, title: drip.domain.NonEmptyTitle, idem: Option<str>, as_json: bool) -> Reply
     needs { http.Call } fails { CliError } {
     let body = drip.server.StreamBody { key: key.as_str(), title: title.as_str() }
     let doc = s.write(.Post, "/streams", std.json.encode<drip.server.StreamBody>(body), idem)?
-    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", "stream ${key.as_str()}"))
-    if accent is .Some(_) { r.notes.push(Note.of("accent_not_stored", "this server does not store stream accents; --accent had no effect")) }
-    r
-}
-
-priv fn check_accent(raw: str) fails { CliError } {
-    let hex: str = if raw.starts_with("#") { raw[1..].clone() } else { raw.clone() }
-    let ok = hex.len() == 6
-    for i in 0..hex.len() {
-        if !std.text.is_ascii_hexdigit(hex.byte(i)) { ok = false }
-    }
-    if !ok { fail CliError.usage("--accent must be six hex digits, not '${raw}'") }
+    either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "created", "stream ${key.as_str()}"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -866,7 +883,7 @@ priv fn note(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Re
 // ---------------------------------------------------------------------------------------------
 
 priv fn fence_of(inv: Invocation) -> u64 fails { CliError } {
-    let .Some(f) = number_option(inv, "--fence")? else { fail CliError.usage("--fence is required: pass the fence that 'drip claim ${inv.operands[0]}' printed, and that 'drip show ${inv.operands[0]}' shows while you hold the lease. If you do not hold it, claim it first") }
+    let .Some(f) = number_option(inv, "--fence")? else { fail CliError.usage("--fence is required: pass the fence that 'drip claim ${inv.operands[0]}' printed, and that 'drip show ${inv.operands[0]}' shows while you hold the lease, or set DRIP_FENCE to it and DRIP_NODE to the issue. If you do not hold it, claim it first") }
     f
 }
 
@@ -914,21 +931,13 @@ priv fn issue_not_stream(raw: str, words: str) -> drip.domain.NodeKey fails { Cl
 }
 
 priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call } fails { CliError } {
-    if inv.op == Op.Claim {
-        if inv.operands.is_empty() { fail CliError.usage("missing KEY; usage: drip claim KEY, or drip claim --ready for any ready issue") }
-        only(inv, "claim KEY", 1, ["--fence", "--ttl", "--idem"])?
-    }
+    if inv.operands.is_empty() { fail CliError.usage("missing KEY; usage: drip claim KEY, or drip claim --ready for any ready issue") }
+    only(inv, "claim KEY", 1, ["--fence", "--ttl", "--idem"])?
     let key = issue_not_stream(inv.operands[0], "claim")?.as_str()
     let ttl = duration_option(inv, "--ttl")?
-    let fence: Option<u64> = if inv.op == Op.Claim { number_option(inv, "--fence")? } else { .Some(fence_of(inv)?) }
+    let fence = number_option(inv, "--fence")?
     // Claiming with a fence can only mean the lease that has it, so it renews.
-    let (verb, done) = if inv.op == Op.Release {
-        ("release", "released")
-    } else if fence is .Some(_) {
-        ("renew", "renewed")
-    } else {
-        ("claim", "claimed")
-    }
+    let (verb, done) = if fence is .Some(_) { ("renew", "renewed") } else { ("claim", "claimed") }
     // Read first, because a claimed issue is never ready. Failing to read it does not stop the claim.
     let before: Option<drip.server.NodeDoc> = if verb == "claim" { (try node_doc_of(s, key)).ok() } else { .None }
     let doc = s.write(.Post, "/nodes/${key}/${verb}", lease_body(ttl, fence), idem)?
@@ -937,6 +946,58 @@ priv fn lease(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> R
     if verb == "claim" && !as_json && doc.claim is .Some(c) { r.out = "${r.out}to finish: drip done ${key} --fence ${c.fence}; to give it back: drip release ${key} --fence ${c.fence}\n" }
     if before is .Some(n) && blocked_note(s, n) is .Some(why) { r.notes.push(why.clone()) }
     r
+}
+
+/// The schema of `release --note`: for whoever takes the issue up next if it moves on, else a remark.
+priv const HANDOFF: str = "handoff@1"
+
+/// The status that `release --status` moves an issue to, if any. Another one would leave it where
+/// nobody looks for work, or close it, which 'drip done' does.
+priv fn release_status(inv: Invocation) -> Option<str> fails { CliError } {
+    let .Some(raw) = inv.value("--status") else { return .None }
+    if raw != "in-review" && raw != "todo" {
+        fail CliError.usage("release --status must be in-review or todo, not '${raw}'").hinted(.Some("to close the issue: drip done KEY --fence N; for any other status, 'drip edit' it before you release it"))
+    }
+    .Some(raw)
+}
+
+/// The text of `release --note`, if it was given; `-` reads it from stdin.
+priv fn release_note(inv: Invocation) -> Option<str> needs { std.sys.Stdio } fails { CliError } {
+    let .Some(text) = inv.value("--note") else { return .None }
+    if text == "-" { text = body_from_stdin()? } else { check_line_breaks("--note", text, "drip release KEY --note -")? }
+    if text.trim().is_empty() { fail CliError.usage("--note must not be empty; leave it out to record nothing") }
+    check_block(text)?
+    .Some(text)
+}
+
+/// Gives a lease back, after recording a note and moving the issue on if asked to. The lease goes last:
+/// whatever fails before that leaves the issue held, and so out of reach of anyone else.
+priv fn release(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> Reply needs { http.Call, std.sys.Stdio } fails { CliError } {
+    let status = release_status(inv)?
+    let key = node_key(inv.operands[0])?.as_str()
+    let fence = fence_of(inv)?
+    let note = release_note(inv)?
+    // What has happened so far, for a failure to tell.
+    let did = ""
+    if note is .Some(text) {
+        let schema: str = if status is .Some(_) { HANDOFF } else { COMMENT }
+        let _ = s.write(.Post, "/nodes/${key}/blocks", block_body(schema, text, .None, .Some(fence)), second_key(idem))?
+        did = "the note was recorded as ${schema}, but "
+    }
+    if status is .Some(to) {
+        let labels: Map<str, str> = Map.new()
+        labels.insert("status", to.clone())
+        let body = drip.server.UpdateBody { title: .None, labels: .Some(labels), clear: .None, expected_node_seq: .None, fence: .Some(fence) }
+        let _ = s.write(.Patch, "/nodes/${key}", std.json.encode<drip.server.UpdateBody>(body), step_key(idem, "status")) catch {
+            e => fail if did.is_empty() { e.clone() } else { e.retold("${did}${key} was neither moved to ${to} nor released: ${e.message}") },
+        }
+        did = "${did}${key} was moved to ${to}, but "
+    }
+    let doc = s.write(.Post, "/nodes/${key}/release", lease_body(.None, .Some(fence)), idem) catch {
+        e => fail if did.is_empty() { e.clone() } else { e.retold("${did}its lease was not released: ${e.message}") },
+    }
+    let moved: str = if status is .Some(to) { " (now ${to})" } else { "" }
+    either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "released", "${key}${moved}"))
 }
 
 /// What to say about claiming `n`, as it was before, if open issues block it.
@@ -1244,9 +1305,7 @@ priv fn revoke(s: Server, inv: Invocation, idem: Option<str>, as_json: bool) -> 
         .Principal(p) => (p.as_str(), "principals"),
     }
     let doc = s.write(.Post, "/${place}/${id}/revoke", "", idem)?
-    let r = either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "revoked", id))
-    if inv.has("--reason") { r.notes.push(Note.of("reason_not_stored", "this server does not record why something was revoked; --reason had no effect")) }
-    r
+    either<drip.server.AppliedDoc>(as_json, doc, outcome(doc, "revoked", id))
 }
 
 priv fn agents_text(rows: Vec<drip.server.AgentDoc>) -> str {

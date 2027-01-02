@@ -230,6 +230,169 @@ test "the systemd installer refuses bad options, writes the unit, and keeps an e
     }
 }
 
+test "a KEY that is left out stands for the issue at hand, and never swallows a missing text" {
+    for word in ["edit", "release", "done"] {
+        assert invocation([word.clone()])?.operands == ["."] && invocation([word.clone(), "."])?.operands == ["."]
+        assert invocation([word.clone(), "ENG-1"])?.operands == ["ENG-1"]
+    }
+    let notes: Vec<(Vec<str>, Vec<str>)> = [
+        (["note", "it ran"], [".", "it ran"]), (["note", "-"], [".", "-"]), (["note", "proof@1", "it ran"], [".", "proof@1", "it ran"]),
+        (["note", ".", "it ran"], [".", "it ran"]), (["note", "eng-1", "it ran"], ["eng-1", "it ran"]), (["proof", "it ran"], [".", "proof@1", "it ran"]),
+        (["note", "--body", "ENG-2"], [".", "ENG-2"]), (["note", "ENG-1", "proof@1", "it ran"], ["ENG-1", "proof@1", "it ran"]),
+        (["attach-file", "a.png"], [".", "a.png"]), (["attach-file", "ENG-1", "a.png"], ["ENG-1", "a.png"]),
+        // Neither a key nor a schema: refused as a key later, and not taken for a text.
+        (["note", "oops", "it ran"], ["oops", "it ran"]),
+    ]
+    for n in notes { assert invocation(n.0)?.operands == n.1 }
+    for lone in ["ENG-1", ".", "proof@1"] { assert parse_refusal(["note", lone.clone()]).contains("missing BODY") }
+    assert parse_refusal(["proof", "ENG-1"]).contains("missing BODY") && parse_refusal(["note"]).contains("missing BODY")
+    assert parse_refusal(["attach-file", "ENG-1"]).contains("missing PATH") && parse_refusal(["attach-file"]).contains("missing PATH")
+}
+
+test "KEY and --fence come from the environment, and its fence goes to its own issue only" {
+    provide { std.sys.Env.Empty } {
+        assert (try with_ambient(invocation(["edit", "--status", "todo"])?)) is .Err(e) && e.exit == Exit.Usage && e.message.contains("DRIP_NODE")
+        assert with_ambient(invocation(["edit", "ENG-1"])?)?.value("--fence") is .None
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_NODE", "eng-7"), ("DRIP_FENCE", "42")])?) } {
+        let fenced: Vec<Vec<str>> = [["edit"], ["edit", "."], ["edit", "ENG-7"], ["release", "eng-7"], ["done"], ["attach-file", "a.png"], ["proof", "it ran"], ["note", "body@1", "x"]]
+        for args in fenced {
+            let inv = with_ambient(invocation(args)?)?
+            assert std.text.upper(inv.operands[0]) == "ENG-7" && inv.value("--fence") == .Some("42")
+        }
+        // Another issue, a note that needs no fence, and a command that is not about a held lease.
+        let bare: Vec<Vec<str>> = [["edit", "ENG-8"], ["release", "ENG-8"], ["note", "hi"], ["note", "ENG-7", "decision@1", "yes"], ["claim", "ENG-7"]]
+        for args in bare { assert with_ambient(invocation(args)?)?.value("--fence") is .None }
+        assert with_ambient(invocation(["done", "--fence", "5"])?)?.values("--fence") == ["5"]
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_NODE", "nope"), ("DRIP_FENCE", "x")])?) } {
+        assert (try with_ambient(invocation(["done"])?)) is .Err(e) && e.message.contains("DRIP_NODE")
+        assert with_ambient(invocation(["done", "ENG-1"])?)?.value("--fence") is .None
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_NODE", "ENG-1"), ("DRIP_FENCE", "x")])?) } {
+        assert (try with_ambient(invocation(["done"])?)) is .Err(e) && e.message.contains("DRIP_FENCE")
+    }
+}
+
+test "a worker notes, edits and hands on its issue with nothing but its environment" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), http.Call.Loopback } {
+                let fence = provide { std.sys.Env.Empty } {
+                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                    for t in ["One", "Two"] { assert cli_as(root, ["new", t.clone()])?.status == 0 }
+                    let .Some(c) = applied(cli_as(root, ["claim", "ENG-1", "--json"])?)?.claim else { fail std.NotFound {} }
+                    c.fence
+                }
+                provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_NODE", "ENG-1"), ("DRIP_FENCE", "${fence}")])?) } {
+                    assert cli_as(root, ["edit", "--label", "area=cli"])?.out.starts_with("updated ENG-1 ")
+                    assert cli_as(root, ["note", "proof@1", "it ran"])?.out.starts_with("added proof@1 to ENG-1 ")
+                    // Refused before anything is written.
+                    let count = event_count(root)?
+                    let bad: Vec<Vec<str>> = [["release", "--status", "done"], ["release", "--status", "in-review", "--note", " "], ["release", "--note", "a\\nb"]]
+                    for args in bad { assert cli_as(root, args)?.status == 2 }
+                    assert cli_as(root, ["release", "--fence", "${fence + 1}", "--status", "in-review", "--note", "late"])?.status == 4
+                    assert event_count(root)? == count
+
+                    std.sys.Stdio.Capture.feed_text("read the diff\n")
+                    let handed: Vec<str> = ["release", "--status", "in-review", "--note", "-", "--idem", "k"]
+                    let r = cli_as(root, handed)?
+                    assert r.status == 0 && r.out == "released ENG-1 (now in-review)\n" && r.err == ""
+                    let doc = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-1", "--json"])?.out)?
+                    assert doc.node.status == "in-review" && doc.node.claim is .None
+                    assert [b.schema.clone() for b in doc.blocks] == ["proof@1", "handoff@1"] && doc.blocks[1].body == .Some("read the diff")
+                    // The lease goes last.
+                    let names = event_names(root, "ENG-1")?
+                    assert names.slice(names.len() - 3, names.len()) == ["BlockAppended", "NodeUpdated", "ClaimReleased"]
+                    std.sys.Stdio.Capture.feed_text("read the diff\n")
+                    assert cli_as(root, handed)?.out.contains("(replayed)") && event_names(root, "ENG-1")? == names
+                    // A steering note still gets through once the lease is gone; work does not.
+                    assert cli_as(root, ["note", "one more thing"])?.status == 0 && cli_as(root, ["note", "finding@1", "x"])?.status == 4
+                    let late = cli_as(root, ["edit", "--status", "todo", "--json-errors"])?
+                    assert late.status == 4 && hint_of(late)? is .Some(h) && h.contains("DRIP_FENCE")
+                }
+                provide { std.sys.Env.Empty } {
+                    let .Some(c) = applied(cli_as(root, ["claim", "ENG-2", "--json"])?)?.claim else { fail std.NotFound {} }
+                    assert cli_as(root, ["release", "ENG-2", "--fence", "${c.fence}", "--note", "not now"])?.out == "released ENG-2\n"
+                    let doc = std.json.decode<IssueDoc>(cli_as(root, ["show", "ENG-2", "--json"])?.out)?
+                    assert doc.node.status == "in-progress" && doc.node.claim is .None && doc.blocks[0].schema == "comment@1"
+                    let .Some(c) = applied(cli_as(root, ["claim", "ENG-2", "--json"])?)?.claim else { fail std.NotFound {} }
+                    assert cli_as(root, ["release", "ENG-2", "--fence", "${c.fence}", "--status", "todo"])?.status == 0
+                    assert cli_as(root, ["ls", "--ready"])?.out.contains("ENG-2  [todo]  [READY]")
+                }
+            }
+        }
+    }
+}
+
+/// The token, or what stands for it, that a command under `drip run` with `more` options gets.
+priv fn token_seen(token: str, more: Vec<str>, seen: str) -> (Ran, str)
+    needs {
+        http.Call, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty,
+        std.sys.Stdio.CaptureControl,
+    } fails { std.Malformed, std.sys.IoError } {
+    std.sys.write_text(seen, "did not run")?
+    let args = plus(["run", "ENG-1"], more)
+    let r = cli_as(token, plus(args, ["--", "/bin/sh", "-c", "printf %s \"$${DRIP_TOKEN:-unset}\" > \"$$0\"", seen.clone()]))?
+    (r, std.sys.Fs.read_text(seen)?)
+}
+
+test "drip run gives its command a leaf bot and not the caller's token, unless told to" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            let env = std.sys.EnvMap.from([("DRIP_TOKEN", root.clone()), ("DRIP_PROFILE", "person")])?
+            provide { drip.server.DripApp(h), http.Call.Loopback, std.sys.Env.Fixed(env) } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "One"])?.status == 0
+                let dir = std.r#test.TempDir.new_in("/tmp", "drip-leaf")?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let seen = std.path.join(std.r#test.TempDir.path(dir), "seen")
+
+                let (r, got) = token_seen(root, ["--keep-bot"], seen)?
+                assert r.status == 0 && r.err == "" && got.starts_with("drip_") && got != root
+                let who = std.json.decode<drip.server.WhoamiDoc>(cli_as(got, ["whoami", "--json"])?.out)?
+                assert who.is_bot && who.display == "run-ENG-1" && who.scope == "subtree:ENG-1" && who.max_bot_depth == 0
+                assert who.expires_at == .Some(drip.engine.MANUAL_EPOCH + UNNAMED_BOT_CAP_TTL)
+                let (r, got) = token_seen(root, [], seen)?
+                assert r.status == 0 && got != root && cli_as(got, ["whoami"])?.status == 6
+
+                // By choice only, the caller itself.
+                let (r, got) = token_seen(root, ["--same-identity"], seen)?
+                assert r.status == 0 && got == root
+
+                // A leaf bot can mint none: its command gets its token, which stays good.
+                let leaf = bot_token(root, "leaf")?
+                let (r, got) = token_seen(leaf, [], seen)?
+                assert r.status == 0 && got == leaf && cli_as(leaf, ["whoami"])?.status == 0
+
+                // The caller's own lease: refused with the way out, and the command does not start.
+                let .Some(c) = applied(cli_as(root, ["claim", "ENG-1", "--json"])?)?.claim else { fail std.NotFound {} }
+                let refused: Vec<Vec<str>> = [["--json-errors"], ["--json-errors", "--fence", "${c.fence}"]]
+                for more in refused {
+                    let (r, got) = token_seen(root, more, seen)?
+                    assert got == "did not run" && r.status != 0 && hint_of(r)? is .Some(h) && h.contains("--same-identity")
+                }
+                let (r, got) = token_seen(root, ["--same-identity", "--fence", "${c.fence}"], seen)?
+                assert r.status == 0 && got == root
+            }
+        }
+    }
+}
+
+test "drip --help names the fleet, and flags that did nothing are gone" {
+    let all = help_text("")
+    for word in ["runner", "worker", "captain", "bridge", "docs"] {
+        assert all.contains(word) && (find_command(word) is .Some(_) || is_group(word))
+    }
+    assert std.text.lines(all).len() <= 40
+    for l in std.text.lines(all) { assert l.len() <= 88 }
+    assert parse_refusal(["stream", "ENG", "Name", "--accent", "a0b1c2"]).contains("unknown option '--accent'")
+    assert parse_refusal(["revoke", "cap_x", "--reason", "x"]).contains("unknown option '--reason'")
+}
+
 /// A small stream with a claim, blockers and a finished issue.
 priv fn preview_example(stream: drip.domain.StreamKey) -> drip.engine.Engine
     fails { drip.domain.DomainError, drip.engine.EngineError } {
