@@ -39,9 +39,19 @@ priv fn all_of(c: Control) -> str { "${needs_in(c)} | ${working_in(c)} | ${ready
 priv fn check_apart(c: Control) {
     let met: Set<str> = Set.new()
     for x in c.working { assert met.insert(x.claim.node.as_str().clone()) }
+    for x in c.reviewing { assert met.insert(x.key.as_str().clone()) }
+    for x in c.needs { if x.reason is .Review | .Verify { assert ![y.key.clone() for y in c.reviewing].contains(x.key) } }
     for x in c.needs { let _ = met.insert(x.key.as_str().clone()) }
     for x in c.ready { assert met.insert(x.key.as_str().clone()) }
     for x in c.finished { assert met.insert(x.key.as_str().clone()) }
+}
+
+/// In review, and asking for a person.
+priv fn for_human() -> Vec<drip.event.Label> { [drip.event.Label.of("status", "in-review"), drip.event.Label.of("needs-human", "true")] }
+
+/// `DRIP-4 proof, DRIP-6 0/2`: what is in review and needs no person, in order.
+priv fn reviewing_in(c: Control) -> str {
+    std.text.join(["${x.key.as_str()}${if x.proof { " proof" } else { "" }}${if x.required > 0 { " ${x.passed}/${x.required}" } else { "" }}" for x in c.reviewing], ", ")
 }
 
 priv fn status_is(s: str) -> Vec<drip.event.Label> { [drip.event.Label.of("status", s)] }
@@ -111,11 +121,11 @@ test "a lease needs a person in its last five minutes, unless it was renewed lat
     }
 }
 
-test "work in review needs a person while nobody holds it, and says when it has no proof" {
+test "work in review for a person needs one while nobody holds it, and says when it has no proof" {
     provide { drip.engine.TestKernel } {
         let g = gate_ui()?
         let _ = answer(mut g, true, "")?
-        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        mark(mut g, "DRIP-4", for_human(), [])?
         wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "comment@1", "Looks fine.")?
         let bare = room(g)?
         assert needs_in(bare) == "Review DRIP-4" && bare.needs[0].proof is .None && bare.needs[0].who == g.fx.founder && bare.needs[0].since == drip.engine.Clock.now()
@@ -148,15 +158,83 @@ test "work in review needs a person while nobody holds it, and says when it has 
     }
 }
 
+/// The quiet list of what is in review, from its opening tag.
+priv fn review_part(html: str) -> str { cut_out(html, "<section class=\"ctl-part ctl-part--reviewing\"", "</section>") }
+
+test "routine work in review needs nobody and stands in a quiet list, until its label asks for a person" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let v = founder_viewer(g.fx)
+        let _ = answer(mut g, true, "")?
+        // The list is always there for the script, but takes no place while it is empty.
+        let none = room_page(g, v)?
+        assert reviewing_in(room(g)?) == "" && review_part(none).contains("aria-labelledby=\"ctl-reviewing\" hidden>")
+        assert control_css().contains(".ctl-part[hidden]{display:none}") && control_script().contains("part.hidden=fresh.hidden;")
+        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        let bare = room(g)?
+        assert needs_in(bare) == "" && reviewing_in(bare) == "DRIP-4"
+        assert ctl_card(room_page(g, v)?, "reviewing:DRIP-4").contains("no proof yet · ")
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "It works.")?
+        let c = room(g)?
+        assert needs_in(c) == "" && reviewing_in(c) == "DRIP-4 proof" && !ready_in(c).contains("DRIP-4")
+        let page = room_page(g, v)?
+        let part = review_part(page)
+        assert part.contains("<span>In review</span>") && !part.contains("\"ctl-reviewing\" hidden>") && part.contains("href=\"/n/DRIP-4\"") && part.contains("proof <span data-ago=") && !part.contains("<form")
+        assert page.contains("data-needs-total=\"0\"") && strip_in(page).contains("class=\"is-none\"><b>0</b> waiting on you") && !page.contains("review:DRIP-4\"")
+        assert !render_workspace_index(g.fx.eng.state(), v, drip.engine.Clock.now()).as_str().contains("need review")
+        // Bare, or with a value that says yes.
+        for yes in ["", "true", "1"] {
+            mark(mut g, "DRIP-4", [drip.event.Label.of("needs-human", yes)], [])?
+            let due = room(g)?
+            assert needs_in(due) == "Review DRIP-4" && reviewing_in(due) == ""
+        }
+        assert strip_in(room_page(g, v)?).contains("<b>1</b> waiting on you")
+        for no in ["false", "0", "no"] {
+            mark(mut g, "DRIP-4", [drip.event.Label.of("needs-human", no)], [])?
+            assert needs_in(room(g)?) == "" && reviewing_in(room(g)?) == "DRIP-4 proof"
+        }
+        // Whoever holds it is at work on it.
+        let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-4")?, ttl: 3600 })?
+        assert reviewing_in(room(g)?) == "" && working_in(room(g)?).contains("DRIP-4")
+        let _ = g.fx.eng.run(g.fx.root, .ReleaseClaim { node: wnode("DRIP-4")?, fence: .None })?
+        // The label asks for nothing before the work is in review.
+        mark(mut g, "DRIP-4", [drip.event.Label.of("needs-human", "true"), drip.event.Label.of("status", "todo")], [])?
+        assert needs_in(room(g)?) == "" && reviewing_in(room(g)?) == ""
+    }
+}
+
+test "work that waits for its verifiers needs nobody until a verdict fails, and what can be integrated comes first" {
+    provide { drip.engine.TestKernel } {
+        let g = gate_ui()?
+        let _ = answer(mut g, true, "")?
+        let v1 = spawn_verifier(mut g, "First")?
+        let v2 = spawn_verifier(mut g, "Second")?
+        let vk = wmk(mut g.fx.eng, g.fx.root, .None, "Check me", [drip.event.Label.of("verify", "2")])?
+        wblock(mut g.fx.eng, g.ann.token, vk.as_str(), "proof@1", "Green.")?
+        mark(mut g, vk.as_str(), status_is("in-review"), [])?
+        drip.engine.ClockControl.advance(60)
+        wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "It works.")?
+        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        let _ = g.fx.eng.run(v1.token, .RecordVerdict { node: vk.clone(), passed: true, expected_seq: .None, comment: "Fine" })?
+        let c = room(g)?
+        assert needs_in(c) == "" && reviewing_in(c) == "DRIP-4 proof, ${vk.as_str()} proof 1/2"
+        assert ctl_card(room_page(g, founder_viewer(g.fx))?, "reviewing:${vk.as_str()}").contains("1/2 verified · proof ")
+        // A failed verdict needs a person, with or without the label.
+        let _ = g.fx.eng.run(v2.token, .RecordVerdict { node: vk.clone(), passed: false, expected_seq: .None, comment: "Broken" })?
+        let failed = room(g)?
+        assert needs_in(failed) == "VerdictFailed ${vk.as_str()}" && reviewing_in(failed) == "DRIP-4 proof"
+    }
+}
+
 test "the index of streams and the control room count the same work for a person" {
     provide { drip.engine.TestKernel } {
         let g = gate_ui()?
-        for k in ["DRIP-4", "DRIP-6", "DRIP-9"] { mark(mut g, k, status_is("in-review"), [])? }
+        for k in ["DRIP-4", "DRIP-6", "DRIP-9"] { mark(mut g, k, for_human(), [])? }
         wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "It works.")?
         // One that somebody reviews already waits for nobody else, on either page.
         let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-9")?, ttl: 3600 })?
         let checked = wmk(mut g.fx.eng, g.fx.root, .None, "Check me", [drip.event.Label.of("verify", "2")])?
-        mark(mut g, checked.as_str(), status_is("in-review"), [])?
+        mark(mut g, checked.as_str(), for_human(), [])?
         let index = render_workspace_index(g.fx.eng.state(), founder_viewer(g.fx), drip.engine.Clock.now()).as_str()
         let stats = cut_out(index, "<span class=\"stats\">", "</a>")
         assert check_page(index) && stats.contains(">1 approval<") && stats.contains(">1 to verify<") && stats.contains(">2 need review<span class=\"stream-stat-note\"> (1 without proof)</span>")
@@ -170,12 +248,12 @@ test "decisions come before ending leases, those before reviews, and each kind t
     provide { drip.engine.TestKernel } {
         let g = gate_ui()?
         wblock(mut g.fx.eng, g.fx.root, "DRIP-6", "proof@1", "First.")?
-        mark(mut g, "DRIP-6", status_is("in-review"), [])?
+        mark(mut g, "DRIP-6", for_human(), [])?
         drip.engine.ClockControl.advance(1000)
         // DRIP-10 is a younger gate than DRIP-8, and DRIP-4 has a younger proof than DRIP-6.
         let _ = wmk(mut g.fx.eng, g.fx.root, .None, "Second gate", gate_label())?
         wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "Second.")?
-        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        mark(mut g, "DRIP-4", for_human(), [])?
         drip.engine.ClockControl.advance(2000)
         // Ends in 200 seconds, before the bot's own lease does.
         let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-9")?, ttl: 500 })?
@@ -377,7 +455,7 @@ test "long lists are cut, and say how many issues they leave out" {
     provide { drip.engine.TestKernel } {
         let g = gate_ui()?
         let whole = room_part(room_page(g, founder_viewer(g.fx))?)
-        assert count(whole, "data-ctl-more=\"1\" hidden>") == 4
+        assert count(whole, "data-ctl-more=\"1\" hidden>") == 5
         for i in 0..CONTROL_LISTED + 2 {
             let _ = wmk(mut g.fx.eng, g.fx.root, .None, "Free $i", [])?
             let _ = wmk(mut g.fx.eng, g.fx.root, .None, "Done $i", status_is("done"))?
@@ -419,7 +497,7 @@ test "every entry leads to where it is settled, and only who may decide gets the
         let g = gate_ui()?
         wblock(mut g.fx.eng, g.fx.root, "DRIP-8", "proof@1", "Tests <b>v1</b> pass.")?
         wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "It works.")?
-        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        mark(mut g, "DRIP-4", for_human(), [])?
         drip.engine.ClockControl.advance(3400)
         assert needs_in(room(g)?) == "Decision DRIP-8, LeaseEnding DRIP-5, Review DRIP-4"
         let html = room_part(room_page(g, ann_viewer(g))?)
@@ -519,7 +597,7 @@ test "a scoped reader's control room mentions nothing outside the scope" {
         let _ = wmk(mut g.fx.eng, g.fx.root, .Some("DRIP-3"), "Inner gate", gate_label())?
         for k in ["DRIP-4", "DRIP-9"] {
             wblock(mut g.fx.eng, g.fx.root, k, "proof@1", "Done.")?
-            mark(mut g, k, status_is("in-review"), [])?
+            mark(mut g, k, for_human(), [])?
         }
         let _ = g.fx.eng.run(g.fx.root, .AcquireClaim { node: wnode("DRIP-7")?, ttl: 3600 })?
         wedge(mut g.fx.eng, g.fx.root, "DRIP-10", "DRIP-9")?
@@ -600,7 +678,7 @@ test "every milestone and root leads straight to its own graph, in the left colu
             assert card.contains("href=\"/n/${k}\"") && card.contains("class=\"btn btn--sm ctl-dag\" href=\"/s/DRIP/dag/${k}\"") && card.contains(">DAG →</a>")
         }
         assert ctl_card(html, "root:DRIP-1").contains("1/5 done · 1 ready · 1 active")
-        let order: Vec<u64> = [html.find("data-ctl=\"${id}\"") ?? 0 for id in ["needs", "working", "roots", "ready", "finished"]]
+        let order: Vec<u64> = [html.find("data-ctl=\"${id}\"") ?? 0 for id in ["needs", "working", "reviewing", "roots", "ready", "finished"]]
         for i in 1..order.len() { assert order[i - 1] > 0 && order[i - 1] < order[i] }
         assert count(html, "class=\"ctl-col\"") == 2
     }
@@ -814,7 +892,7 @@ test "verdict@1 card, VERIFY pills on board/list/DAG/detail, replay hides form, 
         let _ = g.fx.eng.run(g.fx.bot.token, .AcquireClaim { node: vk.clone(), ttl: 3600 })?
         let fence: Option<u64> = if g.fx.eng.state().claim(vk) is .Some(c) { .Some(c.fence) } else { .None }
         let _ = g.fx.eng.run(g.fx.bot.token, .AppendBlock { node: vk.clone(), schema: drip.domain.SchemaTag.parse("proof@1") catch { e => fail drip.engine.EngineError.Domain(e.clone()) }, body: "All tests pass", expected_seq: .None, fence })?
-        let _ = g.fx.eng.run(g.fx.bot.token, .UpdateNode { node: vk.clone(), title: .None, set: status_is("in-review"), clear: [], expected_seq: .None, fence })?
+        let _ = g.fx.eng.run(g.fx.bot.token, .UpdateNode { node: vk.clone(), title: .None, set: for_human(), clear: [], expected_seq: .None, fence })?
         let _ = g.fx.eng.run(g.fx.bot.token, .ReleaseClaim { node: vk.clone(), fence })?
 
         // /control surfaces unverified in-review verify=3 node as Verify.
@@ -888,7 +966,7 @@ test "control review and verify cards render escaped 2-line evidence excerpts" {
     provide { drip.engine.TestKernel } {
         let g = gate_ui()?
         wblock(mut g.fx.eng, g.fx.root, "DRIP-4", "proof@1", "Verified **all** <script>alert('p')</script> invariants.")?
-        mark(mut g, "DRIP-4", status_is("in-review"), [])?
+        mark(mut g, "DRIP-4", for_human(), [])?
         let html = room_part(room_page(g, ann_viewer(g))?)
         assert html.contains("ctl-excerpt") && html.contains("proof@1 by ")
         assert html.contains("Verified all &lt;script&gt;alert(&#39;p&#39;)&lt;/script&gt; invariants.")
@@ -896,7 +974,7 @@ test "control review and verify cards render escaped 2-line evidence excerpts" {
         // Verify card also shows its proof@1 excerpt inline.
         let vk = wmk(mut g.fx.eng, g.fx.root, .Some("DRIP-3"), "Verify excerpt check", [drip.event.Label.of("verify", "2")])?
         wblock(mut g.fx.eng, g.fx.root, vk.as_str(), "proof@1", "Build green across all targets.")?
-        mark(mut g, vk.as_str(), status_is("in-review"), [])?
+        mark(mut g, vk.as_str(), for_human(), [])?
         let with_v = room_part(room_page(g, ann_viewer(g))?)
         assert with_v.contains("Build green across all targets.") && with_v.contains(">Record verdict</a>") && with_v.contains("href=\"/n/${vk.as_str()}\">Open issue</a>")
     }
@@ -918,7 +996,7 @@ test "blast radius sorts higher-unblocks items first, renders unblocks pill, and
         // Older review item with zero downstream dependents.
         let older = wmk(mut g.fx.eng, g.fx.root, .None, "Older leaf review", [])?
         wblock(mut g.fx.eng, g.fx.root, older.as_str(), "proof@1", "Leaf proof ready.")?
-        mark(mut g, older.as_str(), status_is("in-review"), [])?
+        mark(mut g, older.as_str(), for_human(), [])?
         drip.engine.ClockControl.advance(120)
 
         // Newer review item that transitively blocks 3 open downstream issues (chain length 4 -> unique critical path)
@@ -933,7 +1011,7 @@ test "blast radius sorts higher-unblocks items first, renders unblocks pill, and
         wedge(mut g.fx.eng, g.fx.root, d2.as_str(), d3.as_str())?
         wedge(mut g.fx.eng, g.fx.root, newer.as_str(), d_closed.as_str())?
         wblock(mut g.fx.eng, g.fx.root, newer.as_str(), "proof@1", "Core proof ready.")?
-        mark(mut g, newer.as_str(), status_is("in-review"), [])?
+        mark(mut g, newer.as_str(), for_human(), [])?
 
         let c = room(g)?
         assert needs_in(c) == "Review ${newer.as_str()}, Review ${older.as_str()}"
@@ -966,11 +1044,11 @@ test "blast radius breaks equal-unblocks ties by critical path, then oldest time
         // Two reviews with unblocks == 0 and critical == false: older first.
         let r_old = wmk(mut g.fx.eng, g.fx.root, .None, "Old zero-blast", [])?
         wblock(mut g.fx.eng, g.fx.root, r_old.as_str(), "proof@1", "Old proof.")?
-        mark(mut g, r_old.as_str(), status_is("in-review"), [])?
+        mark(mut g, r_old.as_str(), for_human(), [])?
         drip.engine.ClockControl.advance(60)
         let r_new = wmk(mut g.fx.eng, g.fx.root, .None, "New zero-blast", [])?
         wblock(mut g.fx.eng, g.fx.root, r_new.as_str(), "proof@1", "New proof.")?
-        mark(mut g, r_new.as_str(), status_is("in-review"), [])?
+        mark(mut g, r_new.as_str(), for_human(), [])?
         assert needs_in(room(g)?) == "Review ${r_old.as_str()}, Review ${r_new.as_str()}"
 
         // Two reviews both with unblocks == 3: older fan (depth 2, not critical) vs newer chain (depth 4, critical).
@@ -982,7 +1060,7 @@ test "blast radius breaks equal-unblocks ties by critical path, then oldest time
             wedge(mut g.fx.eng, g.fx.root, r_fan.as_str(), leaf.as_str())?
         }
         wblock(mut g.fx.eng, g.fx.root, r_fan.as_str(), "proof@1", "Fan proof.")?
-        mark(mut g, r_fan.as_str(), status_is("in-review"), [])?
+        mark(mut g, r_fan.as_str(), for_human(), [])?
         drip.engine.ClockControl.advance(60)
         let r_chain = wmk(mut g.fx.eng, g.fx.root, .None, "Newer critical chain review", [])?
         let c1 = wmk(mut g.fx.eng, g.fx.root, .None, "Chain 1", [])?
@@ -992,7 +1070,7 @@ test "blast radius breaks equal-unblocks ties by critical path, then oldest time
         wedge(mut g.fx.eng, g.fx.root, c1.as_str(), c2.as_str())?
         wedge(mut g.fx.eng, g.fx.root, c2.as_str(), c3.as_str())?
         wblock(mut g.fx.eng, g.fx.root, r_chain.as_str(), "proof@1", "Chain proof.")?
-        mark(mut g, r_chain.as_str(), status_is("in-review"), [])?
+        mark(mut g, r_chain.as_str(), for_human(), [])?
         let tied = room(g)?
         assert needs_in(tied) == "Review ${r_chain.as_str()}, Review ${r_fan.as_str()}, Review ${r_old.as_str()}, Review ${r_new.as_str()}"
         assert tied.needs[0].unblocks == 3 && tied.needs[0].critical
