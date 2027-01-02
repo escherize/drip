@@ -50,7 +50,7 @@ Choose one of `--allow-once`, `--allow-session` or `--deny`. A direct request ex
 
 ## Connect the Claude Code hook
 
-Merge this entry into `.claude/settings.json`. Make sure the Claude Code process can find `drip` and has the requesting bot's credentials. The hook timeout leaves room for the 300-second wait and network overhead.
+Merge this entry into `.claude/settings.json`. Make sure the Claude Code process can find `drip` and has the requesting bot's credentials. The hook timeout leaves room for the default 300-second wait and network overhead.
 
 ```json
 {
@@ -61,7 +61,7 @@ Merge this entry into `.claude/settings.json`. Make sure the Claude Code process
         "hooks": [
           {
             "type": "command",
-            "command": "drip permit --hook --channel hq --timeout 300",
+            "command": "drip permit --hook",
             "timeout": 330
           }
         ]
@@ -70,6 +70,16 @@ Merge this entry into `.claude/settings.json`. Make sure the Claude Code process
   }
 }
 ```
+
+The hook needs no options. What you leave out comes from where it runs:
+
+| Option | Without it |
+|---|---|
+| `--issue` | `$DRIP_NODE`, which `drip run` sets |
+| `--channel` | The stream of `$DRIP_NODE` in lowercase (`drip` for `DRIP-123`), else the stream in `drip.toml`, else `hq` |
+| `--thread` | `$DRIP_THREAD_ID`, unless `--channel` names another channel than that of `$DRIP_NODE` |
+
+So a bot that is scoped to one issue or stream asks in a channel it can reach. This holds for `--hook` only: `drip permit --tool` asks in `hq` unless you pass `--channel`.
 
 Use `PermissionRequest`. It runs only when Claude Code is about to ask a person, so allowed commands and routine reads send nothing. The matcher leaves questions and plans in the terminal, because they need more of an answer than yes or no.
 
@@ -85,6 +95,10 @@ Have Claude Code do something it must ask about, and review it from the other te
 ### Review every call with `PreToolUse`
 
 The same command also answers `PreToolUse`, which runs before **every** tool call, whether or not Claude Code would ask. Use it only with a narrow `matcher` such as `Bash`, or each `Read` waits for you. It differs in one way: a request that cannot be posted is denied.
+
+## Get an alert on your phone
+
+Open `/settings`, set an ntfy topic or a Telegram bot, and keep **Permission requests** checked under **Alert me about**. It is on by default and separate from **Gate ready**. If you turned **Gate ready** off before the two were separate, permission alerts stay off until you save the form with **Permission requests** checked.
 
 ## Workers started with `drip-work.sh`
 
