@@ -1,0 +1,445 @@
+namespace drip.web
+
+// The docs of the workspace: the library at `/docs`, and one doc to read or to edit at `/docs/{slug}`.
+//
+// A doc is a page of Markdown, not work: nothing here has a status. `docs_script` carries the forms to
+// the API as JSON. The docs and findings of one stream, which are issues, are in `docs_html`.
+
+/// The library.
+pub const WORKSPACE_DOCS_PATH: str = "/docs"
+
+/// The docs in the API. `POST` makes one, and those of one doc are below it.
+pub const WORKSPACE_DOCS_ACTION: str = "/api/v1/docs"
+
+/// What stands for the workspace where a stream key could: no key has small letters.
+priv const DOCS_WORKSPACE: str = "workspace"
+
+/// `/docs/{slug}`.
+pub fn workspace_doc_path(slug: str) -> str { "${WORKSPACE_DOCS_PATH}/${url_encode(slug)}" }
+
+// ---------------------------------------------------------------- what a page shows
+
+/// A doc as the library lists it.
+pub struct WorkspaceDocSummary {
+    pub slug: str
+    pub title: str
+    /// The stream it belongs to, or `.None` for a doc of the whole workspace.
+    pub stream_key: Option<drip.domain.StreamKey> = .None
+    pub author_name: str = ""
+    pub revision: u64 = 1
+    /// Unix seconds.
+    pub updated_at: u64
+}
+
+/// A doc to read.
+pub struct WorkspaceDocView {
+    pub slug: str
+    pub title: str
+    pub body: str
+    pub stream_key: Option<drip.domain.StreamKey> = .None
+    pub author_name: str = ""
+    /// The chat it was saved from, and the message that heads the thread there.
+    pub source_channel: str = ""
+    pub source_thread_id: Option<str> = .None
+    pub revision: u64 = 1
+    /// Unix seconds.
+    pub created_at: u64
+    pub updated_at: u64
+}
+
+/// Which docs the library lists.
+@derive(Eq)
+pub enum WorkspaceDocsFilter {
+    All
+    /// Those that belong to no stream.
+    Workspace
+    Stream(drip.domain.StreamKey)
+}
+
+/// The filter that `?stream=` names: `workspace`, a stream key, or anything else for all.
+pub fn WorkspaceDocsFilter.parse(raw: str) -> WorkspaceDocsFilter {
+    if raw == DOCS_WORKSPACE { return .Workspace }
+    if (try drip.domain.StreamKey.parse(raw)).ok() is .Some(k) { .Stream(k) } else { .All }
+}
+
+priv fn WorkspaceDocsFilter.name(f: WorkspaceDocsFilter) -> str {
+    match f {
+        .All => "",
+        .Workspace => DOCS_WORKSPACE,
+        .Stream(k) => k.as_str(),
+    }
+}
+
+priv fn WorkspaceDocsFilter.keeps(f: WorkspaceDocsFilter, d: WorkspaceDocSummary) -> bool {
+    match f {
+        .All => true,
+        .Workspace => d.stream_key is .None,
+        .Stream(k) => d.stream_key == .Some(k.clone()),
+    }
+}
+
+/// Everything `render_workspace_docs_page` draws besides the workspace itself.
+pub struct WorkspaceDocsPage {
+    /// Every doc the viewer may read that matches `query`. The page applies `filter` itself, because
+    /// it offers a filter for each stream it finds here.
+    pub docs: Vec<WorkspaceDocSummary> = []
+    pub filter: WorkspaceDocsFilter = .All
+    /// What `?q=` searched for.
+    pub query: str = ""
+    /// The one doc to show in place of the library.
+    pub doc: Option<WorkspaceDocView> = .None
+}
+
+// ---------------------------------------------------------------- who may write
+
+priv fn may_write_doc(st: drip.state.WorldState, grant: Option<drip.ocap.Effective>, stream: Option<drip.domain.StreamKey>) -> bool {
+    let .Some(e) = grant else { return false }
+    if !e.rights.has(.Write) { return false }
+    match stream {
+        .Some(k) => drip.ocap.covers(st, e.scope, .Stream(k.clone())),
+        .None => drip.ocap.covers(st, e.scope, .Workspace),
+    }
+}
+
+/// Where the viewer may put a doc, as the options of a select.
+priv fn doc_places(st: drip.state.WorldState, grant: Option<drip.ocap.Effective>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if may_write_doc(st, grant, .None) { out.push((DOCS_WORKSPACE.clone(), "The workspace")) }
+    for s in reachable_streams(st, grant) {
+        if !s.archived && may_write_doc(st, grant, .Some(s.key.clone())) { out.push((s.key.as_str(), "${s.key.as_str()} ${s.title}")) }
+    }
+    out
+}
+
+priv fn doc_slug_field(id: str, label: str) -> Field { shaped(fld(id, "slug", label), "[a-z0-9](?:[a-z0-9\\-]*[a-z0-9])?", "Lowercase letters, digits and dashes") }
+
+// ---------------------------------------------------------------- the pages
+
+/// The library of docs, or the one doc `p.doc`.
+pub fn render_workspace_docs_page(st: drip.state.WorldState, v: Viewer, p: WorkspaceDocsPage, now: u64) -> SafeHtml {
+    let grant = grant_of(st, v)
+    let b: HtmlBuf = HtmlBuf.new()
+    let title: str = "Docs"
+    let crumbs: Vec<str> = ["Docs"]
+    b.open("div")
+    b.attr("data-docs", "1")
+    if p.doc is .Some(d) {
+        title = d.title.clone()
+        crumbs.push(d.title.clone())
+        b.attr("class", "doc")
+        doc_page(mut b, st, v, grant, d, now)
+    } else {
+        b.attr("class", "doc-library")
+        library_page(mut b, st, v, grant, p, now)
+    }
+    b.close("div")
+    b.open("script")
+    b.raw_trusted(DOCS_JS)
+    b.close("script")
+    app_page(st, v, AppNav { stream: .None, active: "workspace-docs", crumbs }, title, b.finish())
+}
+
+/// Where `docs_script` says what went wrong.
+priv fn doc_say(mut b: HtmlBuf) {
+    b.open("p")
+    b.attr("class", "doc-say")
+    b.attr("role", "status")
+    b.attr("data-doc-say", "1")
+    b.close("p")
+}
+
+/// A form that `docs_script` sends, known by its attribute `mark`.
+priv fn doc_form(mut b: HtmlBuf, action: str, cls: str, mark: str) {
+    b.open("form")
+    b.attr("class", cls)
+    b.attr("method", "post")
+    b.attr("action", action)
+    b.attr(mark, "1")
+}
+
+// ---------------------------------------------------------------- the library
+
+priv fn library_page(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, grant: Option<drip.ocap.Effective>, p: WorkspaceDocsPage, now: u64) {
+    let places = doc_places(st, grant)
+    let here: str = p.filter.name()
+    page_head_cta(mut b, "Docs", "", if places.is_empty() { .None } else { .Some(HeadCta { label: "+ New doc", target_id: "new-doc" }) })
+    if !places.is_empty() {
+        b.open("details")
+        b.attr("class", "panel fold-panel quick-create")
+        b.attr("id", "new-doc")
+        b.elem("summary", "fold-head", "New doc")
+        doc_form(mut b, WORKSPACE_DOCS_ACTION, "form", "data-doc-new")
+        hidden_field(mut b, "_csrf", v.csrf)
+        b.open("div")
+        b.attr("class", "form-inline")
+        input_field(mut b, fld("doc-title", "title", "Title"), "", "How we ship a release", true)
+        input_field(mut b, doc_slug_field("doc-slug", "Address"), "", "how-we-ship-a-release", true)
+        select_field(mut b, "doc-stream", "stream_key", "Belongs to", places, here)
+        b.close("div")
+        area_field(mut b, fld("doc-body", "body", "Text (Markdown)"), "", "", false)
+        submit_button(mut b, "Create doc", "btn--primary")
+        b.close("form")
+        b.close("details")
+    }
+    doc_say(mut b)
+    library_bar(mut b, p, here)
+    let rows: Vec<WorkspaceDocSummary> = [d.clone() for d in p.docs if p.filter.keeps(d)]
+    rows.sort_by { a, b =>
+        let newer = b.updated_at.cmp(a.updated_at)
+        if newer != Ordering.Equal { newer } else { a.slug.cmp(b.slug) }
+    }
+    if rows.is_empty() {
+        let none: str = if !p.query.is_empty() { "No doc matches." } else if p.docs.is_empty() { "No docs yet. A thread in a chat can be saved as one." } else { "No docs here yet." }
+        return b.elem("p", "empty", none)
+    }
+    b.open("div")
+    b.attr("class", "doc-list")
+    for d in rows { library_row(mut b, d, now) }
+    b.close("div")
+}
+
+/// The filters, one for each stream that has a doc, and the search.
+priv fn library_bar(mut b: HtmlBuf, p: WorkspaceDocsPage, here: str) {
+    let streams: Vec<str> = []
+    for d in p.docs { if d.stream_key is .Some(k) && !streams.contains(k.as_str()) { streams.push(k.as_str()) } }
+    // The one chosen stays, also when nothing is left in it.
+    if p.filter is .Stream(k) && !streams.contains(k.as_str()) { streams.push(k.as_str()) }
+    streams.sort()
+    b.open("div")
+    b.attr("class", "doc-bar")
+    b.open("nav")
+    b.attr("class", "doc-filters")
+    b.attr("aria-label", "Docs of")
+    library_filter(mut b, p, "", "All", here)
+    library_filter(mut b, p, DOCS_WORKSPACE, "Workspace", here)
+    for k in streams { library_filter(mut b, p, k, k, here) }
+    b.close("nav")
+    b.open("form")
+    b.attr("class", "doc-search")
+    b.attr("role", "search")
+    b.attr("method", "get")
+    b.attr("action", WORKSPACE_DOCS_PATH)
+    if !here.is_empty() { hidden_field(mut b, "stream", here) }
+    b.void_elem("input")
+    b.attr("class", "input")
+    b.attr("type", "search")
+    b.attr("name", "q")
+    b.attr("value", p.query)
+    b.attr("aria-label", "Search docs")
+    b.attr("placeholder", "Search docs")
+    b.attr("autocomplete", "off")
+    b.close("form")
+    b.close("div")
+}
+
+priv fn library_filter(mut b: HtmlBuf, p: WorkspaceDocsPage, value: str, label: str, here: str) {
+    let query: Vec<str> = []
+    if !value.is_empty() { query.push("stream=${value}") }
+    if !p.query.is_empty() { query.push("q=${url_encode(p.query)}") }
+    b.open("a")
+    b.attr("href", if query.is_empty() { WORKSPACE_DOCS_PATH.clone() } else { "${WORKSPACE_DOCS_PATH}?${std.text.join(query, "&")}" })
+    if value == here { b.attr("aria-current", "page") }
+    b.text(label)
+    b.close("a")
+}
+
+priv fn library_row(mut b: HtmlBuf, d: WorkspaceDocSummary, now: u64) {
+    b.open("a")
+    b.attr("class", "doc-row")
+    b.attr("href", workspace_doc_path(d.slug))
+    b.elem("span", "doc-name", d.title)
+    b.elem("span", "doc-slug", d.slug)
+    b.open("span")
+    b.attr("class", "doc-facts")
+    b.elem("span", "", if d.stream_key is .Some(k) { k.as_str() } else { "Workspace" })
+    b.elem("span", "", "rev ${d.revision}")
+    b.open("span")
+    b.attr("title", fmt_time(d.updated_at))
+    b.text(fmt_rel(d.updated_at, now))
+    b.close("span")
+    b.close("span")
+    b.close("a")
+}
+
+// ---------------------------------------------------------------- one doc
+
+priv fn doc_page(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, grant: Option<drip.ocap.Effective>, d: WorkspaceDocView, now: u64) {
+    let text: HtmlBuf = HtmlBuf.new()
+    let heads = document_html(mut text, without_title(d.body, d.title), [s.key.as_str() for s in reachable_streams(st, grant)])
+    b.open("article")
+    b.attr("class", "doc-main")
+    b.open("header")
+    b.attr("class", "doc-head")
+    b.elem("h1", "", d.title)
+    doc_facts(mut b, d, now)
+    let may_write: bool = may_write_doc(st, grant, d.stream_key)
+    if may_write { doc_actions(mut b, v, d) }
+    b.close("header")
+    doc_say(mut b)
+    b.open("div")
+    b.attr("class", "md doc-text")
+    b.attr("data-doc-view", "1")
+    if d.body.trim().is_empty() { b.elem("p", "muted", "Nothing written yet.") }
+    b.html(text.finish())
+    b.close("div")
+    if may_write { doc_editor(mut b, v, d) }
+    b.close("article")
+    // One heading is no contents.
+    if heads.len() > 1 { doc_contents(mut b, heads) }
+}
+
+/// `body` without a first line that only says `title` once more.
+priv fn without_title(body: str, title: str) -> str {
+    let text: str = body.trim()
+    let line: str = first_line(text)
+    if heading_level(line) == 1 && heading_text(line, 1) == title.trim() { text[text.find("\n") ?? text.len()..].clone() } else { body.clone() }
+}
+
+priv fn doc_facts(mut b: HtmlBuf, d: WorkspaceDocView, now: u64) {
+    b.open("p")
+    b.attr("class", "doc-facts")
+    b.open("a")
+    b.attr("href", "${WORKSPACE_DOCS_PATH}?stream=${if d.stream_key is .Some(k) { k.as_str() } else { DOCS_WORKSPACE.clone() }}")
+    b.text(if d.stream_key is .Some(k) { k.as_str() } else { "Workspace" })
+    b.close("a")
+    b.elem("span", "", "rev ${d.revision}")
+    b.open("span")
+    b.attr("title", "Updated ${fmt_time(d.updated_at)}, created ${fmt_time(d.created_at)}")
+    b.text("Updated ${fmt_rel(d.updated_at, now)}")
+    b.close("span")
+    if !d.author_name.is_empty() { b.elem("span", "", "By ${short_name(d.author_name)}") }
+    if !d.source_channel.is_empty() && d.source_thread_id is .Some(id) {
+        b.open("a")
+        b.attr("class", "doc-source")
+        b.attr("href", chat_thread_path(chat_path(d.source_channel), id))
+        b.text("From #${d.source_channel} thread ${id} →")
+        b.close("a")
+    }
+    b.close("p")
+}
+
+priv fn doc_actions(mut b: HtmlBuf, v: Viewer, d: WorkspaceDocView) {
+    b.open("div")
+    b.attr("class", "doc-acts")
+    doc_toggle(mut b, "Edit", "btn btn--sm")
+    b.open("details")
+    b.attr("class", "doc-drop")
+    b.elem("summary", "btn btn--ghost btn--sm", "Delete")
+    doc_form(mut b, "${WORKSPACE_DOCS_ACTION}/${url_encode(d.slug)}", "form", "data-doc-delete")
+    hidden_field(mut b, "_csrf", v.csrf)
+    b.elem("p", "", "Delete this doc for everybody? It cannot be brought back.")
+    submit_button(mut b, "Delete doc", "btn--danger btn--sm")
+    b.close("form")
+    b.close("details")
+    b.close("div")
+}
+
+/// A button that goes from reading to editing, or back.
+priv fn doc_toggle(mut b: HtmlBuf, label: str, cls: str) {
+    b.open("button")
+    b.attr("class", cls)
+    b.attr("type", "button")
+    b.attr("data-doc-toggle", "1")
+    b.text(label)
+    b.close("button")
+}
+
+/// The same doc as a title and its Markdown, out of sight until the reader wants to edit.
+priv fn doc_editor(mut b: HtmlBuf, v: Viewer, d: WorkspaceDocView) {
+    doc_form(mut b, "${WORKSPACE_DOCS_ACTION}/${url_encode(d.slug)}", "form doc-edit", "data-doc-edit")
+    b.attr("data-revision", "${d.revision}")
+    b.flag("hidden")
+    hidden_field(mut b, "_csrf", v.csrf)
+    input_field(mut b, fld("doc-edit-title", "title", "Title"), d.title, "", true)
+    // A browser drops the first newline of a text box.
+    area_field(mut b, fld("doc-edit-body", "body", "Text (Markdown)"), if d.body.starts_with("\n") { "\n${d.body}" } else { d.body }, "", false)
+    b.open("div")
+    b.attr("class", "btn-row")
+    submit_button(mut b, "Save", "btn--primary btn--sm")
+    doc_toggle(mut b, "Cancel", "btn btn--ghost btn--sm")
+    b.close("div")
+    b.close("form")
+}
+
+priv fn doc_contents(mut b: HtmlBuf, heads: Vec<DocHeading>) {
+    b.open("nav")
+    b.attr("class", "doc-toc")
+    b.attr("aria-labelledby", "doc-toc-head")
+    b.open("p")
+    b.attr("id", "doc-toc-head")
+    b.text("On this page")
+    b.close("p")
+    b.open("ul")
+    for h in heads {
+        b.open("li")
+        if h.nested { b.attr("class", "is-nested") }
+        b.open("a")
+        b.attr("href", "#${h.id}")
+        b.html(h.label)
+        b.close("a")
+        b.close("li")
+    }
+    b.close("ul")
+    b.close("nav")
+}
+
+// ---------------------------------------------------------------- styles
+
+/// The library is an index, and a doc a page to read: type and space, and no boxes.
+priv fn workspace_docs_css() -> str {
+    r##".doc [hidden]{display:none!important}
+.doc-library{max-width:1040px}
+.doc-library .textarea{min-height:180px}
+.doc-say{max-width:70ch;margin-bottom:var(--s-4);color:var(--amber);overflow-wrap:anywhere}
+.doc-say:empty{display:none}
+.doc-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s-3) var(--s-5);margin-bottom:var(--s-3)}
+.doc-filters{display:flex;flex-wrap:wrap;gap:var(--s-1) var(--s-4);min-width:0}
+.doc-filters a{padding:6px 0;color:var(--muted);font-weight:500}
+.doc-filters a:hover{color:var(--text);text-decoration:none}
+.doc-filters a[aria-current]{color:var(--text);box-shadow:0 1px var(--text)}
+.doc-search .input{width:220px;font-family:var(--sans)}
+.doc-list{border-top:var(--hair)}
+.doc-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:2px var(--s-5);padding:var(--s-4) var(--s-2);border-bottom:var(--hair);color:var(--text)}
+.doc-row:hover{background:color-mix(in srgb,var(--panel) 60%,transparent);text-decoration:none}
+.doc-name{min-width:0;font:600 var(--fs-3)/1.4 var(--title);letter-spacing:-.01em;overflow-wrap:anywhere}
+.doc-slug{grid-row:2;min-width:0;color:var(--muted);font:400 var(--fs-1)/1.5 var(--mono);overflow-wrap:anywhere}
+.doc-facts{display:flex;flex-wrap:wrap;gap:2px var(--s-4);min-width:0;color:var(--muted);font-size:var(--fs-1);overflow-wrap:anywhere}
+.doc-facts a{color:var(--text-2)}
+.doc-facts .doc-source{color:var(--cyan)}
+.doc{display:grid;grid-template-columns:minmax(0,70ch) 220px;justify-content:center;gap:var(--s-7);padding:var(--s-5) 0 var(--s-7);font-size:16px}
+.doc:not(:has(>.doc-toc)){grid-template-columns:minmax(0,70ch)}
+.doc-head{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:var(--s-3) var(--s-4);margin-bottom:var(--s-6);padding-bottom:var(--s-4);border-bottom:var(--hair)}
+.doc-head h1{font-size:clamp(28px,2.6vw,38px);line-height:1.12;color:var(--silk-pearl);overflow-wrap:anywhere}
+.doc-head .doc-facts{grid-column:1/-1}
+.doc-acts{display:flex;grid-area:1/2;gap:var(--s-1);padding-top:6px}
+.doc-drop{position:relative}
+.doc-drop>summary{list-style:none}
+.doc-drop>summary::-webkit-details-marker{display:none}
+.doc-drop>.form{position:absolute;top:calc(100% + 6px);right:0;z-index:4;width:min(280px,80vw);padding:var(--s-4);border:var(--hair-2);border-radius:var(--r-3);background:var(--panel);box-shadow:var(--shadow-2);font-size:var(--fs-2)}
+.doc-text{color:var(--text-2);line-height:1.7;overflow-wrap:anywhere}
+.doc-text>*+*{margin-top:var(--s-4)}
+.doc-text :is(h2,h3,h4){scroll-margin-top:calc(var(--topbar-h) + var(--s-5));color:var(--text);line-height:1.3}
+.doc-text>h2{margin-top:var(--s-7);font-size:23px}
+.doc-text>h3{margin-top:var(--s-6);font-size:18px}
+.doc-text>h4{margin-top:var(--s-5);font-size:16px}
+.doc-text>:first-child{margin-top:0}
+.doc-text :is(h2,h3,h4)+*{margin-top:var(--s-3)}
+.doc-text :is(h2,h3,h4) code{padding:1px 5px;border-radius:var(--r-1);background:var(--panel-3)}
+.doc-text .md-img{max-width:100%}
+.doc-edit .textarea{min-height:60vh;padding:var(--s-4);font-size:14px;line-height:1.7;field-sizing:content}
+.doc-toc{position:sticky;top:calc(var(--topbar-h) + var(--s-5));align-self:start;max-height:calc(100vh - var(--topbar-h) - 2*var(--s-5));padding:var(--s-2) 0;overflow:hidden auto;font-size:var(--fs-2);line-height:1.45}
+.doc[data-editing]>.doc-toc{visibility:hidden}
+.doc-toc>p{margin-bottom:var(--s-2);color:var(--muted);font-size:var(--fs-1)}
+.doc-toc ul{margin:0;padding:0;list-style:none}
+.doc-toc .is-nested{padding-left:var(--s-4)}
+.doc-toc a{display:block;padding:4px 0;color:var(--muted);overflow-wrap:anywhere}
+.doc-toc a:hover{color:var(--text);text-decoration:none}
+.doc-toc a[aria-current]{color:var(--text)}
+.doc-toc a:focus-visible{outline-offset:-2px}
+@media (prefers-reduced-motion:no-preference){html:has(.doc){scroll-behavior:smooth}.doc-text,.doc-edit{animation:doc-in .18s var(--ease)}}
+@keyframes doc-in{from{opacity:0}}
+@media (max-width:1000px){.doc{grid-template-columns:minmax(0,70ch)}.doc-toc{display:none}}
+@media (max-width:720px){.doc{padding-top:0}.doc-row{grid-template-columns:minmax(0,1fr);padding:var(--s-3) 0}.doc-slug{grid-row:auto}.doc-search,.doc-search .input{width:100%}
+  .doc-head{grid-template-columns:minmax(0,1fr)}.doc-acts{grid-area:auto;padding-top:0}.doc-drop>.form{right:auto;left:0}:is(.doc-edit,.doc-library) :is(.input,.select,.textarea){font-size:16px}}
+"##
+}
