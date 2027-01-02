@@ -1,0 +1,73 @@
+namespace drip.cli
+
+// Workspace docs have a shorter slug than node docs. Use the canonical spelling on every verb.
+priv fn workspace_slug(raw: str) -> str fails { CliError } {
+    let slug = std.text.ascii_lower_str(raw)
+    if !is_valid_doc_slug(slug) || slug.len() > 64 || slug.contains("_") || slug.contains("--") || slug.ends_with("-") {
+        fail CliError.usage("use 1 to 64 letters or digits separated by single dashes for a workspace doc slug")
+    }
+    slug
+}
+
+priv fn doc_options(mut fields: Map<str, str>, inv: Invocation) fails { CliError } {
+    if inv.value("--title") is .Some(t) { fields.insert("title", t.clone()) }
+    if inv.value("--stream") is .Some(k) { fields.insert("stream_key", stream_key(k)?.as_str()) }
+}
+
+priv fn workspace_answer(v: std.json.Value, as_json: bool) -> Reply {
+    if as_json { return reply("${v.encode()}\n") }
+    if v.is_array() {
+        let out = ""
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(row) {
+                let d = row.to_owned()
+                out.push("${terminal_text(field_text(d, "slug"))}  ${terminal_text(field_text(d, "title"))}\n")
+            }
+        }
+        return reply(out)
+    }
+    let heading = terminal_text("${field_text(v, "slug")}  ${field_text(v, "title")}")
+    let body = [terminal_text(line) for line in field_text(v, "body").split("\n")]
+    reply("${heading}\n${std.text.join(body, "\n")}\n")
+}
+
+priv fn workspace_body() -> str needs { std.sys.Stdio } fails { CliError } {
+    let bytes = std.sys.Stdio.read_all_bytes(524_288) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { fail CliError.usage("a workspace doc may hold at most 512 KiB") }
+            fail CliError.of(.Failed, "io_error", "cannot read doc from stdin: ${kind}")
+        },
+    }
+    bytes.to_str() catch { _ => fail CliError.usage("doc on stdin must be UTF-8") }
+}
+
+priv fn workspace_docs(s: Server, inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, std.sys.Stdio } fails { CliError } {
+    if inv.op == .DocsList {
+        let query = chat_query(inv, ["stream", "q"])
+        return workspace_answer(chat_doc(s.get("/docs${query}")?)?, as_json)
+    }
+    let slug = workspace_slug(inv.operands[0])?
+    let path = "/docs/${slug}"
+    if inv.op == .DocsShow { return workspace_answer(chat_doc(s.get(path)?)?, as_json) }
+    if inv.op == .DocsRemove {
+        let result = chat_doc(s.send(.Delete, path, "", .None)?)?
+        if as_json { return reply("${result.encode()}\n") }
+        return reply("deleted ${slug}\n")
+    }
+    let fields: Map<str, str> = Map.new()
+    doc_options(mut fields, inv)?
+    let text = inv.operands.get_cloned(1) ?? "-"
+    fields.insert("body", if text == "-" { workspace_body()? } else { text.clone() })
+    // A scoped reader cannot distinguish a missing slug from an inaccessible one.
+    // Only an explicit slug conflict warrants an update.
+    let create = fields.clone()
+    create.insert("slug", slug.clone())
+    let result = s.send(.Post, "/docs", std.json.encode<Map<str, str>>(create), .None) catch {
+        e => {
+            if e.code != "doc_exists" { fail e.clone() }
+            s.send(.Put, path, std.json.encode<Map<str, str>>(fields), .None)?
+        },
+    }
+    workspace_answer(chat_doc(result)?, as_json)
+}

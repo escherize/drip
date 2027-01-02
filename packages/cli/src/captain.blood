@@ -1,0 +1,86 @@
+namespace drip.cli
+
+priv struct ChatIdentity {
+    principal: str
+    display: str
+    handle: str
+}
+
+priv fn chat_identity(s: Server) -> ChatIdentity needs { http.Call } fails { CliError } {
+    let me = whoami_doc(s)?
+    ChatIdentity { principal: me.principal.clone(), display: me.display.clone(), handle: drip.domain.extract_handle(me.display) ?? "" }
+}
+
+priv fn chat_name(raw: str) -> str {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name.starts_with("@") { name[1..].clone() } else { name }
+}
+
+priv fn routed_to(v: std.json.Value, me: ChatIdentity) -> bool {
+    let author = field_text(v, "author_id")
+    if author == me.principal { return false }
+    let display = chat_name(me.display)
+    let handle = chat_name(me.handle)
+    if author.is_empty() {
+        let name = field_text(v, "author_name")
+        let sender = chat_name(drip.domain.extract_handle(name) ?? name)
+        if sender.is_empty() || sender == display || sender == handle { return false }
+    }
+    let .Some(routes) = v.get_view("route_to") else { return false }
+    if !routes.is_array() { return false }
+    for i in 0..routes.len() {
+        if routes.at_view(i) is .Some(target) && target.as_str() is .Some(raw) {
+            let key = chat_name(raw)
+            if !key.is_empty() && (key == handle || key == display) { return true }
+        }
+    }
+    false
+}
+
+priv fn captain_env(v: std.json.Value, parent: Vec<(str, str)>) -> Vec<str> {
+    let env: Vec<str> = ["${x.0}=${x.1}" for x in parent if !x.0.starts_with("DRIP_CHAT_")]
+    let thread = field_text(v, "thread_id")
+    let id = field_text(v, "id")
+    env.push("DRIP_CHAT_THREAD=${if thread.is_empty() { id } else { thread }}")
+    for (key, field) in [("CHANNEL", "channel"), ("ID", "id"), ("AUTHOR", "author_name"), ("TEXT", "body")] {
+        env.push("DRIP_CHAT_${key}=${std.text.replace(field_text(v, field), "\0", "")}")
+    }
+    env
+}
+
+priv fn deliver_chat(cmd: str, v: std.json.Value, parent: Vec<(str, str)>, attempts: u64, delay: u64)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let env = captain_env(v, parent)
+    for n in 0..attempts {
+        let .Some(why) = run_launcher(["/bin/sh", "-c", cmd.clone()], env) else { return }
+        let again = n + 1 < attempts
+        std.sys.Stdio.eprintln("drip captain: message ${field_text(v, "id")} attempt ${n + 1}: ${why}; ${if again { "retrying" } else { "giving up" }}")
+        if again { std.sys.Clock.sleep(std.time.seconds(delay.to_i64())) }
+    }
+}
+
+priv fn captain(inv: Invocation) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Call, std.tasks.Tasks } fails { CliError } {
+    let .Some(raw) = inv.value("--channel") else { fail CliError.usage("captain needs --channel CH") }
+    let channel = chat_channel(raw)?
+    let cmd = inv.value("--on-message") ?? ""
+    if cmd.trim().is_empty() { fail CliError.usage("captain needs --on-message CMD") }
+    let after = number_option(inv, "--after")?
+    let s = connection(inv)?
+    let me = chat_identity(s)?
+    let feed = ChatFeed { me: .Some(me), channel: .Some(channel), after, left: std.u64.MAX, json: false, captain: true }
+    // Bound memory if the destination stalls. Leave the reader free during hook retries.
+    let queue = std.sync.Channel.new<str>(256)
+    defer queue.release()
+    let parent = std.sys.Env.vars()
+    scope {
+        let worker = fork {
+            while (try queue.recv()) is .Ok(data) {
+                if (try chat_doc(data)) is .Ok(v) { deliver_chat(cmd, v, parent, 60, 5) }
+            }
+        }
+        let result = try follow_chat(s, mut feed, queue)
+        queue.close()
+        let _ = std.tasks.Task.join(move worker)
+        result?
+    }
+}

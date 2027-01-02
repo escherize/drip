@@ -1,0 +1,87 @@
+namespace drip.cli
+
+test "captain and workspace commands parse independently of doc and watch" {
+    assert uses_streaming(["captain", "--channel", "dev", "--on-message", "send", "--after", "4"])
+    assert invocation(["chat", "watch", "--for-me"])?.has("--for-me")
+    assert invocation(["chat", "channel", "set", "dev", "--captain", "none"])?.op == .ChannelSet
+    assert invocation(["chat", "thread", "owner", "7", "ada"])?.op == .ThreadOwner
+    assert invocation(["chat", "save-doc", "8", "--slug", "intro"])?.op == .SaveDoc
+    assert invocation(["docs", "write", "intro", "--title", "Welcome", "-"])?.op == .DocsWrite
+    assert invocation(["doc", "intro"])?.op == .Doc
+    assert parse_status(["chat", "thread", "owner", "7"]) == 2
+    assert parse_status(["captain", "--channel", "dev"]) == 2
+    assert parse_status(["captain", "--on-message", "send"]) == 2
+    assert parse_status(["docs", "write", "one", "body"]) == 2
+    assert parse_status(["docs", "show"]) == 2
+    assert parse_status(["docs", "rm", "one", "two"]) == 2
+}
+
+test "filtered watch advances past unrelated and self messages and suppresses permission events" {
+    let me = ChatIdentity { principal: "p1", display: "Ada (@ada)", handle: "ada" }
+    let feed = ChatFeed { channel: .Some("hq"), after: .None, left: 1, json: true, me: .Some(me.clone()) }
+    let msg = "{\"channel\":\"hq\",\"id\":6,\"author_id\":\"p2\",\"author_name\":\"Bo\",\"route_to\":[\"bob\",\"@ADA\"]}"
+    assert chat_event(mut feed, "permission", msg)?.is_none()
+    assert chat_event(mut feed, "chat", std.text.replace(msg, "p2", "p1"))?.is_none()
+    assert feed.after == .Some(6)
+    assert chat_event(mut feed, "chat", msg)?.is_none()
+    assert chat_event(mut feed, "chat", std.text.replace(msg, "6", "7"))?.is_some()
+    assert !routed_to(chat_doc("{\"author_name\":\"Bo\",\"route_to\":[\"adagio\"]}")?, me)
+    assert !routed_to(chat_doc("{\"author_name\":\"Bo\"}")?, me)
+    assert !routed_to(chat_doc("{\"author_name\":\"Ada\",\"route_to\":[\"ada\"]}")?, me)
+    assert routed_to(chat_doc("{\"author_name\":\"Bo\",\"route_to\":[\"Ada (@ada)\"]}")?, me)
+}
+
+test "captain passes message data literally and retries until the hook succeeds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-captain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        let v = chat_doc("{\"channel\":\"ops\",\"id\":9,\"thread_id\":3,\"author_name\":\"Bo\",\"body\":\"$$(false)\\nnext\"}")?
+        let env = captain_env(v, [("DRIP_CHAT_ID", "old"), ("KEEP", "yes")])
+        assert env.contains("KEEP=yes") && !env.contains("DRIP_CHAT_ID=old")
+        assert env.contains("DRIP_CHAT_THREAD=3") && env.contains("DRIP_CHAT_CHANNEL=ops")
+        assert env.contains("DRIP_CHAT_ID=9") && env.contains("DRIP_CHAT_AUTHOR=Bo")
+        assert captain_env(chat_doc("{\"id\":8,\"thread_id\":null}")?, []).contains("DRIP_CHAT_THREAD=8")
+        provide { std.sys.Stdio.Capture } {
+            deliver_chat("if test -f '${dir}/attempt'; then echo \"$$DRIP_CHAT_TEXT\" >> '${dir}/ok'; else touch '${dir}/attempt'; exit 1; fi", v, [("PATH", "/usr/bin:/bin")], 3, 0)
+        }
+        assert std.sys.Fs.read_text("${dir}/ok")? == "$$(false)\nnext\n"
+    }
+}
+
+test "workspace docs and chat writes send the locked requests and preserve server JSON" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("DRIP_URL", "http://local"), ("DRIP_TOKEN", "drip_unknownunknownunknownunknown")])?), http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+            let doc = "{\"slug\":\"start\",\"title\":\"Start\",\"body\":\"A\\nB\"}"
+            http.ClientStubCtrl.on(.Patch, .Target("/api/v1/chat/channels/dev"), 200, "{\"slug\":\"dev\",\"default_agent\":\"ada\"}")
+            http.ClientStubCtrl.on(.Patch, .Target("/api/v1/chat/threads/4"), 200, "{\"id\":4,\"thread_owner\":null}")
+            http.ClientStubCtrl.on(.Post, .Target("/api/v1/chat/messages/5/save-doc"), 201, doc)
+            assert cli(["chat", "channel", "set", "#DEV", "--captain", "ada", "--title", "Dev"])?.out.contains("default_agent=ada")
+            assert cli(["chat", "thread", "owner", "4", "none"])?.status == 0
+            assert cli(["chat", "save-doc", "5", "--slug", "start", "--title", "Start", "--stream", "ENG", "--json"])?.out.trim() == doc
+            http.ClientStubCtrl.on(.Get, .Target("/api/v1/docs?stream=ENG&q=a%20b"), 200, "[${doc}]")
+            assert cli(["docs", "ls", "--stream", "ENG", "--q", "a b"])?.out == "start  Start\n"
+            http.ClientStubCtrl.on(.Post, .Target("/api/v1/docs"), 201, doc)
+            assert cli(["docs", "write", "new", "--title", "Start", "first"])?.status == 0
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/api/v1/docs/start", 200, doc)
+            http.ClientStubCtrl.on(.Post, .Target("/api/v1/docs"), 409, "{\"error\":{\"code\":\"doc_exists\",\"message\":\"taken\"}}")
+            http.ClientStubCtrl.on(.Put, .Target("/api/v1/docs/start"), 200, doc)
+            assert cli(["docs", "show", "start"])?.out.contains("A\nB")
+            assert cli(["docs", "write", "start", "--title", "Start", "second"])?.status == 0
+            http.ClientStubCtrl.on(.Delete, .Target("/api/v1/docs/start"), 200, "{\"deleted\":\"start\"}")
+            assert cli(["docs", "rm", "start", "--json"])?.out.contains("start")
+            let bodies: Vec<std.json.Value> = []
+            for req in http.ClientStubCtrl.requests() {
+                if req.body is .Json { data } { bodies.push(chat_doc(data)?) }
+            }
+            assert bodies.len() == 6
+            assert field_text(bodies[0], "default_agent") == "ada" && field_text(bodies[0], "title") == "Dev"
+            assert bodies[1].get_view("thread_owner") is .Some(owner) && owner.as_str() == .Some("")
+            assert field_text(bodies[2], "stream_key") == "ENG" && field_text(bodies[2], "slug") == "start"
+            assert field_text(bodies[3], "slug") == "new" && field_text(bodies[3], "body") == "first"
+            assert field_text(bodies[4], "slug") == "start"
+            assert bodies[5].get_view("slug").is_none() && field_text(bodies[5], "body") == "second"
+        }
+    }
+}
