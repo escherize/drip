@@ -1,0 +1,312 @@
+namespace drip.web
+
+// A graph in 28 by 18 units: the shape of what is around an issue and the state of each part, in place
+// of the word "DAG". Every dot is a real issue. A chain or a small fan-out is drawn as it is, and anything
+// larger as a sketch of a few issues, those at work first. `dag_glyph_label` has the exact counts.
+//
+// Issues that the state lacks or only holds as stubs, out of the reader's reach, are left out.
+// Lengths are in tenths of a unit. `chat_css` has the colours.
+
+/// The links a glyph follows away from its root.
+@derive(Copy, Eq)
+priv enum GlyphWay {
+    /// Down to the parts of an issue.
+    Parts
+    /// On to the issues that wait for it.
+    Frees
+    /// Back to the issues it waits for.
+    Waits
+}
+
+/// What there is to draw around a root.
+priv struct GlyphMap {
+    way: GlyphWay
+    /// Every issue in order when they form one line, and nothing otherwise.
+    line: Vec<drip.domain.NodeKey>
+    /// The issues by their distance from the root, which is alone in the first tier. Each comes with
+    /// the place in the tier before of the issue it was reached from.
+    tiers: Vec<Vec<(u64, drip.domain.NodeKey)>>
+}
+
+priv struct GlyphDot {
+    key: drip.domain.NodeKey
+    x: u64
+    y: u64
+}
+
+/// The most dots in a line.
+const GLYPH_LINE: u64 = 5
+/// The most children that are drawn side by side. More make a sketch.
+const GLYPH_FAN: u64 = 4
+/// How many issues a sketch has in each row below the root.
+const GLYPH_MID: u64 = 2
+const GLYPH_TOP_Y: u64 = 35
+const GLYPH_MID_Y: u64 = 90
+const GLYPH_LOW_Y: u64 = 145
+/// The states of `node_state`, in the order the label counts them.
+const GLYPH_STATES: [str; 5] = ["active", "ready", "blocked", "open", "done"]
+
+// ---------------------------------------------------------------- the shape
+
+priv fn glyph_sees(st: drip.state.WorldState, k: drip.domain.NodeKey) -> bool { st.node(k) is .Some(n) && !n.is_stub() }
+
+/// The issues one step from `k`, as far as the reader may see them.
+priv fn glyph_next(st: drip.state.WorldState, k: drip.domain.NodeKey, way: GlyphWay) -> Vec<drip.domain.NodeKey> {
+    let found: Vec<drip.domain.NodeKey> = match way {
+        .Parts => st.dag().children(k),
+        .Frees => st.dag().blocking(k),
+        .Waits => st.dag().blockers(k),
+    }
+    let out: Vec<drip.domain.NodeKey> = []
+    for x in found { if glyph_sees(st, x) { out.push(x.clone()) } }
+    out
+}
+
+/// The line of `blocks` links through `k` from its first issue to its last, or nothing when it forks.
+priv fn blocks_line(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Vec<drip.domain.NodeKey> {
+    let first: drip.domain.NodeKey = k.clone()
+    while true {
+        let before = glyph_next(st, first, .Waits)
+        if before.is_empty() { break }
+        first = before[0].clone()
+    }
+    let out: Vec<drip.domain.NodeKey> = [first.clone()]
+    while true {
+        let after = glyph_next(st, out[out.len() - 1], .Frees)
+        if after.is_empty() { return out }
+        if after.len() > 1 || glyph_next(st, after[0], .Waits).len() > 1 { return [] }
+        out.push(after[0].clone())
+    }
+    out
+}
+
+/// `keys` in the order in which each blocks the next, or nothing when they are not one such line.
+priv fn in_sequence(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    for k in keys {
+        if !glyph_next(st, k, .Waits).any({ x => keys.contains(x) }) { out.push(k.clone()) }
+    }
+    if out.len() != 1 { return [] }
+    while out.len() < keys.len() {
+        let after: Vec<drip.domain.NodeKey> = []
+        for x in glyph_next(st, out[out.len() - 1], .Frees) { if keys.contains(x) { after.push(x.clone()) } }
+        if after.len() != 1 { return [] }
+        out.push(after[0].clone())
+    }
+    out
+}
+
+/// The graph around `root`: its parts, or its `blocks` links when it has none.
+priv fn glyph_map(st: drip.state.WorldState, root: drip.domain.NodeKey) -> GlyphMap {
+    let way: GlyphWay = .Parts
+    if glyph_next(st, root, .Parts).is_empty() {
+        let line: Vec<drip.domain.NodeKey> = if glyph_sees(st, root) { blocks_line(st, root) } else { [root.clone()] }
+        if !line.is_empty() { return GlyphMap { way: .Frees, line, tiers: [] } }
+        way = if glyph_next(st, root, .Frees).len() >= glyph_next(st, root, .Waits).len() { .Frees } else { .Waits }
+    }
+    let seen: Set<drip.domain.NodeKey> = Set.new()
+    let _ = seen.insert(root.clone())
+    let tiers: Vec<Vec<(u64, drip.domain.NodeKey)>> = [[(0, root.clone())]]
+    while true {
+        let tier: Vec<(u64, drip.domain.NodeKey)> = []
+        let last: u64 = tiers.len() - 1
+        for i in 0..tiers[last].len() {
+            for k in glyph_next(st, tiers[last][i].1, way) {
+                if seen.insert(k.clone()) { tier.push((i, k.clone())) }
+            }
+        }
+        if tier.is_empty() { break }
+        tiers.push(move tier)
+    }
+    let line: Vec<drip.domain.NodeKey> = []
+    if tiers.all({ t => t.len() == 1 }) {
+        for t in tiers { line.push(t[0].1.clone()) }
+    } else if way == .Parts && tiers.len() == 2 && tiers[1].len() <= GLYPH_FAN {
+        // Parts that wait for one another in turn are steps, and not a fan.
+        let steps = in_sequence(st, [x.1.clone() for x in tiers[1]])
+        if !steps.is_empty() {
+            line.push(root.clone())
+            line.append_move(move steps)
+        }
+    }
+    GlyphMap { way, line, tiers }
+}
+
+// ---------------------------------------------------------------- the drawing
+
+/// At most `n` of `keys`, in their order: those of `first` as far as they fit, and the others spread
+/// evenly.
+priv fn glyph_pick(keys: Vec<drip.domain.NodeKey>, n: u64, first: Vec<drip.domain.NodeKey>) -> Vec<drip.domain.NodeKey> {
+    let len: u64 = keys.len()
+    if len <= n { return keys.clone() }
+    let order: Vec<u64> = []
+    for k in first {
+        for i in 0..len { if keys[i] == k { order.push(i) } }
+    }
+    for j in 0..n { order.push(j * len / n) }
+    for i in 0..len { order.push(i) }
+    let taken: Set<u64> = Set.new()
+    for i in order { if taken.len() < n { let _ = taken.insert(i) } }
+    let out: Vec<drip.domain.NodeKey> = []
+    for i in 0..len { if taken.contains(i) { out.push(keys[i].clone()) } }
+    out
+}
+
+/// Where the dots of a row of `n` stand.
+priv fn glyph_row(n: u64) -> Vec<u64> {
+    match n {
+        0 => [],
+        1 => [140],
+        2 => [70, 210],
+        3 => [45, 140, 235],
+        4 => [35, 105, 175, 245],
+        _ => [35, 87, 140, 193, 245],
+    }
+}
+
+priv fn push_row(mut dots: Vec<GlyphDot>, keys: Vec<drip.domain.NodeKey>, xs: Vec<u64>, y: u64) {
+    for i in 0..keys.len() { dots.push(GlyphDot { key: keys[i].clone(), x: xs[i], y }) }
+}
+
+/// `line`, or the part of it around `focus` when it is too long, which then runs on past the edge.
+priv fn draw_line(mut dots: Vec<GlyphDot>, line: Vec<drip.domain.NodeKey>, focus: Option<drip.domain.NodeKey>) -> str {
+    let n: u64 = std.num.min(line.len(), GLYPH_LINE)
+    let at: u64 = 0
+    if focus is .Some(f) {
+        for i in 0..line.len() { if line[i] == f { at = i } }
+    }
+    let from: u64 = std.num.min(at.saturating_sub(n / 2), line.len() - n)
+    push_row(mut dots, line.slice(from, from + n), glyph_row(n), GLYPH_MID_Y)
+    let x0: u64 = if from > 0 { 0 } else { dots[0].x }
+    let x1: u64 = if from + n < line.len() { 280 } else { dots[n - 1].x }
+    if x0 == x1 { "" } else { glyph_stroke(x0, GLYPH_MID_Y, x1, GLYPH_MID_Y) }
+}
+
+/// The root over the issues next to it. Anything larger than a fan is a sketch: the root, two issues
+/// below it and one below each, however many there are.
+priv fn draw_tiers(mut dots: Vec<GlyphDot>, st: drip.state.WorldState, m: GlyphMap, focus: Option<drip.domain.NodeKey>, now: u64) -> str {
+    let near: Vec<drip.domain.NodeKey> = [x.1.clone() for x in m.tiers[1]]
+    let lines: str = ""
+    push_row(mut dots, [m.tiers[0][0].1.clone()], [140], GLYPH_TOP_Y)
+    if m.tiers.len() == 2 && near.len() <= GLYPH_FAN {
+        push_row(mut dots, near, glyph_row(near.len()), GLYPH_LOW_Y)
+        for i in 1..dots.len() { lines.push(glyph_stroke(140, GLYPH_TOP_Y, dots[i].x, GLYPH_LOW_Y)) }
+        return lines
+    }
+    if m.tiers.len() == 2 {
+        // Many parts and nothing below them: the second pair hangs from the first only in the sketch.
+        let some = glyph_pick(near, GLYPH_MID * 2, glyph_first(st, near, focus, now))
+        for i in 0..some.len() {
+            let x: u64 = glyph_row(GLYPH_MID)[i % GLYPH_MID]
+            let upper: bool = i < GLYPH_MID
+            dots.push(GlyphDot { key: some[i].clone(), x, y: if upper { GLYPH_MID_Y } else { GLYPH_LOW_Y } })
+            lines.push(if upper { glyph_stroke(140, GLYPH_TOP_Y, x, GLYPH_MID_Y) } else { glyph_stroke(x, GLYPH_MID_Y, x, GLYPH_LOW_Y) })
+        }
+        return lines
+    }
+    // Whoever has the focus below it comes first, then one that leads on, so that there is a third row.
+    let lead: Vec<drip.domain.NodeKey> = []
+    for x in m.tiers[2] { if focus is .Some(f) && x.1 == f { lead.push(near[x.0].clone()) } }
+    if focus is .Some(f) && near.contains(f) { lead.push(f.clone()) }
+    lead.push(near[m.tiers[2][0].0].clone())
+    lead.append_move(glyph_first(st, near, focus, now))
+    for x in m.tiers[2] { lead.push(near[x.0].clone()) }
+    let mid = glyph_pick(near, GLYPH_MID, lead)
+    let xs = glyph_row(mid.len())
+    push_row(mut dots, mid, xs, GLYPH_MID_Y)
+    for i in 0..mid.len() {
+        lines.push(glyph_stroke(140, GLYPH_TOP_Y, xs[i], GLYPH_MID_Y))
+        let below: Vec<drip.domain.NodeKey> = []
+        for x in m.tiers[2] { if near[x.0] == mid[i] { below.push(x.1.clone()) } }
+        // One below each of two, and two below one alone.
+        let low = glyph_pick(below, GLYPH_MID + 1 - mid.len(), glyph_first(st, below, focus, now))
+        let at: Vec<u64> = if mid.len() == 1 { glyph_row(low.len()) } else { [xs[i]] }
+        for j in 0..low.len() {
+            dots.push(GlyphDot { key: low[j].clone(), x: at[j], y: GLYPH_LOW_Y })
+            lines.push(glyph_stroke(xs[i], GLYPH_MID_Y, at[j], GLYPH_LOW_Y))
+        }
+    }
+    lines
+}
+
+/// Those of `keys` that a glyph shows before others: the focus, then whatever is being worked on.
+priv fn glyph_first(st: drip.state.WorldState, keys: Vec<drip.domain.NodeKey>, focus: Option<drip.domain.NodeKey>, now: u64) -> Vec<drip.domain.NodeKey> {
+    let out: Vec<drip.domain.NodeKey> = []
+    if focus is .Some(f) { out.push(f.clone()) }
+    for k in keys { if st.live_claim(k, now) is .Some(_) { out.push(k.clone()) } }
+    out
+}
+
+/// A length in units.
+priv fn glyph_len(tenths: u64) -> str { if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" } }
+
+priv fn glyph_stroke(x0: u64, y0: u64, x1: u64, y1: u64) -> str { "M${glyph_len(x0)} ${glyph_len(y0)}L${glyph_len(x1)} ${glyph_len(y1)}" }
+
+priv fn glyph_circle(mut b: HtmlBuf, cls: str, x: u64, y: u64, r: u64) {
+    b.open("circle")
+    b.attr("class", cls)
+    b.attr("cx", glyph_len(x))
+    b.attr("cy", glyph_len(y))
+    b.attr("r", glyph_len(r))
+    b.close("circle")
+}
+
+/// The graph around `root` as a picture of 28 by 18 units, with a ring around `focus`. A dot for an
+/// issue alone, a row of dots for a chain, the root over two to four others for a fan-out, and a
+/// sketch in three tiers for anything larger. It says nothing to a screen reader: put `dag_glyph_label` on the link.
+pub fn dag_glyph_svg(st: drip.state.WorldState, root: drip.domain.NodeKey, focus: Option<drip.domain.NodeKey>, now: u64) -> SafeHtml {
+    let m = glyph_map(st, root)
+    let dots: Vec<GlyphDot> = []
+    let lines: str = if m.line.is_empty() { draw_tiers(mut dots, st, m, focus, now) } else { draw_line(mut dots, m.line, focus) }
+    let r: u64 = if dots.len() == 1 { 26 } else if dots.len() < 4 { 21 } else { 18 }
+    let b = HtmlBuf.new()
+    b.open("svg")
+    b.attr("class", "dag-glyph")
+    b.attr("viewBox", "0 0 28 18")
+    b.attr("aria-hidden", "true")
+    if !lines.is_empty() {
+        b.open("path")
+        b.attr("d", lines)
+        b.close("path")
+    }
+    for d in dots {
+        // What a root waits for stands above it.
+        let y: u64 = if m.way == .Waits { 180 - d.y } else { d.y }
+        let state: str = if glyph_sees(st, d.key) { node_state(st, d.key, now) } else { "open" }
+        glyph_circle(mut b, "is-${state}", d.x, y, r)
+        if focus is .Some(f) && f == d.key && dots.len() > 1 { glyph_circle(mut b, "is-focus", d.x, y, r + 11) }
+    }
+    b.close("svg")
+    b.finish()
+}
+
+/// What `dag_glyph_svg` shows, in words and with every issue counted:
+/// `DAG of DRIP-5 under DRIP-3: fan-out to 2, 1 active, 1 ready, 1 blocked`.
+pub fn dag_glyph_label(st: drip.state.WorldState, root: drip.domain.NodeKey, focus: Option<drip.domain.NodeKey>, now: u64) -> str {
+    let m = glyph_map(st, root)
+    let all: Vec<drip.domain.NodeKey> = m.line.clone()
+    if all.is_empty() {
+        for t in m.tiers { for x in t { all.push(x.1.clone()) } }
+    }
+    let of: str = (focus ?? root.clone()).as_str()
+    let out: str = if of == root.as_str() { "DAG of ${of}" } else { "DAG of ${of} under ${root.as_str()}" }
+    if !glyph_sees(st, root) { return out }
+    if all.len() == 1 {
+        out.push(": single issue")
+    } else if !m.line.is_empty() {
+        out.push(": chain of ${all.len()}")
+    } else if m.tiers.len() > 2 || all.len() > GLYPH_FAN + 1 {
+        out.push(": ${all.len()} issues in ${m.tiers.len()} layers")
+    } else if m.way == .Waits {
+        out.push(": waits for ${all.len() - 1}")
+    } else {
+        out.push(": fan-out to ${all.len() - 1}")
+    }
+    let states: Vec<str> = [node_state(st, k, now) for k in all]
+    for s in GLYPH_STATES {
+        let n: u64 = 0
+        for x in states { if x == s { n += 1 } }
+        if n > 0 { out.push(", ${n} ${s}") }
+    }
+    out
+}
