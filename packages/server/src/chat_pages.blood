@@ -96,11 +96,50 @@ priv fn permission_view(p: drip.store.PermissionRequest) -> drip.web.ChatPermiss
 // ---------------------------------------------------------------------------------------------
 
 /// What `c` sees in the rail: each channel they may read all of, unless its stream is archived.
-priv fn ServerState.rail_channels(s: ServerState, c: Caller) -> Vec<drip.web.ChatChannelView> needs { drip.store.Chat } fails { ApiError } {
+priv fn ServerState.rail_channels(s: ServerState, c: Caller) -> Vec<drip.web.ChatChannelView> needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
     let seen = [x.clone() for x in s.channels_for(c)? if !s.is_archived(x)]
     if seen.is_empty() { return [] }
     let stats = drip.store.Chat.channel_stats() catch { e => fail from_store(e) }
-    [channel_view(x, stats) for x in seen]
+    let st = s.engine.state()
+    let leases = st.live_claims(drip.engine.Clock.now())
+    [drip.web.ChatChannelView { active_workers: leases_in(st, x, leases).len(), ..channel_view(x, stats) } for x in seen]
+}
+
+/// Those of `leases` that are work of channel `x`: on the issues of its stream, and for `#hq` on those
+/// of every stream that is not archived. Whoever reads all of a channel may see every one of them.
+priv fn leases_in(st: drip.state.WorldState, x: Channel, leases: Vec<drip.state.Claim>) -> Vec<drip.state.Claim> {
+    [l.clone() for l in leases if match x.stream {
+        .Some(own) => l.node.stream() == own,
+        .None => x.slug == HQ && st.stream(l.node.stream()) is .Some(info) && !info.archived,
+    }]
+}
+
+/// Who is at work in channel `x`, and which of them a permission request holds up, in whatever channel
+/// it was asked. A request belongs to the lease on the issue it is about, and else to the newest lease
+/// of who asked.
+priv fn ServerState.workers_in(s: ServerState, c: Caller, x: Channel, now: u64) -> Vec<drip.web.ChatWorkerView> needs { drip.store.Chat } fails { ApiError } {
+    let st = s.engine.state()
+    let leases = st.live_claims(now)
+    let here = leases_in(st, x, leases)
+    if here.is_empty() { return [] }
+    let view = s.chat_view(c, .None)?
+    let asked = drip.store.Chat.permissions(true, view, .None, MAX_CHAT_LIMIT) catch { e => fail from_store(e) }
+    // A fence is the number of one grant of a lease.
+    let held: Set<u64> = Set.new()
+    for p in asked {
+        let keys = issues_of(p)?
+        let about = false
+        let own: u64 = 0
+        for l in leases {
+            if keys.contains(l.node.as_str()) {
+                let _ = held.insert(l.fence)
+                about = true
+            }
+            if l.holder.as_str() == p.requester_id { own = std.num.max(own, l.fence) }
+        }
+        if !about { let _ = held.insert(own) }
+    }
+    [drip.web.ChatWorkerView { holder: l.holder.clone(), issue: l.node.clone(), waiting: held.contains(l.fence) } for l in here]
 }
 
 priv fn channel_view(x: Channel, stats: Map<str, drip.store.ChannelStats>) -> drip.web.ChatChannelView {
@@ -109,8 +148,8 @@ priv fn channel_view(x: Channel, stats: Map<str, drip.store.ChannelStats>) -> dr
 }
 
 /// `rail_channels` as the rail draws them.
-pub fn ServerState.rail_links(s: ServerState, c: Caller) -> Vec<drip.web.ChatChannelLink> needs { drip.store.Chat } fails { ApiError } {
-    [drip.web.ChatChannelLink { channel: x.channel.clone(), pending: x.pending_permissions } for x in s.rail_channels(c)?]
+pub fn ServerState.rail_links(s: ServerState, c: Caller) -> Vec<drip.web.ChatChannelLink> needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+    [drip.web.ChatChannelLink { channel: x.channel.clone(), pending: x.pending_permissions, active_workers: x.active_workers } for x in s.rail_channels(c)?]
 }
 
 /// Who looks at a page, with what `DripApp.Chat` found of the chats for it.
@@ -258,7 +297,7 @@ priv fn answered(rows: Vec<drip.store.ChatMessage>, root: drip.store.ChatMessage
 }
 
 /// What the page of `action` shows of the chats.
-priv fn ServerState.page_finds(s: ServerState, c: Caller, action: Action, req: http.Request) -> PageFinds needs { drip.store.Chat } fails { ApiError } {
+priv fn ServerState.page_finds(s: ServerState, c: Caller, action: Action, req: http.Request) -> PageFinds needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
     let q = query_of(req)?
     // The count in the rail is asked for after every event, and takes no more than it has to.
     let counts = action is .Feature(.Control) && value_of(q, "count") is .Some(_)
@@ -380,6 +419,7 @@ priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request)
         p.permissions = page_permissions(x.slug, thread, if p.has_older { rows[0].created_at.clone() } else { "" })?
         if op == .Stream { p.stream = x.stream.clone() }
         if c.eff.rights.has(.Write) { p.captains = captain_names(st, x.stream, now, if whole { .None } else { .Some(reach.people.clone()) }) }
+        p.workers = s.workers_in(c, x, now)?
         p.channel = .Some(x.slug.clone())
     }
     let page = if whole { drip.web.render_chat_page(st, c.viewer(), p, now) } else {
