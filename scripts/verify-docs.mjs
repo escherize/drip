@@ -261,7 +261,7 @@ try {
     const acts = p.locator('.ctl-actions', { has: p.getByRole('link', { name: `Review ${review}` }) }).first();
     await acts.waitFor(); await shot(p, 'control');
     const [main, close] = await acts.evaluate(x => ['a', 'button[value=done]'].map(s => { const e = x.querySelector(s); return { text: e.textContent, fill: getComputedStyle(e).backgroundImage, href: e.getAttribute('href') }; }));
-    assert.deepEqual([main.text, close.text, main.href], ['Review', 'Close', `/n/${review}`]);
+    assert.deepEqual([main.text, close.text, main.href], ['Review', 'Close', `/n/${review}?next=%2Fcontrol`]);
     assert(/gradient/.test(main.fill) && close.fill === 'none', `Review does not stand out: ${main.fill} ${close.fill}`);
     assert.equal(await p.getByText('Mark done').count(), 0);
     ok(`${name}: the control room leads with Review, and Close is quiet`);

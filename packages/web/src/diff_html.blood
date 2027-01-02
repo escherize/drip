@@ -52,7 +52,8 @@ priv fn diff_code(mut b: HtmlBuf, line: str, peer: str) {
     b.text(line[end..])
 }
 
-priv fn diff_row(mut b: HtmlBuf, mut cursor: DiffCursor, line: str, peer: str) {
+/// One line. `place` is the ref of its file when anybody has commented on the patch, else empty.
+priv fn diff_row(mut b: HtmlBuf, mut cursor: DiffCursor, line: str, peer: str, place: str, talk: DiffTalk) {
     let add = line.starts_with("+")
     let del = line.starts_with("-")
     let marker = line == "\\ No newline at end of file"
@@ -71,6 +72,7 @@ priv fn diff_row(mut b: HtmlBuf, mut cursor: DiffCursor, line: str, peer: str) {
     diff_code(mut b, line[offset..], peer)
     b.close("span")
     b.close("div")
+    if numbered && !place.is_empty() { diff_notes(mut b, talk, if del { "${place}:L${old} (old)" } else { "${place}:L${new_line}" }) }
     if numbered && !add {
         if cursor.old_left > 0 { cursor.old_left -= 1 }
         if old < std.u64.MAX { cursor.old += 1 }
@@ -85,7 +87,7 @@ priv fn diff_file(line: str, cursor: DiffCursor) -> bool {
         (!cursor.numbered && line.starts_with("+++ "))
 }
 
-priv fn diff_replacement(mut b: HtmlBuf, mut cursor: DiffCursor, lines: Vec<str>, start: u64) -> u64 {
+priv fn diff_replacement(mut b: HtmlBuf, mut cursor: DiffCursor, lines: Vec<str>, start: u64, place: str, talk: DiffTalk) -> u64 {
     let mid = start
     while mid < lines.len() && lines[mid].starts_with("-") {
         if mid - start >= cursor.old_left && lines[mid].starts_with("--- ") { break }
@@ -96,11 +98,11 @@ priv fn diff_replacement(mut b: HtmlBuf, mut cursor: DiffCursor, lines: Vec<str>
     let paired = mid - start == end - mid
     for j in start..mid {
         let peer = if paired { lines[mid + (j - start)][1..] } else { "" }
-        diff_row(mut b, mut cursor, lines[j], peer)
+        diff_row(mut b, mut cursor, lines[j], peer, place, talk)
     }
     for j in mid..end {
         let peer = if paired { lines[start + (j - mid)][1..] } else { "" }
-        diff_row(mut b, mut cursor, lines[j], peer)
+        diff_row(mut b, mut cursor, lines[j], peer, place, talk)
     }
     end
 }
@@ -120,9 +122,17 @@ priv fn diff_path(raw: str, side: str) -> str {
     if path.starts_with(side) { path[side.len()..].clone() } else { path }
 }
 
-/// One line for the whole head of a file, which begins at `start`: its path, and what became of it if it
-/// was not just edited. Returns where the head ends.
-priv fn diff_file_bar(mut b: HtmlBuf, lines: Vec<str>, start: u64) -> u64 {
+/// What the whole head of a file says.
+priv struct DiffHead {
+    path: str
+    /// What became of the file, if it was not just edited.
+    what: str
+    /// Where the head ends.
+    end: u64
+}
+
+/// The head of a file, which begins at `start`.
+priv fn diff_head(lines: Vec<str>, start: u64) -> DiffHead {
     let (old, new_path, from, git, what) = ("", "", "", "", "")
     let i = start
     while i < lines.len() && diff_preamble(lines[i]) {
@@ -152,43 +162,150 @@ priv fn diff_file_bar(mut b: HtmlBuf, lines: Vec<str>, start: u64) -> u64 {
     }
     let path = if !new_path.is_empty() { new_path } else if !old.is_empty() { old } else if !git.is_empty() { git } else { lines[start].clone() }
     if !from.is_empty() && from != path { what = "from ${from}" }
-    b.open("div")
-    b.attr("class", "diff-file")
-    b.text(path)
-    if !what.is_empty() { b.elem("span", "diff-what", what) }
-    b.close("div")
-    i
+    DiffHead { path, what, end: i }
+}
+
+/// How many changed lines one file may have and still be open when the page comes.
+priv const DIFF_OPEN_MAX: u64 = 400
+
+/// What a reader said about one line, or about a file as a whole.
+pub struct DiffNote {
+    pub who: str
+    pub text: str
+}
+
+/// The comments on a patch. Each is a `feedback@1` block that starts with `[ref] `, where the ref is
+/// `anchor`, a space and the place: `src/a.txt:L12`, `src/a.txt:L7 (old)` for a line that is gone, or
+/// `src/a.txt` for the file. `review_script` writes the same refs.
+pub struct DiffTalk {
+    /// Which patch of the issue it is, such as `diff@1#812`.
+    pub anchor: str
+    /// Whether the viewer may comment.
+    pub open: bool = false
+    /// By ref.
+    pub notes: Map<str, Vec<DiffNote>> = Map.new()
+}
+
+priv fn diff_ref(talk: DiffTalk, path: str) -> str { "${talk.anchor} ${path}" }
+
+/// The comments on `ref`, as rows of the table.
+priv fn diff_notes(mut b: HtmlBuf, talk: DiffTalk, at: str) {
+    let .Some(notes) = talk.notes.get_view(at) else { return }
+    for n in notes {
+        b.open("div")
+        b.attr("class", "diff-row diff-row--note")
+        for _ in 0..3 { b.elem("span", "", "") }
+        b.open("div")
+        b.attr("class", "diff-note")
+        b.elem("b", "", n.who)
+        b.text(" ")
+        b.elem("span", "", n.text)
+        b.close("div")
+        b.close("div")
+    }
 }
 
 /// Render a fenced unified patch, including snippets with no file or hunk headers.
-pub fn render_diff(mut b: HtmlBuf, code: str) { diff_view(mut b, code, false) }
+pub fn render_diff(mut b: HtmlBuf, code: str) {
+    diff_open(mut b)
+    let lines = code.lines()
+    let _ = diff_part(mut b, lines, 0, false, "", DiffTalk { anchor: "" })
+    b.close("div")
+}
 
-/// `render_diff` for the changes of a whole worktree: each file has one line for a head.
-pub fn render_changes(mut b: HtmlBuf, code: str) { diff_view(mut b, code, true) }
+/// `render_diff` for the changes of a whole worktree: each file folds under one line, which says how
+/// many lines it adds and removes.
+pub fn render_changes(mut b: HtmlBuf, code: str) { render_review(mut b, code, DiffTalk { anchor: "" }) }
 
-priv fn diff_view(mut b: HtmlBuf, code: str, compact: bool) {
+/// `render_changes` with the comments of `talk` under the lines they are about.
+pub fn render_review(mut b: HtmlBuf, code: str, talk: DiffTalk) {
+    diff_open(mut b)
+    let lines = code.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if !diff_file(lines[i], diff_blank()) {
+            i = diff_part(mut b, lines, i, true, "", talk).end
+            continue
+        }
+        let head = diff_head(lines, i)
+        let body: HtmlBuf = HtmlBuf.new()
+        let part = diff_part(mut body, lines, head.end, true, head.path, talk)
+        i = part.end
+        b.open("details")
+        b.attr("class", "diff-fold")
+        // Keeps the fold as the reader left it when the page is patched.
+        b.attr("data-morph-key", head.path)
+        if talk.open { b.attr("data-diff-ref", diff_ref(talk, head.path)) }
+        if part.added + part.removed <= DIFF_OPEN_MAX { b.flag("open") }
+        b.open("summary")
+        b.open("div")
+        b.attr("class", "diff-file")
+        b.text(head.path)
+        if !head.what.is_empty() { b.elem("span", "diff-what", head.what) }
+        b.close("div")
+        b.open("span")
+        b.attr("class", "diff-count")
+        b.attr("aria-label", "${part.added} added, ${part.removed} removed")
+        b.elem("span", "diff-plus", "+${part.added}")
+        b.text("/")
+        b.elem("span", "diff-minus", "-${part.removed}")
+        b.close("span")
+        b.close("summary")
+        if talk.notes.contains(diff_ref(talk, head.path)) {
+            b.open("div")
+            b.attr("class", "diff-table")
+            diff_notes(mut b, talk, diff_ref(talk, head.path))
+            b.close("div")
+        }
+        b.html(body.finish())
+        if talk.open {
+            b.open("button")
+            b.attr("class", "btn btn--sm btn--ghost diff-say")
+            b.attr("type", "button")
+            b.attr("aria-label", "Comment on ${head.path}")
+            b.text("Comment on this file")
+            b.close("button")
+        }
+        b.close("details")
+    }
+    b.close("div")
+}
+
+priv fn diff_open(mut b: HtmlBuf) {
     b.open("div")
     b.attr("class", "diff-view")
     b.attr("tabindex", "0")
     b.attr("role", "group")
     b.attr("aria-label", "Diff")
-    let lines = code.lines()
+}
+
+/// What `diff_part` drew.
+@derive(Copy)
+priv struct DiffPart {
+    /// The line after its last.
+    end: u64
+    added: u64
+    removed: u64
+}
+
+/// The hunks from line `start` on. With `one` it ends at the head of the next file; otherwise a head
+/// is shown line by line. `path` is the file that the comments of `talk` name.
+priv fn diff_part(mut b: HtmlBuf, lines: Vec<str>, start: u64, one: bool, path: str, talk: DiffTalk) -> DiffPart {
     let cursor = diff_blank()
     let table = false
-    let i: u64 = 0
+    let (added, removed): (u64, u64) = (0, 0)
+    let i: u64 = start
     while i < lines.len() {
         let line = lines[i]
         let hunk = line.starts_with("@@")
-        if hunk || diff_file(line, cursor) {
+        let file = !hunk && diff_file(line, cursor)
+        if file && one { break }
+        if hunk || file {
             if table {
                 b.close("div")
                 table = false
             }
             cursor = if hunk { diff_hunk(line) } else { diff_blank() }
-            if compact && !hunk {
-                i = diff_file_bar(mut b, lines, i)
-                continue
-            }
             b.elem("div", if hunk { "diff-hunk" } else { "diff-file" }, line)
             i += 1
             continue
@@ -198,13 +315,53 @@ priv fn diff_view(mut b: HtmlBuf, code: str, compact: bool) {
             b.attr("class", "diff-table")
             table = true
         }
+        let from = i
+        let place = if talk.notes.is_empty() { "" } else { diff_ref(talk, path) }
         if line.starts_with("-") {
-            i = diff_replacement(mut b, mut cursor, lines, i)
+            i = diff_replacement(mut b, mut cursor, lines, i, place, talk)
         } else {
-            diff_row(mut b, mut cursor, line, "")
+            diff_row(mut b, mut cursor, line, "", place, talk)
             i += 1
         }
+        for j in from..i { if lines[j].starts_with("+") { added += 1 } else if lines[j].starts_with("-") { removed += 1 } }
     }
     if table { b.close("div") }
-    b.close("div")
+    DiffPart { end: i, added, removed }
 }
+
+/// The patch in the text of a `diff@1` block, between what its author wrote before and after it.
+priv struct Patch {
+    before: str
+    code: str
+    after: str
+}
+
+/// Whether line `i` starts a bare patch: the head of a file, or a hunk.
+priv fn patch_starts(lines: Vec<str>, i: u64) -> bool {
+    let line = lines[i]
+    line.starts_with("diff --git ") || (line.starts_with("@@ ") && diff_hunk(line).numbered) ||
+        (line.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ "))
+}
+
+/// The first patch in `text`: one that stands there bare, from its first head or hunk to the end, or
+/// one in a code fence. `.None` for a text that has neither.
+priv fn patch_in(text: str) -> Option<Patch> {
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if patch_starts(lines, i) { return .Some(Patch { before: joined(lines, 0, i), code: joined(lines, i, lines.len()), after: "" }) }
+        let mark = lines[i].trim()
+        i += 1
+        if !mark.starts_with("```") { continue }
+        let end = i
+        while end < lines.len() && lines[end].trim() != "```" { end += 1 }
+        let rest = std.num.min(end + 1, lines.len())
+        if mark == "```diff" || mark == "```patch" || (i < end && patch_starts(lines, i)) {
+            return .Some(Patch { before: joined(lines, 0, i - 1), code: joined(lines, i, end), after: joined(lines, rest, lines.len()) })
+        }
+        i = rest
+    }
+    .None
+}
+
+priv fn joined(lines: Vec<str>, from: u64, to: u64) -> str { std.text.join(lines.slice(from, to), "\n") }

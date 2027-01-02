@@ -155,7 +155,7 @@ pub fn ServerState.rail_links(s: ServerState, c: Caller) -> Vec<drip.web.ChatCha
 /// Who looks at a page, with what `DripApp.Chat` found of the chats for it.
 pub fn ServerState.viewer(s: ServerState, c: Caller) -> drip.web.Viewer {
     let f = s.chat.found
-    drip.web.Viewer { channels: f.channels.clone(), asks: f.asks.clone(), chats: f.chats.clone(), ..c.viewer() }
+    drip.web.Viewer { channels: f.channels.clone(), asks: f.asks.clone(), chats: f.chats.clone(), threads: f.threads.clone(), back: f.back.clone(), ..c.viewer() }
 }
 
 /// Whether `text` names issue `key`, and not one whose key only starts or ends like it.
@@ -296,6 +296,48 @@ priv fn answered(rows: Vec<drip.store.ChatMessage>, root: drip.store.ChatMessage
     false
 }
 
+/// How many of the newest messages about one issue are looked through for a thread with a diff.
+priv const THREAD_MESSAGES: u64 = 100
+
+/// The thread about `k` that somebody wrote in last. With `changes`, the last one that has a diff comes
+/// before any other, and brings it along.
+priv fn ServerState.thread_about(s: ServerState, c: Caller, view: drip.store.ChatView, k: drip.domain.NodeKey, changes: bool) -> Option<drip.web.IssueThread> needs { drip.store.Chat } fails { ApiError } {
+    let here = drip.store.ChatView { channels: view.channels.clone(), issues: .Some([k.as_str()]) }
+    let rows = drip.store.Chat.newest_messages(here, if changes { THREAD_MESSAGES } else { 1 }) catch { e => fail from_store(e) }
+    let out: Option<drip.web.IssueThread> = .None
+    let taken: Set<u64> = Set.new()
+    for m in rows {
+        let top = m.thread_id ?? m.id
+        if !taken.insert(top) { continue }
+        let .Some(x) = s.find_channel(m.channel)? else { continue }
+        let found = drip.web.IssueThread { channel: x.slug.clone(), thread: "${top}", covered: covers_channel(s.engine.state(), c.eff.scope, x.stream) }
+        if !changes { return .Some(found) }
+        let kept = drip.store.Chat.diff(top) catch { e => fail from_store(e) }
+        if kept is .Some(d) {
+            found.diff = .Some(diff_view(d))
+            return .Some(found)
+        }
+        if out is .None { out = .Some(found) }
+    }
+    out
+}
+
+/// The threads about the issues that somebody in reach of `c` is working on.
+priv fn ServerState.live_threads(s: ServerState, c: Caller) -> Map<drip.domain.NodeKey, drip.web.IssueThread> needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+    let out: Map<drip.domain.NodeKey, drip.web.IssueThread> = Map.new()
+    let st = s.engine.state()
+    let view = s.chat_view(c, .None)?
+    for l in st.live_claims(drip.engine.Clock.now()) {
+        if !drip.ocap.covers(st, c.eff.scope, .Node(l.node.clone())) { continue }
+        if s.thread_about(c, view, l.node, false)? is .Some(t) { out.insert(l.node.clone(), t) }
+    }
+    out
+}
+
+priv fn diff_view(d: drip.store.ThreadDiff) -> drip.web.ChatDiffView {
+    drip.web.ChatDiffView { author_name: d.author_name.clone(), diff_text: d.diff_text.clone(), files_summary: d.files_summary.clone(), updated_at: seconds_of(d.updated_at) }
+}
+
 /// What the page of `action` shows of the chats.
 priv fn ServerState.page_finds(s: ServerState, c: Caller, action: Action, req: http.Request) -> PageFinds needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
     let q = query_of(req)?
@@ -306,9 +348,16 @@ priv fn ServerState.page_finds(s: ServerState, c: Caller, action: Action, req: h
     match action {
         .Feature(.Control) => {
             out.asks = s.waiting_asks(c, .None)?
-            if !counts { out.chats = s.recent_chats(c, value_of(q, "stream"))? }
+            if !counts {
+                out.chats = s.recent_chats(c, value_of(q, "stream"))?
+                out.threads = s.live_threads(c)?
+            }
         },
-        .Page(.Node) => if value_of(q, "at") is .None && (try node_key(segment(req, 0))).ok() is .Some(k) { out.asks = s.waiting_asks(c, .Some(k))? },
+        .Page(.Node) => if value_of(q, "at") is .None && (try node_key(segment(req, 0))).ok() is .Some(k) {
+            out.asks = s.waiting_asks(c, .Some(k.clone()))?
+            if (try s.reach(c, k)).is_ok() && s.thread_about(c, s.chat_view(c, .None)?, k, true)? is .Some(t) { out.threads.insert(k.clone(), t) }
+            if http.Form.get_cloned(q, "next") is .Some(raw) { out.back = drip.web.control_next(raw) }
+        },
         _ => {},
     }
     out
@@ -354,7 +403,7 @@ priv fn ServerState.page_thread(s: ServerState, c: Caller, channel: str, id: u64
     let kept: Option<drip.store.ThreadDiff> = .None
     if tab == .Changes { kept = drip.store.Chat.diff(top) catch { e => fail from_store(e) } }
     let diff: Option<drip.web.ChatDiffView> = match kept {
-        .Some(d) => .Some(drip.web.ChatDiffView { author_name: d.author_name.clone(), diff_text: d.diff_text.clone(), files_summary: d.files_summary.clone(), updated_at: seconds_of(d.updated_at) }),
+        .Some(d) => .Some(diff_view(d)),
         .None => .None,
     }
     drip.web.ChatThreadView { root: message_view(st, c.eff, root, drip.store.ThreadStats {}), replies: [message_view(st, c.eff, m, drip.store.ThreadStats {}) for m in rows if m.id != top], tab, diff, thread_owner: root.thread_owner.clone() ?? "", saved: saved_doc(c, channel, top)? }

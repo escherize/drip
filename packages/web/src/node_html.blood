@@ -48,6 +48,11 @@ priv fn schema_badge_class(name: str) -> str {
 }
 
 priv fn schema_block(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, bl: drip.state.Block, superseded: bool, linked: Vec<str>, now: u64) {
+    talked_block(mut b, st, blobs, bl, superseded, linked, DiffTalk { anchor: "" }, now)
+}
+
+/// `schema_block`, with the comments of `talk` on the lines of a `diff@1`.
+priv fn talked_block(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, bl: drip.state.Block, superseded: bool, linked: Vec<str>, talk: DiffTalk, now: u64) {
     let name: str = bl.schema.name()
     b.open("article")
     b.attr("class", if superseded { "${block_class(name)} is-old" } else { block_class(name) })
@@ -72,6 +77,8 @@ priv fn schema_block(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
                 b.elem("span", "badge badge--red", "redacted")
             } else if name == "verdict" {
                 verdict_card_html(mut b, st, bl, t, linked)
+            } else if bl.schema.as_str() == "diff@1" {
+                diff_block_html(mut b, t, linked, talk.about("diff@1#${bl.seq}"))
             } else {
                 schema_text_html(mut b, name, t, linked)
             }
@@ -88,14 +95,14 @@ priv const MAX_BLOCKS_HTML: u64 = 2_097_152
 
 /// The newest blocks that fit on a page, oldest first, below a line about any left out.
 /// Descriptions other than `current`, the newest one's `seq`, are marked superseded.
-priv fn block_list(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, blocks: [drip.state.Block], current: Option<u64>, linked: Vec<str>, now: u64) {
+priv fn block_list(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, blocks: [drip.state.Block], current: Option<u64>, linked: Vec<str>, talk: DiffTalk, now: u64) {
     let shown: Vec<SafeHtml> = []
     let size: u64 = 0
     while shown.len() < blocks.len() && size < MAX_BLOCKS_HTML {
         let one: HtmlBuf = HtmlBuf.new()
         let at: u64 = blocks.len() - 1 - shown.len()
         let superseded: bool = blocks[at].schema.name() == "body" && current != .Some(blocks[at].seq)
-        schema_block(mut one, st, blobs, blocks[at], superseded, linked, now)
+        talked_block(mut one, st, blobs, blocks[at], superseded, linked, talk, now)
         let html = one.finish()
         size += html.as_str().len()
         shown.push(html)
@@ -276,6 +283,211 @@ priv fn steer_form(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, c: drip
     b.close("form")
 }
 
+/// The way to the chat thread about issue `k`, for whoever may open its channel.
+priv fn thread_link(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, cls: str) {
+    if v.replay is .Some(_) { return }
+    let .Some(t) = v.threads.get_view(k) else { return }
+    if !t.covered { return }
+    b.open("a")
+    b.attr("class", cls)
+    b.attr("href", chat_thread_path(chat_path(t.channel), t.thread))
+    b.attr("aria-label", "Live thread about ${k.as_str()}")
+    b.text("Live thread →")
+    b.close("a")
+}
+
+/// The largest diff of a thread that an issue's page shows, in bytes.
+priv const THREAD_DIFF_MAX: u64 = 200_000
+
+/// What the agent in the thread about `k` has changed so far, with its comments.
+priv fn thread_diff(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey, talk: DiffTalk, now: u64) {
+    if v.replay is .Some(_) { return }
+    let .Some(t) = v.threads.get_view(k) else { return }
+    let .Some(d) = t.diff else { return }
+    if d.diff_text.trim().is_empty() { return }
+    b.elem("h2", "section-title", "Changes so far")
+    b.open("section")
+    b.attr("class", "thread-diff")
+    b.attr("id", "changes")
+    b.attr("aria-label", "Changes so far")
+    b.open("p")
+    b.attr("class", "chat-by")
+    b.elem("b", "", short_name(d.author_name))
+    chat_time(mut b, d.updated_at, now)
+    b.elem("span", "", d.files_summary)
+    thread_link(mut b, v, k, "")
+    b.close("p")
+    if d.diff_text.len() > THREAD_DIFF_MAX {
+        b.elem("p", "hint", "This diff is too long to show here. It is in the thread, under Changes.")
+    } else {
+        render_review(mut b, d.diff_text, talk.about("thread ${t.thread}"))
+    }
+    b.close("section")
+}
+
+/// The comments on the patches of issue `k`. `open`: whether the viewer may add one.
+priv fn patch_talk(st: drip.state.WorldState, blobs: drip.event.BlobStore, k: drip.domain.NodeKey, open: bool) -> DiffTalk {
+    let notes: Map<str, Vec<DiffNote>> = Map.new()
+    for x in anchored_feedbacks(st, blobs, k) {
+        let (tag, who, text) = x
+        let all = notes.get_cloned(tag) ?? []
+        all.push(DiffNote { who: who.clone(), text: text.clone() })
+        notes.insert(tag.clone(), all)
+    }
+    DiffTalk { anchor: "", open, notes }
+}
+
+/// The part of `t` about the patch called `anchor`.
+priv fn DiffTalk.about(t: DiffTalk, anchor: str) -> DiffTalk {
+    let notes: Map<str, Vec<DiffNote>> = Map.new()
+    let lead = "${anchor} "
+    for tag in t.notes.keys_view() {
+        if tag.starts_with(lead) && t.notes.get_cloned(tag) is .Some(x) { notes.insert(tag.clone(), x) }
+    }
+    DiffTalk { anchor: anchor.clone(), open: t.open, notes }
+}
+
+/// The form that `review_script` copies under a line of a patch. It is never shown itself.
+priv fn diff_say_form(mut b: HtmlBuf, v: Viewer, k: drip.domain.NodeKey) {
+    b.open("form")
+    b.attr("class", "diff-say-form")
+    b.attr("method", "post")
+    b.attr("action", node_action(k, "feedback"))
+    b.attr("data-diff-form", "1")
+    b.flag("hidden")
+    hidden_field(mut b, "_csrf", v.csrf)
+    hidden_field(mut b, "ref", "")
+    b.open("textarea")
+    b.attr("class", "textarea")
+    b.attr("name", "comment")
+    b.attr("aria-label", "Comment")
+    b.attr("placeholder", "What should change here?")
+    b.flag("required")
+    b.close("textarea")
+    b.open("div")
+    b.attr("class", "btn-row")
+    submit_button(mut b, "Comment", "btn--sm")
+    b.open("button")
+    b.attr("class", "btn btn--sm btn--ghost")
+    b.attr("type", "button")
+    b.attr("data-diff-cancel", "1")
+    b.text("Cancel")
+    b.close("button")
+    b.close("div")
+    b.close("form")
+}
+
+/// The script of an issue's page: it opens a comment under the line of a patch that is clicked, and
+/// sends it, and a message to the holder, without leaving the page. What was written is kept when the
+/// server refuses it. Static, authored here, and it writes only through `textContent`.
+///
+/// The page is patched after the pulse of what was sent, so what was said of it is said again then.
+pub fn review_script() -> str {
+    r##"(function(){
+var app=document.querySelector('.app');
+if(!app||!app.hasAttribute('data-live-seq')||!window.fetch)return;
+var said=null,until=0;
+function post(form){
+  return fetch(form.getAttribute('action'),{method:'POST',body:new URLSearchParams(new FormData(form)),credentials:'same-origin',redirect:'manual'}).then(function(r){
+    // The answer to what was taken is a redirect.
+    return r.type==='opaqueredirect'||r.ok?'':'Not sent. Reload the page to see why.';
+  },function(){return 'No answer from the server. Reload the page to see whether it was sent.';});
+}
+function tell(after,text){
+  var p=after.nextElementSibling;
+  if(!p||!p.matches('.sent-say')){p=document.createElement('p');p.className='hint sent-say';p.setAttribute('role','status');after.after(p);}
+  p.textContent=text;
+}
+document.addEventListener('drip:morphed',function(){
+  var form=said&&Date.now()<until?document.querySelector('form.steer'):null;
+  if(form){tell(form,said);}else{said=null;}
+});
+document.addEventListener('submit',function(e){
+  var form=e.target;
+  if(!form.matches('form.steer'))return;
+  e.preventDefault();
+  if(form.hasAttribute('aria-busy'))return;
+  var field=form.querySelector('textarea'),text=field.value;
+  form.setAttribute('aria-busy','true');tell(form,'Sending...');
+  post(form).then(function(why){
+    form.removeAttribute('aria-busy');
+    if(!why){
+      if(field.value===text){field.value='';}
+      // The page is not patched while the focus is in a form.
+      if(form.contains(document.activeElement)){document.activeElement.blur();}
+      said='Message sent.';until=Date.now()+8000;
+    }
+    tell(form,why||said);
+  });
+});
+
+// ---- comments on a patch
+
+var mould=document.querySelector('[data-diff-form]');
+if(!mould)return;
+var open=null;
+function cell(row){
+  var out=document.createElement('div');out.className='diff-row diff-row--note';
+  for(var i=0;i<3;i++){out.appendChild(document.createElement('span'));}
+  var box=document.createElement('div');box.className='diff-note';out.appendChild(box);
+  return out;
+}
+function shut(){if(open){open.remove();open=null;}}
+function place(fold,row){
+  var ref=fold.getAttribute('data-diff-ref');if(!row)return ref;
+  var ln=row.querySelectorAll('.diff-ln'),now=ln[1]&&ln[1].textContent,was=ln[0]&&ln[0].textContent;
+  return now?ref+':L'+now:was?ref+':L'+was+' (old)':ref;
+}
+// Under `row` and what was said of it before, or at the end of the file.
+function ask(fold,row){
+  var ref=place(fold,row);
+  if(open&&open.querySelector('[name="ref"]').value===ref){open.querySelector('textarea').focus();return;}
+  // A comment somebody is writing is not thrown away for a stray click.
+  if(open&&open.querySelector('textarea').value.trim()){open.querySelector('textarea').focus();return;}
+  shut();
+  var form=mould.cloneNode(true),box;
+  form.hidden=false;form.removeAttribute('data-diff-form');form.querySelector('[name="ref"]').value=ref;
+  var label=document.createElement('code');label.textContent=ref.slice(ref.lastIndexOf('/')+1);form.prepend(label);
+  form.querySelector('textarea').setAttribute('aria-label','Comment on '+ref);
+  if(row){
+    open=cell();box=open.lastChild;
+    while(row.nextElementSibling&&row.nextElementSibling.matches('.diff-row--note')){row=row.nextElementSibling;}
+    row.after(open);
+  }else{open=document.createElement('div');open.className='diff-note';box=open;fold.querySelector('.diff-say').before(open);}
+  box.appendChild(form);form.querySelector('textarea').focus();
+}
+document.addEventListener('click',function(e){
+  if(!e.target.closest)return;
+  if(e.target.closest('[data-diff-cancel]')){shut();return;}
+  var fold=e.target.closest('[data-diff-ref]');if(!fold)return;
+  if(e.target.closest('.diff-say')){ask(fold,null);return;}
+  var row=e.target.closest('.diff-row');
+  if(row&&!row.matches('.diff-row--note')&&String(window.getSelection())===''){ask(fold,row);}
+});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape'&&open&&open.contains(e.target)&&!open.querySelector('textarea').value.trim()){shut();}
+});
+document.addEventListener('submit',function(e){
+  var form=e.target;
+  if(!form.matches('.diff-say-form'))return;
+  e.preventDefault();
+  if(form.hasAttribute('aria-busy'))return;
+  var box=form.parentNode,held=open,text=form.querySelector('textarea').value.trim();
+  form.setAttribute('aria-busy','true');tell(form,'Sending...');
+  post(form).then(function(why){
+    form.removeAttribute('aria-busy');
+    if(why){tell(form,why);return;}
+    // It stands there as a comment until the page is patched with the real one.
+    var who=document.createElement('b'),words=document.createElement('span');
+    who.textContent='You';words.textContent=text;
+    box.replaceChildren(who,document.createTextNode(' '),words);
+    if(open===held){open=null;}
+  });
+});
+})();
+"##
+}
+
 /// Whether the viewer may have a machine start a worker on `n`: a person who can write, on an open
 /// issue. `drip runner` ignores what a bot asks for, so a bot is not offered it.
 priv fn may_dispatch(st: drip.state.WorldState, v: Viewer, n: drip.state.Node, grant: Option<drip.ocap.Effective>) -> bool {
@@ -356,6 +568,7 @@ priv fn claim_panel(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, n: dri
             } else if allows(grant, .Write) {
                 steer_form(mut b, st, v, c, "steer-body", "form steer")
             }
+            thread_link(mut b, v, k, "btn btn--sm claim-thread")
             lease_details(mut b, st, v, c)
         },
         .None => {
@@ -759,6 +972,15 @@ cue.hidden=false;box.classList.add('is-live');
 "##
 }
 
+/// The field that leads the forms of a banner back to the control room, if the viewer came from there.
+priv fn back_field(v: Viewer) -> Option<html.Html> {
+    let .Some(to) = v.back else { return .None }
+    let path = to.as_str()
+    .Some(html"""
+        <input type="hidden" name="next" value="$path">
+        """)
+}
+
 /// The banner over a live issue in review: who proved it, and the buttons that settle it. It calls for
 /// action only if the issue asks for a person. A gate or a `verify=N` issue has its own panel for that.
 /// No forms for a viewer who cannot write.
@@ -792,8 +1014,9 @@ priv fn review_banner(
                 """),
             .None => .None,
         }
+        let back = back_field(v)
         .Some(html"""
-            <form class="action-banner-form" method="post" action="$action"><input type="hidden" name="_csrf" value="$csrf">$fence_input<button class="$done_cls" type="submit" name="status" value="done" title="$close_label" aria-label="$close_label">Close</button><button class="btn btn--sm btn--ghost" type="submit" name="status" value="todo">Send back</button></form>
+            <form class="action-banner-form" method="post" action="$action"><input type="hidden" name="_csrf" value="$csrf">$fence_input$back<button class="$done_cls" type="submit" name="status" value="done" title="$close_label" aria-label="$close_label">Close</button><button class="btn btn--sm btn--ghost" type="submit" name="status" value="todo">Send back</button></form>
             """)
     } else {
         .None
@@ -1000,6 +1223,8 @@ priv fn issue_css() -> str {
 .rel-children>.panel-head{margin:0 auto 0 0}
 .issue-side .fold-panel .btn--primary{border-color:var(--line-2);background:var(--panel-2);color:var(--text);font-weight:500;box-shadow:none}
 .issue-side>.claim-panel{order:-1}
+.claim-thread{align-self:flex-start}
+.steer[aria-busy] .btn{opacity:.75;cursor:progress}
 .steer .label{overflow-wrap:anywhere}
 .steer .textarea{min-height:64px}
 @media (max-width:720px){.steer .textarea{font-size:16px}}
@@ -1027,6 +1252,7 @@ pub fn render_node_detail(
     let refused = write_refusal(st, v, claim, allows(grant, .Write), now)
     let main = main_act(st, v, n, grant, claim, now)
     let linked: Vec<str> = [s.key.as_str() for s in reachable_streams(st, grant)]
+    let talk = patch_talk(st, blobs, key, v.replay is .None && allows(grant, .Write))
     let b: HtmlBuf = HtmlBuf.new()
     // The past cannot be changed, so there the page has no form and nothing about one.
     let live: bool = v.replay is .None
@@ -1088,6 +1314,7 @@ pub fn render_node_detail(
     }
     child_container_list(mut b, st, key, now)
     subtree_section(mut b, st, key, now)
+    thread_diff(mut b, v, key, talk, now)
     let every = st.blocks_of(key)
     let blocks = listed_blocks(st, blobs, every)
     let current: Option<u64> = match current_body(every) {
@@ -1098,8 +1325,9 @@ pub fn render_node_detail(
     b.open("div")
     b.attr("class", "blocks")
     if blocks.is_empty() { b.elem("p", "muted", "No notes yet.") }
-    block_list(mut b, st, blobs, key, blocks, current, linked, now)
+    block_list(mut b, st, blobs, key, blocks, current, linked, talk, now)
     b.close("div")
+    if talk.open { diff_say_form(mut b, v, key) }
     if live {
         b.elem("h2", "section-title", "Add note")
         match refused {
@@ -1154,6 +1382,9 @@ pub fn render_node_detail(
     if live {
         b.open("script")
         b.raw_trusted(ASK_JS)
+        b.close("script")
+        b.open("script")
+        b.raw_trusted(review_script())
         b.close("script")
     }
     app_page(st, v, AppNav { stream: .Some(stream.clone()), active: "", crumbs: stream_crumbs(st, stream, key.as_str()) }, "${key.as_str()} ${n.title}", b.finish())
