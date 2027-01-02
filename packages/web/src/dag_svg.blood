@@ -827,10 +827,19 @@ priv fn Tangle.of(verts: Vec<DagVertex>, chains: Vec<Vec<u64>>, blocking: Vec<bo
     t
 }
 
+/// The best order found so far, what it costs and how far it is from creation order.
+priv struct Search {
+    kept: Vec<u64>
+    least: u64
+    mess: u64
+    work: u64 = 0
+}
+
 /// The order with the fewest crossings found: barycentre sweeps from creation order, then swaps from
 /// the best of them. Swaps alone get stuck, so while there is work left a few columns of the best
 /// order are misplaced and the swaps run again; what that gives counts only if it is better. The
-/// misplaced ones follow a fixed sequence, so the same graph always gets the same order.
+/// misplaced ones follow a fixed sequence, so the same graph always gets the same order. `canonical`
+/// then picks among the orders that cross as often.
 priv fn Tangle.untangle(t: Tangle) -> Vec<u64> {
     let order: Vec<u64> = t.names.clone()
     let best: Vec<u64> = order.clone()
@@ -851,7 +860,7 @@ priv fn Tangle.untangle(t: Tangle) -> Vec<u64> {
     }
     let work: u64 = 0
     if least > 0 {
-        t.transpose(mut best, mut work)
+        t.transpose(mut best, mut work, false)
         least = t.crossings(best).cost
     }
     let seed: u64 = 1
@@ -861,39 +870,150 @@ priv fn Tangle.untangle(t: Tangle) -> Vec<u64> {
             let from: u64 = next_below(mut seed, order.len())
             shift(mut order, from, next_below(mut seed, order.len()))
         }
-        t.transpose(mut order, mut work)
+        t.transpose(mut order, mut work, false)
         let cost: u64 = t.crossings(order).cost
         if cost < least {
             least = cost
             best = order.clone()
         }
     }
-    t.canonicalize(mut best)
-    best
+    t.canonical(best)
 }
 
-/// Restores canonical NodeKey creation-number order among adjacent columns whenever swapping them
-/// does not increase crossings, keeping unrelated siblings in stable X-columns across replay steps.
-priv fn Tangle.canonicalize(t: Tangle, mut order: Vec<u64>) {
-    let n: u64 = order.len()
-    if n < 2 { return }
-    let pos: Vec<u64> = t.places(order)
-    let work: u64 = 0
-    for _ in 0..n {
-        let swapped: bool = false
-        for i in 0..n - 1 {
-            if work > DAG_WORK { return }
-            let (a, b) = (order[i], order[i + 1])
-            if a > b && t.swap(a, b, pos, mut work) <= 0 {
-                order[i] = b
-                order[i + 1] = a
-                pos[b] = i
-                pos[a] = i + 1
-                swapped = true
+/// Of the orders that cross no more often than `best`, one near to creation order, so that a new issue
+/// leaves the arms of the graph on the sides they were on. The mirror image crosses just as often: of
+/// the two, the one with fewer pairs of nodes out of creation order is tidied up, first by moves of one
+/// column and then by exchanging whole arms side by side. `untangle` in `dag_script` ends the same way.
+priv fn Tangle.canonical(t: Tangle, best: Vec<u64>) -> Vec<u64> {
+    let s = Search { kept: best.clone(), least: t.crossings(best).cost, mess: t.disorder(best) }
+    let order: Vec<u64> = best.clone()
+    order.reverse()
+    if t.disorder(order) >= s.mess { order = best.clone() }
+    t.transpose(mut order, mut s.work, true)
+    let _ = t.keep(mut s, order)
+    let forks: Vec<Vec<u64>> = if s.mess == 0 { [] } else { t.forks() }
+    while t.swap_arms(mut s, forks) {}
+    s.kept
+}
+
+/// Keeps `order` if it is better than the best so far: cheaper, or as cheap and nearer to creation
+/// order. Whether it was.
+priv fn Tangle.keep(t: Tangle, mut s: Search, order: Vec<u64>) -> bool {
+    let cost: u64 = t.crossings(order).cost
+    let mess: u64 = t.disorder(order)
+    if cost > s.least || (cost == s.least && mess >= s.mess) { return false }
+    s.least = cost
+    s.mess = mess
+    s.kept = order.clone()
+    true
+}
+
+/// Whether the column `v` is a node, and not the channel of a long edge.
+priv fn Tangle.is_node(t: Tangle, v: u64) -> bool { t.items[v].own.is_empty() }
+
+/// What swapping `a` with `b`, on its right, adds to the pairs of nodes out of creation order.
+priv fn Tangle.stray(t: Tangle, a: u64, b: u64) -> i64 {
+    if !t.is_node(a) || !t.is_node(b) { 0 } else if a < b { 1 } else { -1 }
+}
+
+/// How many pairs of nodes stand in `order` with the newer one to the left.
+priv fn Tangle.disorder(t: Tangle, order: Vec<u64>) -> u64 {
+    let sum: u64 = 0
+    let seen: u64 = 0
+    let bit: Vec<u64> = [0 for _ in 0..t.items.len() + 1]
+    for v in order {
+        if !t.is_node(v) { continue }
+        sum += seen - bit_sum(bit, v + 1)
+        bit_inc(mut bit, v + 1)
+        seen += 1
+    }
+    sum
+}
+
+/// The node that the column `v` is, or the one that its channel leads to.
+priv fn Tangle.lead(t: Tangle, v: u64) -> u64 { if t.is_node(v) { v } else { t.items[v].downs[0].to } }
+
+/// By vertex: whether it is the node `v` or one that can be reached from it, which is its arm.
+priv fn Tangle.arm(t: Tangle, v: u64) -> Vec<bool> {
+    let inside: Vec<bool> = [false for _ in 0..t.items.len()]
+    inside[v] = true
+    let todo: Vec<u64> = [v]
+    let i: u64 = 0
+    while i < todo.len() {
+        for tie in t.items[todo[i]].downs {
+            let to: u64 = t.lead(tie.to)
+            if !inside[to] {
+                inside[to] = true
+                todo.push(to)
             }
         }
-        if !swapped { return }
+        i += 1
     }
+    inside
+}
+
+/// The nodes that stand side by side, under the same node or none, and head an arm each: none of them
+/// is in the arm of another.
+priv fn Tangle.forks(t: Tangle) -> Vec<Vec<u64>> {
+    let sets: Vec<Vec<u64>> = [[v for v in t.names if t.items[v].ups.is_empty()]]
+    for v in t.names {
+        if t.items[v].downs.len() > 1 { sets.push([t.lead(tie.to) for tie in t.items[v].downs]) }
+    }
+    let out: Vec<Vec<u64>> = []
+    for tops in sets {
+        let within: Set<u64> = []
+        for a in tops {
+            let inside: Vec<bool> = t.arm(a)
+            for b in tops { if a != b && inside[b] { within.insert(b) } }
+        }
+        let heads: Vec<u64> = [v for v in tops if !within.contains(v)]
+        if heads.len() > 1 { out.push(heads) }
+    }
+    out
+}
+
+/// Exchanges the first two arms side by side that are newer before older, if that is better. Whether
+/// it did.
+priv fn Tangle.swap_arms(t: Tangle, mut s: Search, forks: Vec<Vec<u64>>) -> bool {
+    let pos: Vec<u64> = t.places(s.kept)
+    for fork in forks {
+        let heads: Vec<u64> = fork.clone()
+        heads.sort_by { a, b => cmp_u64_web(pos[a], pos[b]) }
+        for i in 1..heads.len() {
+            if s.work > DAG_SEARCH { return false }
+            if heads[i - 1] > heads[i] && t.exchange(mut s, heads[i - 1], heads[i]) { return true }
+        }
+    }
+    false
+}
+
+/// Takes the arm under `b` to the left of the one under `a`, which moves of one column cannot do;
+/// whether that was better. The two are mirrored as one, which crosses as often, or else change places
+/// as they are.
+priv fn Tangle.exchange(t: Tangle, mut s: Search, a: u64, b: u64) -> bool {
+    let left: Vec<bool> = t.arm(a)
+    let right: Vec<bool> = t.arm(b)
+    let mirrored: Vec<u64> = [v for v in s.kept if left[t.lead(v)] || right[t.lead(v)]]
+    mirrored.reverse()
+    if t.refill(mut s, mirrored) { return true }
+    let moved: Vec<u64> = [v for v in s.kept if right[t.lead(v)] && !left[t.lead(v)]]
+    for v in s.kept { if left[t.lead(v)] && !right[t.lead(v)] { moved.push(v) } }
+    t.refill(mut s, moved)
+}
+
+/// Tries the best order with the columns in `list` in that order, in the places that they have now.
+priv fn Tangle.refill(t: Tangle, mut s: Search, list: Vec<u64>) -> bool {
+    let inside: Vec<bool> = [false for _ in 0..t.items.len()]
+    for v in list { inside[v] = true }
+    let order: Vec<u64> = s.kept.clone()
+    let next: u64 = 0
+    for i in 0..order.len() {
+        if !inside[order[i]] { continue }
+        order[i] = list[next]
+        next += 1
+    }
+    t.transpose(mut order, mut s.work, true)
+    t.keep(mut s, order)
 }
 
 /// The next number below `n` of a fixed sequence (Lehmer's), which a double holds too.
@@ -941,9 +1061,10 @@ priv fn Tangle.sweep(t: Tangle, mut order: Vec<u64>, turns: Vec<u64>, from_above
 }
 
 /// Swaps each column with one neighbour after the other, first to its right and then to its left, and
-/// leaves it where that saved the most, the nearest such place on a tie. Goes on until nothing gets
-/// better, so the cost only ever falls.
-priv fn Tangle.transpose(t: Tangle, mut order: Vec<u64>, mut work: u64) {
+/// leaves it where that saved the most; on a tie, in the nearest such place, or if it `tidies` in the
+/// one that leaves the fewest pairs of nodes out of creation order. Goes on until nothing gets better,
+/// so the cost only ever falls.
+priv fn Tangle.transpose(t: Tangle, mut order: Vec<u64>, mut work: u64, tidies: bool) {
     let pos: Vec<u64> = t.places(order)
     for _ in 0..DAG_ROUNDS {
         let better: bool = false
@@ -952,21 +1073,28 @@ priv fn Tangle.transpose(t: Tangle, mut order: Vec<u64>, mut work: u64) {
             let at: u64 = pos[v]
             let to: u64 = at
             let best: i64 = 0
+            let tidy: i64 = 0
             let change: i64 = 0
+            let mess: i64 = 0
             for i in at + 1..order.len() {
                 change += t.swap(v, order[i], pos, mut work)
-                if change < best {
+                mess += t.stray(v, order[i])
+                if change < best || (tidies && change == best && mess < tidy) {
                     best = change
+                    tidy = mess
                     to = i
                 }
             }
             change = 0
+            mess = 0
             let i: u64 = at
             while i > 0 {
                 i -= 1
                 change += t.swap(order[i], v, pos, mut work)
-                if change < best {
+                mess += t.stray(order[i], v)
+                if change < best || (tidies && change == best && mess < tidy) {
                     best = change
+                    tidy = mess
                     to = i
                 }
             }

@@ -82,7 +82,7 @@ Run `drip -h` for every command on one screen and `drip COMMAND -h` for flags.
 ```sh
 # Inspect, search, and plan
 drip dag --critical                                        # work tree, Ready Frontier, and longest open blocking chain
-drip ls --ready                                            # open, unblocked, unclaimed issues (excludes in-review & gates)
+drip ls --ready                                            # open, unblocked, unclaimed issues (excludes backlog, in-review & gates)
 drip search "lexer panic"                                  # BM25F search across titles, labels, and notes in scope
 drip show KEY --after SEQ                                  # issue details + only blocks newer than SEQ
 drip whoami --check KEY                                    # explain allowed/denied rights on KEY (always exits 0)

@@ -25,7 +25,8 @@ Core rules for every contributor and spawned agent:
 6. **Prove It Works:** Never declare done from "it compiles." Run unit tests, `pkg/verify` model checks, loopback HTTP/SSE tests, and real CLI + server verification against the compiled `drip` binary.
 7. **Simple Unchained Commands for External Tools:** Never chain `git push`, `hc`, `gh`, `git worktree`, `drip`, `blood`, or `systemctl` commands with `&&`, `;`, or subshells (`$(...)`), and never prefix them with inline `PATH=` or `HOME=` environment assignments. Run one simple, literal, prefix-matchable command per call so approval rules generalize cleanly. Launch workers via `scripts/drip-work.sh` (see [Launching workers](#launching-workers)) rather than ad-hoc shell wrappers.
 8. **Reversible Recommended Choices:** When a choice is reversible and has a clear recommendation, take it and report what you did. Only stop to ask Bryan about destructive actions (e.g., deleting files or data) or product decisions he has not made yet. While any question is open, keep executing all independent work that does not depend on the answer.
-9. **Release Order:** Push `main` first, wait for the `check` workflow to pass green on `main`, and only then create and push the release tag (`push main` → wait for `check` green → tag & push tag).
+9. **No Manual Code-Review Gates:** Once the Tier 2/3 checks (`scripts/verify-smart.sh`) pass and `proof@1` is recorded, integrate and ship automatically. Never set `needs-human=true` for code review. Reserve `needs-human=true` and `kind=gate` strictly for product decisions and destructive actions.
+10. **Release Order:** Push `main` first, wait for the `check` workflow to pass green on `main`, and only then create and push the release tag (`push main` → wait for `check` green → tag & push tag).
 
 ## Filing work
 

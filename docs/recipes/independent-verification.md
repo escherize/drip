@@ -43,10 +43,10 @@ drip dag SEC
 Observed output:
 
 ```text
-SEC-1 Harden auth & rollout [backlog]
-├── SEC-2 Validate JWT audience claim [backlog] [VERIFY 0/1] [READY]
-├── SEC-3 Ship constant-time HMAC verifier [backlog] [VERIFY 0/3] [READY]
-└── SEC-4 Enable strict token verification in prod [backlog] (blocked by: SEC-3)
+SEC-1 Harden auth & rollout [todo]
+├── SEC-2 Validate JWT audience claim [todo] [VERIFY 0/1] [READY]
+├── SEC-3 Ship constant-time HMAC verifier [todo] [VERIFY 0/3] [READY]
+└── SEC-4 Enable strict token verification in prod [todo] (blocked by: SEC-3)
 Ready Frontier (2): SEC-2, SEC-3
 ```
 
@@ -235,10 +235,10 @@ drip dag SEC
 ```
 
 ```text
-SEC-1 Harden auth & rollout [backlog]
+SEC-1 Harden auth & rollout [todo]
 ├── SEC-2 Validate JWT audience claim [done]
 ├── SEC-3 Ship constant-time HMAC verifier [todo] [VERIFY FAIL] [READY]
-└── SEC-4 Enable strict token verification in prod [backlog] (blocked by: SEC-3)
+└── SEC-4 Enable strict token verification in prod [todo] (blocked by: SEC-3)
 Ready Frontier (1): SEC-3
 ```
 
@@ -294,10 +294,10 @@ drip dag SEC
 ```
 
 ```text
-SEC-1 Harden auth & rollout [backlog]
+SEC-1 Harden auth & rollout [todo]
 ├── SEC-2 Validate JWT audience claim [done]
 ├── SEC-3 Ship constant-time HMAC verifier [done]
-└── SEC-4 Enable strict token verification in prod [backlog] [READY]
+└── SEC-4 Enable strict token verification in prod [todo] [READY]
 Ready Frontier (1): SEC-4
 ```
 

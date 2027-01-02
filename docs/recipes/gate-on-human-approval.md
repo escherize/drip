@@ -38,9 +38,9 @@ Observed output:
 ```text
 created OPS-3
 added OPS-3 blocks OPS-2
-OPS-1 Release v1.4 [backlog]
-├── OPS-2 Drop legacy sessions table [backlog] (blocked by: OPS-3)
-└── OPS-3 Approve dropping legacy_sessions? [backlog] [GATE]
+OPS-1 Release v1.4 [todo]
+├── OPS-2 Drop legacy sessions table [todo] (blocked by: OPS-3)
+└── OPS-3 Approve dropping legacy_sessions? [todo] [GATE]
 Ready Frontier (0)
 ```
 
@@ -98,7 +98,7 @@ drip gate OPS-3
 
 ```text
 OPS-3  Approve dropping legacy_sessions?
-status      backlog
+status      todo
 label       kind=gate
 parent      OPS-1
 blocks      OPS-2
@@ -127,7 +127,7 @@ APPROVED. This is what was judged:
 approved OPS-3 subject=9 seq=11
 ```
 
-The waiting `drip wait --ready` call immediately wakes up with exit `0` and prints `OPS-2 [backlog] [READY]`.
+The waiting `drip wait --ready` call immediately wakes up with exit `0` and prints `OPS-2 [todo] [READY]`.
 
 ## 4. Bot checks right before acting and claims the work
 

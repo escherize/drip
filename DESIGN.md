@@ -174,7 +174,7 @@ One binary keeps two planes. Plane A is the event log above: what was decided an
 
 ## 5. Baked-In Linear-Like Views & User-Written Views
 
-The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, str>` (conventionally `status=backlog|todo|in-progress|in-review|done|cancelled`, `priority=0..4`, plus arbitrary user/agent tags). Any status is accepted, but only `done` and `cancelled` close a node, so the CLI warns on a status outside that list.
+The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, str>` (conventionally `status=backlog|todo|in-progress|in-review|done|cancelled`, `priority=0..4`, plus arbitrary user/agent tags). A new node starts in `todo`; one in `backlog` is parked, and neither it nor anything below it is in the Ready Frontier. Any status is accepted, but only `done` and `cancelled` close a node, so the CLI warns on a status outside that list.
 
 - **Baked-in views:**
   - `board`: dark instrument-panel Linear-style Kanban board

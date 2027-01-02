@@ -43,11 +43,11 @@ would create 5 issues and 2 links in CORE; nothing was written
   repro blocks fix
   fix blocks verify
 
-root Fix UTF-8 boundary panic in lexer [backlog]
-├── repro Capture minimal failing fuzz input [backlog] [P1] [CRITICAL] [READY] (unblocks 2)
-├── fix Guard multibyte char boundary in scan_ident [backlog] [P1] [CRITICAL] (blocked by: repro) (unblocks 1)
-├── docs Document UTF-8 error codes in parser notes [backlog] [P3] [READY]
-└── verify Run full fuzz suite and interrogate diff [backlog] [P1] [CRITICAL] (blocked by: fix)
+root Fix UTF-8 boundary panic in lexer [todo]
+├── repro Capture minimal failing fuzz input [todo] [P1] [CRITICAL] [READY] (unblocks 2)
+├── fix Guard multibyte char boundary in scan_ident [todo] [P1] [CRITICAL] (blocked by: repro) (unblocks 1)
+├── docs Document UTF-8 error codes in parser notes [todo] [P3] [READY]
+└── verify Run full fuzz suite and interrogate diff [todo] [P1] [CRITICAL] (blocked by: fix)
 Ready Frontier (2): repro, docs
 Critical path (3): repro -> fix -> verify
 (unblocks N) counts the open issues that wait for that one, directly or through others
@@ -79,11 +79,11 @@ drip dag --critical
 ```
 
 ```text
-CORE-1 Fix UTF-8 boundary panic in lexer [backlog]
-├── CORE-2 Capture minimal failing fuzz input [backlog] [P1] [CRITICAL] [READY] (unblocks 2)
-├── CORE-3 Guard multibyte char boundary in scan_ident [backlog] [P1] [CRITICAL] (blocked by: CORE-2) (unblocks 1)
-├── CORE-4 Document UTF-8 error codes in parser notes [backlog] [P3] [READY]
-└── CORE-5 Run full fuzz suite and interrogate diff [backlog] [P1] [CRITICAL] (blocked by: CORE-3)
+CORE-1 Fix UTF-8 boundary panic in lexer [todo]
+├── CORE-2 Capture minimal failing fuzz input [todo] [P1] [CRITICAL] [READY] (unblocks 2)
+├── CORE-3 Guard multibyte char boundary in scan_ident [todo] [P1] [CRITICAL] (blocked by: CORE-2) (unblocks 1)
+├── CORE-4 Document UTF-8 error codes in parser notes [todo] [P3] [READY]
+└── CORE-5 Run full fuzz suite and interrogate diff [todo] [P1] [CRITICAL] (blocked by: CORE-3)
 Ready Frontier (2): CORE-2, CORE-4
 Critical path (3): CORE-2 -> CORE-3 -> CORE-5
 (unblocks N) counts the open issues that wait for that one, directly or through others
@@ -125,7 +125,7 @@ drip search "scan_ident"
 ```
 
 ```text
-CORE-3  [backlog]  Guard multibyte char boundary in scan_ident  (title)
+CORE-3  [todo]  Guard multibyte char boundary in scan_ident  (title)
 CORE-2  [in-review]  Capture minimal failing fuzz input  (finding@1)
     Path: src/lexer.blood:142 (rev a1b2c3d). scan_ident slices raw byte offset without checking UTF-8 continuation byte. Repro attached in…
 ```
@@ -142,11 +142,11 @@ drip dag --critical
 Observed output:
 
 ```text
-CORE-1 Fix UTF-8 boundary panic in lexer [backlog]
+CORE-1 Fix UTF-8 boundary panic in lexer [todo]
 ├── CORE-2 Capture minimal failing fuzz input [done] [P1]
-├── CORE-3 Guard multibyte char boundary in scan_ident [backlog] [P1] [CRITICAL] [READY] (unblocks 1)
-├── CORE-4 Document UTF-8 error codes in parser notes [backlog] [P3] [READY]
-└── CORE-5 Run full fuzz suite and interrogate diff [backlog] [P1] [CRITICAL] (blocked by: CORE-3)
+├── CORE-3 Guard multibyte char boundary in scan_ident [todo] [P1] [CRITICAL] [READY] (unblocks 1)
+├── CORE-4 Document UTF-8 error codes in parser notes [todo] [P3] [READY]
+└── CORE-5 Run full fuzz suite and interrogate diff [todo] [P1] [CRITICAL] (blocked by: CORE-3)
 Ready Frontier (2): CORE-3, CORE-4
 Critical path (2): CORE-3 -> CORE-5
 (unblocks N) counts the open issues that wait for that one, directly or through others

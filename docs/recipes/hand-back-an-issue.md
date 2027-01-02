@@ -49,7 +49,7 @@ Observed output:
 
 ```text
 released APP-2
-APP-2  [backlog]  [READY]  Generate monthly CSV export
+APP-2  [todo]  [READY]  Generate monthly CSV export
 ```
 
 Another worker calling `drip claim --ready` would immediately grab `APP-2` and hit the same dead end. Always prevent re-dispatch **before** releasing using one of the two patterns below.
@@ -77,9 +77,9 @@ drip dag --under APP-1
 ```
 
 ```text
-APP-1 Billing export v2 [backlog]
-├── APP-2 Generate monthly CSV export [backlog] (blocked by: APP-3)
-└── APP-3 Add vat_id column to orgs table [backlog] [READY]
+APP-1 Billing export v2 [todo]
+├── APP-2 Generate monthly CSV export [todo] (blocked by: APP-3)
+└── APP-3 Add vat_id column to orgs table [todo] [READY]
 Ready Frontier (1): APP-3
 ```
 
@@ -88,7 +88,7 @@ drip --profile worker-pool ls --ready --under APP-1
 ```
 
 ```text
-APP-3  [backlog]  [READY]  Add vat_id column to orgs table
+APP-3  [todo]  [READY]  Add vat_id column to orgs table
 ```
 
 `APP-2` is skipped. If the worker was scoped only to `--under APP-2` (not `--under APP-1`) and has `spawn_issue`, it can create a child instead (`drip new "Add vat_id column" --parent APP-2`): an open child also keeps `APP-2` out of `[READY]` without needing a `blocks` link or parent-level scope.
@@ -131,8 +131,8 @@ drip dag --under APP-1
 Observed output:
 
 ```text
-APP-1 Billing export v2 [backlog]
-├── APP-2 Generate monthly CSV export [backlog] [READY]
+APP-1 Billing export v2 [todo]
+├── APP-2 Generate monthly CSV export [todo] [READY]
 └── APP-3 Add vat_id column to orgs table [done]
 Ready Frontier (1): APP-2
 ```

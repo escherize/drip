@@ -19,10 +19,10 @@ drip link SHIP-3 SHIP-4
 ```
 
 ```text
-SHIP-1 v2 API migration [backlog]
-├── SHIP-2 Migrate auth middleware [backlog] [P1] [READY]
-├── SHIP-3 Update OpenAPI schema [backlog] [P2] [READY]
-└── SHIP-4 Run cross-client contract tests [backlog] (blocked by: SHIP-2, SHIP-3)
+SHIP-1 v2 API migration [todo]
+├── SHIP-2 Migrate auth middleware [todo] [P1] [READY]
+├── SHIP-3 Update OpenAPI schema [todo] [P2] [READY]
+└── SHIP-4 Run cross-client contract tests [todo] (blocked by: SHIP-2, SHIP-3)
 Ready Frontier (2): SHIP-2, SHIP-3
 ```
 

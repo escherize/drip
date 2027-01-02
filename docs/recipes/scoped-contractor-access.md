@@ -56,8 +56,8 @@ drip --profile auditor dag PROD
 ```
 
 ```text
-PROD-2 Public SDK docs [backlog]
-└── PROD-3 Fix curl snippets [backlog] [READY]
+PROD-2 Public SDK docs [todo]
+└── PROD-3 Fix curl snippets [todo] [READY]
 Ready Frontier (1): PROD-3
 ```
 
@@ -166,7 +166,7 @@ drip ls --ready --under PROD-2
 ```
 
 ```text
-PROD-3  [backlog]  [READY]  Fix curl snippets
+PROD-3  [todo]  [READY]  Fix curl snippets
 ```
 
 ## Limits

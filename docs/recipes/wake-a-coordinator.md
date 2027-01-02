@@ -29,7 +29,7 @@ drip --profile coord inbox ENG
 Observed output:
 
 ```text
-ENG-2  [backlog]  (ready)  Implement lexer
+ENG-2  [todo]  (ready)  Implement lexer
 next: drip inbox ENG --wait 10m --after 10
 ```
 
@@ -40,7 +40,7 @@ drip --profile coord inbox ENG --json
 ```
 
 ```json
-{"items":[{"node":"ENG-2","title":"Implement lexer","reasons":["ready"],"latest_seq":6,"latest_at":1798338924,"snippet":"","status":"backlog","ready":true,"claimed_by":null}],"cursor":10,"at":null,"total":1}
+{"items":[{"node":"ENG-2","title":"Implement lexer","reasons":["ready"],"latest_seq":6,"latest_at":1798338924,"snippet":"","status":"todo","ready":true,"claimed_by":null}],"cursor":10,"at":null,"total":1}
 ```
 
 Save `cursor=10`.
@@ -63,7 +63,7 @@ drip --profile worker-lex note ENG-2 "@coord lexer hits ambiguous string escape;
 `coord`'s waiting command wakes immediately with exit `0`:
 
 ```text
-ENG-2  [backlog]  (mention, steering_note)  Implement lexer
+ENG-2  [todo]  (mention, steering_note)  Implement lexer
     @coord lexer hits ambiguous string escape; need ruling
 next: drip inbox ENG --wait 10m --after 12
 ```
@@ -128,7 +128,7 @@ drip --profile coord done ENG-2 --fence 16
 `drip wait --ready` wakes immediately (exit `0`) with the newly unblocked downstream issue:
 
 ```text
-ENG-3  [backlog]  [READY]  Implement parser
+ENG-3  [todo]  [READY]  Implement parser
 next: drip claim --ready ENG --under ENG-1
 ```
 
@@ -146,14 +146,14 @@ drip --profile coord inbox ENG --after 15
 Observed output:
 
 ```text
-ENG-3  [backlog]  (ready)  Implement parser
+ENG-3  [todo]  (ready)  Implement parser
 next: drip inbox ENG --wait 10m --after 19 --at 1798338933
 ```
 
 And in `--json`:
 
 ```json
-{"items":[{"node":"ENG-3","title":"Implement parser","reasons":["ready"],"latest_seq":19,"latest_at":1798338930,"snippet":"","status":"backlog","ready":true,"claimed_by":null}],"cursor":19,"at":1798338933,"total":1}
+{"items":[{"node":"ENG-3","title":"Implement parser","reasons":["ready"],"latest_seq":19,"latest_at":1798338930,"snippet":"","status":"todo","ready":true,"claimed_by":null}],"cursor":19,"at":1798338933,"total":1}
 ```
 
 Pass **both** `--after 19 --at 1798338933` on the next call; omitting `--at` will re-report `ENG-3` on every wake until another event advances `cursor`.
