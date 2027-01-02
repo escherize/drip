@@ -211,8 +211,17 @@ priv fn page_permissions(channel: str, thread: Option<u64>, since: str) -> Vec<d
     [permission_view(p) for p in rows if taken.insert(p.id.clone())]
 }
 
+/// The doc changed last of those that thread `id` of `channel` was saved as and `c` may read.
+priv fn saved_doc(c: Caller, channel: str, id: u64) -> Option<drip.web.ChatSavedDoc> needs { drip.store.Docs } fails { ApiError } {
+    let rows = drip.store.Docs.docs(drip.store.DocQuery { streams: doc_streams(c, .None) }) catch { e => fail from_store(e) }
+    for d in rows {
+        if d.source_thread_id == .Some(id) && d.source_channel is .Some(from) && from == channel { return .Some(drip.web.ChatSavedDoc { slug: d.slug.clone(), title: d.title.clone() }) }
+    }
+    .None
+}
+
 /// The thread of `channel` that message `id` heads or is in.
-priv fn ServerState.page_thread(s: ServerState, c: Caller, channel: str, id: u64, tab: drip.web.ChatTab) -> drip.web.ChatThreadView needs { drip.store.Chat } fails { ApiError } {
+priv fn ServerState.page_thread(s: ServerState, c: Caller, channel: str, id: u64, tab: drip.web.ChatTab) -> drip.web.ChatThreadView needs { drip.store.Chat, drip.store.Docs } fails { ApiError } {
     let asked = drip.store.Chat.message(id) catch { e => fail from_store(e) }
     let top: u64 = match asked {
         .Some(m) => m.thread_id ?? m.id,
@@ -229,7 +238,7 @@ priv fn ServerState.page_thread(s: ServerState, c: Caller, channel: str, id: u64
         .Some(d) => .Some(drip.web.ChatDiffView { author_name: d.author_name.clone(), diff_text: d.diff_text.clone(), files_summary: d.files_summary.clone(), updated_at: seconds_of(d.updated_at) }),
         .None => .None,
     }
-    drip.web.ChatThreadView { root: message_view(st, c.eff, root, drip.store.ThreadStats {}), replies: [message_view(st, c.eff, m, drip.store.ThreadStats {}) for m in rows if m.id != top], tab, diff, thread_owner: root.thread_owner.clone() ?? "" }
+    drip.web.ChatThreadView { root: message_view(st, c.eff, root, drip.store.ThreadStats {}), replies: [message_view(st, c.eff, m, drip.store.ThreadStats {}) for m in rows if m.id != top], tab, diff, thread_owner: root.thread_owner.clone() ?? "", saved: saved_doc(c, channel, top)? }
 }
 
 /// The channel that `op` and the path name, or `.None` when the caller has none at all.
@@ -263,7 +272,7 @@ priv fn keep_last_chat(move r: http.Response, req: http.Request, channel: str) -
 }
 
 /// `GET /chat`, `/chat/{channel}` and `/s/{stream}/chat`, with `?thread=ID` and `&tab=changes`.
-priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
     let c = s.authenticate(req)?
     c.need(.Read)?
     let q = query_of(req)?
@@ -272,6 +281,10 @@ priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request)
     if op == .First && place is .Some(x) { return redirect(drip.web.chat_path(x.slug)) }
     let channels = s.rail_channels(c)?
     let p = drip.web.ChatPage { channels }
+    let now = drip.engine.Clock.now()
+    let st = s.engine.state()
+    let whole = read_unscoped(c.eff.scope)
+    let reach = if whole { drip.state.Reach.bare(c.eff.scope) } else { drip.state.Reach.of(st, c.eff) }
     if place is .Some(x) {
         // The channel of an archived stream is in no list, but can still be read.
         if s.is_archived(x) { p.channels.push(channel_view(x, Map.new())) }
@@ -286,12 +299,11 @@ priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request)
         // What was decided before the oldest message on the page belongs to what is not shown.
         p.permissions = page_permissions(x.slug, thread, if p.has_older { rows[0].created_at.clone() } else { "" })?
         if op == .Stream { p.stream = x.stream.clone() }
+        if c.eff.rights.has(.Write) { p.captains = captain_names(st, x.stream, now, if whole { .None } else { .Some(reach.people.clone()) }) }
         p.channel = .Some(x.slug.clone())
     }
-    let now = drip.engine.Clock.now()
-    let st = s.engine.state()
-    let page = if read_unscoped(c.eff.scope) { drip.web.render_chat_page(st, c.viewer(), p, now) } else {
-        drip.web.render_chat_page(st.project(s.engine.blobs(), drip.state.Reach.of(st, c.eff), c.eff.holder, OUT_OF_SCOPE), c.viewer(), p, now)
+    let page = if whole { drip.web.render_chat_page(st, c.viewer(), p, now) } else {
+        drip.web.render_chat_page(st.project(s.engine.blobs(), reach, c.eff.holder, OUT_OF_SCOPE), c.viewer(), p, now)
     }
     match p.channel {
         .Some(slug) => keep_last_chat(html(200, page), req, slug),
@@ -303,7 +315,7 @@ priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request)
 // Answering
 // ---------------------------------------------------------------------------------------------
 
-pub fn ServerState.answer_chat_page(s: ServerState, op: ChatPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } {
+pub fn ServerState.answer_chat_page(s: ServerState, op: ChatPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } {
     match move (try s.chat_page(op, req)) {
         .Ok(r) => r,
         .Err(e) => if e.status == 401 { redirect(drip.web.with_next(drip.web.SIGNIN_PATH, target_of(req))) } else { error_page(e) },

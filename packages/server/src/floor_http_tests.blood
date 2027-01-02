@@ -152,3 +152,97 @@ test "channels called like a part of a path are still read and written" {
         }
     }
 }
+
+/// The names that the picker of `channel` offers, in order.
+priv fn offered(channel: str, cookie: str) -> Vec<str> needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let form = between(page("/chat/${channel}", cookie)?.text, "data-chat-captain=", "</form>")
+    [std.text.splitn(part, "\"", 2)[0].clone() for part in std.text.split(form, "name=\"default_agent\" value=\"")[2..]]
+}
+
+priv fn short_lived(token: str, name: str, scope: str, ttl: u64) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    assert api(.Post, "/bots", token, "{\"display\":\"${name}\",\"scope\":\"${scope}\",\"rights\":[${RW}],\"ttl\":${ttl}}")?.status == 201
+}
+
+test "the picker offers only bots with a live grant on the whole channel" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let cookie = signed_in(root)?
+            for ch in ["hq", "eng"] {
+                let empty = page("/chat/${ch}", cookie)?.text
+                assert offered(ch, cookie)?.is_empty() && empty.contains("No live bots in scope") && empty.contains("data-chat-spawn=")
+            }
+            // More workers than any list would hold, each on one issue and live.
+            for i in 1..=12u64 { let _ = bot(root, "aaa-leaf-${i}", "subtree:ENG-2", RW, 0)? }
+            let _ = bot(root, "everywhere", "*", RW, 0)?
+            let _ = bot(root, "eng-hq", "stream:ENG", RW, 0)?
+            let _ = bot(root, "ops-hq", "stream:OPS", RW, 0)?
+            let _ = bot(root, "both", "streams:ENG,OPS", RW, 0)?
+            let cap = bot(root, "cap-gone", "*", RW, 0)?
+            let whole = bot(root, "bot-gone", "stream:ENG", RW, 0)?
+            let parent = bot(root, "parent", "stream:ENG", "${RW},\"spawn_bot\"", 2)?
+            let _ = bot(parent.token ?? "", "orphan", "stream:ENG", RW, 0)?
+            short_lived(root, "brief", "*", 60)?
+            assert offered("eng", cookie)? == ["bot-gone", "both", "brief", "cap-gone", "eng-hq", "everywhere", "orphan", "parent"]
+            assert api(.Post, "/caps/${cap.cap ?? ""}/revoke", root, "{}")?.status == 200
+            assert api(.Post, "/principals/${whole.principal ?? ""}/revoke", root, "{}")?.status == 200
+            // What a bot created ends with it.
+            assert api(.Post, "/caps/${parent.cap ?? ""}/revoke", root, "{}")?.status == 200
+            assert offered("eng", cookie)? == ["both", "brief", "eng-hq", "everywhere"]
+            drip.engine.ClockControl.advance(61)
+            assert offered("eng", cookie)? == ["both", "eng-hq", "everywhere"] && offered("ops", cookie)? == ["both", "everywhere", "ops-hq"] && offered("hq", cookie)? == ["everywhere"]
+            // Who sees one stream is told of no bot that they could not see elsewhere.
+            let kept = signed_in(bot(root, "kept", "stream:OPS", RW, 0)?.token ?? "")?
+            let seen = offered("ops", kept)?
+            assert seen.contains("kept") && !seen.contains("eng-hq")
+        }
+    }
+}
+
+priv fn spawned(channel: str, token: str, name: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { patched("channels/${channel}", token, "{\"spawn_captain\":\"${name}\"}")? }
+
+test "a captain is spawned with the reach of its channel, never more than its creator has, and at once in charge" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            listen(h, 1, root, .None)?
+            let _ = heard(h, 1)?
+            let r = spawned("eng", root, "@Eng-HQ")?
+            assert r.status == 201
+            let made = std.json.decode<SpawnedCaptainDoc>(r.text)?
+            assert made.default_agent == "eng-hq" && made.scope == "stream:ENG" && made.max_bot_depth == 1 && made.rights == ["read", "write", "claim", "spawn_issue", "spawn_bot"]
+            assert made.profile == "bot-eng-hq" && made.setup.contains("drip login --url http://") && made.setup.contains("--profile bot-eng-hq <<'EOF'\n${made.token}\nEOF\ndrip captain --channel eng --profile bot-eng-hq --on-message '")
+            // Its token works, for its stream alone, and a person's message goes to it.
+            assert said(made.token, "eng", "here", "")?.author_name == "eng-hq" && post(made.token, "ops", "x", "")?.status == 403
+            assert said(root, "eng", "anybody?", "")?.route_to == ["eng-hq"]
+            // Open pages hear of the captain, and nobody of the token.
+            let news = heard(h, 1)?
+            assert news.contains("event: channel") && news.contains("\"default_agent\":\"eng-hq\"") && !news.contains(made.token)
+            assert !api(.Get, "/chat/channels", root, "")?.text.contains(made.token) && !page("/chat/eng", signed_in(root)?)?.text.contains(made.token)
+            // It may create bots, and those none.
+            assert bot(made.token, "helper", "subtree:ENG-2", RW, 0)?.token is .Some(_)
+            assert api(.Post, "/bots", made.token, "{\"display\":\"deep\",\"rights\":[${RW}],\"max_bot_depth\":1}")?.status == 403
+            let whole = std.json.decode<SpawnedCaptainDoc>(spawned("hq", root, "hq")?.text)?
+            assert whole.scope == "*" && whole.max_bot_depth == 1
+
+            // Its creator's own limits hold for it: rights, levels of bots and time.
+            let lead = api(.Post, "/bots", root, "{\"display\":\"lead\",\"scope\":\"stream:OPS\",\"rights\":[${RW},\"spawn_bot\"],\"max_bot_depth\":1,\"ttl\":600}")?.applied()?.token ?? ""
+            let less = std.json.decode<SpawnedCaptainDoc>(spawned("ops", lead, "ops-hq")?.text)?
+            assert less.rights == ["read", "write", "spawn_bot"] && less.max_bot_depth == 0 && less.expires_at is .Some(_) && less.scope == "stream:OPS"
+            let before = log_len(root)?
+            assert spawned("hq", lead, "sneaky")?.status == 403 && spawned("eng", lead, "sneaky")?.status == 403
+            assert spawned("ops", less.token, "deeper")?.status == 403
+            let plain = bot(root, "plain", "*", RW, 0)?.token ?? ""
+            assert spawned("eng", plain, "mine")?.code() == "missing_right" && log_len(root)? == before + 2
+            // A name that is in use would get the messages of the other, and one that is no name a shell.
+            assert spawned("eng", root, "ENG-hq")?.code() == "handle_taken"
+            for bad in ["", "a b", "$$(id)", "-rf", "a'b", "x;y"] { assert spawned("eng", root, bad)?.status == 400 }
+            assert patched("channels/eng", root, "{\"spawn_captain\":\"x\",\"default_agent\":\"ada\"}")?.status == 400
+            assert log_len(root)? == before + 2 && channels_of(root)?[1].default_agent == .Some("eng-hq")
+        }
+    }
+}
