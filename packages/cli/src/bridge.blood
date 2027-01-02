@@ -1,0 +1,463 @@
+/// drip.cli — `drip bridge --hc`: brings the prompts of agents in `hc` terminals into a channel.
+///
+/// Every second it asks `hc` which terminals are blocked. What one of them asks becomes a permission
+/// request, and what a person decides becomes the keys that answer it. A prompt that was answered in
+/// its terminal has its request cancelled.
+///
+/// Keys go to a program that may have moved on, so the screen is read again just before, and nothing
+/// is pressed unless it still shows the prompt the person saw.
+namespace drip.cli
+
+/// How long one call of `hc` may take, in seconds. `hc send` alone waits up to a minute for a draft.
+priv const HC_LIMIT_SECS: u64 = 90
+
+/// How long a new prompt must stay as it is before it is believed, in milliseconds: an agent draws
+/// its screen in several steps.
+priv const SETTLE_MS: i64 = 150
+
+/// How long an answered prompt may stay on screen before it counts as asked again, in seconds.
+priv const ANSWER_GRACE: u64 = 10
+
+/// How often a note is typed again while the agent is not ready for it, a second apart.
+priv const SAY_TRIES: u64 = 8
+
+/// The most bytes of a prompt that a request repeats.
+priv const MAX_PROMPT: u64 = 16_384
+
+/// What `drip bridge --help` says after its first line.
+priv const BRIDGE_HELP: str = """
+    It watches the terminals that 'hc ls' lists, on connected machines too. When an agent is blocked on
+    an approval or a question, it posts the prompt as a permission request, linked to the issue in the
+    terminal's drip.issue label. Once a person decides, it presses the keys of the option they chose.
+    A note with Deny, or an answer to a question, is typed into the terminal. When the prompt is
+    answered in the terminal instead, the request is cancelled. It presses nothing if the screen has
+    changed since the request was posted.
+    Requests hold what the screen shows, so choose a channel whose readers may see that.
+    Run one bridge for all connected machines: a second one would post each prompt again.
+    HC_BIN names the hc program if it is not on PATH.
+    """
+
+priv fn bridge_command() -> Command {
+    command(.Bridge, .Hidden, "bridge", "", "Ask in chat what agents in hc terminals are blocked on, and answer them\n${BRIDGE_HELP}", [
+        "--hc  Watch the terminals of hc; required",
+        "--channel CH  Channel to ask in (default hq)",
+        "--space NAME  Only terminals in this space, or working on an issue of the channel's stream",
+        "--dry-run  Print what is blocked now and how it would be answered, then stop",
+    ])
+}
+
+/// The `hc` program; tests put terminals of their own here.
+pub service HcCall { fn call(args: Vec<str>) -> ServiceCmdOut fails { CliError } }
+
+pub layer HcCall.Live: HcCall needs { std.sys.Env, std.sys.Process } {
+    fn call(args: Vec<str>) -> ServiceCmdOut fails { CliError } {
+        let cmd = std.sys.command(std.sys.Env.var_non_empty("HC_BIN") ?? "hc")
+        cmd.args = args.clone()
+        cmd.timeout_ns = HC_LIMIT_SECS * NANOS
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output, .. } => return ServiceCmdOut { ok: false, stdout: output.stdout, stderr: output.stderr },
+            std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "hc_failed", "cannot run '${cmd.program}': ${kind}"),
+        }
+        ServiceCmdOut { ok: true, stdout: out.stdout, stderr: out.stderr }
+    }
+}
+
+/// What `drip bridge` was asked to do.
+priv struct BridgeConfig {
+    channel: str
+    space: Option<str>
+    /// This machine, which tells the requests of this bridge from those of another.
+    host: str
+    /// The principal it asks as.
+    me: str
+}
+
+/// What a blocked terminal asks.
+priv struct Prompt {
+    address: str
+    agent: str
+    name: str
+    cwd: str
+    issue: str
+    question: bool
+    /// What the agent says it wants, if it does.
+    msg: str
+    /// When the agent last changed its status.
+    since: u64
+    dialog: Dialog
+}
+
+/// What tells a prompt from the one after it.
+priv fn Prompt.id(p: Prompt) -> str { if p.dialog.choices.is_empty() && !p.msg.is_empty() { p.msg.clone() } else { p.dialog.id() } }
+
+/// The name of the tool that `p` is about, as far as the agent says.
+priv fn Prompt.tool(p: Prompt) -> str {
+    if p.question { return "Question" }
+    let low = std.text.ascii_lower_str(p.msg)
+    if low.starts_with("approve ") && (try p.msg.find(":")).ok() is .Some(at) && at > 8 && at < 72 { return p.msg[8..at].trim() }
+    if p.dialog.text.contains("run the following command") { "Bash" } else { "Prompt" }
+}
+
+/// What this bridge has done about the prompt of one terminal.
+priv struct Card {
+    /// The request that waits for a person; empty once there is nothing left to wait for.
+    request: str
+    prompt: Prompt
+    /// When the prompt was answered from here. `.None` with no request is a prompt to leave alone.
+    answered_at: Option<u64> = .None
+}
+
+priv struct BridgeState {
+    cards: Map<str, Card> = Map.new()
+    /// Counts the rounds, so that each open request gets its turn to be waited for.
+    round: u64 = 0
+}
+
+/// Runs `hc` and returns what it printed.
+priv fn hc_text(args: Vec<str>) -> str needs { HcCall } fails { CliError } {
+    let out = HcCall.call(args)?
+    if !out.ok { fail CliError.of(.Failed, "hc_failed", "hc ${args[0]} failed: ${terminal_text(out.stderr).trim()}") }
+    out.stdout
+}
+
+priv fn hc_json(args: Vec<str>) -> std.json.Value needs { HcCall } fails { CliError } {
+    std.json.Value.parse(hc_text(args)?) catch { _ => fail CliError.of(.Failed, "hc_failed", "hc ${args[0]} did not print JSON") }
+}
+
+priv fn part_of(v: std.json.Value, name: str) -> std.json.Value {
+    match v.get_view(name) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+/// The prompt that terminal `address` is blocked on now, if any.
+priv fn prompt_at(address: str) -> Option<Prompt> needs { HcCall } fails { CliError } {
+    let doc = hc_json(["get", address.clone(), "--json"])?
+    let status = part_of(doc, "status")
+    if field_text(status, "state") != "blocked" { return .None }
+    let agent = field_text(status, "app")
+    let question = field_text(status, "kind") == "question"
+    let screen = hc_text(["read", address.clone(), "--lines", "40"])?
+    let since: Option<u64> = match doc.get_view("status_ms") {
+        .Some(x) => x.as_u64(),
+        .None => .None,
+    }
+    .Some(Prompt {
+        address: address.clone(), agent: agent.clone(), name: field_text(doc, "name"), cwd: field_text(doc, "cwd"), issue: field_text(part_of(doc, "labels"), "drip.issue"),
+        question, msg: field_text(status, "msg"), since: since ?? 0, dialog: read_dialog(screen, agent == "codex" && !question),
+    })
+}
+
+/// `prompt_at`, once the screen has come to rest.
+priv fn settled_prompt(address: str) -> Option<Prompt> needs { HcCall, std.sys.Clock } fails { CliError } {
+    let .Some(first) = prompt_at(address)? else { return .None }
+    std.sys.Clock.sleep(std.time.millis(SETTLE_MS))
+    let .Some(p) = prompt_at(address)? else { return .None }
+    if p.id() == first.id() { .Some(p) } else { .None }
+}
+
+/// The blocked terminals of an `hc ls`, each with the space it is in, and the machines out of reach.
+priv fn blocked_in(doc: std.json.Value) -> (Vec<(str, str)>, Vec<str>) {
+    let blocked: Vec<(str, str)> = []
+    let terminals = part_of(doc, "terminals")
+    for i in 0..terminals.len() {
+        let .Some(t) = terminals.at_view(i) else { continue }
+        if field_text(t.to_owned(), "status") != "blocked" { continue }
+        blocked.push((field_text(t.to_owned(), "address"), std.text.splitn(field_text(t.to_owned(), "where"), " / ", 2)[0].trim()))
+    }
+    let away: Vec<str> = []
+    let machines = part_of(doc, "machines")
+    for i in 0..machines.len() {
+        if machines.at_view(i) is .Some(m) && field_text(m.to_owned(), "state") != "connected" { away.push(field_text(m.to_owned(), "name")) }
+    }
+    (blocked, away)
+}
+
+/// Whether `p`, in `space`, is for this bridge. A worker in the background is in no space.
+priv fn in_scope(cfg: BridgeConfig, p: Prompt, space: str) -> bool {
+    let .Some(wanted) = cfg.space else { return true }
+    if std.text.eq_ignore_ascii_case(wanted, space) { return true }
+    let stream = (try p.issue.rfind("-")).ok()
+    stream is .Some(end) && std.text.eq_ignore_ascii_case(p.issue[0..end], cfg.channel)
+}
+
+/// What the reason of every request from a bridge on `host` holds.
+priv fn from_mark(host: str) -> str { " on ${host}. " }
+
+priv fn reason_for(cfg: BridgeConfig, p: Prompt) -> str {
+    let name = if p.name.is_empty() { "" } else { ", ${p.name}" }
+    clipped("From hc ${p.address} (${p.agent}${name})${from_mark(cfg.host)}${p.dialog.meaning(p.question)}", 4000)
+}
+
+/// `text` cut to `most` bytes, and saying so.
+priv fn clipped(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}\n[cut; the terminal shows the rest]" } }
+
+/// The body that asks for `p`, in thread `thread` and about its issue if `linked`.
+priv fn request_body(cfg: BridgeConfig, p: Prompt, thread: Option<u64>, linked: bool) -> str {
+    let text = if p.dialog.text.is_empty() { p.msg.clone() } else { p.dialog.text.clone() }
+    if text.is_empty() { text = "(the screen shows no prompt)" }
+    let data: Map<str, std.json.Value> = Map.new()
+    for (k, v) in [("channel", cfg.channel.clone()), ("tool_name", p.tool()), ("command", clipped(text, MAX_PROMPT)), ("cwd", p.cwd.clone()), ("reason", reason_for(cfg, p))] { data.insert(k.clone(), .Str { value: v.clone() }) }
+    if linked {
+        data.insert("issue_key", .Str { value: p.issue.clone() })
+        if thread is .Some(id) { data.insert("thread_id", std.json.Value.from_u64(id)) }
+    }
+    std.json.encode<Map<str, std.json.Value>>(data)
+}
+
+/// The newest thread of the channel about `issue`, which is where its worker was announced.
+priv fn thread_about(s: Server, cfg: BridgeConfig, issue: str) -> Option<u64> needs { http.Call } fails { CliError } {
+    let rows = chat_doc(s.get("/chat/${cfg.channel}/messages?limit=200")?)?
+    let found: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows.at_view(i) is .Some(row) && field_text(row.to_owned(), "issue_key") == issue && row.get_view("id") is .Some(id) { found = id.as_u64() }
+    }
+    found
+}
+
+/// The requests of the channel that wait, oldest last.
+priv fn waiting_requests(s: Server, cfg: BridgeConfig) -> Vec<std.json.Value> needs { http.Call } fails { CliError } {
+    let rows = chat_doc(s.get("/permissions?channel=${cfg.channel}")?)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() { if rows.at_view(i) is .Some(row) { out.push(row.to_owned()) } }
+    out
+}
+
+/// Whether the worker asks for itself, as Claude Code does with the hook of `drip permit`.
+priv fn asks_itself(s: Server, cfg: BridgeConfig, p: Prompt) -> bool needs { http.Call } fails { CliError } {
+    if p.question || p.issue.is_empty() || p.agent != "claude-code" { return false }
+    for r in waiting_requests(s, cfg)? { if field_text(r, "issue_key") == p.issue && field_text(r, "requester_id") != cfg.me { return true } }
+    false
+}
+
+/// Posts `p` and returns the id of the request.
+priv fn post_prompt(s: Server, cfg: BridgeConfig, p: Prompt) -> str needs { http.Call } fails { CliError } {
+    if p.issue.is_empty() { return field_text(ask_permission(s, request_body(cfg, p, .None, false))?, "id") }
+    let asked = try {
+        let thread = thread_about(s, cfg, p.issue)?
+        ask_permission(s, request_body(cfg, p, thread, true))?
+    }
+    match asked {
+        .Ok(v) => field_text(v, "id"),
+        .Err(e) => {
+            // The issue may be out of this bot's reach. The prompt still has to get through.
+            if !is_final(e) || e.exit is .Unauthenticated { fail e.clone() }
+            field_text(ask_permission(s, request_body(cfg, p, .None, false))?, "id")
+        },
+    }
+}
+
+/// Takes back request `id`. That it was decided in the meantime, or is gone, is as good.
+priv fn withdraw(s: Server, id: str, note: str) needs { http.Call } fails { CliError } {
+    let body: Map<str, str> = Map.new()
+    body.insert("note", note.clone())
+    match try s.send(.Post, "/permissions/${id}/cancel", std.json.encode<Map<str, str>>(body), .None) {
+        .Ok(_) => {},
+        .Err(e) => if !(e.exit is .Conflict | .NotFound) { fail e.clone() },
+    }
+}
+
+/// Takes back what an earlier run of this bridge left waiting, since nobody listens for its answer.
+priv fn withdraw_leftovers(s: Server, cfg: BridgeConfig) needs { http.Call } fails { CliError } {
+    for r in waiting_requests(s, cfg)? {
+        let why = field_text(r, "reason")
+        if field_text(r, "requester_id") == cfg.me && why.starts_with("From hc ") && why.contains(from_mark(cfg.host)) { withdraw(s, field_text(r, "id"), "The bridge restarted")? }
+    }
+}
+
+/// Brings the cards in line with what is blocked now.
+priv fn look(s: Server, cfg: BridgeConfig, mut st: BridgeState, json_errors: bool) needs { HcCall, http.Call, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let (blocked, away) = blocked_in(hc_json(["ls", "--json"])?)
+    let here: Set<str> = Set.new()
+    for (address, space) in blocked {
+        here.insert(address.clone())
+        // One terminal that cannot be read must not hide the others.
+        match try attend_terminal(s, cfg, mut st, address, space) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.code != "hc_failed" { fail e.clone() }
+                warn(Note.of("terminal_not_read", "cannot read ${address}: ${e.message}"), json_errors)
+            },
+        }
+    }
+    for address in st.cards.keys() {
+        // A machine out of reach says nothing about its terminals.
+        if here.contains(address) || away.contains(std.text.splitn(address, "/", 2)[0]) { continue }
+        drop_card(s, mut st, address, "Answered in the terminal")?
+    }
+}
+
+priv fn drop_card(s: Server, mut st: BridgeState, address: str, note: str) needs { http.Call, std.sys.Stdio } fails { CliError } {
+    let .Some(card) = st.cards.get_cloned(address) else { return }
+    if !card.request.is_empty() {
+        withdraw(s, card.request, note)?
+        let _ = write_job_line("${address}: cancelled ${card.request}: ${note}\n")?
+    }
+    let _ = st.cards.remove(address)
+}
+
+/// Posts what blocked terminal `address` asks, unless that was done.
+priv fn attend_terminal(s: Server, cfg: BridgeConfig, mut st: BridgeState, address: str, space: str) needs { HcCall, http.Call, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let .Some(seen) = prompt_at(address)? else { return }
+    if st.cards.get_view(address) is .Some(card) && card.prompt.id() == seen.id() {
+        if !card.request.is_empty() { return }
+        let again = match card.answered_at {
+            .Some(at) => seen.since != card.prompt.since || std.sys.Clock.now() >= at + ANSWER_GRACE * NANOS,
+            .None => seen.since != card.prompt.since,
+        }
+        if !again { return }
+    }
+    let .Some(p) = settled_prompt(address)? else { return }
+    drop_card(s, mut st, address, "The terminal asks something else now")?
+    if !in_scope(cfg, p, space) || asks_itself(s, cfg, p)? { return }
+    let id: str = match try post_prompt(s, cfg, p) {
+        .Ok(x) => x,
+        .Err(e) => {
+            if !is_final(e) || e.exit is .Unauthenticated { fail e.clone() }
+            // The server will not take this one, now or in a second.
+            warn(Note.of("prompt_not_posted", "could not post the prompt of ${address}: ${e.message}"), false)
+            ""
+        },
+    }
+    if !id.is_empty() {
+        let _ = write_job_line("${address}: asked in #${cfg.channel} as ${id}\n")?
+    }
+    st.cards.insert(address.clone(), Card { request: id, prompt: p })
+}
+
+/// Waits up to a second for a decision, and acts on those there are.
+priv fn listen_for_decisions(s: Server, cfg: BridgeConfig, mut st: BridgeState, json_errors: bool) needs { HcCall, http.Call, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let open: Vec<str> = []
+    for address in st.cards.keys() { if st.cards.get_view(address) is .Some(c) && !c.request.is_empty() { open.push(address.clone()) } }
+    if open.is_empty() {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        return
+    }
+    st.round += 1
+    let held = open[st.round % open.len()].clone()
+    if open.len() > 1 {
+        // Only one can be waited for. A request no longer among those that wait was decided.
+        let waiting: Set<str> = Set.new()
+        for r in waiting_requests(s, cfg)? { waiting.insert(field_text(r, "id")) }
+        for address in open { if address != held && st.cards.get_cloned(address) is .Some(c) && !waiting.contains(c.request) { settle_card(s, mut st, address, json_errors)? } }
+    }
+    settle_card(s, mut st, held, json_errors)?
+}
+
+/// Waits up to a second for the decision on the prompt of `address`, and carries it out.
+priv fn settle_card(s: Server, mut st: BridgeState, address: str, json_errors: bool) needs { HcCall, http.Call, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let .Some(card) = st.cards.get_cloned(address) else { return }
+    let doc = chat_doc(s.hold("/permissions/${card.request}/wait?timeout=1", 1)?)?
+    let decision = field_text(doc, "status")
+    if decision == "pending" { return }
+    // From here on the request is done, whatever becomes of the keys.
+    let id = card.request.clone()
+    card.request = ""
+    st.cards.insert(address.clone(), card.clone())
+    if !(decision is "allow_once" | "allow_session" | "deny") { return }
+    let problem = match try carry_out(card.prompt, decision, field_text(doc, "decision_note").trim()) {
+        .Ok(x) => x,
+        .Err(e) => e.message.clone(),
+    }
+    if problem.is_empty() {
+        card.answered_at = .Some(std.sys.Clock.now())
+        st.cards.insert(address.clone(), card)
+        let _ = write_job_line("${address}: ${decision} for ${id}\n")?
+        return
+    }
+    warn(Note.of("answer_not_given", "${address}: ${problem}"), json_errors)
+    // Whoever decided believes it is settled, so they have to hear that it is not.
+    let body: Map<str, std.json.Value> = Map.new()
+    body.insert("body", .Str { value: "Could not answer hc `${address}` as decided: ${problem}. Please look at the terminal." })
+    if doc.get_view("thread_id") is .Some(t) && !t.is_null() { body.insert("thread_id", t.to_owned()) }
+    match try s.send(.Post, "/chat/${field_text(doc, "channel")}/messages", std.json.encode<Map<str, std.json.Value>>(body), .None) {
+        .Ok(_) => {},
+        .Err(e) => warn(Note.of("answer_not_given", "and could not say so in the channel: ${e.message}"), json_errors),
+    }
+}
+
+/// Answers prompt `p`, if its terminal still shows it. Returns what went wrong, if anything.
+priv fn carry_out(p: Prompt, decision: str, note: str) -> str needs { HcCall, std.sys.Clock } fails { CliError } {
+    // The mark may have moved, so the keys come from the screen as it is now.
+    let .Some(now) = prompt_at(p.address)? else { return "it no longer waits for an answer" }
+    if now.id() != p.id() { return "it asks something else by now" }
+    let plan = now.dialog.plan(now.question, decision, note)
+    if !plan.problem.is_empty() { return plan.problem }
+    if !plan.keys.is_empty() {
+        let args: Vec<str> = ["keys", p.address.clone()]
+        args.append_move(plan.keys.clone())
+        let _ = hc_text(args)?
+    }
+    if plan.say.is_empty() { return "" }
+    let args: Vec<str> = ["send", p.address.clone()]
+    // With nothing pressed, the note is the answer to a prompt that is still there.
+    if plan.keys.is_empty() { args.push("--force") }
+    args.push("--")
+    args.push(plan.say.clone())
+    let why = ""
+    for _ in 0..SAY_TRIES {
+        let out = HcCall.call(args)?
+        if out.ok { return "" }
+        why = terminal_text(out.stderr).trim()
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    "the note was not typed: ${why}"
+}
+
+/// What `--dry-run` prints: each prompt, and what every decision would press.
+priv fn dry_run(cfg: BridgeConfig) -> str needs { HcCall } fails { CliError } {
+    let (blocked, _) = blocked_in(hc_json(["ls", "--json"])?)
+    let out = ""
+    for (address, space) in blocked {
+        let .Some(p) = prompt_at(address)? else { continue }
+        if !in_scope(cfg, p, space) { continue }
+        out.push("${address} ${p.agent} ${p.tool()} ${p.issue}".trim())
+        out.push("\n")
+        for line in std.text.lines(p.dialog.text) { out.push("  | ${terminal_text(line)}\n") }
+        for decision in ["allow_once", "allow_session", "deny"] {
+            let plan = p.dialog.plan(p.question, decision, "")
+            out.push("  ${decision}: ${if plan.problem.is_empty() { std.text.join(plan.keys, " ") } else { plan.problem.clone() }}\n")
+        }
+    }
+    if out.is_empty() { "nothing is blocked\n" } else { out }
+}
+
+/// Serves until a signal ends it, and then takes back what still waits.
+priv fn bridge_entry(inv: Invocation, as_json: bool) -> Reply
+    needs { HcCall, http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    if as_json { fail CliError.usage("the bridge prints plain text; run it without --json") }
+    if !inv.has("--hc") { fail CliError.usage("name what to watch: drip bridge --hc") }
+    let cfg = BridgeConfig { channel: chat_channel(inv.value("--channel") ?? "hq")?, space: inv.value("--space"), host: checkpoint_host().trim(), me: "" }
+    if inv.has("--dry-run") { return reply(dry_run(cfg)?) }
+    let json_errors = inv.has("--json-errors")
+    let s = connection(inv)?
+    cfg.me = decoded<drip.server.WhoamiDoc>(s.get("/whoami")?)?.principal
+    let _ = hc_json(["ls", "--json"])?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail CliError.of(.Failed, "io_error", "cannot watch for signals: ${e.kind}") }
+    defer signals.close() ?? ()
+    withdraw_leftovers(s, cfg)?
+    let _ = write_job_line("watching hc for prompts to ask in #${cfg.channel}\n")?
+    let st = BridgeState {}
+    let retry: u64 = 1
+    loop {
+        if (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) {
+            for address in st.cards.keys() { drop_card(s, mut st, address, "The bridge stopped")? }
+            return reply("")
+        }
+        let round = try {
+            look(s, cfg, mut st, json_errors)?
+            listen_for_decisions(s, cfg, mut st, json_errors)?
+        }
+        match round {
+            .Ok(_) => retry = 1,
+            .Err(e) => {
+                if is_final(e) { fail e.clone() }
+                // Once for each outage.
+                if retry == 1 { warn(Note.of("bridge_interrupted", "${e.message}; trying again"), json_errors) }
+                std.sys.Clock.sleep(std.time.seconds(retry.to_i64()))
+                retry = std.num.min(retry * 2, LONGEST_RETRY)
+            },
+        }
+    }
+}

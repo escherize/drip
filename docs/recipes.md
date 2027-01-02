@@ -18,6 +18,7 @@ A recipe takes one outcome and works it end to end. Each command in a recipe was
 | [Move a drip server to Fly.io](recipes/fly-deploy.md) | One always-on Fly machine serving drip over HTTPS with its database on a volume, a verified `drip backup` carried over with the same `head` and `root`, and CLI profiles switched with `drip login`. The container was run locally; the `fly` commands were not. |
 | [Discuss a change and ask a person before running a tool](recipes/chat-and-permissions.md) | A chat thread with replies, a diff and an issue made out of it, `drip chat watch` waking an agent on new activity, and `drip permit` holding a tool call until a person allows it, by hand or as a Claude Code `PreToolUse` hook. |
 | [Route a channel to a captain and keep its threads as docs](recipes/channel-captains-and-docs.md) | A bot that answers a channel when a message names nobody (`drip chat channel set --captain`), a thread handed to another agent and back, `drip captain` running a command for each message routed to it, and a thread saved as a doc that `drip docs` and `/docs` read and change. |
+| [Answer blocked agents in hc terminals from chat](recipes/hc-permission-bridge.md) | `drip bridge --hc` kept running by systemd or launchd with a scoped bot: prompts and questions of Claude Code, Codex and Antigravity become permission cards, your answer is pressed in the terminal, and a card is cancelled when you answer there. |
 
 ## Recover a worker after a crash
 

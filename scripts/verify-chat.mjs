@@ -46,7 +46,8 @@ const start = (token, argv, input = '') => {
   const p = spawn(bin, argv, { cwd: work, env: { ...clean, DRIP_URL: base, DRIP_TOKEN: token }, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '', err = '';
   p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { err += d; });
-  p.stdin.end(input);
+  // A command that reads no input may be gone before this is written.
+  p.stdin.on('error', () => {}); p.stdin.end(input);
   return { done: new Promise(r => p.once('exit', () => { const at = performance.now(); p.once('close', code => r({ code, out, err, at })); })) };
 };
 const drip = async (token, argv, input) => {
@@ -257,6 +258,29 @@ try {
     ok(`the card came ${Math.round(live)}ms after drip permit began; '${button}' ended it with ${code} after ${Math.round(took)}ms`);
   };
   await press('Allow once', 0); await press('Allow for session', 0); await press('Deny', 2);
+  // A note goes along with the answer, and Enter in it decides nothing.
+  const noted = start(agent, ['permit', '--tool', 'Bash', '--cmd', PUSH, '--channel', 'hq', '--timeout', '30', '--json']);
+  await card.waitFor();
+  const note = card.getByRole('textbox', { name: 'Note or answer' });
+  await note.fill('use a branch'); await note.press('Enter');
+  await drip(agent, ['chat', 'say', 'hq', 'Still here']);
+  await p.locator('.chat-row', { hasText: 'Still here' }).waitFor();
+  assert.equal(await note.inputValue(), 'use a branch\n', 'Enter is a new line, and no answer');
+  await shot(p, 'permission-note');
+  await card.getByRole('button', { name: 'Deny', exact: true }).click();
+  const why = await noted.done;
+  assert.equal(why.code, 2); assert.equal(JSON.parse(why.out).decision_note, 'use a branch');
+  ok('a note stays while the chat moves on, Enter in it decides nothing, and Deny sends it');
+  // Whoever asked may take it back, and then the card folds into a line.
+  const given = start(agent, ['permit', '--tool', 'Bash', '--cmd', PUSH, '--channel', 'hq', '--timeout', '30']);
+  await card.waitFor();
+  const [held] = await json(root, ['permit', 'ls', '--channel', 'hq']);
+  const back = await fetch(`${base}/api/v1/permissions/${held.id}/cancel`, { method: 'POST', headers: { Authorization: `Bearer ${agent}`, 'Content-Type': 'application/json' }, body: '{"note":"Answered in the terminal"}' });
+  assert.equal(back.status, 200);
+  await card.waitFor({ state: 'detached' });
+  await p.locator('.chat-tool', { hasText: 'Bash cancelled by' }).waitFor();
+  assert.equal((await given.done).code, 2);
+  ok('a request that is taken back leaves the page at once');
   const hook = start(agent, ['permit', '--hook', '--channel', 'hq', '--timeout', '30'], JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: PUSH }, cwd: '/repo' }));
   await card.waitFor(); await card.getByRole('button', { name: 'Allow once' }).click();
   const answer = await hook.done;
