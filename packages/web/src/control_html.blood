@@ -4,6 +4,9 @@ namespace drip.web
 // what, what can be taken next, and what was finished lately. An issue is in one of the last three at
 // most: a live lease makes it work, and only what is open and free is ready.
 //
+// Work in review does not need a person by itself: a verifier or whoever integrates it takes it from
+// there. It stands in a quiet list of its own, unless its `needs-human` label asks for a person.
+//
 // `control_of` decides all of it from the state, the events the reader may see and the time. The
 // page draws its answer, and the script asks for the page again when the pulse says that something
 // changed. So there is one set of rules, and a scoped reader sees what a fresh load would show.
@@ -22,6 +25,9 @@ pub const RECENT_FOR: u64 = 3600
 
 /// How many roots and how many ready issues the page lists before it only counts the rest.
 pub const CONTROL_LISTED: u64 = 12
+
+/// The label that asks for a person's review: bare, or with any value but `false`, `0` and `no`.
+priv const NEEDS_HUMAN: str = "needs-human"
 
 /// How many finished issues stand in the open. The others are all there too, folded away.
 priv const CONTROL_FINISHED: u64 = 10
@@ -87,9 +93,10 @@ pub enum NeedReason {
     VerdictFailed
     /// A lease about to run out, not renewed since half of its term was left.
     LeaseEnding
-    /// An open `in-review` `verify=N` node awaiting independent verdicts.
+    /// An open `in-review` `verify=N` node awaiting independent verdicts, labeled `needs-human`.
     Verify
-    /// In review, and nobody holds it. `Need.proof` is absent while it has no `proof@1`.
+    /// In review and labeled `needs-human`, and nobody holds it. `Need.proof` is absent while it has
+    /// no `proof@1`.
     Review
 }
 
@@ -104,18 +111,26 @@ priv fn NeedReason.rank(r: NeedReason) -> u64 {
     }
 }
 
+/// Whether `n` is labeled as one that a person must look at.
+priv fn wants_human(n: drip.state.Node) -> bool {
+    match n.label(NEEDS_HUMAN) {
+        .Some(v) => v != "false" && v != "0" && v != "no",
+        .None => false,
+    }
+}
+
 /// Why issue `n` waits for a person's judgement, if it does; `claimed` is whether somebody holds it.
 /// The control room and the index of streams both count by this, so their numbers agree.
 priv fn judgement_due(st: drip.state.WorldState, n: drip.state.Node, claimed: bool, now: u64) -> Option<NeedReason> {
     if n.is_closed() { return .None }
     if n.is_gate() { return if st.is_awaiting(n.key) { .Some(.Decision) } else { .None } }
-    let in_review: bool = drip.state.is_review_status(n.status())
+    let asked: bool = drip.state.is_review_status(n.status()) && wants_human(n)
     if n.verify_required() >= 1 {
         let vs = st.verdict_standing(n.key, now)
         if !vs.failed.is_empty() { return .Some(.VerdictFailed) }
-        if in_review && !vs.satisfied { return .Some(.Verify) }
+        if asked && !vs.satisfied { return .Some(.Verify) }
     }
-    if in_review && !claimed { .Some(.Review) } else { .None }
+    if asked && !claimed { .Some(.Review) } else { .None }
 }
 
 /// One issue that needs a person.
@@ -142,6 +157,22 @@ pub struct Need {
     /// Whether this issue lies on the critical path of visible open `blocks` chains.
     pub critical: bool = false
 }
+
+/// An issue in review that nobody holds and that asks for no person: it waits for its verifiers, or
+/// for whoever integrates it.
+pub struct Reviewing {
+    pub key: drip.domain.NodeKey
+    /// Since when: the newest proof was posted, or without one the issue came into review.
+    pub since: u64
+    /// Whether it has a `proof@1`.
+    pub proof: bool
+    /// How many independent verdicts passed, of how many it needs; `0` of `0` if it needs none.
+    pub passed: u64
+    pub required: u64
+}
+
+/// Whether nothing but the integration is left: there is a proof, and every verdict it needs.
+priv fn Reviewing.settled(x: Reviewing) -> bool { x.proof && x.passed >= x.required }
 
 /// A live lease, and the last thing its holder did on the issue under it.
 pub struct Working {
@@ -183,6 +214,8 @@ pub struct Control {
     pub needs: Vec<Need>
     /// Longest held first.
     pub working: Vec<Working>
+    /// What can be integrated first, then the longest waiting. None of them needs a person.
+    pub reviewing: Vec<Reviewing>
     /// In the order in which `drip claim --ready` takes them: the most urgent first, then the oldest.
     pub ready: Vec<Ready>
     /// Newest first.
@@ -221,6 +254,7 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
     let next: u64 = std.u64.MAX
     let needs: Vec<Need> = []
     let working: Vec<Working> = []
+    let reviewing: Vec<Reviewing> = []
     let ready: Vec<Ready> = []
     let finished: Vec<Finished> = []
     for k in st.undecided_gates() {
@@ -254,7 +288,11 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
             needs.push(judgement_need(st, events, log, n, reason, now))
             continue
         }
-        if drip.state.is_review_status(n.status()) { continue }
+        if drip.state.is_review_status(n.status()) {
+            // Under a lease it is among the running work.
+            if !leases.contains(n.key) { reviewing.push(reviewing_of(st, log, n, now)) }
+            continue
+        }
         if !st.is_ready(n.key, now) { continue }
         let unlock: Option<Unlock> = .None
         if unlock_of(st, log, n) is .Some(u) && now < u.at + RECENT_FOR {
@@ -299,10 +337,14 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
         if by_time != Ordering.Equal { by_time } else { a.key.as_str().cmp(b.key.as_str()) }
     }
     working.sort_by { a, b => a.claim.fence.cmp(b.claim.fence) }
+    reviewing.sort_by { a, b =>
+        if a.settled() != b.settled() { return if a.settled() { Ordering.Less } else { Ordering.Greater } }
+        if a.since != b.since { a.since.cmp(b.since) } else { a.key.as_str().cmp(b.key.as_str()) }
+    }
     // Issues come oldest first, and the sort keeps that among equals.
     ready.sort_by { a, b => a.rank.cmp(b.rank) }
     finished.sort_by { a, b => if a.at != b.at { b.at.cmp(a.at) } else { a.key.as_str().cmp(b.key.as_str()) } }
-    Control { needs, working, ready, finished, next: if next == std.u64.MAX { .None } else { .Some(next) } }
+    Control { needs, working, reviewing, ready, finished, next: if next == std.u64.MAX { .None } else { .Some(next) } }
 }
 
 /// `c` with what holders say of themselves: one who is blocked needs a person before anything else
@@ -324,6 +366,7 @@ pub fn Control.only(c: Control, stream: drip.domain.StreamKey) -> Control {
     Control {
         needs: [x.clone() for x in c.needs if x.key.stream() == stream],
         working: [x.clone() for x in c.working if x.claim.node.stream() == stream],
+        reviewing: [x.clone() for x in c.reviewing if x.key.stream() == stream],
         ready: [x.clone() for x in c.ready if x.key.stream() == stream],
         finished: [x.clone() for x in c.finished if x.key.stream() == stream],
         next: c.next,
@@ -484,6 +527,15 @@ priv fn judgement_need(st: drip.state.WorldState, events: [drip.event.LogEvent],
     out
 }
 
+priv fn reviewing_of(st: drip.state.WorldState, log: Trail, n: drip.state.Node, now: u64) -> Reviewing {
+    let vs = st.verdict_standing(n.key, now)
+    let (since, proof): (u64, bool) = match newest_proof(st, n.key) {
+        .Some(p) => (p.at, true),
+        .None => (if log.reviewed.get_cloned(n.key) is .Some((_, at)) { at } else { n.updated_at }, false),
+    }
+    Reviewing { key: n.key.clone(), since, proof, passed: vs.passed.len(), required: vs.required }
+}
+
 priv fn newest_proof(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Option<drip.state.Block> {
     let out: Option<drip.state.Block> = .None
     for bl in st.blocks_of(k) { if bl.schema.as_str() == "proof@1" { out = .Some(bl.clone()) } }
@@ -528,7 +580,7 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     let seen = (try drip.ocap.resolve(st, v.cap, 0)).ok()
     let all: Control = match seen {
         .Some(e) => control_of(st, events, e.scope, away, now).heard(v.live),
-        .None => Control { needs: [], working: [], ready: [], finished: [], next: .None },
+        .None => Control { needs: [], working: [], reviewing: [], ready: [], finished: [], next: .None },
     }
     let c: Control = match stream {
         .Some(s) => all.only(s),
@@ -577,6 +629,9 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     let may_write: bool = allows(grant_of(st, v), .Write)
     for x in c.working { working_item(mut b, st, blobs, v, x, may_write, now) }
     control_close(mut b, 0)
+    control_open(mut b, "reviewing", "In review", c.reviewing.len(), "Nothing is in review.")
+    for i in 0..std.num.min(c.reviewing.len(), CONTROL_LISTED) { reviewing_item(mut b, st, c.reviewing[i], now) }
+    control_close(mut b, c.reviewing.len())
     control_open(mut b, "roots", "Milestones & roots", roots.len(), "No milestone is open, and no issue stands alone and ready.")
     for i in 0..std.num.min(roots.len(), CONTROL_LISTED) { root_item(mut b, st, roots[i]) }
     control_close(mut b, roots.len())
@@ -773,12 +828,14 @@ priv fn control_stream_chip(mut b: HtmlBuf, href: str, s: drip.state.StreamInfo,
 /// The `id` of the heading of a list, which the counts on top lead to.
 priv fn control_anchor(id: str) -> str { if id == "finished" { "finished" } else { "ctl-${id}" } }
 
-/// Opens one of the lists. Its line for when it is empty is always there, for the script.
+/// Opens one of the lists. Its line for when it is empty is always there, for the script. What is in
+/// review is only worth a place while there is some, so that list is hidden when it is empty.
 priv fn control_open(mut b: HtmlBuf, id: str, title: str, n: u64, empty: str) {
     b.open("section")
     b.attr("class", "ctl-part ctl-part--${id}")
     b.attr("data-ctl", id)
     b.attr("aria-labelledby", control_anchor(id))
+    if n == 0 && id == "reviewing" { b.flag("hidden") }
     b.open("h2")
     b.attr("class", "ctl-head")
     b.attr("id", control_anchor(id))
@@ -1278,6 +1335,22 @@ priv fn working_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.even
     b.close("li")
 }
 
+/// An issue in review that asks nothing of the reader: what it is, and how far its proof has come.
+priv fn reviewing_item(mut b: HtmlBuf, st: drip.state.WorldState, x: Reviewing, now: u64) {
+    b.open("li")
+    b.attr("class", "ctl-item ctl-reviewing")
+    b.attr("data-ctl-id", "reviewing:${x.key.as_str()}")
+    control_link_open(mut b, st, x.key, node_path(x.key))
+    b.close("a")
+    b.open("span")
+    b.attr("class", "ctl-reviewing-how")
+    if x.required > 0 { b.text("${x.passed}/${x.required} verified · ") }
+    b.text(if x.proof { "proof " } else { "no proof yet · " })
+    control_time(mut b, "ago", x.since, now)
+    b.close("span")
+    b.close("li")
+}
+
 /// A way into the graph: the issue, how far the work below it is, and its own graph one press away.
 priv fn root_item(mut b: HtmlBuf, st: drip.state.WorldState, x: Root) {
     b.open("li")
@@ -1463,6 +1536,7 @@ function carry(old,el){
   else{el.querySelector('.ctl-said').textContent='This changed while you had it open. Look again before you decide.';}
 }
 function merge(part,fresh){
+  part.hidden=fresh.hidden;
   var lists=all('.ctl-list',part),have=new Map(),on=document.activeElement,mine=part.contains(on),lost=false;
   ['[data-ctl-count]','[data-ctl-empty]','[data-ctl-more]'].forEach(function(sel){
     var a=part.querySelector(sel),b=fresh.querySelector(sel);put(a,b.textContent);a.hidden=b.hidden;
@@ -1698,8 +1772,9 @@ pub fn control_css() -> str {
 .ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:start;gap:var(--s-5)}
 .ctl-col{display:flex;flex-direction:column;gap:var(--s-5);min-width:0}
 .ctl-part{min-width:0}
-@media (min-width:1081px){.ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden])){grid-template-rows:repeat(4,auto) 1fr}.ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden]))>.ctl-col{display:contents}
-  .ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden])) .ctl-part{grid-column:2}.ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden])) .ctl-part--needs{grid-area:1/1/6}}
+.ctl-part[hidden]{display:none}
+@media (min-width:1081px){.ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden])){grid-template-rows:repeat(5,auto) 1fr}.ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden]))>.ctl-col{display:contents}
+  .ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden])) .ctl-part{grid-column:2}.ctl:has(.ctl-part--needs [data-ctl-count]:not([hidden])) .ctl-part--needs{grid-area:1/1/7}}
 .ctl-part:is(.ctl-part--needs,.ctl-part--working,.ctl-part--finished):has([data-ctl-empty]:not([hidden])){display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--s-3)}
 .ctl-part:is(.ctl-part--needs,.ctl-part--working,.ctl-part--finished):has([data-ctl-empty]:not([hidden]))>.ctl-head{margin-bottom:0;color:var(--text-2);font-weight:500}
 .ctl-part:is(.ctl-part--needs,.ctl-part--working,.ctl-part--finished):has([data-ctl-empty]:not([hidden]))>ul{flex-basis:100%}
@@ -1743,6 +1818,8 @@ pub fn control_css() -> str {
 .ctl-dag{grid-area:1/2/span 2;border-color:color-mix(in srgb,var(--cyan) 42%,transparent);background:var(--cyan-wash);color:var(--cyan);font-weight:600;white-space:nowrap}
 .ctl-dag:hover{border-color:var(--cyan)}
 .ctl-item.ctl-done{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:var(--s-1) var(--s-3);padding:var(--s-2) var(--s-3)}
+.ctl-item.ctl-reviewing{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:var(--s-1) var(--s-3);padding:var(--s-2) var(--s-3);background:none}
+.ctl-reviewing-how{color:var(--muted);font:500 var(--fs-1)/1.4 var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ctl-done-at{color:var(--muted);font:500 var(--fs-1)/1.4 var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ctl-done-of{grid-column:1/-1;display:flex;align-items:center;gap:var(--s-2);min-width:0}
 .ctl-done-of>*{flex:none}
@@ -1792,6 +1869,7 @@ pub fn control_css() -> str {
   .ctl-digest{align-self:center;gap:0 10px;margin:0;font-size:var(--fs-1);line-height:1.35}.ctl-digest b{font-size:var(--fs-2);line-height:1.25}
   .ctl-away-do>.chips{grid-row:2;grid-column:1/-1;flex-wrap:nowrap}.ctl-away-do .chip{flex:1 1 auto}
   .ctl-away-do :is(.chip,.btn){height:30px;padding:0 6px;justify-content:center;font-size:var(--fs-0)}.ctl-away-do>.btn{padding:0 10px}
+  .ctl-item.ctl-reviewing{grid-template-columns:minmax(0,1fr)}
   .ctl-form .btn-row .btn{flex:1;justify-content:center}
   .ctl-form .textarea{font-size:16px}}
 @media (prefers-reduced-motion:no-preference){html:has(.ctl){scroll-behavior:smooth}}
