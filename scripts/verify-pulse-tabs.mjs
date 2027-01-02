@@ -81,7 +81,7 @@ try {
     c.on('page', q => q.on('pageerror', e => errors.push(e.message)));
     await c.addInitScript(() => {
       window.seen = []; window.opened = []; window.links = [];
-      window.addEventListener('drip:pulse', e => window.seen.push({ type: e.detail.type, id: e.detail.id, gap: e.detail.gap, about: e.detail.data.about }));
+      window.addEventListener('drip:pulse', e => window.seen.push({ type: e.detail.type, id: e.detail.id, gap: e.detail.gap, kind: e.detail.data.kind, about: e.detail.data.about }));
       window.addEventListener('drip:pulse-link', e => window.links.push(e.detail.name));
       const Real = window.EventSource;
       window.EventSource = class extends Real { constructor(url) { super(url); window.opened.push(this); } };
@@ -107,12 +107,13 @@ try {
     if (at === '/agents') return !!document.querySelector(`[data-hold="${k}"]`);
     return [...document.querySelectorAll('[data-control] a')].some(a => a.getAttribute('href').startsWith(`/n/${k}`) && a.closest('[data-ctl-id]'));
   }, key);
-  /// Claims `key`: every tab must draw it, hear of it once, and still be the page it was.
+  /// Claims `key`: every tab must draw it, hear of the lease once (the claim also moves the issue to
+  /// in-progress, which is an event of its own), and still be the page it was.
   const reaches = async (tabs, key) => {
     await claim(key);
     const took = await until(`${key} shows on all ${tabs.length} tabs`, 5000, async () => (await Promise.all(tabs.map(p => shows(p, key)))).every(Boolean));
     for (const p of tabs) {
-      const x = await p.evaluate(k => ({ same: window.unloaded === false, times: window.seen.filter(e => e.about === k && e.type === 'pulse').length, ids: window.seen.filter(e => e.id).map(e => Number(e.id)), gaps: window.seen.filter(e => e.gap).length }), key);
+      const x = await p.evaluate(k => ({ same: window.unloaded === false, times: window.seen.filter(e => e.about === k && e.type === 'pulse' && e.kind === 'ClaimAcquired').length, ids: window.seen.filter(e => e.id).map(e => Number(e.id)), gaps: window.seen.filter(e => e.gap).length }), key);
       assert(x.same, `${p.url()} was reloaded`);
       assert.equal(x.times, 1, `${p.url()} heard of ${key} ${x.times} times`);
       assert.equal(x.gaps, 0, `${p.url()} was told of a gap`);
@@ -216,7 +217,7 @@ try {
 
   // Sign out, then in as another session, in a tab of its own.
   const other = await open(c, '/s/REL/list');
-  await Promise.all([other.waitForURL(`${base}/`), other.click('.signout')]);
+  await Promise.all([other.waitForURL(`${base}/`), other.locator('.signout:visible').click()]);
   await until('all tabs are offline', 25000, async () => (await Promise.all(tabs.map(p => p.evaluate(() => window.links.at(-1) === 'off' && window.seen.at(-1).type === 'refused')))).every(Boolean));
   assert.equal(streams.size, 0);
   ok('a sign-out reaches every tab, and no stream is left');
