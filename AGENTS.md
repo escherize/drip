@@ -27,6 +27,17 @@ Core rules for every contributor and spawned agent:
 8. **Reversible Recommended Choices:** When a choice is reversible and has a clear recommendation, take it and report what you did. Only stop to ask Bryan about destructive actions (e.g., deleting files or data) or product decisions he has not made yet. While any question is open, keep executing all independent work that does not depend on the answer.
 9. **Release Order:** Push `main` first, wait for the `check` workflow to pass green on `main`, and only then create and push the release tag (`push main` → wait for `check` green → tag & push tag).
 
+## Filing work
+
+Split the work when you file it, before any worker starts:
+
+- **One deliverable per issue.** If a description lists several things that could be reviewed, merged or sent back on their own, it is a milestone: file a parent issue, and one child for each (`drip new "Title" --stream DRIP --parent KEY --body - < body.md`, or all at once with `drip new --file plan.json --dry-run` first).
+- **Parallel by default.** Children run at the same time unless one needs the result of another. Add a `blocks` edge only then, and not to put them in a preferred order.
+- **Each child names the files it owns**, tests and verification scripts included. Two children that must edit the same file are one issue, or one blocks the other.
+- **Dispatch children, never the milestone.** Each gets its own worker, branch, proof and review. The parent closes once all of them have.
+
+A bundle that is already being built is finished as it is; split the next one.
+
 ## Launching workers
 
 An HQ or any other session that hands an issue to a worker MUST start it with:
