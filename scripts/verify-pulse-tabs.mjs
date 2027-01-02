@@ -163,6 +163,11 @@ try {
 
   // A tab that was away gets what it missed, with a snapshot before it and no reload.
   const away = tabs.find(p => p.url().endsWith('/dag')), rest = tabs.filter(p => p !== away);
+  // Its graph asks for the page again up to 3.4s after a claim. A tab in the cache is frozen, but this one
+  // only says so, and would draw the next claim by itself. So let what is due come first.
+  let asked = Date.now();
+  away.on('request', q => { if (q.resourceType() === 'fetch' && q.url().includes('/dag')) asked = Date.now(); });
+  await until('the graph is at rest', 15000, async () => Date.now() - asked > 4000);
   await away.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
   await settled(rest);
   await claim(keys[4]);
