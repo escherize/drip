@@ -94,13 +94,14 @@ drip link FROM TO                                          # FROM blocks TO (--k
 # Claim, work, prove, and hand off
 drip claim --ready --under KEY --wait 10m                  # atomically take highest-priority ready issue (exits 5 if none)
 drip claim KEY --fence N --ttl 2h                          # renew an active lease before expiry
-drip run KEY -- make test                                  # hold and auto-renew a lease while CMD runs
+drip run KEY -- make test                                  # hold a lease while CMD runs as a fresh leaf bot (--same-identity: as you)
 drip note KEY finding@1 "Path: src/foo.rs ..." --fence N   # fenced blocks: finding@1, proof@1, handoff@1, body@1
 drip note KEY "Steering note"                              # comment@1 and decision@1 need no fence while claimed
 drip attach-file KEY trace.log --fence N                   # attach png/jpg/webp/gif/txt/log/md/json (<= 5 MiB)
-drip edit KEY --status in-review --fence N                 # park in in-review before release so another worker won't grab it
-drip release KEY --fence N                                 # release lease without closing
+drip release KEY --status in-review --fence N              # hand off for review and release in one call (--note - adds a handoff@1)
+drip release KEY --fence N                                 # release lease without closing: the issue is ready again
 drip done KEY --fence N                                    # close claimed issue and unblock dependents
+drip runner --all-streams --target HOST                    # start a worker for each Run press (--stream S repeats; --repo S=PATH)
 
 # Independent verification, gates, wakeups, scoped bots, audit, and replay
 drip new "Harden HMAC" --parent KEY --verify               # require an independent verifier (--verifiers N for oracle + reviewers)
@@ -123,6 +124,8 @@ drip doc --near src/auth                                   # find recorded traps
 ```
 
 In a browser, `/control` shows pending gates, expiring leases, and active workers live; `/s/STREAM/dag?at=SEQ`, `/n/KEY?at=SEQ` and `GET /api/v1/replay?at=SEQ` rewind the workspace to any event.
+
+Inside `drip run`, `edit`, `note`, `attach-file`, `release` and `done` take `KEY` from `$DRIP_NODE` when it is left out or `.`, and `--fence` from `$DRIP_FENCE` when `KEY` is that issue. So a worker can write `drip note proof@1 -` and `drip release --status in-review`.
 
 Pass `--json` (stdout) and `--json-errors` (stderr) in scripts. When stderr prints `hint: ...` (or JSON `"hint"`), follow it before guessing.
 

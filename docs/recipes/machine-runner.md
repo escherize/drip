@@ -1,6 +1,6 @@
 # Start workers on a machine from the Run button
 
-**You end up with** a machine that starts a coding agent on an issue when a person presses **▶ Run** on its page. `drip runner --daemon` keeps that going as a service, with a bot of its own that can touch one stream only. It works in any git repository and needs only `drip`, `git` and a coding agent.
+**You end up with** a machine that starts a coding agent on an issue when a person presses **▶ Run** on its page. `drip runner --daemon` keeps that going as a service, with a bot of its own that can touch only the streams you name. It works in any git repository and needs only `drip`, `git` and a coding agent.
 
 See also: [Recipes](../recipes.md), [parallel worktrees](parallel-worktrees.md), `drip runner --help`.
 
@@ -30,7 +30,7 @@ The runner comments on the issue: `Launched claude on my-laptop (dispatch #812)`
 
 It launches a dispatch only if a **person** wrote it, it names this machine or `any`, and the issue is open, unclaimed and not a gate. It launches each one at most once, also when several runners hear it. It ignores whatever was asked while it was not running: press Run again.
 
-**Anyone who can write to the stream as a person can start an agent on this machine, with a brief of their choice.** Nobody is there to ask, so the agent runs without permission prompts, and a worktree is no sandbox: it can do what your user can. Limit the stream to people you would give a shell.
+**Anyone who can write to the stream as a person can start an agent on this machine, with a brief of their choice.** Nobody is there to ask, so the agent runs without permission prompts, and a worktree is no sandbox: it can do what your user can. Limit the streams it serves to people you would give a shell.
 
 ## Before you start
 
@@ -78,11 +78,12 @@ drip --profile my-laptop-runner runner --stream ENG --target my-laptop --daemon
 
 This writes and starts a user service: the systemd unit `~/.config/systemd/user/drip-runner.service`, or the launchd agent `~/Library/LaunchAgents/com.escherize.drip.runner.plist`. Add `--dry-run` to see the file and the commands first. The service:
 
-- works in the repository you called it in
+- works in the repository you called it in, and in those of `--repo`
+- serves the streams you named, or all of them with `--all-streams`
 - acts as the profile you named, else your default one. It never holds a token, so one from `--token` or `DRIP_TOKEN` is refused
 - has the `PATH` you have now. Run the command again after you install a harness somewhere new. Other variables, such as API keys, are not taken over: sign the harness in instead
 
-There is one runner service per user. Running the command again replaces it, and keeps the old file as `.bak`.
+There is one runner service per user, so name all its streams in one command. Running the command again replaces it, and keeps the old file as `.bak`.
 
 | | Linux | macOS |
 |---|---|---|
@@ -91,6 +92,18 @@ There is one runner service per user. Running the command again replaces it, and
 | Remove it | `drip runner --daemon --uninstall` | `drip runner --daemon --uninstall` |
 
 The log says why a dispatch was skipped.
+
+## Serve several streams
+
+One runner can serve more than one stream. Give `--stream` again for each, and say with `--repo` where the workers of a stream are to work, if not in the repository the runner is started in:
+
+```sh
+drip --profile my-laptop-runner runner --stream ENG --stream OPS --repo OPS=$HOME/src/ops --target my-laptop
+```
+
+`--all-streams` serves every stream that the bot reaches, also those created later. `--repo` may be given once for each stream.
+
+The bot must cover them all. Spawn it with `--stream ENG --stream OPS`, or without `--stream` for everything you can reach yourself. `/settings` also makes such a token, for one stream or for **All streams (\*)**. The issue page warns next to **▶ Run** when no live bot could start a worker on the issue.
 
 ## See workers in a terminal
 
@@ -116,4 +129,4 @@ CMD KEY [--hc] --harness NAME [--profile NAME] [--url URL] [--prompt-file PATH]
 | `ENG-7 has no description` | Describe the issue, or write a brief. |
 | `there is no claude on the runner's PATH` | Install it, then run the `--daemon` command again from a terminal where it works. |
 | `the worker ended with status …` | It ended within three seconds. Read its log in `~/.local/state/drip/runner/`. |
-| nothing | The dispatch was added before the runner started, or is in another stream. |
+| nothing | The dispatch was added before the runner started, or is in a stream that the runner does not serve: add `--stream`, or use `--all-streams`. |
