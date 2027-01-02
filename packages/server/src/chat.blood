@@ -12,6 +12,9 @@
 ///   issue, and see no list of a channel. Promoting a thread is the one way from here into the
 /// log, and it runs the kernel's own command with the caller's authority.
 ///
+/// Who is to answer a message is worked out as it is said (`floor.blood`), and the docs beside the chat
+/// have a file of their own (`docs.blood`).
+///
 /// What is said goes out at once as `chat` and `permission` events of `/pulse/stream`. They are kept
 /// in memory only while somebody listens; whoever connects reads what came before from the API.
 namespace drip.server
@@ -48,9 +51,11 @@ priv const CHAT_LAG: u64 = 200
 pub enum ChatOp {
     Channels
     CreateChannel
+    PatchChannel
     Messages
     Say
     Promote
+    PatchThread
     Diff
     PutDiff
     Permissions
@@ -74,6 +79,8 @@ pub struct ChannelDoc {
     pub last_message_id: u64
     pub last_message_at: Option<str>
     pub pending_permissions: u64
+    /// Its captain: the name of the agent that is to answer a person when nobody else is addressed.
+    pub default_agent: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -82,6 +89,23 @@ pub struct ChannelBody {
     pub slug: str
     pub title: str = ""
     pub stream_key: Option<str> = .None
+}
+
+/// What to change; what is left out stays.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChannelPatch {
+    /// Empty for none of its own.
+    pub title: Option<str> = .None
+    /// The name or handle of somebody live; empty for no captain.
+    pub default_agent: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ThreadPatch {
+    /// The name or handle of somebody live; empty hands the floor back to the captain.
+    pub thread_owner: Option<str> = .None
 }
 
 /// A message; also the data of a `chat` event.
@@ -105,6 +129,11 @@ pub struct ChatMessageDoc {
     pub last_reply_at: Option<str> = .None
     /// How many permission requests of its thread wait for a person.
     pub pending_permissions: u64 = 0
+    /// On the root of a thread: who was given the floor in it.
+    pub thread_owner: Option<str> = .None
+    /// The names of those who are to answer it. Worked out once, as it is said, and the same wherever it
+    /// is read later. Only an event that tells of an old message anew has none.
+    pub route_to: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -180,6 +209,7 @@ priv struct ChatBeat {
 priv enum ChatNews {
     Said(drip.store.ChatMessage)
     Asked(drip.store.PermissionRequest)
+    Wrote(DocNews)
 }
 
 /// What Plane B keeps between requests. None of it outlives the process.
@@ -203,7 +233,11 @@ pub fn ChatState.start(x: ChatState) -> u64 { x.base }
 
 /// Has every open stream tell `b`. Without one there is nobody to keep it for.
 pub fn ServerState.chat_beat(mut s: ServerState, x: Channel, issues: Vec<str>, move news: ChatNews) {
-    s.chat.beats.push_back(ChatBeat { stream: x.stream.clone(), issues: issues.clone(), news })
+    s.keep_beat(ChatBeat { stream: x.stream.clone(), issues: issues.clone(), news })
+}
+
+pub fn ServerState.keep_beat(mut s: ServerState, move b: ChatBeat) {
+    s.chat.beats.push_back(b)
     let most: u64 = if s.pulse.flights.is_empty() { 0 } else { CHAT_LAG }
     while s.chat.beats.len() > most {
         let _ = s.chat.beats.pop_front()
@@ -215,10 +249,16 @@ pub fn ServerState.chat_beat(mut s: ServerState, x: Channel, issues: Vec<str>, m
 pub fn ServerState.draw_chat(s: ServerState, eff: drip.ocap.Effective, n: u64, mut out: std.bytes.Bytes) {
     let .Some(b) = s.chat.beats.get(n - s.chat.base) else { return }
     let st = s.engine.state()
+    if b.news is .Wrote(x) {
+        // A subtree reads the docs of its stream, though not the channel.
+        if x.seen_by(st, eff.scope) is .Some(d) { http.sse_event(mut out, "doc", "", std.json.encode<DocBeat>(d)) }
+        return
+    }
     if !reaches(st, eff.scope, b.stream, b.issues) { return }
     match b.news {
         .Said(m) => http.sse_event(mut out, "chat", "", std.json.encode<ChatMessageDoc>(message_doc(st, eff, m, drip.store.ThreadStats {}))),
         .Asked(p) => http.sse_event(mut out, "permission", "", std.json.encode<PermissionDoc>(permission_doc(st, eff, p))),
+        .Wrote(_) => {},
     }
 }
 
@@ -232,6 +272,8 @@ pub struct Channel {
     pub title: str
     /// The stream it belongs to; without one it belongs to the whole workspace.
     pub stream: Option<drip.domain.StreamKey>
+    /// Its captain, as in `ChannelDoc`.
+    pub default_agent: Option<str> = .None
 }
 
 /// Whether `scope` covers a channel that belongs to `stream`.
@@ -290,7 +332,7 @@ priv fn created(x: drip.store.ChatChannel) -> Channel fails { ApiError } {
         .Some(raw) => .Some(stream_key(raw)?),
         .None => .None,
     }
-    Channel { slug: x.slug.clone(), title: x.title.clone(), stream }
+    Channel { slug: x.slug.clone(), title: x.title.clone(), stream, default_agent: x.default_agent.clone() }
 }
 
 priv fn hq() -> Channel { Channel { slug: HQ, title: "Whole workspace", stream: .None } }
@@ -302,18 +344,33 @@ priv fn ServerState.stream_called(s: ServerState, slug: str) -> Option<drip.doma
     .Some(k)
 }
 
-/// The channel `slug`, whoever may see it. One that was created comes before the one of a stream:
-/// otherwise a stream created later under the same name would open it to all who may read that stream.
-pub fn ServerState.find_channel(s: ServerState, slug: str) -> Option<Channel> needs { drip.store.Chat } fails { ApiError } {
+/// The channel `slug` that is there without anybody creating it: `#hq`, or the one of a stream.
+priv fn ServerState.built_in(s: ServerState, slug: str) -> Option<Channel> {
     if slug == HQ { return .Some(hq()) }
-    let found = drip.store.Chat.channel(slug) catch { e => fail from_store(e) }
-    if found is .Some(x) { return .Some(created(x)?) }
     let .Some(k) = s.stream_called(slug) else { return .None }
     let title = match s.engine.state().stream(k) {
         .Some(x) => x.title.clone(),
         .None => "",
     }
     .Some(Channel { slug: slug.clone(), title, stream: .Some(k) })
+}
+
+/// The channel in row `x`, and whether that only holds the settings of a built-in one.
+priv fn ServerState.stored(s: ServerState, x: drip.store.ChatChannel) -> (Channel, bool) fails { ApiError } {
+    let out = created(x)?
+    let .Some(b) = s.built_in(x.slug) else { return (out, false) }
+    if b.stream != out.stream { return (out, false) }
+    if out.title.is_empty() { out.title = b.title.clone() }
+    (out, true)
+}
+
+/// The channel `slug`, whoever may see it. One that was created comes before the one of a stream:
+/// otherwise a stream created later under the same name would open it to all who may read that stream.
+pub fn ServerState.find_channel(s: ServerState, slug: str) -> Option<Channel> needs { drip.store.Chat } fails { ApiError } {
+    let found = drip.store.Chat.channel(slug) catch { e => fail from_store(e) }
+    let .Some(x) = found else { return s.built_in(slug) }
+    let (out, _) = s.stored(x)?
+    .Some(out)
 }
 
 /// The channels that `c` may read all of.
@@ -323,20 +380,26 @@ pub fn ServerState.channels_for(s: ServerState, c: Caller) -> Vec<Channel> needs
 
 /// Every channel: `#hq`, the created ones, and those of the other streams.
 priv fn ServerState.all_channels(s: ServerState) -> Vec<Channel> needs { drip.store.Chat } fails { ApiError } {
-    let st = s.engine.state()
-    let all: Vec<Channel> = [hq()]
+    let all: Vec<Channel> = []
     let taken: std.Set<str> = std.Set.new()
-    taken.insert(HQ.clone())
+    // Built-in ones with settings, by name: they stay where they were without.
+    let kept: Map<str, Channel> = Map.new()
     let rows = drip.store.Chat.channels() catch { e => fail from_store(e) }
     for x in rows {
-        taken.insert(x.slug.clone())
-        all.push(created(x)?)
+        let (y, is_built_in) = s.stored(x)?
+        if is_built_in { kept.insert(x.slug.clone(), y) } else {
+            taken.insert(x.slug.clone())
+            all.push(y)
+        }
     }
-    for x in st.streams() {
+    let out: Vec<Channel> = [kept.get_cloned(HQ) ?? hq()]
+    out.append_move(move all)
+    for x in s.engine.state().streams() {
         let slug = std.text.ascii_lower_str(x.key.as_str())
-        if !taken.contains(slug) { all.push(Channel { slug, title: x.title.clone(), stream: .Some(x.key.clone()) }) }
+        if slug == HQ || taken.contains(slug) { continue }
+        out.push(kept.get_cloned(slug) ?? Channel { slug, title: x.title.clone(), stream: .Some(x.key.clone()) })
     }
-    all
+    out
 }
 
 /// Whether `x` belongs to a stream that is archived.
@@ -396,7 +459,7 @@ priv fn unseen(c: Caller, what: str) -> ApiError { if c.eff.scope.is_everywhere(
 priv fn from_store(e: drip.engine.StoreError) -> ApiError { ApiError.from_engine(.Store(e.clone())) }
 
 /// The message that the path names, and its channel, if `c` has `right` on its thread.
-priv fn ServerState.message_at(s: ServerState, c: Caller, req: http.Request, right: drip.ocap.Right) -> (drip.store.ChatMessage, Channel)
+pub fn ServerState.message_at(s: ServerState, c: Caller, req: http.Request, right: drip.ocap.Right) -> (drip.store.ChatMessage, Channel)
     needs { drip.store.Chat } fails { ApiError } {
     c.need(right)?
     let id = number("a message id", segment(req, 0))?
@@ -440,7 +503,7 @@ priv fn message_doc(st: drip.state.WorldState, eff: drip.ocap.Effective, m: drip
         author_kind: if m.is_bot { "bot" } else { "person" }, body: m.body.clone(),
         tools: (try std.json.Value.parse(m.tools_json)).ok() ?? std.json.Value.Null,
         issue_key, issue_status, created_at: m.created_at.clone(),
-        reply_count: x.replies, last_reply_at: x.last_reply_at.clone(), pending_permissions: x.pending,
+        reply_count: x.replies, last_reply_at: x.last_reply_at.clone(), pending_permissions: x.pending, thread_owner: m.thread_owner.clone(), route_to: answerers(st, eff, m),
     }
 }
 
@@ -457,13 +520,32 @@ priv fn ServerState.channel_list(s: ServerState, c: Caller) -> http.Response nee
 
 priv fn channel_doc(c: Channel, stats: Map<str, drip.store.ChannelStats>) -> ChannelDoc {
     let x = stats.get_cloned(c.slug) ?? drip.store.ChannelStats {}
-    let stream_key: Option<str> = match c.stream {
-        .Some(k) => .Some(k.as_str()),
+    ChannelDoc {
+        channel: c.slug.clone(), stream_key: opt_stream(c.stream), title: c.title.clone(), message_count: x.messages, last_message_id: x.last_id, last_message_at: x.last_at.clone(), pending_permissions: x.pending, default_agent: c.default_agent.clone(),
+    }
+}
+
+priv fn opt_stream(k: Option<drip.domain.StreamKey>) -> Option<str> {
+    match k {
+        .Some(x) => .Some(x.as_str()),
         .None => .None,
     }
-    ChannelDoc {
-        channel: c.slug.clone(), stream_key, title: c.title.clone(), message_count: x.messages, last_message_id: x.last_id, last_message_at: x.last_at.clone(), pending_permissions: x.pending,
+}
+
+/// The stream that `raw` names, or the whole workspace without one, as the place of a new `what`: `c`
+/// has to cover all of it, and it takes nothing new while it is archived.
+pub fn ServerState.home_for(s: ServerState, c: Caller, raw: Option<str>, what: str) -> Option<drip.domain.StreamKey> fails { ApiError } {
+    let stream: Option<drip.domain.StreamKey> = match raw {
+        .Some(t) => .Some(stream_key(std.text.ascii_upper_str(t.trim()))?),
+        .None => .None,
     }
+    if !covers_channel(s.engine.state(), c.eff.scope, stream) {
+        let .Some(k) = stream else { fail ApiError.outside(c.eff.scope, "a ${what} without a stream").hinted("Name a stream you may write to in 'stream_key'") }
+        if c.eff.scope.is_everywhere() { fail s.no_stream(c, k) }
+        fail ApiError.outside(c.eff.scope, k.as_str())
+    }
+    if stream is .Some(k) && s.engine.state().stream(k) is .Some(y) && y.archived { fail archived(k) }
+    stream
 }
 
 /// `POST /api/v1/chat/channels`. A channel without a stream takes a right to write everywhere, like
@@ -472,27 +554,34 @@ priv fn ServerState.create_channel(s: ServerState, c: Caller, req: http.Request)
     c.need(.Write)?
     let b = body_of<ChannelBody>(req)?
     let slug = slug_of(b.slug)?
-    let stream: Option<drip.domain.StreamKey> = match b.stream_key {
-        .Some(raw) => .Some(stream_key(std.text.ascii_upper_str(raw.trim()))?),
-        .None => .None,
-    }
-    if !covers_channel(s.engine.state(), c.eff.scope, stream) {
-        let .Some(k) = stream else { fail ApiError.outside(c.eff.scope, "a channel without a stream").hinted("Name a stream you may write to in 'stream_key'") }
-        if c.eff.scope.is_everywhere() { fail s.no_stream(c, k) }
-        fail ApiError.outside(c.eff.scope, k.as_str())
-    }
+    let stream = s.home_for(c, b.stream_key, "channel")?
     let title = if b.title.trim().is_empty() { "" } else { title_of(b.title)?.as_str() }
     let x = Channel { slug, title, stream }
-    if s.is_archived(x) && x.stream is .Some(k) { fail archived(k) }
     // The name of a stream is only for channels of that stream.
     let own = s.stream_called(x.slug)
     let free = x.slug != HQ && (own is .None || own == x.stream)
     let row = drip.store.ChatChannel {
-        slug: x.slug.clone(), title: x.title.clone(), stream_key: channel_doc(x, Map.new()).stream_key, created_by: c.eff.holder.as_str(), created_at: drip.domain.utc(drip.engine.Clock.now()),
+        slug: x.slug.clone(), title: x.title.clone(), stream_key: opt_stream(x.stream), created_by: c.eff.holder.as_str(), created_at: drip.domain.utc(drip.engine.Clock.now()),
     }
     if !free || !(drip.store.Chat.add_channel(row) catch { e => fail from_store(e) }) { fail ApiError.of(409, "channel_exists", "the name #${x.slug} is taken") }
     let stats = drip.store.Chat.channel_stats() catch { e => fail from_store(e) }
     json<ChannelDoc>(201, channel_doc(x, stats))
+}
+
+/// `PATCH /api/v1/chat/channels/{channel}`
+priv fn ServerState.patch_channel(s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+    let x = s.open_channel(c, segment(req, 0), .None, .None)?
+    let b = body_of<ChannelPatch>(req)?
+    let now = drip.engine.Clock.now()
+    let found = drip.store.Chat.channel(x.slug) catch { e => fail from_store(e) }
+    // Without a title of its own, one of a stream goes on to show the title that stream has.
+    let row = found ?? drip.store.ChatChannel { slug: x.slug.clone(), stream_key: opt_stream(x.stream), created_by: c.eff.holder.as_str(), created_at: drip.domain.utc(now) }
+    if b.title is .Some(t) { row.title = if t.trim().is_empty() { "" } else { title_of(t)?.as_str() } }
+    if b.default_agent is .Some(name) { row.default_agent = s.somebody("default_agent", name, now)? }
+    if b.title is .Some(_) || b.default_agent is .Some(_) { drip.store.Chat.put_channel(row) catch { e => fail from_store(e) } }
+    let (after, _) = s.stored(row)?
+    let stats = drip.store.Chat.channel_stats() catch { e => fail from_store(e) }
+    json<ChannelDoc>(200, channel_doc(after, stats))
 }
 
 priv fn opt_number(q: [(str, str)], name: str) -> Option<u64> fails { ApiError } {
@@ -502,12 +591,35 @@ priv fn opt_number(q: [(str, str)], name: str) -> Option<u64> fails { ApiError }
     }
 }
 
+/// The router takes the messages of a channel called `channels` or `threads` for the settings of one
+/// called `messages`, and finds that they have no such method. This is what was asked for.
+priv fn shadowed(req: http.Request) -> Option<(Action, str)> {
+    let path = (try std.text.from_utf8_slice(req.path())).ok() ?? ""
+    for name in ["channels", "threads"] {
+        if path != "/api/v1/chat/${name}/messages" { continue }
+        return match req.method() {
+            .Get | .Head => .Some((.Chat(.Messages), name.clone())),
+            .Post => .Some((.Chat(.Say), name.clone())),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// The channel whose messages `req` is about.
+priv fn channel_in(req: http.Request) -> str {
+    match shadowed(req) {
+        .Some((_, name)) => name.clone(),
+        .None => segment(req, 0),
+    }
+}
+
 /// `GET /api/v1/chat/{channel}/messages`: oldest first. Without `after` they are the newest ones.
 priv fn ServerState.message_list(s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat } fails { ApiError } {
     let q = query_of(req)?
     only_params(q, "a list of messages", ["thread", "after", "limit", "flat"])?
     let thread = opt_number(q, "thread")?
-    let channel = s.channel_for(c, segment(req, 0), .Read, thread, .None)?.slug.clone()
+    let channel = s.channel_for(c, channel_in(req), .Read, thread, .None)?.slug.clone()
     let limit = opt_number(q, "limit")? ?? CHAT_LIMIT
     if limit == 0 { fail ApiError.bad("limit must be from 1 to ${MAX_CHAT_LIMIT}") }
     if thread is .Some(id) {
@@ -556,11 +668,12 @@ priv fn ServerState.chat_hits(s: ServerState, c: Caller, req: http.Request) -> V
     [ChatHitDoc { channel: m.channel.clone(), id: m.id, thread_id: m.thread_id, author_name: m.author_name.clone(), snippet: chat_snippet(m.body, words), created_at: m.created_at.clone() } for m in found]
 }
 
-/// `GET /api/v1/search`, with the messages that match.
-priv fn ServerState.search_all(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock, drip.store.Chat } fails { ApiError } {
+/// `GET /api/v1/search`, with the messages and docs that match.
+priv fn ServerState.search_all(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.EventStore, drip.engine.Clock, drip.store.Chat, drip.store.Docs } fails { ApiError } {
     let c = s.authenticate(req)?
     let doc = s.search_doc(req, c)?
     doc.chat_hits = s.chat_hits(c, req)?
+    doc.doc_hits = s.doc_hits(c, req)?
     json<SearchDoc>(200, doc)
 }
 
@@ -569,7 +682,7 @@ priv fn ServerState.search_all(mut s: ServerState, req: http.Request) -> http.Re
 // ---------------------------------------------------------------------------------------------
 
 /// Who sent the write `req`, once it is known not to be another site's.
-priv fn ServerState.writer(s: ServerState, req: http.Request) -> Caller needs { drip.engine.Clock } fails { ApiError } {
+pub fn ServerState.writer(s: ServerState, req: http.Request) -> Caller needs { drip.engine.Clock } fails { ApiError } {
     let c = s.authenticate(req)?
     if c.csrf is .Some(_) { check_csrf(req)? }
     c.check_csrf(req.header(CSRF_HEADER))?
@@ -617,7 +730,7 @@ priv fn too_large(what: str, most: u64, is: u64) -> ApiError { ApiError.of(413, 
 priv fn ServerState.say(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
     c.need(.Write)?
     let b = body_of<SayBody>(req)?
-    let place = s.open_channel(c, segment(req, 0), b.thread_id, b.issue_key)?
+    let place = s.open_channel(c, channel_in(req), b.thread_id, b.issue_key)?
     let channel = place.slug.clone()
     if b.body.trim().is_empty() { fail ApiError.bad("body must not be empty") }
     if b.body.len() > MAX_CHAT_BYTES { fail too_large("a message", MAX_CHAT_BYTES, b.body.len()) }
@@ -635,6 +748,9 @@ priv fn ServerState.say(mut s: ServerState, c: Caller, req: http.Request) -> htt
     let m = drip.store.ChatMessage {
         channel, thread_id: b.thread_id, author_id: c.eff.holder.as_str(), author_name, is_bot, body: b.body.clone(), tools_json: tools, issue_key, created_at: drip.domain.utc(now),
     }
+    let to = s.route(place, m, now)?
+    m.route_to = to.names()
+    m.route_about = to.issue()
     m.id = drip.store.Chat.add_message(m) catch { e => fail from_store(e) }
     s.chat_beat(place, thread_issue(.Some(m.id))?, .Said(m.clone()))
     json<ChatMessageDoc>(201, message_doc(s.engine.state(), c.eff, m, drip.store.ThreadStats {}))
@@ -655,13 +771,14 @@ priv fn made_title(body: str) -> str {
     "Promoted from chat"
 }
 
-/// Thread `ms`, root first, as the description of an issue. What does not fit is left out, and said.
-priv fn transcript(channel: str, ms: Vec<drip.store.ChatMessage>) -> str {
-    let out = "From message ${ms[0].id} in #${channel}.\n"
+/// Messages `ms` as Markdown after `head`, in at most `most` bytes. What does not fit is left out, and
+/// said.
+priv fn transcript(head: str, ms: Vec<drip.store.ChatMessage>, most: u64) -> str {
+    let out = head.clone()
     let cut = "\n\n(The rest of the thread did not fit.)"
     for m in ms {
         let part = "\n**${printable(m.author_name, " ")}**, ${m.created_at}:\n\n${m.body}\n"
-        let room = drip.engine.MAX_BLOCK_BYTES - cut.len() - out.len()
+        let room = most - cut.len() - out.len()
         if part.len() > room {
             out.push(part[0..part.floor_char_boundary(room)])
             out.push(cut)
@@ -698,11 +815,27 @@ priv fn ServerState.promote(mut s: ServerState, c: Caller, req: http.Request) ->
     let mark = std.bytes.Bytes.new()
     for part in [REQUEST_DOMAIN, "promote", "${id}"] { drip.event.field(mut mark, part) }
     let once = Retry { key: "chat.promote.${id}", request: drip.event.digest_of(mark) }
-    let done = s.apply(c, .Some(once), .CreateNode { stream: into.clone(), parent: .None, title, labels: [], body: .Some(transcript(root.channel, ms)), blocks: [], override_reason: .None })?
+    let done = s.apply(c, .Some(once), .CreateNode { stream: into.clone(), parent: .None, title, labels: [], body: .Some(transcript("From message ${id} in #${root.channel}.\n", ms, drip.engine.MAX_BLOCK_BYTES)), blocks: [], override_reason: .None })?
     let issue_key = done.node ?? ""
     let _ = drip.store.Chat.link_issue(id, issue_key) catch { e => fail from_store(e).hinted("${issue_key} is created, but message ${id} is not linked to it. Promote it again: that links it, and creates nothing new") }
-    s.chat_beat(place, [issue_key.clone()], .Said(drip.store.ChatMessage { issue_key: .Some(issue_key.clone()), ..root.clone() }))
+    s.chat_beat(place, [issue_key.clone()], .Said(drip.store.ChatMessage { issue_key: .Some(issue_key.clone()), route_to: [], ..root.clone() }))
     json<PromotedDoc>(201, PromotedDoc { message_id: id, channel: root.channel.clone(), issue_key, seq: done.seq })
+}
+
+/// `PATCH /api/v1/chat/threads/{id}`: gives somebody the floor in a thread, or hands it back.
+priv fn ServerState.patch_thread(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
+    let (root, place) = s.message_at(c, req, .Write)?
+    check_thread(root.channel, .Some(root.id))?
+    if s.is_archived(place) && place.stream is .Some(k) { fail archived(k) }
+    let b = body_of<ThreadPatch>(req)?
+    if b.thread_owner is .Some(name) {
+        root.thread_owner = s.somebody("thread_owner", name, drip.engine.Clock.now())?
+        drip.store.Chat.set_thread_owner(root.id, root.thread_owner) catch { e => fail from_store(e) }
+        // Told anew, and not to be answered again.
+        s.chat_beat(place, listed_key(root.issue_key), .Said(drip.store.ChatMessage { route_to: [], ..root.clone() }))
+    }
+    let stats = drip.store.Chat.thread_stats([root.id]) catch { e => fail from_store(e) }
+    json<ChatMessageDoc>(200, message_doc(s.engine.state(), c.eff, root, stats.get_cloned(root.id) ?? drip.store.ThreadStats {}))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -791,9 +924,11 @@ priv fn ServerState.chat_call(mut s: ServerState, op: ChatOp, req: http.Request)
     match op {
         .Channels => s.channel_list(c)?,
         .CreateChannel => s.create_channel(c, req)?,
+        .PatchChannel => s.patch_channel(c, req)?,
         .Messages => s.message_list(c, req)?,
         .Say => s.say(c, req)?,
         .Promote => s.promote(c, req)?,
+        .PatchThread => s.patch_thread(c, req)?,
         .Diff => s.get_diff(c, req)?,
         .PutDiff => s.put_diff(c, req)?,
         .Permissions => s.permission_list(c, req)?,
@@ -804,15 +939,19 @@ priv fn ServerState.chat_call(mut s: ServerState, op: ChatOp, req: http.Request)
 }
 
 /// `DripApp`, plus the routes and pages of Plane B, searches that look there too, and the channels in
-/// the rail of every page. Everything else passes through, so a server without this layer needs no `drip.store.Chat`.
+/// the rail of every page. Everything else passes through, so a server without this layer needs no `drip.store.Chat`
+/// and no `drip.store.Docs`.
 pub layer DripApp.Chat(h: view ServerHandle): http.App
-    needs { http.App, drip.store.Chat, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
+    needs { http.App, drip.store.Chat, drip.store.Docs, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
     fn handle(mut req: http.Request) -> http.Response {
-        let .Some(action) = matched(req) else { return http.App.handle(mut req) }
-        if !(action is .Chat(_) | .ChatPage(_) | .Api(.Search)) && !has_rail(action, req) { return http.App.handle(mut req) }
+        let found = matched(req)
+        if found is .None && shadowed(req) is .Some((a, _)) { found = .Some(a) }
+        let .Some(action) = found else { return http.App.handle(mut req) }
+        if !(action is .Chat(_) | .Doc(_) | .ChatPage(_) | .Api(.Search)) && !has_rail(action, req) { return http.App.handle(mut req) }
         let r = Shared.with_mutex<ServerState, http.Response>(h.state, { mut s: ServerState =>
             let ran = match action {
                 .Chat(x) => try s.chat_call(x, req),
+                .Doc(x) => try s.doc_call(x, req),
                 .ChatPage(x) => return s.answer_chat_page(x, req),
                 .Api(.Search) => try s.search_all(req),
                 _ => return s.answer_railed(action, req),

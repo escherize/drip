@@ -5,8 +5,8 @@
 /// them is not decided here but by `drip.server`, from the same capabilities as everything else.
 namespace drip.store
 
-/// A channel somebody created. The ones every workspace has without that are not stored: `hq`, and one
-/// for each stream, called like it.
+/// A channel somebody created. Those every workspace has without that, `hq` and one for each stream,
+/// called like it, are stored only once somebody has changed their settings.
 @derive(Eq, Show)
 pub struct ChatChannel {
     /// Lower case, as in every row that names a channel.
@@ -16,6 +16,8 @@ pub struct ChatChannel {
     pub stream_key: Option<str> = .None
     pub created_by: str
     pub created_at: str
+    /// The name of the agent that answers a person when nobody else is addressed: its captain.
+    pub default_agent: Option<str> = .None
 }
 
 /// One message. `thread_id` is the id of the top-level message it replies to.
@@ -33,6 +35,12 @@ pub struct ChatMessage {
     pub issue_key: Option<str> = .None
     /// RFC 3339, in UTC.
     pub created_at: str
+    /// On the root of a thread, the name of whoever has the floor in it.
+    pub thread_owner: Option<str> = .None
+    /// The names of those who were to answer it when it was said.
+    pub route_to: Vec<str> = []
+    /// The issue whose lease named them, if that is why.
+    pub route_about: Option<str> = .None
 }
 
 /// Which messages of a channel to read.
@@ -117,8 +125,11 @@ pub struct ThreadDiff {
 }
 
 pub service Chat {
-    /// Stores `c`, unless its slug is taken. Answers whether it did. Nothing changes a channel later.
+    /// Stores `c`, unless its slug is taken. Answers whether it did.
     fn add_channel(c: ChatChannel) -> bool fails { drip.engine.StoreError };
+    /// Sets the title and the captain of the channel called `c.slug`, or stores `c` if there is none.
+    /// The stream of a stored one never changes.
+    fn put_channel(c: ChatChannel) fails { drip.engine.StoreError };
     fn channel(slug: str) -> Option<ChatChannel> fails { drip.engine.StoreError };
     /// By slug.
     fn channels() -> Vec<ChatChannel> fails { drip.engine.StoreError };
@@ -136,6 +147,8 @@ pub service Chat {
     fn bot_run(channel: str, thread: Option<u64>, since: str) -> u64 fails { drip.engine.StoreError };
     /// Links message `id` to an issue, unless it has one. Answers whether it did.
     fn link_issue(id: u64, issue: str) -> bool fails { drip.engine.StoreError };
+    /// Gives the floor in the thread of root message `id` to `owner`, or to nobody.
+    fn set_thread_owner(id: u64, owner: Option<str>) fails { drip.engine.StoreError };
     /// The newest messages in `view` that hold every one of `words`.
     fn find_messages(words: Vec<str>, view: ChatView, limit: u64) -> Vec<ChatMessage> fails { drip.engine.StoreError };
     fn add_permission(p: PermissionRequest) fails { drip.engine.StoreError };
@@ -160,6 +173,7 @@ priv struct CreatedRow {
     stream_key: Option<str>
     created_by: str
     created_at: str
+    default_agent: Option<str>
 }
 
 @derive(sql.Row)
@@ -174,6 +188,9 @@ priv struct ChatRow {
     tools_json: str
     issue_key: Option<str>
     created_at: str
+    thread_owner: Option<str>
+    route_to: str
+    route_about: Option<str>
 }
 
 @derive(sql.Row)
@@ -242,7 +259,8 @@ priv fn row_id(n: u64) -> i64 { std.num.min(n, i64.MAX.to_u64()).to_i64() }
 priv fn message_of(r: ChatRow) -> ChatMessage {
     ChatMessage {
         id: r.id.to_u64(), channel: r.channel.clone(), thread_id: opt_u64(r.thread_id), author_id: r.author_id.clone(), author_name: r.author_name.clone(),
-        is_bot: r.author_kind == "bot", body: r.body.clone(), tools_json: r.tools_json.clone(), issue_key: r.issue_key.clone(), created_at: r.created_at.clone(),
+        is_bot: r.author_kind == "bot", body: r.body.clone(), tools_json: r.tools_json.clone(), issue_key: r.issue_key.clone(), created_at: r.created_at.clone(), thread_owner: r.thread_owner.clone(),
+        route_to: (try std.json.decode<Vec<str>>(r.route_to)).ok() ?? [], route_about: r.route_about.clone(),
     }
 }
 
@@ -260,13 +278,18 @@ priv fn permission_of(r: PermissionRow) -> PermissionRequest {
 // ---------------------------------------------------------------------------------------------
 
 priv fn create_chat_tables(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS chat_channels(slug TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL DEFAULT '', stream_key TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL)")?
-    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread_id INTEGER, author_id TEXT NOT NULL, author_name TEXT NOT NULL, author_kind TEXT NOT NULL, body TEXT NOT NULL, tools_json TEXT NOT NULL DEFAULT '[]', issue_key TEXT, created_at TEXT NOT NULL)")?
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS chat_channels(slug TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL DEFAULT '', stream_key TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, default_agent TEXT)")?
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread_id INTEGER, author_id TEXT NOT NULL, author_name TEXT NOT NULL, author_kind TEXT NOT NULL, body TEXT NOT NULL, tools_json TEXT NOT NULL DEFAULT '[]', issue_key TEXT, created_at TEXT NOT NULL, thread_owner TEXT, route_to TEXT NOT NULL DEFAULT '[]', route_about TEXT)")?
     let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS chat_messages_by_channel ON chat_messages(channel, thread_id, id)")?
     let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS chat_messages_by_thread ON chat_messages(thread_id, id)")?
     let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS permission_requests(id TEXT PRIMARY KEY NOT NULL, channel TEXT NOT NULL, thread_id INTEGER, issue_key TEXT, requester_id TEXT NOT NULL, requester_name TEXT NOT NULL, tool_name TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT, decided_by_name TEXT, decided_at TEXT, decision_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)")?
     let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS permission_requests_by_status ON permission_requests(status, channel, created_at)")?
     let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS thread_diffs(thread_id INTEGER PRIMARY KEY NOT NULL, channel TEXT NOT NULL, author_id TEXT NOT NULL, author_name TEXT NOT NULL, diff_text TEXT NOT NULL, files_summary TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)")?
+    // A database of v0.12 has the two tables without these.
+    if !definition(mut tx, "chat_channels")?.contains("default_agent") { let _ = tx.exec(sql"ALTER TABLE chat_channels ADD COLUMN default_agent TEXT")? }
+    if !definition(mut tx, "chat_messages")?.contains("thread_owner") { let _ = tx.exec(sql"ALTER TABLE chat_messages ADD COLUMN thread_owner TEXT")? }
+    if !definition(mut tx, "chat_messages")?.contains("route_to") { let _ = tx.exec(sql"ALTER TABLE chat_messages ADD COLUMN route_to TEXT NOT NULL DEFAULT '[]'")? }
+    if !definition(mut tx, "chat_messages")?.contains("route_about") { let _ = tx.exec(sql"ALTER TABLE chat_messages ADD COLUMN route_about TEXT")? }
 }
 
 /// `channel IN (...)`, for a list that may be empty.
@@ -287,13 +310,18 @@ priv fn filtered(head: sql.Query, conds: Vec<sql.Query>, tail: sql.Query) -> sql
 }
 
 priv fn insert_channel(c: ChatChannel) -> sql.Query {
-    let (slug, title, stream, who, at) = (c.slug.clone(), c.title.clone(), c.stream_key.clone(), c.created_by.clone(), c.created_at.clone())
-    sql"INSERT OR IGNORE INTO chat_channels(slug, title, stream_key, created_by, created_at) VALUES($slug, $title, $stream, $who, $at)"
+    let (slug, title, stream, who, at, agent) = (c.slug.clone(), c.title.clone(), c.stream_key.clone(), c.created_by.clone(), c.created_at.clone(), c.default_agent.clone())
+    sql"INSERT OR IGNORE INTO chat_channels(slug, title, stream_key, created_by, created_at, default_agent) VALUES($slug, $title, $stream, $who, $at, $agent)"
+}
+
+priv fn set_channel(c: ChatChannel) -> sql.Query {
+    let (slug, title, agent) = (c.slug.clone(), c.title.clone(), c.default_agent.clone())
+    sql"UPDATE chat_channels SET title = $title, default_agent = $agent WHERE slug = $slug"
 }
 
 priv fn read_channels(conds: Vec<sql.Query>) -> Vec<ChatChannel> needs { sql.Db } fails { drip.engine.StoreError } {
-    let q = filtered(sql"SELECT slug, title, stream_key, created_by, created_at FROM chat_channels", conds, sql"ORDER BY slug")
-    [ChatChannel { slug: r.slug.clone(), title: r.title.clone(), stream_key: r.stream_key.clone(), created_by: r.created_by.clone(), created_at: r.created_at.clone() }
+    let q = filtered(sql"SELECT slug, title, stream_key, created_by, created_at, default_agent FROM chat_channels", conds, sql"ORDER BY slug")
+    [ChatChannel { slug: r.slug.clone(), title: r.title.clone(), stream_key: r.stream_key.clone(), created_by: r.created_by.clone(), created_at: r.created_at.clone(), default_agent: r.default_agent.clone() }
         for r in q.query_as<CreatedRow>() catch { err => fail storage_error(err) }]
 }
 
@@ -301,7 +329,7 @@ priv fn chat_rows(q: sql.Query) -> Vec<ChatMessage> needs { sql.Db } fails { dri
     [message_of(r) for r in q.query_as<ChatRow>() catch { err => fail storage_error(err) }]
 }
 
-priv fn select_messages() -> sql.Query { sql"SELECT id, channel, thread_id, author_id, author_name, author_kind, body, tools_json, issue_key, created_at FROM chat_messages" }
+priv fn select_messages() -> sql.Query { sql"SELECT id, channel, thread_id, author_id, author_name, author_kind, body, tools_json, issue_key, created_at, thread_owner, route_to, route_about FROM chat_messages" }
 
 priv fn one_message(id: u64) -> Option<ChatMessage> needs { sql.Db } fails { drip.engine.StoreError } {
     let key = row_id(id)
@@ -328,8 +356,9 @@ priv fn read_messages(q: ChatQuery) -> Vec<ChatMessage> needs { sql.Db } fails {
 
 priv fn insert_message(mut tx: sql.Tx, m: ChatMessage) -> u64 needs { sql.Db } fails { sql.Error } {
     let (channel, thread, author, name, kind) = (m.channel.clone(), opt_i64(m.thread_id), m.author_id.clone(), m.author_name.clone(), if m.is_bot { "bot" } else { "person" })
-    let (body, tools, issue, at) = (m.body.clone(), m.tools_json.clone(), m.issue_key.clone(), m.created_at.clone())
-    let _ = tx.exec(sql"INSERT INTO chat_messages(channel, thread_id, author_id, author_name, author_kind, body, tools_json, issue_key, created_at) VALUES($channel, $thread, $author, $name, $kind, $body, $tools, $issue, $at)")?
+    let (body, tools, issue, at, owner) = (m.body.clone(), m.tools_json.clone(), m.issue_key.clone(), m.created_at.clone(), m.thread_owner.clone())
+    let (to, about) = (std.json.encode<Vec<str>>(m.route_to), m.route_about.clone())
+    let _ = tx.exec(sql"INSERT INTO chat_messages(channel, thread_id, author_id, author_name, author_kind, body, tools_json, issue_key, created_at, thread_owner, route_to, route_about) VALUES($channel, $thread, $author, $name, $kind, $body, $tools, $issue, $at, $owner, $to, $about)")?
     // The newest one is this one: nobody else writes in this transaction.
     tx.scalar<i64>(sql"SELECT MAX(id) FROM chat_messages")?.to_u64()
 }

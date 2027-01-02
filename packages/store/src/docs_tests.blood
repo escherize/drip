@@ -1,0 +1,83 @@
+namespace drip.store
+
+priv fn page(slug: str, stream: Option<str>, title: str, body: str, at: str) -> WorkspaceDoc {
+    WorkspaceDoc { slug: slug.clone(), stream_key: stream.clone(), title: title.clone(), body: body.clone(), author_id: "p_ada", author_name: "Ada", created_at: at.clone(), updated_at: at.clone() }
+}
+
+priv fn slugs(ds: Vec<WorkspaceDoc>) -> Vec<str> { [d.slug.clone() for d in ds] }
+
+test "a doc keeps its name, and a change replaces its text alone" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let d = WorkspaceDoc { source_channel: .Some("eng"), source_thread_id: .Some(7), ..page("runbook", .Some("ENG"), "Runbook", "# It's 'down'", "t1") }
+        assert Docs.add_doc(d)? && !Docs.add_doc(page("runbook", .None, "Other", "x", "t2"))?
+        assert Docs.doc("runbook")? == .Some(d.clone()) && Docs.doc("nope")? is .None
+        let next = WorkspaceDoc { stream_key: .None, title: "Up", body: "fine", revision: 2, updated_at: "t3", ..d.clone() }
+        // Who made it, when and out of what is not for a change to say.
+        assert Docs.put_doc(WorkspaceDoc { author_id: "p_eve", author_name: "Eve", source_channel: .None, created_at: "t9", ..next.clone() })?
+        assert Docs.doc("runbook")? == .Some(next) && !Docs.put_doc(page("nope", .None, "x", "x", "t"))?
+        assert Docs.drop_doc("runbook")? && !Docs.drop_doc("runbook")? && Docs.doc("runbook")? is .None
+    }
+}
+
+test "docs are listed by stream and by words, the one changed last first" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let far = "${std.text.repeat("filler ", 2000)}The PARSER drops 100% of it ${std.text.repeat("more ", 2000)}"
+        assert Docs.add_doc(page("plan", .None, "Plan", "the whole plan", "t1"))? && Docs.add_doc(page("spec", .Some("ENG"), "Parser spec", "grammar", "t2"))?
+        assert Docs.add_doc(page("pager", .Some("OPS"), "Pager", far, "t3"))?
+        assert slugs(Docs.docs(DocQuery {})?) == ["pager", "spec", "plan"] && slugs(Docs.docs(DocQuery { limit: .Some(1) })?) == ["pager"]
+        // A list of streams never holds a doc of the whole workspace.
+        assert slugs(Docs.docs(DocQuery { streams: .Some(["ENG", "OPS"]) })?) == ["pager", "spec"] && Docs.docs(DocQuery { streams: .Some([]) })?.is_empty()
+        assert slugs(Docs.docs(DocQuery { words: ["parser"] })?) == ["pager", "spec"] && slugs(Docs.docs(DocQuery { words: ["parser", "grammar"] })?) == ["spec"]
+        assert slugs(Docs.docs(DocQuery { words: ["100%"] })?) == ["pager"] && Docs.docs(DocQuery { words: ["p_rser"] })?.is_empty()
+        let hit = Docs.docs(DocQuery { words: ["parser"] })?[0].body.clone()
+        assert hit.len() == 1000 && hit.contains("The PARSER drops")
+    }
+}
+
+test "a database of v0.12 gains captains, floors and docs, and keeps its rows, log and backups" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-docs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (path, copy) = (std.path.join(std.r#test.TempDir.path(tmp), "drip.db"), std.path.join(std.r#test.TempDir.path(tmp), "copy.db"))
+        provide { sql.sqlite.Open(path, .{}), SqliteStore, drip.engine.Clock.Manual, drip.engine.IdGen.Counter } {
+            let eng = drip.engine.Engine.open()?
+            let _ = one_node(mut eng)?
+            for ddl in [
+                "DROP TABLE workspace_docs", "DROP TABLE chat_channels", "DROP TABLE chat_messages",
+                "CREATE TABLE chat_channels(slug TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL DEFAULT '', stream_key TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL)",
+                "CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread_id INTEGER, author_id TEXT NOT NULL, author_name TEXT NOT NULL, author_kind TEXT NOT NULL, body TEXT NOT NULL, tools_json TEXT NOT NULL DEFAULT '[]', issue_key TEXT, created_at TEXT NOT NULL)",
+                "INSERT INTO chat_channels VALUES('plan', 'Plans', NULL, 'p_ada', 't1')",
+                "INSERT INTO chat_messages(channel, author_id, author_name, author_kind, body, created_at) VALUES('plan', 'p_ada', 'Ada', 'person', 'old', 't1')",
+            ] { let _ = sql.Db.run(.Auto, .Exec, ddl, [], 0)? }
+        }
+        let plan = ChatChannel { slug: "plan", title: "Plans", created_by: "p_ada", created_at: "t1" }
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } {
+            let before = verify_full_replay()?
+            assert Chat.channel("plan")? == .Some(plan.clone()) && Chat.message(1)? is .Some(m) && m.body == "old" && m.thread_owner is .None && m.route_to.is_empty() && m.route_about is .None
+            Chat.put_channel(ChatChannel { default_agent: .Some("captain"), ..plan.clone() })?
+            Chat.set_thread_owner(1, .Some("coder"))?
+            assert Docs.add_doc(page("runbook", .None, "Runbook", "x", "t"))? && verify_full_replay()? == before
+        }
+        // Opening it once more changes nothing, and a backup holds it all.
+        provide { sql.sqlite.Open(path, .{}), SqliteStore } { let _ = backup_to(copy)? }
+        provide { sql.sqlite.Open(copy, .{}), SqliteStore } {
+            assert Chat.channel("plan")? == .Some(ChatChannel { default_agent: .Some("captain"), ..plan.clone() })
+            assert Chat.message(1)? is .Some(m) && m.thread_owner == .Some("coder") && Docs.doc("runbook")? is .Some(_)
+        }
+    }
+}
+
+test "settings of a channel are stored with it, and never move it to another stream" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, SqliteStore } {
+        let eng = ChatChannel { slug: "eng", stream_key: .Some("ENG"), default_agent: .Some("captain"), created_by: "p_ada", created_at: "t1" }
+        Chat.put_channel(eng)?
+        assert Chat.channel("eng")? == .Some(eng.clone())
+        Chat.put_channel(ChatChannel { slug: "eng", title: "New", created_by: "p_eve", created_at: "t2" })?
+        assert Chat.channels()? == [ChatChannel { title: "New", default_agent: .None, ..eng.clone() }]
+        let owned = ChatMessage { channel: "eng", author_id: "p_ada", author_name: "Ada", is_bot: false, body: "x", created_at: "t", thread_owner: .Some("coder"), route_to: ["ada", "Re\"view"], route_about: .Some("ENG-1") }
+        let id = Chat.add_message(owned)?
+        assert Chat.message(id)? is .Some(m) && m.thread_owner == .Some("coder") && m.route_to == ["ada", "Re\"view"] && m.route_about == .Some("ENG-1")
+        Chat.set_thread_owner(id, .None)?
+        assert Chat.message(id)? is .Some(m) && m.thread_owner is .None
+    }
+}

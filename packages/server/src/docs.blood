@@ -1,0 +1,373 @@
+/// drip.server — The docs of a workspace and of its streams: runbooks, specs, and threads worth keeping.
+///
+/// They are rows of `drip.store.Docs` beside the chat, and like it no events. A doc belongs to one
+/// stream or to the whole workspace, and the capabilities of the log decide about it on every request:
+///
+/// - one of the whole workspace takes a scope of the whole workspace, to read and to write;
+/// - one of a stream takes a scope that covers the stream to write, and to read it also a subtree of
+///   that stream is enough, so that a worker finds the specs of what it works on.
+///
+/// A name is taken or free for everybody alike, and `409 doc_exists` says so, as with channels.
+namespace drip.server
+
+/// The longest name of a doc, in bytes.
+priv const MAX_DOC_SLUG: u64 = 64
+
+/// The largest body of a doc, in bytes.
+pub const MAX_DOC_BYTES: u64 = 524_288
+
+/// The largest request that carries one: JSON writes some bytes of a text as several.
+priv const MAX_DOC_REQUEST: u64 = 8 * MAX_DOC_BYTES
+
+@derive(Copy, Eq)
+pub enum DocOp {
+    List
+    Create
+    Read
+    Update
+    Delete
+    /// Makes a doc of a chat thread.
+    SaveThread
+}
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+/// A doc in a list.
+@derive(std.Json)
+pub struct DocSummary {
+    pub slug: str
+    pub title: str
+    /// The stream it belongs to; null for a doc of the whole workspace.
+    pub stream_key: Option<str>
+    /// Who created it.
+    pub author_name: str
+    /// The thread it was saved from. Null, too, for a reader out of whose reach that channel is.
+    pub source_channel: Option<str>
+    pub source_thread_id: Option<u64>
+    pub revision: u64
+    pub updated_at: str
+}
+
+@derive(std.Json)
+pub struct DocDoc {
+    pub slug: str
+    pub title: str
+    pub stream_key: Option<str>
+    /// Markdown.
+    pub body: str
+    pub author_id: str
+    pub author_name: str
+    pub source_channel: Option<str>
+    pub source_thread_id: Option<u64>
+    pub revision: u64
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewDocBody {
+    pub slug: str
+    pub title: str
+    pub body: str
+    /// Empty or left out for the whole workspace.
+    pub stream_key: Option<str> = .None
+}
+
+/// What to change; what is left out stays.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DocPatch {
+    pub title: Option<str> = .None
+    pub body: Option<str> = .None
+    /// Empty moves it to the whole workspace.
+    pub stream_key: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SaveDocBody {
+    /// Made from the title, unless given.
+    pub slug: Option<str> = .None
+    /// The first line of the thread, unless given.
+    pub title: Option<str> = .None
+    /// That of the channel, unless given; empty for the whole workspace.
+    pub stream_key: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct DeletedDoc {
+    pub deleted: str
+}
+
+/// A doc that holds every word of a search.
+@derive(std.Json)
+pub struct DocHitDoc {
+    pub slug: str
+    pub title: str
+    pub stream_key: Option<str>
+    pub snippet: str
+    pub updated_at: str
+}
+
+/// The data of a `doc` event.
+@derive(std.Json)
+pub struct DocBeat {
+    /// `created`, `updated` or `deleted`. A doc that moved out of the reader's reach is `deleted`.
+    pub state: str
+    pub slug: str
+    pub title: str
+    pub stream_key: Option<str>
+    pub revision: u64
+    pub updated_at: str
+}
+
+/// What became of a doc, for everybody.
+priv struct DocNews {
+    now: DocBeat
+    /// For those who read it only where it was before it moved.
+    left: Option<DocBeat> = .None
+}
+
+/// What a reader with `scope` is told of `x`.
+pub fn DocNews.seen_by(x: DocNews, st: drip.state.WorldState, scope: drip.ocap.CapScope) -> Option<DocBeat> {
+    if reads_docs(st, scope, x.now.stream_key) { return .Some(x.now.clone()) }
+    if x.left is .Some(old) && reads_docs(st, scope, old.stream_key) { .Some(old.clone()) } else { .None }
+}
+
+priv fn doc_beat(state: str, d: drip.store.WorkspaceDoc) -> DocBeat {
+    DocBeat { state: state.clone(), slug: d.slug.clone(), title: d.title.clone(), stream_key: d.stream_key.clone(), revision: d.revision, updated_at: d.updated_at.clone() }
+}
+
+priv fn ServerState.tell_doc(mut s: ServerState, now: DocBeat, left: Option<DocBeat>) {
+    s.keep_beat(ChatBeat { stream: .None, issues: [], news: .Wrote(DocNews { now: now.clone(), left: left.clone() }) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who reaches what
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `scope` may read what belongs to `stream`, or without one to the whole workspace.
+priv fn reads_docs(st: drip.state.WorldState, scope: drip.ocap.CapScope, stream: Option<str>) -> bool {
+    let .Some(raw) = stream else { return drip.ocap.covers(st, scope, .Workspace) }
+    (try drip.domain.StreamKey.parse(raw)).ok() is .Some(k) && st.stream(k) is .Some(_) && scope.allows_stream(k)
+}
+
+/// The doc that the path names, if `c` has `right` on it.
+priv fn ServerState.doc_at(s: ServerState, c: Caller, req: http.Request, right: drip.ocap.Right) -> drip.store.WorkspaceDoc needs { drip.store.Docs } fails { ApiError } {
+    c.need(right)?
+    let slug = std.text.ascii_lower_str(segment(req, 0).trim())
+    let found = drip.store.Docs.doc(slug) catch { e => fail from_store(e) }
+    let .Some(d) = found else { fail unseen(c, "doc ${slug}") }
+    if !reads_docs(s.engine.state(), c.eff.scope, d.stream_key) { fail unseen(c, "doc ${slug}") }
+    if right != .Read { let _ = s.home_for(c, d.stream_key, "doc")? }
+    d.clone()
+}
+
+/// The streams to list docs of, kept to `only`; `.None` stands for everything there is.
+priv fn doc_streams(c: Caller, only: Option<drip.domain.StreamKey>) -> Option<Vec<str>> {
+    if only is .Some(k) { return .Some([k.as_str()]) }
+    if c.eff.scope.is_everywhere() { .None } else { .Some([k.as_str() for k in c.eff.scope.streams()]) }
+}
+
+/// Where `d` was saved from, as far as `c` may know that there is such a channel.
+priv fn ServerState.source_seen(s: ServerState, c: Caller, d: drip.store.WorkspaceDoc) -> (Option<str>, Option<u64>) needs { drip.store.Chat } fails { ApiError } {
+    let all = (d.source_channel.clone(), d.source_thread_id)
+    let .Some(slug) = d.source_channel else { return (.None, .None) }
+    if c.eff.scope.is_everywhere() { return all }
+    if s.find_channel(slug)? is .Some(x) && x.stream is .Some(k) && c.eff.scope.allows_stream(k) { all } else { (.None, .None) }
+}
+
+priv fn ServerState.doc_doc(s: ServerState, c: Caller, d: drip.store.WorkspaceDoc) -> DocDoc needs { drip.store.Chat } fails { ApiError } {
+    let (source_channel, source_thread_id) = s.source_seen(c, d)?
+    DocDoc {
+        slug: d.slug.clone(), title: d.title.clone(), stream_key: d.stream_key.clone(), body: d.body.clone(), author_id: d.author_id.clone(), author_name: d.author_name.clone(),
+        source_channel, source_thread_id, revision: d.revision, created_at: d.created_at.clone(), updated_at: d.updated_at.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------------
+
+/// `raw` as the name of a doc: in lower case, with one dash for all between two runs of letters and
+/// digits. Empty when it holds neither.
+priv fn slugged(raw: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(raw).chars() {
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { std.text.push_char(mut out, c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out[..out.len() - 1].clone() } else { out }
+}
+
+priv fn doc_slug(raw: str) -> str fails { ApiError } {
+    let out = slugged(raw)
+    if out.is_empty() || out.len() > MAX_DOC_SLUG { fail ApiError.bad("the slug of a doc has 1 to ${MAX_DOC_SLUG} letters, digits and dashes, such as 'deploy-runbook'") }
+    out
+}
+
+/// The names to try for a doc called `title` and made of thread `id`, in order. They are always the
+/// same two, so that saving a thread over and over does not fill the workspace.
+priv fn made_slugs(title: str, id: u64) -> Vec<str> {
+    let base = slugged(title)
+    if base.is_empty() { return ["thread-${id}"] }
+    let tail = "-${id}"
+    [slugged(base[..std.num.min(base.len(), MAX_DOC_SLUG)]), "${slugged(base[..std.num.min(base.len(), MAX_DOC_SLUG - tail.len())])}${tail}"]
+}
+
+priv fn doc_exists(slug: str) -> ApiError { ApiError.of(409, "doc_exists", "the name ${slug} is taken").hinted("Give another slug, or change that doc with PUT /api/v1/docs/${slug}") }
+
+priv fn check_doc_body(body: str) fails { ApiError } { if body.len() > MAX_DOC_BYTES { fail too_large("a doc", MAX_DOC_BYTES, body.len()) } }
+
+priv fn given(x: Option<str>) -> Option<str> { if x is .Some(t) && !t.trim().is_empty() { .Some(t.trim()) } else { .None } }
+
+// ---------------------------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /api/v1/docs`
+priv fn ServerState.doc_list(s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs } fails { ApiError } {
+    c.need(.Read)?
+    let q = query_of(req)?
+    only_params(q, "a list of docs", ["stream", "q"])?
+    let only = s.place(c, value_of(q, "stream"), .None)?.stream
+    let words: Vec<str> = []
+    if value_of(q, "q") is .Some(text) {
+        if text.len() > MAX_QUERY_BYTES { fail ApiError.bad("q must be at most ${MAX_QUERY_BYTES} bytes") }
+        words = drip.search.terms_of(text)
+        if words.is_empty() { fail ApiError.bad("q must hold a letter or a digit") }
+    }
+    let found = drip.store.Docs.docs(drip.store.DocQuery { words, streams: doc_streams(c, only) }) catch { e => fail from_store(e) }
+    let out: Vec<DocSummary> = []
+    for d in found {
+        let (source_channel, source_thread_id) = s.source_seen(c, d)?
+        out.push(DocSummary { slug: d.slug.clone(), title: d.title.clone(), stream_key: d.stream_key.clone(), author_name: d.author_name.clone(), source_channel, source_thread_id, revision: d.revision, updated_at: d.updated_at.clone() })
+    }
+    json<Vec<DocSummary>>(200, out)
+}
+
+/// The docs that hold every word a search asks for. Like messages they have no status and no past.
+pub fn ServerState.doc_hits(s: ServerState, c: Caller, req: http.Request) -> Vec<DocHitDoc> needs { drip.store.Docs } fails { ApiError } {
+    let q = query_of(req)?
+    if value_of(q, "status") is .Some(_) || value_of(q, "at") is .Some(_) { return [] }
+    let only = s.place(c, value_of(q, "stream"), .None)?.stream
+    let limit: u64 = match value_of(q, "limit") {
+        .Some(n) => search_limit("limit", n)?,
+        .None => drip.search.DEFAULT_LIMIT,
+    }
+    let words = drip.search.terms_of(value_of(q, "q") ?? "")
+    if words.is_empty() { return [] }
+    let found = drip.store.Docs.docs(drip.store.DocQuery { words: words.clone(), streams: doc_streams(c, only), limit: .Some(limit) }) catch { e => fail from_store(e) }
+    [DocHitDoc { slug: d.slug.clone(), title: d.title.clone(), stream_key: d.stream_key.clone(), snippet: chat_snippet(d.body, words), updated_at: d.updated_at.clone() } for d in found]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------
+
+/// Stores `d` under the first of `slugs` that is free, and answers with it.
+priv fn ServerState.add_doc(mut s: ServerState, c: Caller, d: drip.store.WorkspaceDoc, slugs: Vec<str>) -> http.Response needs { drip.store.Chat, drip.store.Docs } fails { ApiError } {
+    for slug in slugs {
+        let made = drip.store.WorkspaceDoc { slug: slug.clone(), ..d.clone() }
+        if !(drip.store.Docs.add_doc(made) catch { e => fail from_store(e) }) { continue }
+        s.tell_doc(doc_beat("created", made), .None)
+        return json<DocDoc>(201, s.doc_doc(c, made)?)
+    }
+    fail doc_exists(slugs[slugs.len() - 1])
+}
+
+/// `POST /api/v1/docs`
+priv fn ServerState.create_doc(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
+    c.need(.Write)?
+    let b = body_of<NewDocBody>(req)?
+    let slug = doc_slug(b.slug)?
+    let stream = s.home_for(c, given(b.stream_key), "doc")?
+    check_doc_body(b.body)?
+    let (author_name, _) = s.author(c)
+    let at = drip.domain.utc(drip.engine.Clock.now())
+    let d = drip.store.WorkspaceDoc {
+        slug: "", stream_key: opt_stream(stream), title: title_of(b.title)?.as_str(), body: b.body.clone(), author_id: c.eff.holder.as_str(), author_name, created_at: at.clone(), updated_at: at,
+    }
+    s.add_doc(c, d, [slug])?
+}
+
+/// `PUT /api/v1/docs/{slug}`. One that changes nothing leaves the revision as it is.
+priv fn ServerState.update_doc(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
+    let old = s.doc_at(c, req, .Write)?
+    let b = body_of<DocPatch>(req)?
+    let d = old.clone()
+    if b.title is .Some(t) { d.title = title_of(t)?.as_str() }
+    if b.body is .Some(text) {
+        check_doc_body(text)?
+        d.body = text.clone()
+    }
+    if b.stream_key is .Some(_) { d.stream_key = opt_stream(s.home_for(c, given(b.stream_key), "doc")?) }
+    if d != old {
+        d.revision += 1
+        d.updated_at = drip.domain.utc(drip.engine.Clock.now())
+        if !(drip.store.Docs.put_doc(d) catch { e => fail from_store(e) }) { fail unseen(c, "doc ${d.slug}") }
+        s.tell_doc(doc_beat("updated", d), if d.stream_key == old.stream_key { .None } else { .Some(doc_beat("deleted", old)) })
+    }
+    json<DocDoc>(200, s.doc_doc(c, d)?)
+}
+
+/// `DELETE /api/v1/docs/{slug}`
+priv fn ServerState.delete_doc(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Docs } fails { ApiError } {
+    let d = s.doc_at(c, req, .Write)?
+    let _ = drip.store.Docs.drop_doc(d.slug) catch { e => fail from_store(e) }
+    s.tell_doc(doc_beat("deleted", d), .None)
+    json<DeletedDoc>(200, DeletedDoc { deleted: d.slug.clone() })
+}
+
+/// The thread of `root` from its first message on, as far as a doc can hold it.
+priv fn thread_text(root: drip.store.ChatMessage) -> str needs { drip.store.Chat } fails { ApiError } {
+    let ms: Vec<drip.store.ChatMessage> = []
+    let (size, after): (u64, u64) = (0, root.id - 1)
+    while size <= MAX_DOC_BYTES {
+        let some = drip.store.Chat.messages(drip.store.ChatQuery { channel: root.channel.clone(), thread: .Some(root.id), after: .Some(after), limit: MAX_CHAT_LIMIT }) catch { e => fail from_store(e) }
+        for m in some {
+            size += m.body.len()
+            after = m.id
+            ms.push(m.clone())
+        }
+        if some.len() < MAX_CHAT_LIMIT { break }
+    }
+    transcript("", ms, MAX_DOC_BYTES).trim()
+}
+
+/// `POST /api/v1/chat/messages/{id}/save-doc`: a doc made of the thread that the message is in.
+priv fn ServerState.save_thread(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
+    let (asked, place) = s.message_at(c, req, .Read)?
+    c.need(.Write)?
+    let b = body_of<SaveDocBody>(req)?
+    let id = asked.thread_id ?? asked.id
+    let found = drip.store.Chat.message(id) catch { e => fail from_store(e) }
+    let .Some(root) = found else { fail unseen(c, "message ${id}") }
+    let stream = s.home_for(c, if b.stream_key is .Some(_) { given(b.stream_key) } else { opt_stream(place.stream) }, "doc")?
+    let title = title_of(given(b.title) ?? made_title(root.body))?.as_str()
+    let slugs: Vec<str> = match given(b.slug) {
+        .Some(raw) => [doc_slug(raw)?],
+        .None => made_slugs(title, id),
+    }
+    let (author_name, _) = s.author(c)
+    let at = drip.domain.utc(drip.engine.Clock.now())
+    let d = drip.store.WorkspaceDoc {
+        slug: "", stream_key: opt_stream(stream), title, body: thread_text(root)?, author_id: c.eff.holder.as_str(), author_name,
+        source_channel: .Some(root.channel.clone()), source_thread_id: .Some(id), created_at: at.clone(), updated_at: at,
+    }
+    s.add_doc(c, d, slugs)?
+}
+
+pub fn ServerState.doc_call(mut s: ServerState, op: DocOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
+    let c = if req.method() is .Get | .Head { s.authenticate(req)? } else { s.writer(req)? }
+    match op {
+        .List => s.doc_list(c, req)?,
+        .Create => s.create_doc(c, req)?,
+        .Read => json<DocDoc>(200, s.doc_doc(c, s.doc_at(c, req, .Read)?)?),
+        .Update => s.update_doc(c, req)?,
+        .Delete => s.delete_doc(c, req)?,
+        .SaveThread => s.save_thread(c, req)?,
+    }
+}

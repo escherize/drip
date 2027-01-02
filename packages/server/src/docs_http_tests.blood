@@ -1,0 +1,210 @@
+/// The docs of a workspace and its streams over the real router and a real SQLite store: who reaches
+/// what, changes, threads made docs, search, and events. They share the harness of `chat_http_tests.blood`.
+namespace drip.server
+
+priv fn new_doc(token: str, slug: str, stream: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/docs", token, "{\"slug\":${quoted(slug)},\"title\":\"About ${slug}\",\"body\":${quoted(body)},\"stream_key\":\"${stream}\"}")?
+}
+
+priv fn doc_in(r: Reply) -> DocDoc fails { std.json.Bad } { std.json.decode<DocDoc>(r.text)? }
+
+priv fn doc_names(token: str, query: str) -> Vec<str> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/docs${query}", token, "")?
+    assert r.status == 200
+    let out = [d.slug.clone() for d in std.json.decode<Vec<DocSummary>>(r.text)?]
+    out.sort()
+    out
+}
+
+priv fn doc_found(token: str, query: str) -> Vec<DocHitDoc> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.json.decode<SearchDoc>(api(.Get, "/search?q=${query}", token, "")?.text)?.doc_hits
+}
+
+priv fn doc_events(body: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for x in sent_in(body) {
+        if x.event != "doc" { continue }
+        let d = std.json.decode<DocBeat>(x.data)?
+        out.push("${d.state} ${d.slug} ${d.stream_key ?? "-"} ${d.revision}")
+    }
+    out
+}
+
+test "a doc of the workspace takes the workspace, and a subtree reads those of its stream but writes none" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let before = log_len(root)?
+            for (slug, stream) in [("plan", ""), ("spec", "ENG"), ("pager", "ops")] { assert new_doc(root, slug, stream, "apple pie")?.status == 201 }
+            assert log_len(root)? == before
+            let all = bot(root, "all", "*", RW, 0)?.token ?? ""
+            let eng = bot(root, "eng", "stream:ENG", RW, 0)?.token ?? ""
+            let both = bot(root, "both", "streams:ENG,OPS", RW, 0)?.token ?? ""
+            let leaf = bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? ""
+            let reader = bot(root, "reader", "*", "\"read\"", 0)?.token ?? ""
+            let writer = bot(root, "writer", "*", "\"write\"", 0)?.token ?? ""
+            // For each: what it reads, and what it may change.
+            for (token, reads, writes) in [
+                (all, "pager plan spec", "pager plan spec"), (reader, "pager plan spec", ""), (both, "pager spec", "pager spec"), (eng.clone(), "spec", "spec"), (leaf.clone(), "spec", ""),
+            ] {
+                let (may_read, may_write) = (std.text.split(reads, " "), std.text.split(writes, " "))
+                assert doc_names(token, "")? == may_read && doc_names(token, "?q=apple")? == may_read
+                let hits = [d.slug.clone() for d in doc_found(token, "apple")?]
+                hits.sort()
+                assert hits == may_read
+                for slug in ["pager", "plan", "spec"] {
+                    assert api(.Get, "/docs/${slug}", token, "")?.status == if may_read.contains(slug) { 200 } else { 403 }
+                    assert api(.Put, "/docs/${slug}", token, "{}")?.status == if may_write.contains(slug) { 200 } else { 403 }
+                    if !may_write.contains(slug) { assert api(.Delete, "/docs/${slug}", token, "")?.status == 403 }
+                }
+            }
+            assert api(.Get, "/docs", writer, "")?.code() == "missing_right" && api(.Get, "/docs/plan", writer, "")?.code() == "missing_right"
+            // Out of reach and not there look the same; one that sees everything is told.
+            for token in [eng.clone(), leaf.clone()] {
+                let (hidden, none) = (api(.Get, "/docs/plan", token, "")?, api(.Get, "/docs/nope", token, "")?)
+                assert hidden.status == 403 && none.status == 403 && hidden.text.replace("plan", "nope") == none.text
+                assert api(.Get, "/docs?stream=OPS", token, "")?.status == 403 && doc_names(token, "?stream=eng")? == ["spec"]
+                assert new_doc(token, "mine", "", "x")?.status == 403 && new_doc(token, "mine", "OPS", "x")?.status == 403
+            }
+            assert api(.Get, "/docs/nope", root, "")?.status == 404 && doc_names(root, "?stream=OPS")? == ["pager"]
+            assert new_doc(leaf, "mine", "ENG", "x")?.status == 403 && new_doc(eng, "mine", "ENG", "x")?.status == 201
+            // Moving a doc takes both places.
+            assert api(.Put, "/docs/mine", eng, "{\"stream_key\":\"\"}")?.status == 403 && api(.Put, "/docs/mine", eng, "{\"stream_key\":\"OPS\"}")?.status == 403
+            assert new_doc(root, "lost", "NOPE", "x")?.status == 404
+            assert api(.Post, "/streams/ENG/archive", root, "{}")?.status == 200
+            assert api(.Put, "/docs/spec", root, "{\"title\":\"x\"}")?.code() == "archived" && new_doc(root, "late", "ENG", "x")?.code() == "archived" && api(.Get, "/docs/spec", root, "")?.status == 200
+        }
+    }
+}
+
+test "a doc has one name, and each change counts" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let made = new_doc(root, " Deploy: the_Runbook! ", "", "# Steps\n")?
+            let d = doc_in(made)?
+            assert made.status == 201 && d.slug == "deploy-the-runbook" && d.revision == 1 && d.author_name == "Ada (@ada)" && d.body == "# Steps\n" && d.stream_key is .None && d.source_channel is .None
+            assert new_doc(root, "deploy-the-runbook", "ENG", "x")?.code() == "doc_exists"
+            for slug in ["", "!!", std.text.repeat("a", 65)] { assert new_doc(root, slug, "", "x")?.status == 400 }
+            assert new_doc(root, std.text.repeat("a", 64), "", "x")?.status == 201
+            let path = "/docs/Deploy-the-runbook"
+            drip.engine.ClockControl.advance(60)
+            let next = doc_in(api(.Put, path, root, "{\"title\":\"New\",\"stream_key\":\"eng\"}")?)?
+            assert next.title == "New" && next.body == d.body && next.stream_key == .Some("ENG") && next.revision == 2 && next.updated_at > d.updated_at && next.created_at == d.created_at
+            assert doc_in(api(.Put, path, root, "{\"title\":\"New\"}")?)?.revision == 2 && doc_in(api(.Put, path, root, "{\"stream_key\":\"\",\"body\":\"\"}")?)?.revision == 3
+            for body in ["{\"title\":\" \"}", "{\"slug\":\"x\"}"] { assert api(.Put, path, root, body)?.status == 400 }
+            assert new_doc(root, "big", "", std.text.repeat("x", 524_288))?.status == 201 && new_doc(root, "bigger", "", std.text.repeat("x", 524_289))?.status == 413
+            // What JSON writes as six bytes is still one.
+            assert api(.Put, "/docs/big", root, "{\"body\":\"${std.text.repeat("\\u0001", 524_288)}\"}")?.status == 200
+            for q in ["?q=!", "?nope=1", "?stream="] { assert api(.Get, "/docs${q}", root, "")?.status == 400 }
+            assert api(.Delete, path, root, "")?.text == "{\"deleted\":\"deploy-the-runbook\"}" && api(.Get, path, root, "")?.status == 404 && api(.Delete, path, root, "")?.status == 404
+        }
+    }
+}
+
+test "a thread becomes a doc, with all its replies and where it came from" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let eng = bot(root, "eng", "stream:ENG", RW, 0)?.token ?? ""
+            let leaf = bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? ""
+            let top = said(root, "eng", "## How we *ship*\nIn steps.", about("ENG-4"))?
+            let re = said(eng, "eng", "- tag\n- push", ",\"thread_id\":${top.id}")?
+            let _ = said(root, "eng", "unrelated", "")?
+            let path = "/chat/messages/${re.id}/save-doc"
+            let made = api(.Post, path, eng, "{}")?
+            let d = doc_in(made)?
+            assert made.status == 201 && d.slug == "how-we-ship" && d.title == "How we *ship*" && d.stream_key == .Some("ENG") && d.author_name == "eng"
+            assert d.source_channel == .Some("eng") && d.source_thread_id == .Some(top.id)
+            assert d.body == "**Ada (@ada)**, ${top.created_at}:\n\n## How we *ship*\nIn steps.\n\n**eng**, ${re.created_at}:\n\n- tag\n- push"
+            // A second one gets another name, and a third is refused.
+            assert doc_in(api(.Post, path, root, "{}")?)?.slug == "how-we-ship-${top.id}" && api(.Post, path, root, "{}")?.code() == "doc_exists"
+            let named = doc_in(api(.Post, path, root, "{\"slug\":\"Shipping\",\"title\":\"Shipping\",\"stream_key\":\"\"}")?)?
+            assert named.slug == "shipping" && named.stream_key is .None && api(.Post, path, root, "{\"slug\":\"shipping\"}")?.code() == "doc_exists"
+            // It takes the doc's place as well as the thread.
+            assert api(.Post, path, leaf, "{}")?.status == 403 && api(.Post, path, eng, "{\"stream_key\":\"\"}")?.status == 403 && api(.Get, "/docs/how-we-ship", leaf, "")?.text.contains("\"source_channel\":\"eng\"")
+            let hq = said(root, "hq", "!!", "")?
+            assert api(.Post, "/chat/messages/${hq.id}/save-doc", eng, "{\"stream_key\":\"ENG\"}")?.status == 403 && api(.Post, "/chat/messages/999/save-doc", root, "{}")?.status == 404
+            let moved = doc_in(api(.Post, "/chat/messages/${hq.id}/save-doc", root, "{\"stream_key\":\"ENG\"}")?)?
+            assert moved.slug == "thread-${hq.id}" && moved.source_channel == .Some("hq")
+            // A channel out of the reader's reach is not named.
+            let theirs = doc_in(api(.Get, "/docs/${moved.slug}", eng, "")?)?
+            assert theirs.source_channel is .None && theirs.source_thread_id is .None && !api(.Get, "/docs", eng, "")?.text.contains("\"hq\"")
+        }
+    }
+}
+
+test "a long thread is saved whole, and one that does not fit says so" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            let top = said(root, "hq", "long", "")?
+            for i in 0..250u64 { let _ = said(root, "hq", "reply-${i}.", ",\"thread_id\":${top.id}")? }
+            let whole = doc_in(api(.Post, "/chat/messages/${top.id}/save-doc", root, "{}")?)?
+            assert whole.body.contains("reply-0.") && whole.body.ends_with("reply-249.")
+            let wide = said(root, "hq", "wide", "")?
+            for _ in 0..9u64 { let _ = said(root, "hq", std.text.repeat("é", 32_768), ",\"thread_id\":${wide.id}")? }
+            let cut = doc_in(api(.Post, "/chat/messages/${wide.id}/save-doc", root, "{}")?)?
+            assert cut.body.len() <= 524_288 && cut.body.len() > 524_000 && cut.body.ends_with("(The rest of the thread did not fit.)")
+        }
+    }
+}
+
+test "a search finds docs by every word, with a line around the first" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert new_doc(root, "spec", "ENG", "${std.text.repeat("filler ", 500)}the Parser needs\n\na grammar ${std.text.repeat("more ", 500)}")?.status == 201
+            assert new_doc(root, "parser-notes", "", "short")?.status == 201
+            let hits = doc_found(root, "parser+grammar")?
+            assert hits.len() == 1 && hits[0].slug == "spec" && hits[0].title == "About spec" && hits[0].stream_key == .Some("ENG")
+            assert hits[0].snippet.contains("the Parser needs a grammar") && hits[0].snippet.starts_with("…") && hits[0].snippet.ends_with("…")
+            assert doc_found(root, "parser")?.len() == 2 && doc_found(root, "parser&limit=1")?.len() == 1 && [d.slug.clone() for d in doc_found(root, "parser&stream=ENG")?] == ["spec"]
+            assert doc_found(root, "parser&status=todo")?.is_empty() && doc_found(root, "parser&at=3")?.is_empty()
+            assert std.json.decode<SearchDoc>(api(.Get, "/search?q=parser", root, "")?.text)?.total == 0
+        }
+    }
+}
+
+test "a stream is told of docs its reader may read, and of one that moves away" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let (eng, leaf, ops) = (bot(root, "eng", "stream:ENG", RW, 0)?.token ?? "", bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? "", bot(root, "ops", "stream:OPS", RW, 0)?.token ?? "")
+            for (id, token) in [(1u64, root.clone()), (2u64, eng), (3u64, leaf), (4u64, ops)] {
+                listen(h, id, token, .None)?
+                let _ = heard(h, id)?
+            }
+            assert new_doc(root, "plan", "", "secret")?.status == 201 && new_doc(root, "spec", "ENG", "x")?.status == 201
+            assert api(.Put, "/docs/spec", root, "{\"body\":\"y\"}")?.status == 200 && api(.Put, "/docs/spec", root, "{\"body\":\"y\"}")?.status == 200
+            assert api(.Put, "/docs/spec", root, "{\"stream_key\":\"OPS\"}")?.status == 200 && api(.Delete, "/docs/spec", root, "")?.status == 200
+            assert doc_events(heard(h, 1)?)? == ["created plan - 1", "created spec ENG 1", "updated spec ENG 2", "updated spec OPS 3", "deleted spec OPS 3"]
+            for id in [2u64, 3u64] { assert doc_events(heard(h, id)?)? == ["created spec ENG 1", "updated spec ENG 2", "deleted spec ENG 2"] }
+            assert doc_events(heard(h, 4)?)? == ["updated spec OPS 3", "deleted spec OPS 3"]
+        }
+    }
+}
+
+test "a browser's write of a doc needs its anti-forgery token, and a server without the layer keeps none" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } { assert api(.Get, "/docs", root, "")?.status == 501 }
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            let req = http.ClientRequest.post("http://local/api/v1/docs").with_json_body("{\"slug\":\"a\",\"title\":\"A\",\"body\":\"\"}").with_header("Cookie", cookie)?
+            assert Reply.of(http.Call.execute(req)?)?.code() == "csrf" && doc_names(root, "")?.is_empty()
+        }
+    }
+}
