@@ -2,7 +2,8 @@
 //
 // Plays the timeline in a real browser, against a compiled drip binary with a database of its own in
 // a temporary directory: that the playhead glides over events of the same second, that Graph |
-// Timeline and the landing page's DAG | Timeline keep their place, and that idle lanes fold away.
+// Timeline and the landing page's DAG | Timeline keep their place, and that idle lanes fold away. Also that a drag over
+// the chrome of a page selects nothing, while issue text, code, keys and fields can be selected.
 //
 //   PLAYWRIGHT=/path/to/playwright/index.mjs scripts/verify-timeline.mjs --bin ./drip
 //
@@ -33,6 +34,7 @@ for (const out of [server.stdout, server.stderr]) out.on('data', d => { said += 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ok = what => console.log(`ok  ${what}`);
 const BOTS = 10;
+const LONG = 'Milestone: ÅÉ long titles with gjpqy below the line never clip, however many lines the Timeline header needs for them in a narrow window or a wide one';
 
 /// Bots that work one after the other, nearly all of it within a few seconds, and hand on to the next.
 const seed = async root => {
@@ -56,7 +58,12 @@ const seed = async root => {
     await bot(`/nodes/${key}/blocks`, { schema: 'proof@1', body: 'It works.', fence });
     await bot(`/nodes/${key}`, { labels: { status: 'done' }, fence }, 'PATCH');
   }
-  return { top, keys };
+  // In a stream of its own, so that the timeline of REL stays as it is.
+  await api('/streams', { key: 'DOC', title: 'Words' });
+  const prose = (await api('/streams/DOC/nodes', { title: LONG, labels: { status: 'todo' } })).node;
+  await api(`/nodes/${prose}/blocks`, { schema: 'body@1', body: 'Prose to copy.\n\n```sh\ndrip show DOC-1\n```' });
+  await api(`/nodes/${prose}/blocks`, { schema: 'proof@1', body: 'Proof to copy.' });
+  return { top, keys, prose };
 };
 
 // ---- what a page shows
@@ -280,6 +287,80 @@ try {
     await c.close();
   };
 
+  const selecting = async () => {
+    const [c, p] = await context();
+    const selected = () => p.evaluate(() => String(getSelection()));
+    /// What a drag over the whole of the first visible `what` selects, from just inside its left edge.
+    const drag = async what => {
+      await p.evaluate(() => getSelection().removeAllRanges());
+      const el = p.locator(what).filter({ visible: true }).first();
+      await el.scrollIntoViewIfNeeded();
+      const r = await el.boundingBox();
+      await p.mouse.move(r.x + 1, r.y + r.height / 2); await p.mouse.down();
+      await p.mouse.move(r.x + r.width / 2, r.y + r.height / 2, { steps: 4 }); await p.mouse.move(r.x + r.width - 1, r.y + r.height / 2, { steps: 4 });
+      const got = await selected();
+      await p.mouse.up();
+      return got;
+    };
+    // The time axis, from the first tick to the last one in view.
+    for (const url of ['/s/REL/dag?view=timeline', '/s/REL/dag?view=timeline&at=120']) {
+      await p.goto(base + url); await sleep(500);
+      // Where the axis begins there is always a tick.
+      await p.evaluate(() => { document.querySelector('.tl-scroll').scrollLeft = 0; }); await sleep(500);
+      const axis = async () => {
+        await p.evaluate(() => getSelection().removeAllRanges());
+        const [x0, x1, y, n] = await p.evaluate(() => {
+          const view = document.querySelector('.tl-scroll').getBoundingClientRect();
+          const at = [...document.querySelectorAll('.tl-mark')].map(m => m.getBoundingClientRect()).filter(r => r.left >= view.left && r.right <= view.right);
+          return [Math.min(...at.map(r => r.left)) + 1, Math.max(...at.map(r => r.right)) - 1, at[0].top + at[0].height / 2, at.length];
+        });
+        assert(n > 0, 'a tick is in view');
+        await p.mouse.move(x0, y); await p.mouse.down(); await p.mouse.move(x1, y, { steps: 12 });
+        const got = await selected();
+        await p.mouse.up();
+        return got;
+      };
+      assert.equal(await axis(), '', `${url}: a drag along the time axis`);
+      // The same drag does select when the rule is gone, so it can tell.
+      const rule = on => p.evaluate(x => { document.querySelector('.tl-frame').style.userSelect = x; }, on);
+      await rule('text');
+      assert.notEqual(await axis(), '', 'without the rule the drag selects the ticks');
+      await rule('');
+      for (const what of ['.tl-legend', '.view-tabs .dag-levels', '.topbar .crumbs', '.rail-section']) assert.equal(await drag(what), '', `${url}: a drag over ${what}`);
+    }
+    for (const what of ['.scrub-tools .scrub-group', '.scrub-track']) assert.equal(await drag(what), '', `a drag over ${what}`);
+    await p.goto(`${base}/s/REL/dag`); await sleep(500);
+    for (const what of ['.dag-legend', '.view-tabs .dag-levels']) assert.equal(await drag(what), '', `graph: a drag over ${what}`);
+    await p.goto(`${base}/s/DOC/board`);
+    assert.equal(await drag('.col-head'), '', 'a drag over the head of a board column');
+    assert.equal((await drag('.card-top span')).trim(), k.prose, 'the key on a card');
+    assert.notEqual(await p.locator('.card-title a').evaluate(x => getComputedStyle(x).userSelect), 'none', 'the title on a card');
+
+    await p.goto(`${base}/n/${k.prose}`);
+    for (const [what, text] of [['.detail-title', 'Milestone'], ['.detail-key', k.prose], ['.md p:has-text("Prose to copy.")', 'Prose to copy'], ['.md-code pre code', 'drip show DOC-1'], ['.block--proof .md p', 'Proof to copy']]) {
+      const got = what === '.detail-title' ? await p.evaluate(() => { const t = document.querySelector('.detail-title'); getSelection().selectAllChildren(t); return String(getSelection()); }) : await drag(what);
+      assert(got.includes(text), `a drag over ${what} selected ${JSON.stringify(got)}`);
+    }
+    const shut = await p.evaluate(() => [...document.querySelectorAll('input:not([type="hidden"]),textarea,select')].filter(x => getComputedStyle(x).userSelect === 'none').map(x => x.outerHTML));
+    assert.deepEqual(shut, [], 'every field can be selected in');
+    ok('a drag over the time axis, legends, tabs, rail, crumbs and board heads selects nothing; titles, keys, prose, code and fields can be selected');
+
+    const live = `${base}/s/DOC/dag/${k.prose}?view=timeline`;
+    await p.goto(live);
+    const past = await p.locator('.tl-detail.is-on .tl-from').evaluate(a => a.href);
+    for (const width of [1440, 900, 390]) for (const url of [live, past]) {
+      await p.setViewportSize({ width, height: 900 });
+      await p.goto(url); await sleep(300);
+      const r = await p.evaluate(() => {
+        const box = x => document.querySelector(x).getBoundingClientRect(), h = document.querySelector('.page-head h1'), head = box('.page-head');
+        return { over: h.scrollHeight - h.clientHeight, lines: h.clientHeight / parseFloat(getComputedStyle(h).lineHeight), above: h.getBoundingClientRect().top - head.top, below: head.bottom - h.getBoundingClientRect().bottom, bar: head.top - Math.max(box('.topbar').bottom, document.querySelector('.scrub')?.getBoundingClientRect().bottom ?? 0) };
+      });
+      assert(r.lines > 1.5 && r.over <= 0 && r.above >= 8 && r.below >= 8 && r.bar >= 0, `the header at ${width}, ${url}: ${JSON.stringify(r)}`);
+    }
+    ok('a long milestone title stands whole in the Timeline header at 1440, 900 and 390 px');
+    await c.close();
+  };
+
   const landing = async (where, url) => {
     const [c, p] = await context();
     await p.goto(url);
@@ -324,7 +405,7 @@ try {
     await c.close();
   };
 
-  const runs = [places, playback, folding, less, () => landing('landing', `${base}/`)];
+  const runs = [places, playback, folding, less, selecting, () => landing('landing', `${base}/`)];
   if (exported) runs.push(() => landing('exported', pathToFileURL(resolve(exported)).href));
   for (const r of await Promise.allSettled(runs.map(f => f()))) if (r.status === 'rejected') { console.error(r.reason); status = 1; }
   assert.deepEqual(faults, []);
