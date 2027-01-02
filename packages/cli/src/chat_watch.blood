@@ -1,9 +1,11 @@
 namespace drip.cli
 
 priv struct ChatFeed {
+    me: Option<ChatIdentity> = .None
     channel: Option<str>
     after: Option<u64>
     left: u64
+    captain: bool = false
     json: bool
 }
 
@@ -16,12 +18,18 @@ priv fn chat_event(mut feed: ChatFeed, kind: str, data: str) -> Option<str> fail
         if feed.after is .Some(cursor) && id <= cursor { return .None }
         feed.after = .Some(id)
     }
+    if feed.me is .Some(me) && (kind != "chat" || !routed_to(v, me)) { return .None }
+    if feed.captain { return .Some(data.clone()) }
     if feed.json { return .Some("{\"event\":\"${kind}\",\"data\":${v.encode()}}") }
     .Some("${kind} ${chat_line(v)}")
 }
 
-priv fn emit_chat(mut feed: ChatFeed, kind: str, data: str) -> bool needs { std.sys.Stdio } fails { CliError } {
+priv fn emit_chat(mut feed: ChatFeed, queue: view std.sync.Channel<str>, kind: str, data: str) -> bool needs { std.sys.Stdio } fails { CliError } {
     let .Some(line) = chat_event(mut feed, kind, data)? else { return false }
+    if feed.captain {
+        if queue.send(move line) is .Err(_) { fail CliError.of(.Failed, "delivery_failed", "captain queue closed") }
+        return false
+    }
     let ok = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${line}\n")) catch { _ => fail CliError.of(.Failed, "io_error", "cannot write event") }
     feed.left -= 1
     !ok || feed.left == 0
@@ -33,8 +41,16 @@ priv fn watch_chat(s: Server, inv: Invocation, as_json: bool) -> Reply
     let after = number_option(inv, "--after")?
     if after.is_some() && channel.is_none() { fail CliError.usage("--after needs a channel") }
     let feed = ChatFeed { channel, after, json: as_json, left: number_option(inv, "--limit")? ?? std.u64.MAX }
+    if inv.has("--for-me") { feed.me = .Some(chat_identity(s)?) }
+    let queue = std.sync.Channel.new<str>(1)
+    defer queue.release()
+    follow_chat(s, mut feed, queue)?
+}
+
+priv fn follow_chat(s: Server, mut feed: ChatFeed, queue: view std.sync.Channel<str>) -> Reply
+    needs { http.Call, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     while feed.left > 0 {
-        match try chat_stream(s, mut feed) {
+        match try chat_stream(s, mut feed, queue) {
             .Ok(done) => if done { break },
             .Err(e) => if is_final(e) { fail e.clone() },
         }
@@ -44,7 +60,7 @@ priv fn watch_chat(s: Server, inv: Invocation, as_json: bool) -> Reply
     reply("")
 }
 
-priv fn chat_stream(s: Server, mut feed: ChatFeed) -> bool needs { http.Call, std.sys.Stdio } fails { CliError } {
+priv fn chat_stream(s: Server, mut feed: ChatFeed, queue: view std.sync.Channel<str>) -> bool needs { http.Call, std.sys.Stdio } fails { CliError } {
     let patient = http.ClientTimeout { total_ms: 86_400_000, idle_ms: SILENCE_MS, ..http.ClientTimeout.default() }
     let base = s.request(.Get, "", "", .None)?.with_timeout(patient)
     let req = http.ClientRequest { url: "${s.url}/pulse/stream", max_response_bytes: MAX_ANSWER_BYTES, ..base }
@@ -59,7 +75,7 @@ priv fn chat_stream(s: Server, mut feed: ChatFeed) -> bool needs { http.Call, st
             let before = feed.after
             let rows = chat_doc(s.get("/chat/${ch}/messages?flat=1&after=${feed.after ?? 0}&limit=200")?)?
             for i in 0..rows.len() {
-                if rows.at_view(i) is .Some(row) && emit_chat(mut feed, "chat", row.encode())? { return true }
+                if rows.at_view(i) is .Some(row) && emit_chat(mut feed, queue, "chat", row.encode())? { return true }
             }
             if rows.len() < 200 { break }
             if feed.after == before { fail CliError.of(.Failed, "bad_response", "chat cursor did not advance") }
@@ -77,7 +93,7 @@ priv fn chat_stream(s: Server, mut feed: ChatFeed) -> bool needs { http.Call, st
             let next = p.step(chunk.data, mut at) catch { _ => fail CliError.of(.Failed, "bad_response", "invalid event stream") }
             let .Some(e) = next else { break }
             if e.event == "refused" { fail refused(decoded<drip.server.ErrorDoc>(e.data)?) }
-            if emit_chat(mut feed, e.event, e.data)? { return true }
+            if emit_chat(mut feed, queue, e.event, e.data)? { return true }
         }
         if chunk.done { return false }
     }
