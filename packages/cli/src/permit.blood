@@ -1,7 +1,7 @@
 namespace drip.cli
 
 priv fn permit(s: Server, inv: Invocation, as_json: bool) -> Reply
-    needs { http.Call, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    needs { http.Call, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { CliError } {
     let fields: Map<str, str> = Map.new()
     if inv.op == .PermitList {
         if inv.value("--status") is .Some(t) && t != "pending" && t != "all" { fail CliError.usage("expected pending or all") }
@@ -18,7 +18,11 @@ priv fn permit(s: Server, inv: Invocation, as_json: bool) -> Reply
         return chat_answer(chat_doc(text)?, as_json)
     }
     let timeout = duration_option(inv, "--timeout")? ?? 300
-    if inv.has("--hook") { return permit_hook(s, inv, timeout, body_from_stdin()?)? }
+    if inv.has("--hook") {
+        // Before stdin is read: whoever answers for a failure here still has to learn the event from it.
+        let placed = hook_place(inv)?
+        return permit_hook(s, placed, timeout, body_from_stdin()?)?
+    }
     permit_answer(await_permission(s, ask_permission(s, permit_body(inv)?)?, timeout)?, as_json)?
 }
 
@@ -91,6 +95,31 @@ priv fn hook_input(text: str) -> HookInput fails { CliError } {
         _ => fail CliError.usage("expected hook_event_name PreToolUse or PermissionRequest"),
     }
     HookInput { event, doc }
+}
+
+/// `inv` with the issue, channel and thread that its options leave out, so that a hook needs no options.
+///
+/// The issue is `DRIP_NODE` and the thread `DRIP_THREAD_ID`. The channel is that of the stream of
+/// `DRIP_NODE`, where a bot that works on it may write, or else of the stream in `drip.toml`, or `hq`.
+priv fn hook_place(inv: Invocation) -> Invocation needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let out = inv.clone()
+    let node: Option<drip.domain.NodeKey> = match std.sys.Env.var_non_empty("DRIP_NODE") {
+        .Some(raw) => .Some(node_key(raw)?),
+        .None => .None,
+    }
+    let home: Option<str> = match node {
+        .Some(k) => .Some(std.text.ascii_lower_str(k.stream().as_str())),
+        .None => .None,
+    }
+    if !inv.has("--issue") && node is .Some(k) { out.given.push(("--issue", k.as_str())) }
+    if !inv.has("--channel") {
+        let channel: str = if home is .Some(h) { h.clone() } else if load_repo_config()? is .Some(rc) { std.text.ascii_lower_str(rc.stream.as_str()) } else { "hq" }
+        out.given.push(("--channel", channel))
+    }
+    // The thread in the environment is in the channel of the issue there, and in no other.
+    let elsewhere = home is .Some(h) && chat_channel(out.value("--channel") ?? "")? != h
+    if !inv.has("--thread") && !elsewhere && std.sys.Env.var_non_empty("DRIP_THREAD_ID") is .Some(id) { out.given.push(("--thread", id)) }
+    out
 }
 
 /// Asks about the tool call that `text` describes, and answers for Claude Code.
@@ -224,4 +253,41 @@ priv fn permit_answer(v: std.json.Value, as_json: bool) -> Reply fails { CliErro
     let r = chat_answer(v, as_json)
     r.status = code
     r
+}
+
+test "a hook without options asks in the channel, issue and thread of its worker, and options win" {
+    let worker: Vec<(str, str)> = [("DRIP_NODE", "DRIP-123"), ("DRIP_THREAD_ID", "42")]
+    // What the options and the environment say, whether there is a drip.toml for TRIP, and the channel,
+    // issue and thread that are sent, each `-` when it is not named.
+    let cases: Vec<(Vec<str>, Vec<(str, str)>, bool, str)> = [
+        // The issue comes before drip.toml, and that before the whole workspace.
+        ([], worker.clone(), true, "drip DRIP-123 42"),
+        ([], [("DRIP_NODE", "drip-123")], false, "drip DRIP-123 -"),
+        ([], [], true, "trip - -"),
+        ([], [("DRIP_NODE", ""), ("DRIP_THREAD_ID", "")], false, "hq - -"),
+        ([], [("DRIP_THREAD_ID", "42")], false, "hq - 42"),
+        // Options win, each on its own.
+        (["--issue", "ENG-1", "--thread", "8", "--channel", "Dev"], worker.clone(), true, "dev ENG-1 8"),
+        (["--issue", "DRIP-9"], worker.clone(), true, "drip DRIP-9 42"),
+        (["--channel", "#DRIP"], worker.clone(), true, "drip DRIP-123 42"),
+        // The worker's thread is in no other channel, where the server would refuse it.
+        (["--channel", "hq"], worker.clone(), true, "hq DRIP-123 -"),
+        ([], [("DRIP_NODE", "nope")], false, "refused"),
+        ([], [("DRIP_NODE", "DRIP-1"), ("DRIP_THREAD_ID", "x")], false, "refused"),
+    ]
+    for (args, vars, bound, want) in cases {
+        let words: Vec<str> = ["permit", "--hook"]
+        for a in args { words.push(a.clone()) }
+        let .Run(inv) = parse(words)? else { assert false; return }
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } {
+            if bound { std.sys.write_text(REPO_CONFIG_FILE, "stream = \"TRIP\"\n")? }
+            let got = try {
+                let v = chat_doc(hook_body(hook_place(inv)?, hook_input("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}")?.doc)?)?
+                let parts: Vec<str> = []
+                for name in ["channel", "issue_key", "thread_id"] { parts.push(if v.get_view(name) is .Some(_) { field_text(v, name) } else { "-" }) }
+                std.text.join(parts, " ")
+            } catch { CliError { exit, .. } => if exit == .Usage { "refused" } else { "failed" } }
+            assert got == want
+        }
+    }
 }

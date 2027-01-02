@@ -19,12 +19,25 @@ drip chat thread owner 42 none
 drip chat channel set drip --captain none
 ```
 
-## Deliver to a terminal
+## Spawn a captain from the channel page
 
-With the captain assigned, run this in the foreground on the machine with the target tab. Replace `hq` with its tab ID.
+**+ Spawn captain** in the channel's captain menu creates a bot, makes it the captain, and shows the commands that save its token and start `drip captain`. The token is shown once. The bot reaches the stream of the channel. In `#hq`, and in any other channel without a stream, it reaches the whole workspace (`*`), and a note below the commands says so. Spawn it in a stream's channel to give it less.
+
+## Act on each message
+
+With the captain assigned, run this in the foreground. It prints each message and needs nothing but drip.
 
 ```sh
-drip captain --channel drip --profile bot-drip-hq --on-message 'hc send hq "[#$DRIP_CHAT_CHANNEL thread $DRIP_CHAT_THREAD msg $DRIP_CHAT_ID] $DRIP_CHAT_AUTHOR: $DRIP_CHAT_TEXT"'
+drip captain --channel drip --profile bot-drip-hq --on-message 'printf "%s\n" "[#$DRIP_CHAT_CHANNEL thread $DRIP_CHAT_THREAD msg $DRIP_CHAT_ID] $DRIP_CHAT_AUTHOR: $DRIP_CHAT_TEXT"'
+```
+
+Replace the `printf` command with whatever hands the message to your agent. To type it into a terminal where the agent runs, use one of these on the machine with that terminal. Name a tab or pane with an agent in it, not a shell, because a shell would run the message as a command.
+
+```sh
+# herdr: replace hq with the tab ID
+drip captain --channel drip --profile bot-drip-hq --on-message 'hc send hq "$DRIP_CHAT_AUTHOR: $DRIP_CHAT_TEXT"'
+# tmux: replace hq with the target pane
+drip captain --channel drip --profile bot-drip-hq --on-message 'tmux send-keys -t hq -l "$DRIP_CHAT_AUTHOR: $DRIP_CHAT_TEXT" && tmux send-keys -t hq Enter'
 ```
 
 The command runs through `/bin/sh -c`. Keep the outer single quotes and double-quote the message variables inside the command. The thread ID is the root message ID, including for a new thread. A hook inherits the captain process environment. The profile flag selects the watcher identity.
