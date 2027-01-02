@@ -102,7 +102,7 @@ Open `/settings`, set an ntfy topic or a Telegram bot, and keep **Permission req
 
 ## Workers started with `drip-work.sh`
 
-`scripts/drip-work.sh KEY --harness claude` sets all of this up, also when `drip runner` starts it. Inside `drip run`, with the worker's own bot, it:
+`scripts/drip-work.sh KEY --harness claude` sets all of this up, also when `drip runner --exec scripts/drip-work.sh` starts it. (The workers that `drip runner` starts by itself do not ask in chat.) Inside `drip run`, with the worker's own bot, it:
 
 1. Posts `Started claude worker on ENG-42` in the stream's channel (`#eng`), linked to the issue. That starts the worker's thread, and Claude Code gets its ID as `DRIP_THREAD_ID`.
 2. Writes `<worktree>/.blood/tmp/drip-claude-hooks.json` with the `PermissionRequest` hook for that thread, and passes it to `claude --settings`. The file also allows routine local git (`status`, `diff`, `log`, `show`, `add`, `commit`, `branch`, `rev-parse`) without asking; forced `git branch` changes still ask, and `git push`, `git reset` and `git clean` are not on the list. Your own Claude Code settings still apply.
