@@ -102,7 +102,9 @@ try {
     const p = await open(viewport, more);
     for (const [at, path, text] of [['hq', '/chat/hq', '#hq'], ['first', '/chat', '#hq'], ['channel', '/chat/product-strategy', 'First brainstorm'], ['thread', thread, 'Zanzibar should come first'], ['changes', `${thread}&tab=changes`, 'the new plan'], ['stream', '/s/ENG/chat', 'Engines only']]) {
       const r = await p.goto(base + path);
-      assert.equal(r.status(), 200); assert.equal(r.request().redirectedFrom(), null, `${path} redirects`);
+      assert.equal(r.status(), 200);
+      // Only the chats as a whole lead on, to the channel that was open last.
+      assert.equal(r.request().redirectedFrom() !== null, path === '/chat', `${path} redirects`);
       await p.locator('.chat').getByText(text).filter({ visible: true }).first().waitFor();
       const over = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       assert(over <= 0, `${path} is ${over}px too wide at ${viewport.width}`);
