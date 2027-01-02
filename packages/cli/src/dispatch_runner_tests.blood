@@ -2,13 +2,14 @@
 /// and the real server application.
 namespace drip.cli
 
-/// The program the tests launch. It keeps its arguments, the brief it was given and its
-/// environment, and fails for codex.
+/// The program the tests launch. It keeps its arguments, the brief it was given, its environment and
+/// its directory, and fails for codex.
 priv const LAUNCHER_SH: str = r##"#!/bin/sh
 dir=$(dirname "$0")
 n=$(( $(ls "$dir" | grep -c '[.]args$') + 1 ))
 printf '%s\n' "$DRIP_DISPATCH_KEY" "$DRIP_DISPATCH_HARNESS" "$DRIP_DISPATCH_SEQ" "$DRIP_DISPATCH_TARGET" "$DRIP_URL" "${DRIP_TOKEN:+token}" "${DRIP_PROFILE:-none}" "${DRIP_NODE:-none}" > "$dir/$n.env"
 printf %s "$DRIP_DISPATCH_BRIEF" > "$dir/$n.brief"
+pwd -P > "$dir/$n.cwd"
 for last; do :; done
 case " $* " in *" --prompt-file "*) cp "$last" "$dir/$n.prompt"; printf %s "$last" > "$dir/$n.path";; esac
 printf '%s\n' "$@" > "$dir/$n.args"
@@ -33,7 +34,7 @@ priv fn launches(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }
 priv fn lines_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.text.lines(std.sys.Fs.read_text(path)?) }
 
 priv fn runner_for(exec: str, once: bool) -> RunnerConfig fails { CliError } {
-    RunnerConfig { stream: stream_named("ENG")?, target: "bazzite", exec: .Some(exec.clone()), terminal: .Headless, bin: "drip", once, poll_secs: DEFAULT_POLL_SECS, identity: [] }
+    RunnerConfig { watched: .Only([stream_named("ENG")?]), target: "bazzite", exec: .Some(exec.clone()), terminal: .Headless, bin: "drip", once, poll_secs: DEFAULT_POLL_SECS, identity: [] }
 }
 
 priv fn dispatch_text(harness: str, target: str, brief: str) -> str {
@@ -57,7 +58,7 @@ test "drip runner takes its settings from flags, and defaults to this machine" {
         let inv = invocation(["runner", "--stream", "eng", "--exec", "launch", "--once", "--poll-secs", "60"])?
         assert inv.op == Op.Runner && uses_streaming(["runner", "--stream", "ENG"]) && !uses_streaming(["worker", "--", "runner"])
         let cfg = runner_config(inv)?
-        assert cfg.stream.as_str() == "ENG" && cfg.target == "mac-mini" && cfg.exec == .Some("launch") && cfg.terminal == WorkerTerminal.Headless && cfg.once && cfg.poll_secs == 60 && cfg.identity.is_empty()
+        assert cfg.watched == Watched.Only([stream_named("ENG")?]) && cfg.repos.is_empty() && cfg.target == "mac-mini" && cfg.exec == .Some("launch") && cfg.terminal == WorkerTerminal.Headless && cfg.once && cfg.poll_secs == 60 && cfg.identity.is_empty()
         // A tab of hc gets none of the environment, so who the worker comes from is in the arguments.
         let named = runner_config(invocation(["runner", "--stream", "ENG", "--exec", "launch", "--target", "here", "--profile", "bot", "--url", "http://h:1"])?)?
         assert named.target == "here" && named.poll_secs == DEFAULT_POLL_SECS && named.identity == ["--profile", "bot", "--url", "http://h:1"]
@@ -183,6 +184,80 @@ test "a runner launches what a person asked of it, once, and nothing else" {
     }
 }
 
+test "drip runner watches several streams or all, each with a repository of its own if it is given one" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-repos")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        std.sys.Fs.make_dir_all("${dir}/misc/deep")?
+        std.sys.Fs.make_dir_all("${dir}/plain")?
+        assert run_git("${dir}/misc", ["init", "-q"])?.ok
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOSTNAME", "box"), ("PATH", host_path)])?) } {
+            let (eng, misc) = (stream_named("ENG")?, stream_named("MISC")?)
+            let two = runner_config(invocation(["runner", "--stream", "eng", "--stream", "MISC", "--stream", "ENG", "--repo", "misc=${dir}/misc/deep"])?)?
+            assert two.watched == Watched.Only([eng.clone(), misc.clone()]) && watched_text(two.watched) == "ENG, MISC" && pulse_query(two.watched) == ""
+            // From anywhere in a repository, workers start at its top.
+            assert repo_for(two, misc) == .Some("${dir}/misc") && repo_for(two, eng) is .None
+            let all = runner_config(invocation(["runner", "--all-streams", "--exec", "launch", "--repo", "ENG=${dir}/plain"])?)?
+            assert all.watched == Watched.All && pulse_query(all.watched) == "" && watches(all.watched, misc) && repo_for(all, eng) == .Some("${dir}/plain")
+            assert pulse_query(.Only([eng.clone()])) == "?stream=ENG" && !watches(.Only([eng.clone()]), misc)
+            let bad_ones: Vec<(Vec<str>, str)> = [
+                (["--all-streams", "--stream", "ENG"], "one or the other"),
+                (["--stream", "ENG", "--repo", "MISC=${dir}/misc"], "does not watch"),
+                (["--all-streams", "--repo", "${dir}/misc"], "STREAM=PATH"),
+                (["--all-streams", "--repo", "MISC="], "STREAM=PATH"),
+                (["--all-streams", "--repo", "MISC=${dir}/none"], "no directory"),
+                (["--all-streams", "--repo", "MISC=${dir}/plain"], "no git repository"),
+                (["--all-streams", "--repo", "MISC=${dir}/misc", "--repo", "misc=${dir}/misc"], "twice"),
+            ]
+            for (flags, why) in bad_ones {
+                let args: Vec<str> = ["runner"]
+                args.append_move(flags.clone())
+                assert (try runner_config(invocation(args)?)) is .Err(e) && e.exit == Exit.Usage && e.message.contains(why)
+            }
+        }
+    }
+}
+
+test "one runner launches for two streams, each in its repository, and never outside its token's scope" {
+    provide { std.sys.Host } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-streams")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let other = "${dir}/misc"
+        std.sys.Fs.make_dir_all(other)?
+        let base = runner_for(plant_launcher(dir)?, false)?
+        let here = std.sys.Fs.resolve(".")?
+        let (eng, misc) = (stream_named("ENG")?, stream_named("MISC")?)
+        provide { drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), std.sys.Stdio.Capture, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", host_path)])?), http.Call.Loopback } {
+                for k in ["ENG", "MISC", "OPS"] { assert cli_as(root, ["stream", k.clone(), "Stream"])?.status == 0 && cli_as(root, ["new", "Free", "--stream", k.clone()])?.status == 0 }
+                let made = applied(cli_as(root, ["spawn", "runner", "--stream", "ENG", "--stream", "MISC", "--depth", "1", "--rights", "read,write,claim,spawn_issue,spawn_bot", "--json"])?)?
+                let person = Server.at("http://local", .Some(root.clone()))?
+                let bot = Server.at("http://local", made.token)?
+                let n: u64 = 0
+                for watched in [Watched.All, Watched.Only([eng.clone(), misc.clone()])] {
+                    let cfg = RunnerConfig { watched: watched.clone(), repos: [StreamRepo { stream: misc.clone(), dir: other.clone() }], ..base.clone() }
+                    let st = RunnerState { cursor: first_cursor(bot, watched)?, done: [] }
+                    for key in ["ENG-1", "OPS-1", "MISC-1"] { let _ = ask_for(person, key, dispatch_text("claude", "any", ""))? }
+                    assert !catch_up(bot, cfg, mut st, false)? && launches(dir)? == n + 2
+                    for (key, cwd) in [("ENG-1", here.clone()), ("MISC-1", other.clone())] {
+                        n += 1
+                        assert lines_in("${dir}/${n}.args")? == [key.clone(), "--harness", "claude"] && lines_in("${dir}/${n}.cwd")? == [cwd.clone()]
+                    }
+                    assert comments_on(person, "OPS-1")?.is_empty()
+                }
+                // A stream that the token does not reach is told at the start.
+                assert (try first_cursor(bot, .Only([eng.clone(), stream_named("OPS")?]))) is .Err(_)
+            }
+        }
+    }
+}
+
 /// Another machine, which acknowledges every dispatch a moment before the runner under test does.
 priv layer QuickerRunner: http.Call needs { http.Call } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
@@ -222,11 +297,11 @@ test "of two runners that see the same dispatch, only the first to say so launch
 
 /// A person who asks for a worker each time the runner has just read the log, and before it knows
 /// what was in it. So the first read finds nothing, and only the pulse can tell of what was asked.
-priv layer AskAfterRead(url: str, token: str): http.Call needs { http.Call } {
+priv layer AskAfterRead(url: str, token: str, key: str): http.Call needs { http.Call } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         if !req.url.contains("/events?after=") { return http.Call.open(req)? }
         let read = http.Call.open(req)?
-        let asked: Option<u64> = try { ask_for(Server.at(url, .Some(token.clone()))?, "ENG-1", dispatch_text("claude", "bazzite", ""))? }
+        let asked: Option<u64> = try { ask_for(Server.at(url, .Some(token.clone()))?, key, dispatch_text("claude", "bazzite", ""))? }
         // Without it the runner waits forever, and the test fails on its time limit.
         let _ = asked
         read
@@ -234,51 +309,53 @@ priv layer AskAfterRead(url: str, token: str): http.Call needs { http.Call } {
     ..
 }
 
-test "drip runner hears of a dispatch over a live pulse stream, and --once ends it" {
+test "drip runner hears of a dispatch over a live pulse stream, of one stream or of all, and --once ends it" {
     provide { std.sys.Host } {
         let host_path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
-        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-live")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = std.r#test.TempDir.path(tmp).clone()
-        let cfg = runner_for(plant_launcher(dir)?, true)?
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
-            let (h, root) = new_server()?
-            defer h.release()
-            provide { drip.server.DripApp(h) } {
-                let from: u64 = provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
-                    assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0 && cli_as(root, ["new", "Free"])?.status == 0
-                    head_of(Server.at("http://local", .Some(root.clone()))?)?
-                }
-                let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
-                defer running.release()
-                let url = "http://127.0.0.1:${bound.port()}"
-                let theirs = running.share()
-                defer theirs.release()
-                let (served, passed) = scope {
-                    let client = fork {
-                        let ok: Option<bool> = try {
-                            let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
-                            provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), tls.Unaudited, http.DnsLookup, http.Client.Reactor(streaming()), http.Call.FromClient } {
-                                let s = Server.at(url, .Some(root.clone()))?
-                                let watched = provide { AskAfterRead(s.url, root) } { try watch_dispatches(s, cfg, RunnerState { cursor: from, done: [] }, false) }
-                                // Nothing went wrong on the way: no outage, no second connection.
-                                watched is .Ok(_) && std.sys.Stdio.Capture.stderr_text()? == "" && comments_on(s, "ENG-1")?.len() == 1
+        for (watched, key) in [(Watched.Only([stream_named("ENG")?]), "ENG-1"), (Watched.All, "MISC-1")] {
+            let tmp = std.r#test.TempDir.new_in("/tmp", "drip-live")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp).clone()
+            let cfg = RunnerConfig { watched: watched.clone(), ..runner_for(plant_launcher(dir)?, true)? }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, drip.engine.TestKernel } {
+                let (h, root) = new_server()?
+                defer h.release()
+                provide { drip.server.DripApp(h) } {
+                    let from: u64 = provide { std.sys.Stdio.Capture, std.sys.Env.Empty, http.Call.Loopback } {
+                        for k in ["ENG", "MISC"] { assert cli_as(root, ["stream", k.clone(), "Stream"])?.status == 0 && cli_as(root, ["new", "Free", "--stream", k.clone()])?.status == 0 }
+                        head_of(Server.at("http://local", .Some(root.clone()))?)?
+                    }
+                    let (bound, running) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(500) })?
+                    defer running.release()
+                    let url = "http://127.0.0.1:${bound.port()}"
+                    let theirs = running.share()
+                    defer theirs.release()
+                    let (served, passed) = scope {
+                        let client = fork {
+                            let ok: Option<bool> = try {
+                                let env = std.sys.EnvMap.from([("PATH", host_path.clone())])?
+                                provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(env), tls.Unaudited, http.DnsLookup, http.Client.Reactor(streaming()), http.Call.FromClient } {
+                                    let s = Server.at(url, .Some(root.clone()))?
+                                    let watched = provide { AskAfterRead(s.url, root, key) } { try watch_dispatches(s, cfg, RunnerState { cursor: from, done: [] }, false) }
+                                    // Nothing went wrong on the way: no outage, no second connection.
+                                    watched is .Ok(_) && std.sys.Stdio.Capture.stderr_text()? == "" && comments_on(s, key)?.len() == 1
+                                }
                             }
+                            theirs.shutdown()
+                            ok ?? false
                         }
-                        theirs.shutdown()
-                        ok ?? false
+                        let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                            let ran: Option<()> = try bound.run()
+                            ran is .Some(_)
+                        }
+                        let cli_ok = match std.tasks.Task.join(move client) {
+                            .Ok(v) => v,
+                            .Err(_) => false,
+                        }
+                        (srv_ok, cli_ok)
                     }
-                    let srv_ok = provide { drip.server.DripExchange(h, running), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-                        let ran: Option<()> = try bound.run()
-                        ran is .Some(_)
-                    }
-                    let cli_ok = match std.tasks.Task.join(move client) {
-                        .Ok(v) => v,
-                        .Err(_) => false,
-                    }
-                    (srv_ok, cli_ok)
+                    assert served && passed && launches(dir)? == 1
                 }
-                assert served && passed && launches(dir)? == 1
             }
         }
     }
@@ -315,6 +392,7 @@ name=$(basename "$0")
 printf '%s\0' "$@" > "$dir/$name.seen"
 [ "$name" = drip ] || exit 0
 printf '%s\n' "${DRIP_TOKEN:+token}" "$DRIP_URL" "${DRIP_NODE:-none}" > "$dir/drip.env"
+pwd -P > "$dir/drip.cwd"
 echo "hello from $*"
 case "$*" in *codex-*) exit 5;; esac
 sleep 4
@@ -340,6 +418,7 @@ test "without --exec drip starts the harness itself, and the worker outlives the
                 assert cli_as(root, ["new", "Told", "--stream", "ENG", "--body", "Do it."])?.status == 0 && cli_as(root, ["new", "Blank", "--stream", "ENG"])?.status == 0
                 let s = Server.at("http://local", .Some(root.clone()))?
                 let cfg = native_runner(dir, .Headless, [])?
+                cfg.repos = [StreamRepo { stream: stream_named("ENG")?, dir: "/" }]
                 let told = node_key("ENG-1")?
                 let blank = node_key("ENG-2")?
 
@@ -354,7 +433,7 @@ test "without --exec drip starts the harness itself, and the worker outlives the
                 let seen = std.text.split(std.sys.Fs.read_text("${dir}/drip.seen")?, "\0")
                 assert seen.slice(0, 8) == ["run", "ENG-1", "--as-bot", "claude-ENG-1", "--worktree", "--", "claude", "-p"] && !seen.contains("--hc")
                 assert seen[seen.len() - 2].ends_with("a \"b\" $$(touch ${dir}/pwned)") && !std.sys.Fs.exists("${dir}/pwned")?
-                assert lines_in("${dir}/drip.env")? == ["token", "http://local", "none"]
+                assert lines_in("${dir}/drip.env")? == ["token", "http://local", "none"] && lines_in("${dir}/drip.cwd")? == ["/"]
                 let log = "${dir}/.local/state/drip/runner/ENG-1-8.log"
                 assert std.sys.Fs.read_text(log)?.starts_with("hello from run ENG-1") && std.sys.Fs.stat(log)?.mode & 63 == 0
                 let _ = std.sys.Process.run(capture_command(["/bin/sh", "-c", "for _ in 1 2 3 4 5 6 7 8 9; do [ ! -e \"$$0\" ] || exit 0; sleep 1; done; exit 1", "${dir}/finished"]))?
@@ -365,9 +444,10 @@ test "without --exec drip starts the harness itself, and the worker outlives the
 
                 // A terminal gets the command line, but no token in it.
                 let in_tmux = native_runner(dir, .Tmux, ["--profile", "bot"])?
+                in_tmux.repos = [StreamRepo { stream: stream_named("ENG")?, dir: "/srv/app" }]
                 assert launch(s, in_tmux, told, 10, wanted("claude", "")) is .None
                 let tab = std.text.split(std.sys.Fs.read_text("${dir}/tmux.seen")?, "\0")
-                assert tab.slice(0, 4) == ["new-session", "-d", "-s", "drip-eng-1"] && tab.contains("--on-message") && tab.contains("bot")
+                assert tab.slice(0, 4) == ["new-session", "-d", "-s", "drip-eng-1"] && tab.slice(4, 6) == ["-c", "/srv/app"] && tab.contains("--on-message") && tab.contains("bot")
                 assert !std.sys.Fs.read_text("${dir}/tmux.seen")?.contains(root)
             }
         }

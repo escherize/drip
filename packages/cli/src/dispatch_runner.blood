@@ -47,6 +47,9 @@ priv const DISPATCH_HELP: str = """
     the harness it names (claude, codex, agy, opencode or pi) as 'drip run KEY --as-bot --worktree' does:
     in the git worktree .worktrees/KEY on branch drip/KEY, as a leaf bot that can touch only KEY, with the
     lease renewed until it ends. Run it in the repository that the workers are to change.
+    One runner can serve several streams: give --stream more than once, or --all-streams for every stream
+    its token reaches, also those created later. --repo STREAM=PATH has the workers of a stream change
+    another repository; the other streams use the one the runner was started in.
     Nobody watches such a worker, so its harness runs without asking for permission, and what it prints
     goes to ~/.local/state/drip/runner/KEY-SEQ.log. With --terminal tmux or hc it opens in a terminal
     instead, asks there, and is told what people write on the issue.
@@ -63,7 +66,9 @@ priv const DISPATCH_HELP: str = """
 
 priv fn dispatch_command() -> Command {
     command(.Runner, .Hidden, "runner", "", "Start workers on this machine when a person presses Run on an issue\n${DISPATCH_HELP}", [
-        "--stream KEY  The stream whose issues to start workers on; required, except with --uninstall",
+        "--stream KEY...  A stream whose issues to start workers on; this or --all-streams is required, except with --uninstall",
+        "--all-streams  Start workers on the issues of every stream that the token reaches",
+        "--repo STREAM=PATH...  The repository for the workers of STREAM (default: the one the runner is started in)",
         "--target NAME  The name people choose this machine by (default: its host name)",
         "--terminal WHERE  Where a worker runs: none|tmux|hc (default none, in the background)",
         "--exec CMD  Start workers with this program, named without arguments, and not with drip itself",
@@ -107,9 +112,87 @@ priv fn worker_terminal(raw: str) -> WorkerTerminal fails { CliError } {
     }
 }
 
+/// The streams whose issues a runner starts workers on.
+@derive(Eq)
+priv enum Watched {
+    /// Each one the token reaches. The server shows a token nothing outside its scope.
+    All
+    /// These, at least one and each once.
+    Only(Vec<drip.domain.StreamKey>)
+}
+
+priv fn watches(w: Watched, k: drip.domain.StreamKey) -> bool {
+    match w {
+        .All => true,
+        .Only(keys) => keys.contains(k),
+    }
+}
+
+/// `w` as a person reads it.
+priv fn watched_text(w: Watched) -> str {
+    match w {
+        .All => "all streams",
+        .Only(keys) => std.text.join([k.as_str() for k in keys], ", "),
+    }
+}
+
+/// The query that has the pulse tell of `w`. It can name one stream or none, so with several the
+/// runner hears of all and `consider` picks.
+priv fn pulse_query(w: Watched) -> str { if w is .Only(keys) && keys.len() == 1 { "?stream=${keys[0].as_str()}" } else { "" } }
+
+/// The streams that `--stream` and `--all-streams` name.
+priv fn watched_streams(inv: Invocation) -> Watched fails { CliError } {
+    let raws = inv.values("--stream")
+    if inv.has("--all-streams") {
+        if !raws.is_empty() { fail CliError.usage("--all-streams already includes every --stream; give one or the other") }
+        return .All
+    }
+    if raws.is_empty() { fail CliError.usage("missing --stream KEY or --all-streams; usage: drip runner --stream KEY [--stream KEY] [--target NAME]") }
+    let keys: Vec<drip.domain.StreamKey> = []
+    for raw in raws {
+        let k = stream_named(raw)?
+        if !keys.contains(k) { keys.push(k) }
+    }
+    .Only(keys)
+}
+
+/// The directory that the workers of one stream start in.
+@derive(Eq)
+priv struct StreamRepo {
+    stream: drip.domain.StreamKey
+    /// Absolute.
+    dir: str
+}
+
+/// What each `--repo STREAM=PATH` says. `need_git` is for drip's own launcher, which makes worktrees.
+priv fn stream_repos(inv: Invocation, w: Watched, need_git: bool) -> Vec<StreamRepo> needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let out: Vec<StreamRepo> = []
+    for raw in inv.values("--repo") {
+        let parts = std.text.splitn(raw, "=", 2)
+        if parts.len() != 2 || parts[1].trim().is_empty() { fail CliError.usage("--repo must be STREAM=PATH, such as ENG=/home/me/app, not ${echoed(raw)}") }
+        let stream = stream_named(parts[0].trim())?
+        if !watches(w, stream) { fail CliError.usage("--repo names ${stream.as_str()}, which this runner does not watch; add --stream ${stream.as_str()}") }
+        if out.any({ x => x.stream == stream }) { fail CliError.usage("--repo names ${stream.as_str()} twice") }
+        let missing = CliError.usage("--repo ${stream.as_str()}: there is no directory ${echoed(parts[1])}")
+        // `resolve` takes a path that does not exist.
+        if !is_dir(parts[1].trim()) { fail missing }
+        let dir = std.sys.Fs.resolve(parts[1].trim()) catch { _ => fail missing }
+        check_no_ctrl("--repo", dir)?
+        if need_git {
+            let top = run_git(dir, ["rev-parse", "--show-toplevel"])?
+            if !top.ok || top.stdout.trim().is_empty() { fail CliError.usage("--repo ${stream.as_str()}: ${dir} is in no git repository") }
+            dir = top.stdout.trim()
+        }
+        out.push(StreamRepo { stream, dir })
+    }
+    out
+}
+
 /// What `drip runner` was asked to do.
 priv struct RunnerConfig {
-    stream: drip.domain.StreamKey
+    watched: Watched
+    /// Streams not in here use the directory the runner was started in.
+    repos: Vec<StreamRepo> = []
     target: str
     /// The program that starts a worker, if it is not to be drip itself.
     exec: Option<str>
@@ -120,6 +203,12 @@ priv struct RunnerConfig {
     poll_secs: u64
     /// The flags that have a launched `drip` act as the caller of this one.
     identity: Vec<str>
+}
+
+/// Where the workers of `stream` start, if that is not the runner's own directory.
+priv fn repo_for(cfg: RunnerConfig, stream: drip.domain.StreamKey) -> Option<str> {
+    for x in cfg.repos { if x.stream == stream { return .Some(x.dir.clone()) } }
+    .None
 }
 
 /// How far the runner has come.
@@ -144,7 +233,7 @@ priv fn own_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 }
 
 priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
-    let .Some(raw) = inv.value("--stream") else { fail CliError.usage("missing --stream KEY; usage: drip runner --stream KEY [--target NAME]") }
+    let watched = watched_streams(inv)?
     let target = (inv.value("--target") ?? own_target()).trim()
     if target.is_empty() { fail CliError.usage("--target must not be empty") }
     check_no_ctrl("--target", target)?
@@ -153,6 +242,9 @@ priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.
         if cmd.trim().is_empty() { fail CliError.usage("--exec must not be empty") }
         if cmd.contains("/") && !(std.sys.Fs.exists(cmd) ?? false) { fail CliError.usage("there is no ${cmd} here; leave out --exec to have drip start the workers itself") }
     }
+    let repos = stream_repos(inv, watched, exec is .None)?
+    // A relative program would be looked for in the directory of each stream.
+    if !repos.is_empty() && exec is .Some(cmd) && cmd.contains("/") { exec = .Some(absolute_path(cmd)?) }
     let terminal = worker_terminal(inv.value("--terminal") ?? "none")?
     if exec is .Some(_) && terminal is .Tmux { fail CliError.usage("--terminal tmux does not go with --exec, whose program opens its own terminal") }
     let poll_secs = number_option(inv, "--poll-secs")? ?? DEFAULT_POLL_SECS
@@ -165,7 +257,7 @@ priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.
             identity.push(url)
         }
     }
-    RunnerConfig { stream: stream_named(raw)?, target, exec, terminal, bin: own_binary(), once: inv.has("--once"), poll_secs, identity }
+    RunnerConfig { watched, repos, target, exec, terminal, bin: own_binary(), once: inv.has("--once"), poll_secs, identity }
 }
 
 priv fn runner_entry(inv: Invocation, as_json: bool) -> Reply
@@ -188,10 +280,24 @@ priv fn runner_entry(inv: Invocation, as_json: bool) -> Reply
     } else if cfg.identity.is_empty() && from_env {
         warn(Note.of("token_not_passed_on", "a worker in an hc tab does not get this token and would use the default profile; save the token as a profile and pass --profile"), json_errors)
     }
-    let now = decoded<drip.server.PulseDoc>(s.get("/pulse?stream=${cfg.stream.as_str()}")?)?
-    let _ = write_job_line("watching ${cfg.stream.as_str()} for work for ${cfg.target}, after seq=${now.cursor}\n")?
-    watch_dispatches(s, cfg, RunnerState { cursor: now.cursor, done: [] }, json_errors)?
+    let cursor = first_cursor(s, cfg.watched)?
+    let _ = write_job_line("watching ${watched_text(cfg.watched)} for work for ${cfg.target}, after seq=${cursor}\n")?
+    watch_dispatches(s, cfg, RunnerState { cursor, done: [] }, json_errors)?
     reply("")
+}
+
+/// The newest event there is. Fails if the token does not reach one of the streams named, which the
+/// pulse of several would never tell.
+priv fn first_cursor(s: Server, w: Watched) -> u64 needs { http.Call } fails { CliError } {
+    let first: Option<u64> = .None
+    if w is .Only(keys) {
+        for k in keys {
+            let at = decoded<drip.server.PulseDoc>(s.get("/pulse?stream=${k.as_str()}")?)?.cursor
+            if first is .None { first = .Some(at) }
+        }
+    }
+    if first is .Some(at) { return at }
+    decoded<drip.server.PulseDoc>(s.get("/pulse")?)?.cursor
 }
 
 /// Launches what is dispatched, until `--once` is satisfied or the server turns `s` away for good.
@@ -210,7 +316,7 @@ priv fn watch_dispatches(s: Server, cfg: RunnerConfig, from: RunnerState, json_e
             .Err(e) => {
                 if is_final(e) { fail e.clone() }
                 // Once for each outage.
-                if retry == 1 { warn(Note.of("runner_interrupted", "cannot watch ${cfg.stream.as_str()}: ${e.message}; trying again"), json_errors) }
+                if retry == 1 { warn(Note.of("runner_interrupted", "cannot watch ${watched_text(cfg.watched)}: ${e.message}; trying again"), json_errors) }
                 std.sys.Clock.sleep(std.time.seconds(retry.to_i64()))
                 retry = std.num.min(retry * 2, LONGEST_RETRY)
             },
@@ -224,7 +330,7 @@ priv fn listen(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: b
     needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let patient = http.ClientTimeout { total_ms: cfg.poll_secs * 1000, idle_ms: SILENCE_MS, ..http.ClientTimeout.default() }
     let base = s.request(.Get, "", "", .None)?.with_timeout(patient)
-    let req = http.ClientRequest { url: "${s.url}/pulse/stream?stream=${cfg.stream.as_str()}", max_response_bytes: MAX_ANSWER_BYTES, ..base }
+    let req = http.ClientRequest { url: "${s.url}/pulse/stream${pulse_query(cfg.watched)}", max_response_bytes: MAX_ANSWER_BYTES, ..base }
     let opened = http.Call.open(req) catch { e => fail unreachable(e, .Get) }
     let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Call.close_body_quiet(move body)
@@ -311,7 +417,7 @@ priv fn consider(s: Server, cfg: RunnerConfig, mut st: RunnerState, e: drip.serv
     if e.kind != "BlockAppended" || e.about != .Some(DISPATCH_SCHEMA) || st.done.contains(e.seq) { return false }
     let .Some(raw) = e.node else { return false }
     let key = node_key(raw)?
-    if key.stream() != cfg.stream { return false }
+    if !watches(cfg.watched, key.stream()) { return false }
     let why: str = match judge(s, cfg, key, e.seq)? {
         .Ok(d) => {
             if take(s, cfg, mut st, key, e.seq, d, json_errors)? { return true }
@@ -434,7 +540,7 @@ priv fn launch_with(exec: str, s: Server, cfg: RunnerConfig, key: drip.domain.No
         argv.push(path.clone())
         file = .Some(path)
     }
-    let out = run_launcher(argv, dispatch_env(s, cfg, key.as_str(), seq, d))
+    let out = start_worker(argv[0], argv, dispatch_env(s, cfg, key.as_str(), seq, d), false, repo_for(cfg, key.stream()) ?? "")
     // It was read by the time the program ended.
     if file is .Some(path) { std.sys.Fs.remove(path) ?? () }
     out
@@ -458,6 +564,7 @@ priv fn launch_native(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, se
         }
     }
     let path = worker_path(cfg.bin)
+    let repo = repo_for(cfg, key.stream())
     if !interactive {
         let log = worker_log(k, seq) catch { e => return .Some("the file for its output could not be made: ${e.kind}") }
         let env: Vec<str> = [v.clone() for v in dispatch_env(s, cfg, k, seq, d) if !v.starts_with("PATH=")]
@@ -465,9 +572,9 @@ priv fn launch_native(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, se
         let argv: Vec<str> = [opener, "-c", LAUNCH_SH.clone(), "drip-launch", log.clone()]
         argv.append_move(leased_worker_argv(cfg.bin, cfg.identity, k, d.harness, .None, cmd))
         let _ = write_job_line("the output of ${d.harness} on ${k} goes to ${log}\n") ?? false
-        return start_worker("the worker", argv, env, true)
+        return start_worker("the worker", argv, env, true, repo ?? "")
     }
-    let cwd = (try current_dir()).ok() ?? "."
+    let cwd = repo ?? (try current_dir()).ok() ?? "."
     let identity = cfg.identity.clone()
     // The terminal knows neither this environment nor what it says of the server.
     if identity.is_empty() { identity = ["--url", s.url.clone()] }
@@ -485,7 +592,7 @@ priv fn launch_native(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, se
     }
     argv.push("PATH=${path}")
     argv.append_move(leased_worker_argv(cfg.bin, identity, k, d.harness, .Some("${MESSAGE_TEXT_SH}${message}"), cmd))
-    start_worker(terminal_name(cfg.terminal), argv, dispatch_env(s, cfg, k, seq, d), false)
+    start_worker(terminal_name(cfg.terminal), argv, dispatch_env(s, cfg, k, seq, d), false, "")
 }
 
 /// Whether the issue says what to do.
@@ -523,13 +630,15 @@ priv fn worker_log(key: str, seq: u64) -> str needs { std.sys.Env, std.sys.Fs } 
     path
 }
 
-priv fn run_launcher(argv: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } { start_worker(argv[0], argv, env, false) }
+priv fn run_launcher(argv: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } { start_worker(argv[0], argv, env, false, "") }
 
 /// Runs `argv` until it has started a worker, and returns what went wrong, if anything. `what` names
-/// it to a person. With `detached` what it leaves running has a session of its own.
-priv fn start_worker(what: str, argv: Vec<str>, env: Vec<str>, detached: bool) -> Option<str> needs { std.sys.Process } {
+/// it to a person. With `detached` what it leaves running has a session of its own. It runs in `cwd`,
+/// or in this directory when that is empty.
+priv fn start_worker(what: str, argv: Vec<str>, env: Vec<str>, detached: bool, cwd: str) -> Option<str> needs { std.sys.Process } {
     let cmd = capture_command(argv)
     cmd.env = .Some(env.clone())
+    cmd.cwd = cwd.clone()
     cmd.timeout_ns = LAUNCH_LIMIT_SECS * NANOS
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached }
     let child = std.sys.spawn_io(cmd, options) catch { e => return .Some("${what} did not start: ${e.kind}") }
