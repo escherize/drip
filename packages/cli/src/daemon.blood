@@ -51,6 +51,10 @@ pub service DaemonSys {
     fn uid() -> str fails { CliError }
 }
 
+/// How long a `tailscale` command may take. `tailscale serve` waits for as long as the tailnet does not
+/// allow it.
+priv const TAILSCALE_BUDGET_NS: u64 = 20_000_000_000
+
 priv fn capture_command(argv: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.command(if argv.is_empty() { "" } else { argv[0] })
     if argv.len() > 1 { cmd.args = argv.slice(1, argv.len()) }
@@ -66,6 +70,7 @@ pub layer DaemonSys.Live: DaemonSys needs { std.sys.Env, std.sys.Fs, std.sys.Pro
 
     fn run_cmd(argv: Vec<str>) -> ServiceCmdOut fails { CliError } {
         let cmd = capture_command(argv)
+        if cmd.program == "tailscale" { cmd.timeout_ns = TAILSCALE_BUDGET_NS }
         let out = std.sys.Process.run(cmd) catch {
             std.sys.Nonzero { output, .. } => return ServiceCmdOut { ok: false, stdout: output.stdout, stderr: output.stderr },
             std.sys.IoError { kind, .. } => fail CliError.of(.Failed, "service_cmd_failed", "cannot run '${argv[0]}': ${kind}"),
@@ -101,6 +106,8 @@ pub struct DaemonDoc {
     pub commands: Vec<str>
     pub warnings: Vec<str>
     pub unit_text: Option<str>
+    /// Where other devices reach the server, with `--tailscale`.
+    pub public_url: Option<str> = .None
 }
 
 /// Validated settings for `drip up --daemon`.
@@ -113,6 +120,8 @@ priv struct DaemonPlan {
     log_path: Option<str>
     connect_url: str
     trust_tailscale: bool
+    tailscale: bool
+    public_url: Option<str>
     on_demand: bool
     dry_run: bool
     uninstall: bool
@@ -181,7 +190,7 @@ pub fn xml_escape(raw: str) -> str {
 }
 
 /// The `systemd --user` unit file for `plan`.
-pub fn render_systemd_unit(bin: str, cfg: drip.server.ServerConfig, trust_tailscale: bool) -> str {
+pub fn render_systemd_unit(bin: str, cfg: drip.server.ServerConfig, trust_tailscale: bool, public_url: Option<str>) -> str {
     let exec = "${systemd_word(bin)} up --host ${systemd_word(cfg.host)} --port ${cfg.port} --db ${systemd_word(cfg.db_path)}"
     if cfg.demo { exec.push(" --demo") }
     if cfg.idle_timeout_secs > 0 { exec.push(" --idle-timeout ${cfg.idle_timeout_secs}") }
@@ -190,6 +199,7 @@ pub fn render_systemd_unit(bin: str, cfg: drip.server.ServerConfig, trust_tailsc
     out.push("[Unit]\nDescription=drip work graph server\n\n[Service]\nType=simple\n")
     out.push("ExecStart=${exec}\n")
     out.push(env_line)
+    if public_url is .Some(u) { out.push("Environment=\"DRIP_PUBLIC_URL=${systemd_env_text(u)}\"\n") }
     out.push("Restart=on-failure\nRestartSec=2\n# Files the server creates are readable by you alone.\n")
     out.push("UMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n")
     out
@@ -203,7 +213,7 @@ pub enum StartMode {
 }
 
 /// The macOS `launchd` LaunchAgent plist for `plan`.
-pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: str, trust_tailscale: bool, mode: StartMode) -> str {
+pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: str, trust_tailscale: bool, public_url: Option<str>, mode: StartMode) -> str {
     let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
     out.push("<plist version=\"1.0\">\n<dict>\n")
@@ -223,8 +233,11 @@ pub fn render_launchd_plist(bin: str, cfg: drip.server.ServerConfig, log_path: s
         out.push("    <string>${cfg.idle_timeout_secs}</string>\n")
     }
     out.push("  </array>\n")
-    if trust_tailscale {
-        out.push("  <key>EnvironmentVariables</key>\n  <dict>\n    <key>DRIP_TRUST_TAILSCALE</key>\n    <string>1</string>\n  </dict>\n")
+    if trust_tailscale || public_url is .Some(_) {
+        out.push("  <key>EnvironmentVariables</key>\n  <dict>\n")
+        if trust_tailscale { out.push("    <key>DRIP_TRUST_TAILSCALE</key>\n    <string>1</string>\n") }
+        if public_url is .Some(u) { out.push("    <key>DRIP_PUBLIC_URL</key>\n    <string>${xml_escape(u)}</string>\n") }
+        out.push("  </dict>\n")
     }
     match mode {
         .OnDemand => out.push("  <key>RunAtLoad</key>\n  <false/>\n"),
@@ -280,6 +293,86 @@ priv fn daemon_connect_url(host: str, port: u16) -> str {
     "http://${h}:${port}"
 }
 
+// ---------------------------------------------------------------- tailscale serve
+
+/// The command that serves `port` on the tailnet over HTTPS, until it is turned off.
+priv fn serve_command(port: u16) -> Vec<str> { ["tailscale", "serve", "--bg", "${port}"] }
+
+priv fn tailscale_failed(why: str, hint: str) -> CliError { CliError.of(.Failed, "tailscale_failed", why).hinted(.Some(hint.clone())) }
+
+/// What a `tailscale` command printed.
+priv fn ask_tailscale(argv: Vec<str>, hint: str) -> str needs { DaemonSys } fails { CliError } {
+    let out = DaemonSys.run_cmd(argv) catch { e => fail tailscale_failed(e.message, hint) }
+    if out.ok { return out.stdout }
+    let said = out.stderr.trim()
+    if said.is_empty() { said = out.stdout.trim() }
+    fail tailscale_failed("'${std.text.join(argv, " ")}' failed: ${said}", hint)
+}
+
+/// The string at `path` in the JSON `doc`, or `""`.
+priv fn json_string_at(doc: str, path: Vec<str>) -> str { string_below(std.json.Cursor.new(std.bytes.of_str(doc)), path, 0) ?? "" }
+
+priv fn string_below(c: std.json.Cursor, path: Vec<str>, from: u64) -> str fails { std.json.Bad } {
+    if from == path.len() { return c.as_str()? }
+    string_below(c.field(path[from])?, path, from + 1)?
+}
+
+/// The full name of this machine in `tailscale status --json`, once Tailscale is up and may serve it.
+priv fn tailnet_host(status: str) -> str fails { CliError } {
+    let up = "sign this machine in with: tailscale up"
+    let state = json_string_at(status, ["BackendState"])
+    if state != "Running" { fail tailscale_failed("Tailscale is not running (${if state.is_empty() { "unknown state" } else { state }})", up) }
+    let host = std.text.ascii_lower_str(json_string_at(status, ["Self", "DNSName"]))
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    // It goes into a service file and into links.
+    let plain = host.ends_with(".ts.net")
+    for i in 0..host.len() { if !std.text.is_ascii_alnum(host.byte(i)) && host.byte(i) != '-' && host.byte(i) != '.' { plain = false } }
+    if !plain { fail tailscale_failed("Tailscale gives this machine no ts.net name", "turn on MagicDNS at https://login.tailscale.com/admin/dns") }
+    let cert: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(status)).field("CertDomains")?.index(0)?.as_str()? }
+    if cert is .None { fail tailscale_failed("HTTPS is off for this tailnet", "turn on HTTPS certificates at https://login.tailscale.com/admin/dns") }
+    host
+}
+
+/// Refuses to replace what this machine already serves at `https://host/`, or to put drip on the public
+/// internet through Funnel. `config` is from `tailscale serve status --json`.
+priv fn check_serve_free(config: str, host: str, port: u16) fails { CliError } {
+    let root = std.json.Cursor.new(std.bytes.of_str(config))
+    if !((try root.kind()) is .Ok(.Object)) { fail tailscale_failed("'tailscale serve status --json' gave no JSON object, so what it serves is not known", "update Tailscale") }
+    let site = "${host}:443"
+    let taken: Result<(), std.json.Bad> = try { let _ = root.field("Web")?.field(site)?.field("Handlers")?.field("/")? }
+    if taken.is_ok() {
+        let proxy = json_string_at(config, ["Web", site.clone(), "Handlers", "/", "Proxy"])
+        if proxy == "http://127.0.0.1:${port}" || proxy == "http://localhost:${port}" { return }
+        fail tailscale_failed("https://${host}/ already serves ${if proxy.is_empty() { "something else" } else { proxy }}, and was left alone", "see it with 'tailscale serve status'; to free the address: tailscale serve --https=443 off")
+    }
+    let funnel: Result<bool, std.json.Bad> = try {
+        match root.opt_field("AllowFunnel")? {
+            .Some(f) => f.opt_bool(site)? ?? false,
+            .None => false,
+        }
+    }
+    // What cannot be read counts as on.
+    if funnel.ok() ?? true { fail tailscale_failed("Tailscale Funnel is on for https://${host}/, which would put drip on the public internet", "turn it off first: tailscale funnel --https=443 off") }
+}
+
+/// The address `tailscale serve` will give the server on `port`. It changes nothing.
+priv fn tailnet_url(port: u16) -> str needs { DaemonSys } fails { CliError } {
+    let status = ask_tailscale(["tailscale", "status", "--json"], "install Tailscale from https://tailscale.com/download and run: tailscale up")?
+    let host = tailnet_host(status)?
+    check_serve_free(ask_tailscale(["tailscale", "serve", "status", "--json"], "update Tailscale")?, host, port)?
+    "https://${host}"
+}
+
+/// A saved token for the server at `url`: that of the default profile, if it is for it, else of the first.
+priv fn token_for(url: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let c = load_config()?
+    if c.default is .Some(name) && c.profiles.get_view(name) is .Some(p) && same_origin(p.url, url) { return .Some(p.token.clone()) }
+    for name in c.profiles.keys_view() {
+        if c.profiles.get_view(name) is .Some(p) && same_origin(p.url, url) { return .Some(p.token.clone()) }
+    }
+    .None
+}
+
 priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
     needs { DaemonSys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
@@ -318,6 +411,19 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
     }
     let warnings: Vec<str> = []
     let trust_tailscale = inv.has("--trust-tailscale")
+    let tailscale = inv.has("--tailscale")
+    let public_url: Option<str> = .None
+    if tailscale {
+        if uninstall { fail CliError.usage("--uninstall leaves Tailscale alone; to stop serving, run 'tailscale serve --https=443 off'") }
+        if on_demand { fail CliError.usage("--tailscale needs a server that is always up: a phone cannot wake one installed with --on-demand") }
+        // `tailscale serve` connects to 127.0.0.1.
+        if host != "127.0.0.1" && host != "localhost" && host != "0.0.0.0" { fail CliError.usage("--tailscale needs --host 127.0.0.1, which is the default, not ${host}") }
+        if idle_timeout_secs > 0 { warnings.push("with --idle-timeout the server goes to sleep, and a phone cannot wake it") }
+        match try tailnet_url(cfg.port) {
+            .Ok(u) => public_url = .Some(u),
+            .Err(e) => if dry_run { warnings.push("${e.message}; ${e.hint ?? ""}") } else { fail e.clone() },
+        }
+    }
     let bin = if uninstall { "" } else { resolve_daemon_bin(inv, home)? }
     if !uninstall {
         if platform == ServicePlatform.SystemdUser { check_systemd_bin(bin)? }
@@ -349,6 +455,8 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
         log_path,
         connect_url: daemon_connect_url(host, port.to_u16()),
         trust_tailscale,
+        tailscale,
+        public_url,
         on_demand,
         dry_run,
         uninstall,
@@ -358,8 +466,8 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
 
 priv fn unit_content(p: DaemonPlan) -> str {
     match p.platform {
-        .SystemdUser => render_systemd_unit(p.bin, p.cfg, p.trust_tailscale),
-        .Launchd => render_launchd_plist(p.bin, p.cfg, p.log_path ?? "", p.trust_tailscale, if p.on_demand { .OnDemand } else { .Resident }),
+        .SystemdUser => render_systemd_unit(p.bin, p.cfg, p.trust_tailscale, p.public_url),
+        .Launchd => render_launchd_plist(p.bin, p.cfg, p.log_path ?? "", p.trust_tailscale, p.public_url, if p.on_demand { .OnDemand } else { .Resident }),
         .Unsupported => "",
     }
 }
@@ -571,6 +679,11 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
     let uid = if p.platform == ServicePlatform.Launchd { DaemonSys.uid()? } else { "" }
     let svc = server_service(p)
     let cmds = service_commands(svc, uid, p.uninstall, p.on_demand)
+    if p.tailscale {
+        let first: Vec<str> = [std.text.join(serve_command(p.cfg.port), " ")]
+        first.append_move(cmds)
+        cmds = first
+    }
     let unit = if p.uninstall { "" } else { unit_content(p) }
 
     let r = reply("")
@@ -592,6 +705,7 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
             commands: cmds.clone(),
             warnings: p.warnings.clone(),
             unit_text: if p.uninstall { .None } else { .Some(unit.clone()) },
+            public_url: p.public_url.clone(),
         }
         let text = format_daemon_dry_run(p, cmds, unit)
         let out = either<DaemonDoc>(as_json, doc, text)
@@ -619,6 +733,11 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
         let out = either<DaemonDoc>(as_json, doc, "removed ${p.service_path}\ndatabase kept at ${p.cfg.db_path}\n")
         out.notes = r.notes
         return out
+    }
+
+    // First, since it may be refused, and a new workspace shows its root token only once.
+    if p.tailscale {
+        let _ = ask_tailscale(serve_command(p.cfg.port), "run it yourself to see what it waits for; on Linux it may need: sudo tailscale set --operator=$$USER")?
     }
 
     // Install / update path: ensure DB dir, pre-found if fresh, save profile, write unit, start, verify health.
@@ -664,8 +783,26 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
         commands: cmds,
         warnings: p.warnings.clone(),
         unit_text: .None,
+        public_url: p.public_url.clone(),
     }
     let text = format_daemon_installed(p, uid, backup, founded, saved_profile, root_token, has_demo)
+    if p.public_url is .Some(u) {
+        text.push("on your tailnet at ${u} (stop with: tailscale serve --https=443 off)\n")
+        // JSON is for programs and logs, where a sign-in link has no business.
+        if !as_json {
+            let made: Result<drip.server.PhoneLinkDoc, CliError> = try {
+                let .Some(token) = token_for(p.connect_url)? else { fail CliError.of(.Unauthenticated, "unauthenticated", "no saved profile is for ${p.connect_url}") }
+                phone_link(Server.at(p.connect_url, .Some(token))?)?
+            }
+            match made {
+                .Ok(d) => {
+                    text.push("\n${phone_link_text(d)}")
+                    r.notes.append_move(phone_link_notes(d))
+                },
+                .Err(e) => r.notes.push(Note.of("phone_link_failed", "the server is up, but no phone sign-in code was made: ${e.message}; sign in as a person with 'drip login', then run 'drip login --qr'")),
+            }
+        }
+    }
     let out = either<DaemonDoc>(as_json, doc, text)
     out.notes = r.notes
     out

@@ -98,6 +98,49 @@ drip whoami
 
 Once your user has stored the root token from `~/.local/share/drip/up.log`, delete that log file.
 
+## 3. Sign in on your phone and your other machine
+
+Nobody has to paste the root token anywhere. With [Tailscale](https://tailscale.com/download) on both machines and the phone, all signed in to the same tailnet, this takes about a minute.
+
+**On the machine that runs drip**, preview and then run:
+
+```sh
+drip up --daemon --tailscale --dry-run
+drip up --daemon --tailscale
+```
+
+This installs the service of step 2 (or updates the one you have), runs `tailscale serve --bg 4747`, and sets the server's public URL to `https://<host>.<tailnet>.ts.net`. drip itself still listens on `127.0.0.1` only, and only devices on your tailnet reach it. It ends with a QR code.
+
+**On the phone**, scan the code with the camera, check the name on the page and press **Sign in**. The code works once, for 5 minutes, and holds no token. Anyone who opens it first is signed in as you, so an agent must not run this for its user or copy its output into chat: let your user run it in their own terminal. For a new code:
+
+```sh
+drip login --qr
+```
+
+or press **Show QR code** under **Settings**, *Sign in on your phone*, in a browser that is signed in.
+
+**On the second machine**, use a single-use invite. Make it on the first machine:
+
+```sh
+drip invite laptop --name "Ada's laptop" --ttl 30d    # prints .../invite/inv_...
+```
+
+Then, on the second machine, pass only the code, the part from `inv_` on, with the address of the tailnet:
+
+```sh
+drip login --url https://<host>.<tailnet>.ts.net --invite inv_...
+drip whoami
+```
+
+If it does not work:
+
+- **"HTTPS is off for this tailnet"**: turn on MagicDNS and HTTPS certificates in the [Tailscale admin console](https://login.tailscale.com/admin/dns).
+- **"Access denied"** on Linux: run `sudo tailscale set --operator=$USER` once.
+- **"already serves"**: this machine serves something else at that address, and drip left it alone. See it with `tailscale serve status`.
+- **The code's address is `127.0.0.1`**: the server has no public URL. Run `drip up --daemon --tailscale`, or set the public URL under **Settings**, *Notifications*.
+
+Pass `--tailscale` again each time you run `drip up --daemon`, or the service forgets its public URL. To stop serving on the tailnet, run `tailscale serve --https=443 off`; `drip up --daemon --uninstall` does not. Without Tailscale, skip to step 4: other machines and phones then need an address of your own, such as an HTTPS reverse proxy.
+
 ## 4. Create a stream, a milestone and an issue
 
 A stream is one repository, product or domain. Its key prefixes every issue, so pick a short one that fits this repository. [How to organize work](#how-to-organize-work) says when to add another.
@@ -171,7 +214,7 @@ drip health          # names the new version
 drip log --verify    # ok N events
 ```
 
-With Homebrew, the new binary comes from `brew upgrade escherize/tap/drip`. If you use the background service, run `drip up --daemon` again after every upgrade: the service file names the versioned Homebrew path, which the upgrade removes.
+With Homebrew, the new binary comes from `brew upgrade escherize/tap/drip`. If you use the background service, run `drip up --daemon` again after every upgrade, with the same options: the service file names the versioned Homebrew path, which the upgrade removes.
 
 Your database, tokens and profiles stay as they are. Run `drip skill --install` again in each repository (passing your harness's skill directory if not `.claude/skills`), because the skills may have changed too.
 

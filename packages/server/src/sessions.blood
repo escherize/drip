@@ -26,14 +26,26 @@ pub struct SessionsDoc {
 /// The longest that dead sessions stay in memory and in the file while nothing happens, in seconds.
 priv const SWEEP_EVERY: u64 = 60
 
-/// How far the file is behind the sessions in memory.
-@derive(Copy)
+/// How long a phone sign-in code works, in seconds.
+pub const PHONE_CODE_TTL: u64 = 300
+
+/// What a phone sign-in code stands for. It is only ever in memory, and ends with the server.
+priv struct PhoneCode {
+    token: drip.domain.RawToken
+    /// The browser session that asked for it. The code is worth nothing once that has ended.
+    session: Option<str>
+    expires_at: u64
+}
+
+/// How far the file is behind the sessions in memory, and the sign-ins that wait for a phone.
 pub struct SessionFile {
     /// Whether a session that belongs in the file was opened or ended since the last save.
     priv dirty: bool = false
     /// How long the log was, and what time it was, when the dead sessions were last dropped.
     priv swept_seq: u64 = 0
     priv swept_at: u64 = 0
+    /// By code.
+    priv phones: Map<str, PhoneCode> = Map.new()
 }
 
 /// Where the sessions of the server on database `db_path` are.
@@ -58,8 +70,10 @@ priv fn ServerState.sweep_sessions(mut s: ServerState) needs { drip.engine.Clock
     for id in s.sessions.keys() {
         if (try s.session_caller(id)) is .Err(e) && e.status == 401 { s.end_session(id) }
     }
+    let now = drip.engine.Clock.now()
+    s.drop_phone_codes({ p => now >= p.expires_at })
     s.session_file.swept_seq = s.engine.seq()
-    s.session_file.swept_at = drip.engine.Clock.now()
+    s.session_file.swept_at = now
 }
 
 /// What the file is to hold.
@@ -154,4 +168,118 @@ pub layer DripApp.Sessions(h: view ServerHandle, db_path: str): http.App needs {
         r
     }
     ..
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signing in on a phone
+// ---------------------------------------------------------------------------------------------
+
+/// A signed-in person gets a link, shown as a QR code, that signs one more browser in as them. The
+/// link holds a code and never the token: it works once, for `PHONE_CODE_TTL`.
+@derive(Copy, Eq)
+pub enum PhoneOp {
+    /// The page behind the link.
+    Show
+    /// Its button, which uses the code up.
+    Redeem
+    /// Makes a link, for the form on `/settings`.
+    LinkForm
+    /// Makes a link, for `drip login --qr`.
+    Link
+}
+
+@derive(std.Json)
+pub struct PhoneLinkDoc {
+    pub url: str
+    pub expires_at: u64
+    /// Whether another device can open the address, as far as its name tells.
+    pub reachable: bool
+}
+
+priv fn ServerState.drop_phone_codes(mut s: ServerState, dead: (PhoneCode) -> bool) {
+    for code in s.session_file.phones.keys() {
+        if s.session_file.phones.get_cloned(code) is .Some(p) && dead(p) { let _ = s.session_file.phones.remove(code) }
+    }
+}
+
+/// Makes a phone sign-in link for the person `c`, who sent `req`. It replaces the last one made with
+/// the same token.
+priv fn ServerState.phone_link(mut s: ServerState, c: Caller, req: http.Request) -> PhoneLinkDoc needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    if !(s.engine.state().principal(c.eff.holder) is .Some(p) && !p.is_bot()) || s.is_demo_token(c.token) {
+        fail ApiError.forbidden("only a person may sign in on a phone; this is the token of a bot or of the demo")
+    }
+    let now = drip.engine.Clock.now()
+    let raw = c.token.reveal()
+    s.drop_phone_codes({ p => now >= p.expires_at || p.token.reveal() == raw })
+    let code = fresh_secret("ph_")?
+    // Only a cookie caller has an anti-forgery token; an `Authorization` header wins over a cookie.
+    let session: Option<str> = if c.csrf is .Some(_) { session_id(req) } else { .None }
+    let expires_at = now + PHONE_CODE_TTL
+    s.session_file.phones.insert(code.clone(), PhoneCode { token: c.token.clone(), session, expires_at })
+    let base = s.settings.notifier().public_url ?? origin_of(req)
+    PhoneLinkDoc { url: "${base}${drip.web.PHONE_SIGNIN_PATH}/${code}", expires_at, reachable: is_reachable(base) }
+}
+
+/// Whether the address `base` may lead here from another device.
+priv fn is_reachable(base: str) -> bool {
+    let .Ok(u) = try http.parse_url(base) else { return false }
+    let host = std.text.ascii_lower_str(u.host)
+    !is_loopback_bind(host) && host != "[::1]" && host != "0.0.0.0"
+}
+
+/// What `code` still signs in: a live token, and the grant its session derives from.
+priv fn ServerState.phone_grant(s: ServerState, code: str) -> Option<(drip.domain.RawToken, Option<drip.domain.CapId>)> needs { drip.engine.Clock } {
+    let .Some(p) = s.session_file.phones.get_cloned(code) else { return .None }
+    if drip.engine.Clock.now() >= p.expires_at || (try s.grant(p.token)).is_err() { return .None }
+    let .Some(id) = p.session else { return .Some((p.token, .None)) }
+    if (try s.session_caller(id)).is_err() { return .None }
+    let .Some(v) = s.session(id) else { return .None }
+    .Some((p.token, v.basis))
+}
+
+/// The page for `code`. Looking at it leaves the code as it is.
+priv fn ServerState.phone_page(s: ServerState, code: str) -> http.Response needs { drip.engine.Clock } {
+    let who: Option<str> = .None
+    if s.phone_grant(code) is .Some(g) && (try s.grant(g.0)) is .Ok(eff) && s.engine.state().principal(eff.holder) is .Some(p) { who = .Some(p.display.clone()) }
+    html(if who is .Some(_) { 200 } else { 404 }, drip.web.render_phone_signin_page(who, code))
+}
+
+/// Uses a code up and signs this browser in with it.
+priv fn ServerState.phone_redeem(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    same_origin(req)?
+    let code = value_of(form_of(req)?, "code") ?? ""
+    let found = s.phone_grant(code)
+    let _ = s.session_file.phones.remove(code)
+    let .Some((token, basis)) = found else { return s.phone_page(code) }
+    let id = s.open_session_from(token, basis)?
+    s.with_session(redirect(drip.web.WORKSPACE_PATH), req, id)
+}
+
+priv fn ServerState.phone_form(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    c.check_csrf(value_of(form_of(req)?, "_csrf"))?
+    let doc = s.phone_link(c, req)?
+    let b = drip.web.HtmlBuf.new()
+    b.html(drip.web.phone_link_body(doc.url, PHONE_CODE_TTL / 60, doc.reachable))
+    link(mut b, drip.web.SETTINGS_PATH, "Back to the settings")
+    html(200, card("Sign in on your phone", b.finish()))
+}
+
+priv fn ServerState.phone_api(mut s: ServerState, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
+    let c = s.authenticate(req)?
+    if c.csrf is .Some(_) { check_csrf(req)? }
+    c.check_csrf(req.header(CSRF_HEADER))?
+    json<PhoneLinkDoc>(201, s.phone_link(c, req)?)
+}
+
+pub fn ServerState.answer_phone(mut s: ServerState, op: PhoneOp, req: http.Request) -> http.Response needs { drip.engine.Clock, drip.engine.IdGen } {
+    match op {
+        .Show => s.phone_page(req.param(0) ?? ""),
+        .Redeem => page_or_error(try s.phone_redeem(req)),
+        .LinkForm => page_or_error(try s.phone_form(req)),
+        .Link => match move (try s.phone_api(req)) {
+            .Ok(r) => r,
+            .Err(e) => error_json(e),
+        },
+    }
 }
