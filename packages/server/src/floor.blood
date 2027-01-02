@@ -1,0 +1,124 @@
+/// drip.server — Who is to answer a chat message.
+///
+/// Every agent that listens hears every message it may read. So that they do not all answer, each
+/// message names those who should, by the first of these rules that finds somebody:
+///
+/// 1. those it mentions, as in `@coder`;
+/// 2. in a thread, whoever has the floor: the one it was given to, or else whoever holds the issue that
+///    the thread is about;
+/// 3. for a person, the captain of the channel. A bot never calls the captain, or two of them could go
+///    on for ever;
+/// 4. nobody.
+///
+/// No rule names the author, or anybody who is no longer live: a floor left by a bot that is gone does
+/// not silence its thread. The answer is stored with the message, so whoever reads it later, say after a
+/// lost connection, is told the same even when a lease has ended since. This is advice to listeners, and gives nobody any authority.
+namespace drip.server
+
+/// Who is to answer a message.
+pub struct Addressed {
+    /// By name, as `called` has it.
+    priv to: Vec<str> = []
+    /// The issue whose lease says so, if that is why. Who holds it is only for those who may see it.
+    priv about: Option<str> = .None
+}
+
+pub fn Addressed.names(r: Addressed) -> Vec<str> { r.to.clone() }
+
+pub fn Addressed.issue(r: Addressed) -> Option<str> { r.about.clone() }
+
+/// Who was to answer `m`, for a reader who may know them.
+priv fn answerers(st: drip.state.WorldState, eff: drip.ocap.Effective, m: drip.store.ChatMessage) -> Vec<str> {
+    if m.route_about is .Some(_) {
+        let (seen, _) = issue_seen(st, eff, m.route_about)
+        if seen is .None { return [] }
+    }
+    m.route_to.clone()
+}
+
+/// What to call whoever shows as `display`: by their handle, or else by the whole name.
+priv fn called(display: str) -> str { drip.domain.extract_handle(display) ?? display.trim() }
+
+/// Whether `p` can act at all: nobody they depend on is revoked, and one of their grants still holds.
+priv fn is_live(st: drip.state.WorldState, p: drip.ocap.Principal, now: u64) -> bool {
+    if p.revoked { return false }
+    st.caps_held_by(p.id).any { c => (try drip.ocap.resolve(st, c.id, now)).is_ok() }
+}
+
+/// The name of somebody live whom `raw` means, with or without an `@`, in any case.
+priv fn live_called(st: drip.state.WorldState, raw: str, now: u64) -> Option<str> {
+    let want = raw.trim()
+    if want.starts_with("@") { want = want[1..].clone() }
+    for p in st.principals() {
+        let name = called(p.display)
+        if (name.eq_ignore_ascii_case(want) || p.display.eq_ignore_ascii_case(want)) && is_live(st, p, now) { return .Some(name) }
+    }
+    .None
+}
+
+/// Those live whom `body` mentions, in that order, each once and without `author`. A mention is an `@`
+/// that no word runs into, and then the longest handle or name that ends where a word does.
+priv fn mentioned(st: drip.state.WorldState, body: str, author: str, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if !body.contains("@") { return out }
+    // What to look for, in lower case, and whom it names. Handles come first, as the first of two equal
+    // ones counts.
+    let live = [p.display.clone() for p in st.principals() if is_live(st, p, now)]
+    let names: Vec<(str, str)> = [(std.text.ascii_lower_str(called(d)), called(d)) for d in live]
+    for d in live { names.push((std.text.ascii_lower_str(drip.web.short_name(d)), called(d))) }
+    let low = std.text.ascii_lower_str(body)
+    let from: u64 = 0
+    while (try low.find_from("@", from)).ok() is .Some(i) {
+        from = i + 1
+        if i > 0 && drip.domain.is_ascii_word(low.byte(i - 1)) { continue }
+        let rest: view str = low[from..]
+        let best: u64 = 0
+        let who = ""
+        for (name, whom) in names {
+            if name.len() <= best || !rest.starts_with(name) { continue }
+            if rest.len() > name.len() && drip.domain.is_word(rest.byte(name.len())) { continue }
+            best = name.len()
+            who = whom.clone()
+        }
+        if best > 0 && !who.eq_ignore_ascii_case(author) && !out.contains(who) { out.push(who) }
+    }
+    out
+}
+
+/// Who has the floor in the thread of `root`.
+priv fn floor_of(st: drip.state.WorldState, root: drip.store.ChatMessage, now: u64) -> Addressed {
+    if root.thread_owner is .Some(name) && live_called(st, name, now) is .Some(who) { return Addressed { to: [who] } }
+    let .Some(raw) = root.issue_key else { return Addressed {} }
+    let .Ok(k) = try drip.domain.NodeKey.parse(raw) else { return Addressed {} }
+    let .Some(lease) = st.live_claim(k, now) else { return Addressed {} }
+    let .Some(p) = st.principal(lease.holder) else { return Addressed {} }
+    Addressed { to: [called(p.display)], about: .Some(raw.clone()) }
+}
+
+/// Who is to answer `m`, just said in `x`.
+pub fn ServerState.route(s: ServerState, x: Channel, m: drip.store.ChatMessage, now: u64) -> Addressed needs { drip.store.Chat } fails { ApiError } {
+    let st = s.engine.state()
+    let author = called(m.author_name)
+    let named = mentioned(st, m.body, author, now)
+    if !named.is_empty() { return Addressed { to: named } }
+    if m.thread_id is .Some(top) {
+        let found = drip.store.Chat.message(top) catch { e => fail from_store(e) }
+        if found is .Some(root) {
+            let floor = floor_of(st, root, now)
+            if !floor.to.is_empty() && !floor.to[0].eq_ignore_ascii_case(author) { return floor }
+        }
+    }
+    if m.is_bot { return Addressed {} }
+    let .Some(captain) = x.default_agent else { return Addressed {} }
+    let .Some(who) = live_called(st, captain, now) else { return Addressed {} }
+    if who.eq_ignore_ascii_case(author) { Addressed {} } else { Addressed { to: [who] } }
+}
+
+/// The one that `raw`, the value of `field`, names to answer; empty for nobody.
+pub fn ServerState.somebody(s: ServerState, field: str, raw: str, now: u64) -> Option<str> fails { ApiError } {
+    if raw.trim().is_empty() { return .None }
+    let .Some(who) = live_called(s.engine.state(), raw, now) else {
+        fail ApiError.bad("${field} must be the name or handle of somebody live").hinted("List people and bots with: drip agents")
+    }
+    .Some(who)
+}

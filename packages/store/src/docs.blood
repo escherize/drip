@@ -1,0 +1,109 @@
+/// drip.store — Plane B: the docs of a workspace and of its streams.
+///
+/// Like chat, they are rows of a side table and no events: nothing hashes them, and `drip log --verify`
+/// does not read them. Who may read or write one is decided by `drip.server`.
+namespace drip.store
+
+@derive(Eq, Show)
+pub struct WorkspaceDoc {
+    /// Its name, unique in the whole workspace: lower case letters, digits and dashes.
+    pub slug: str
+    /// The stream it belongs to; without one it belongs to the whole workspace.
+    pub stream_key: Option<str> = .None
+    pub title: str
+    /// Markdown.
+    pub body: str
+    /// Who created it.
+    pub author_id: str
+    pub author_name: str
+    /// The chat thread it was saved from, if it was.
+    pub source_channel: Option<str> = .None
+    pub source_thread_id: Option<u64> = .None
+    /// Starts at 1, and grows by one with every change.
+    pub revision: u64 = 1
+    /// RFC 3339, in UTC.
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Which docs to list.
+pub struct DocQuery {
+    /// Only those that hold every one of these words, in the slug, title or body.
+    pub words: Vec<str> = []
+    /// Only those of these streams; without it, every one, also those of the whole workspace.
+    pub streams: Option<Vec<str>> = .None
+    /// At most this many; without it, all.
+    pub limit: Option<u64> = .None
+}
+
+pub service Docs {
+    /// Stores `d`, unless its slug is taken. Answers whether it did.
+    fn add_doc(d: WorkspaceDoc) -> bool fails { drip.engine.StoreError };
+    fn doc(slug: str) -> Option<WorkspaceDoc> fails { drip.engine.StoreError };
+    /// The one changed last first. Each `body` is only an excerpt, around the first of the words in it.
+    fn docs(q: DocQuery) -> Vec<WorkspaceDoc> fails { drip.engine.StoreError };
+    /// Replaces the stream, title and body of the doc called `d.slug`, and the time and revision of
+    /// its last change. Answers whether there is one.
+    fn put_doc(d: WorkspaceDoc) -> bool fails { drip.engine.StoreError };
+    /// Answers whether there was one.
+    fn drop_doc(slug: str) -> bool fails { drip.engine.StoreError };
+}
+
+@derive(sql.Row)
+priv struct DocRow {
+    slug: str
+    stream_key: Option<str>
+    title: str
+    body: str
+    author_id: str
+    author_name: str
+    source_channel: Option<str>
+    source_thread_id: Option<i64>
+    revision: i64
+    created_at: str
+    updated_at: str
+}
+
+priv fn create_doc_table(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"CREATE TABLE IF NOT EXISTS workspace_docs(slug TEXT PRIMARY KEY NOT NULL, stream_key TEXT, title TEXT NOT NULL, body TEXT NOT NULL, author_id TEXT NOT NULL, author_name TEXT NOT NULL, source_channel TEXT, source_thread_id INTEGER, revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")?
+    let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS workspace_docs_by_stream ON workspace_docs(stream_key, updated_at)")?
+}
+
+priv fn doc_rows(q: sql.Query) -> Vec<WorkspaceDoc> needs { sql.Db } fails { drip.engine.StoreError } {
+    [WorkspaceDoc {
+        slug: r.slug.clone(), stream_key: r.stream_key.clone(), title: r.title.clone(), body: r.body.clone(), author_id: r.author_id.clone(), author_name: r.author_name.clone(),
+        source_channel: r.source_channel.clone(), source_thread_id: opt_u64(r.source_thread_id), revision: r.revision.to_u64(), created_at: r.created_at.clone(), updated_at: r.updated_at.clone(),
+    } for r in q.query_as<DocRow>() catch { err => fail storage_error(err) }]
+}
+
+priv fn insert_doc(d: WorkspaceDoc) -> sql.Query {
+    let (slug, stream, title, body, who, name) = (d.slug.clone(), d.stream_key.clone(), d.title.clone(), d.body.clone(), d.author_id.clone(), d.author_name.clone())
+    let (channel, thread, revision, made, at) = (d.source_channel.clone(), opt_i64(d.source_thread_id), row_id(d.revision), d.created_at.clone(), d.updated_at.clone())
+    sql"INSERT OR IGNORE INTO workspace_docs(slug, stream_key, title, body, author_id, author_name, source_channel, source_thread_id, revision, created_at, updated_at) VALUES($slug, $stream, $title, $body, $who, $name, $channel, $thread, $revision, $made, $at)"
+}
+
+priv fn one_doc(slug: str) -> Option<WorkspaceDoc> needs { sql.Db } fails { drip.engine.StoreError } {
+    doc_rows(sql"SELECT slug, stream_key, title, body, author_id, author_name, source_channel, source_thread_id, revision, created_at, updated_at FROM workspace_docs WHERE slug = $slug")?.get_cloned(0)
+}
+
+priv fn read_docs(q: DocQuery) -> Vec<WorkspaceDoc> needs { sql.Db } fails { drip.engine.StoreError } {
+    let conds: Vec<sql.Query> = []
+    if q.streams is .Some(keys) {
+        let list = std.json.encode<Vec<str>>(keys)
+        conds.push(sql"stream_key IN (SELECT value FROM json_each($list))")
+    }
+    for w in q.words {
+        let pattern = holding(w)
+        conds.push(sql"(body LIKE $pattern ESCAPE '\\' OR title LIKE $pattern ESCAPE '\\' OR slug LIKE $pattern ESCAPE '\\')")
+    }
+    // A body may hold half a megabyte, of which a list shows a line.
+    let first = std.text.ascii_lower_str(q.words.get_cloned(0) ?? "")
+    let head = sql"SELECT slug, stream_key, title, substr(body, max(1, instr(lower(body), $first) - 200), 1000) AS body, author_id, author_name, source_channel, source_thread_id, revision, created_at, updated_at FROM workspace_docs"
+    let most = row_id(q.limit ?? std.u64.MAX)
+    doc_rows(filtered(head, conds, sql"ORDER BY updated_at DESC, slug LIMIT $most"))?
+}
+
+priv fn update_doc(d: WorkspaceDoc) -> sql.Query {
+    let (slug, stream, title, body, revision, at) = (d.slug.clone(), d.stream_key.clone(), d.title.clone(), d.body.clone(), row_id(d.revision), d.updated_at.clone())
+    sql"UPDATE workspace_docs SET stream_key = $stream, title = $title, body = $body, revision = $revision, updated_at = $at WHERE slug = $slug"
+}

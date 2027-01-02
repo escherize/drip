@@ -1,0 +1,154 @@
+/// Who a message says is to answer it, and the settings that decide so. They share the harness of
+/// `chat_http_tests.blood`.
+namespace drip.server
+
+priv fn patched(path: str, token: str, body: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { api(.Patch, "/chat/${path}", token, body)? }
+
+priv fn captain_of(channel: str, token: str, name: str) -> ChannelDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = patched("channels/${channel}", token, "{\"default_agent\":\"${name}\"}")?
+    assert r.status == 200
+    std.json.decode<ChannelDoc>(r.text)?
+}
+
+priv fn floor_to(id: u64, token: str, name: str) -> ChatMessageDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = patched("threads/${id}", token, "{\"thread_owner\":\"${name}\"}")?
+    assert r.status == 200
+    std.json.decode<ChatMessageDoc>(r.text)?
+}
+
+priv fn messages_in(body: str) -> Vec<ChatMessageDoc> fails { std.json.Bad } {
+    let out: Vec<ChatMessageDoc> = []
+    for x in sent_in(body) { if x.event == "chat" { out.push(std.json.decode<ChatMessageDoc>(x.data)?) } }
+    out
+}
+
+test "a mention comes before the floor, the floor before the captain, and no bot calls the captain" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let captain = bot(root, "captain", "*", RW, 0)?.token ?? ""
+            let coder_made = bot(root, "coder", "stream:ENG", "${RW},\"claim\"", 0)?
+            let coder = coder_made.token ?? ""
+            let _ = human(root, "Nia Berg (@nia)", "*", RW)?
+            // Without a captain nobody is called, and with one only a person calls it.
+            assert said(root, "eng", "anybody?", "")?.route_to.is_empty()
+            assert captain_of("eng", root, "@Captain")?.default_agent == .Some("captain")
+            assert said(root, "eng", "anybody?", "")?.route_to == ["captain"] && said(root, "ops", "anybody?", "")?.route_to.is_empty()
+            assert said(coder, "eng", "done", "")?.route_to.is_empty() && said(captain, "eng", "done", "")?.route_to.is_empty()
+
+            // Mentions: in their order, once each, by handle or name, and as words of their own.
+            assert said(root, "eng", "@Coder, then @captain and @coder", "")?.route_to == ["coder", "captain"]
+            assert said(root, "eng", "(@nia Berg)", "")?.route_to == ["nia"] && said(coder, "eng", "@captain: help", "")?.route_to == ["captain"]
+            for body in ["mail x@coder.dev", "@coder-two", "@codery", "@nobody", "@", "@ada"] { assert said(root, "eng", body, "")?.route_to == ["captain"] }
+            assert said(coder, "eng", "@coder that is me", "")?.route_to.is_empty()
+
+            // The floor in a thread is its owner's, or else that of whoever holds its issue.
+            let top = said(root, "eng", "about the leaf", about("ENG-4"))?
+            let here = ",\"thread_id\":${top.id}"
+            assert top.route_to == ["captain"] && said(root, "eng", "and?", here)?.route_to == ["captain"]
+            let .Some(lease) = api(.Post, "/nodes/ENG-4/claim", coder, "{}")?.applied()?.claim else { assert false; return }
+            assert said(root, "eng", "and?", here)?.route_to == ["coder"] && said(captain, "eng", "and?", here)?.route_to == ["coder"]
+            assert said(coder, "eng", "on it", here)?.route_to.is_empty() && said(root, "eng", "@captain?", here)?.route_to == ["captain"]
+            // At the top level, where no thread is yet, nobody has the floor.
+            assert said(root, "eng", "new", about("ENG-4"))?.route_to == ["captain"]
+            assert floor_to(top.id, root, "nia")?.thread_owner == .Some("nia")
+            assert said(root, "eng", "and?", here)?.route_to == ["nia"] && said(coder, "eng", "and?", here)?.route_to == ["nia"]
+            // An owner who writes does not call themselves; a person then calls the captain.
+            assert floor_to(top.id, root, "@ada")?.thread_owner == .Some("ada") && said(root, "eng", "hm", here)?.route_to == ["captain"]
+            assert floor_to(top.id, root, "")?.thread_owner is .None && said(root, "eng", "and?", here)?.route_to == ["coder"]
+            assert api(.Post, "/nodes/ENG-4/release", coder, "{\"fence\":${lease.fence}}")?.status == 200 && said(root, "eng", "and?", here)?.route_to == ["captain"]
+
+            // A floor or a mention of somebody who is gone holds nobody up.
+            assert floor_to(top.id, root, "coder")?.thread_owner == .Some("coder") && said(root, "eng", "and?", here)?.route_to == ["coder"]
+            assert api(.Post, "/caps/${coder_made.cap ?? ""}/revoke", root, "{}")?.status == 200
+            assert said(root, "eng", "and?", here)?.route_to == ["captain"] && said(root, "eng", "@coder?", "")?.route_to == ["captain"]
+            assert captain_of("eng", root, "")?.default_agent is .None && said(root, "eng", "anybody?", "")?.route_to.is_empty()
+        }
+    }
+}
+
+test "the event of a message says who is to answer, once, and who holds an issue only to those who may see it" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let coder = bot(root, "coder", "stream:ENG", "${RW},\"claim\"", 0)?.token ?? ""
+            let oncall = bot(root, "oncall", "stream:OPS", RW, 0)?.token ?? ""
+            let top = said(root, "ops", "about theirs", about("ENG-4"))?
+            let here = ",\"thread_id\":${top.id}"
+            let .Some(lease) = api(.Post, "/nodes/ENG-4/claim", coder, "{}")?.applied()?.claim else { assert false; return }
+            listen(h, 1, root, .None)?
+            listen(h, 2, oncall, .None)?
+            for id in [1u64, 2u64] { let _ = heard(h, id)? }
+            assert said(oncall, "ops", "and?", here)?.route_to.is_empty() && said(root, "ops", "and?", here)?.route_to == ["coder"]
+            assert [m.route_to.clone() for m in messages_in(heard(h, 1)?)?] == [["coder"], ["coder"]]
+            assert [m.route_to.clone() for m in messages_in(heard(h, 2)?)?] == [[], []]
+            // The floor is told of, but what was said before is not to be answered again.
+            let _ = floor_to(top.id, oncall, "oncall")?
+            let told = messages_in(heard(h, 2)?)?
+            assert told.len() == 1 && told[0].id == top.id && told[0].thread_owner == .Some("oncall") && told[0].route_to.is_empty()
+            let read = listed(root, "ops/messages?thread=${top.id}")?
+            assert read[0].thread_owner == .Some("oncall") && read[1].thread_owner is .None
+            // Who reads it later is told what the event said, also once the lease is over.
+            assert api(.Post, "/nodes/ENG-4/release", coder, "{\"fence\":${lease.fence}}")?.status == 200
+            let late = "ops/messages?flat=1&after=${top.id}"
+            assert [m.route_to.clone() for m in listed(root, late)?] == [["coder"], ["coder"]] && [m.route_to.clone() for m in listed(oncall, late)?] == [[], []]
+        }
+    }
+}
+
+test "settings take the right to write on the whole channel, and a floor that on its thread" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            assert api(.Post, "/chat/channels", root, "{\"slug\":\"plans\",\"title\":\"Plans\"}")?.status == 201
+            let before = log_len(root)?
+            let names = [x.channel.clone() for x in channels_of(root)?]
+            // Those that are there without anybody creating them have settings too, and stay in their place.
+            for ch in ["hq", "ENG", "plans"] { assert captain_of(ch, root, "ada")?.default_agent == .Some("ada") }
+            let after = channels_of(root)?
+            assert [x.channel.clone() for x in after] == names && names == ["hq", "plans", "eng", "ops"]
+            assert [x.title.clone() for x in after] == ["Whole workspace", "Plans", "Engineering", "Operations"]
+            assert [x.default_agent.clone() ?? "-" for x in after] == ["ada", "ada", "ada", "-"] && [x.stream_key.clone() ?? "-" for x in after] == ["-", "-", "ENG", "OPS"]
+            let titled = std.json.decode<ChannelDoc>(patched("channels/eng", root, "{\"title\":\" Builders \"}")?.text)?
+            assert titled.title == "Builders" && titled.default_agent == .Some("ada") && titled.stream_key == .Some("ENG")
+            assert patched("channels/eng", root, "{\"title\":\"\"}")?.text.contains("\"title\":\"Engineering\"") && patched("channels/eng", root, "{}")?.text.contains("\"default_agent\":\"ada\"")
+            for body in ["{\"default_agent\":\"nobody\"}", "{\"stream_key\":\"OPS\"}", "{\"title\":\"a\\nb\"}"] { assert patched("channels/eng", root, body)?.status == 400 }
+
+            let coder = bot(root, "coder", "stream:ENG", RW, 0)?.token ?? ""
+            let leaf = bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? ""
+            let reader = bot(root, "reader", "*", "\"read\"", 0)?.token ?? ""
+            assert captain_of("eng", coder, "coder")?.default_agent == .Some("coder")
+            let (mine, other) = (said(root, "eng", "mine", about("ENG-4"))?, said(root, "eng", "other", "")?)
+            for (token, path) in [(coder.clone(), "channels/hq"), (coder.clone(), "channels/nowhere"), (leaf.clone(), "channels/eng"), (leaf.clone(), "threads/${other.id}"), (leaf.clone(), "threads/99"), (reader.clone(), "channels/eng"), (reader.clone(), "threads/${mine.id}")] {
+                assert patched(path, token, "{}")?.status == 403
+            }
+            assert patched("channels/nowhere", root, "{}")?.status == 404 && patched("threads/99", root, "{}")?.status == 404
+            assert floor_to(mine.id, leaf, "leaf")?.thread_owner == .Some("leaf") && patched("threads/${mine.id}", leaf, "{}")?.text.contains("\"thread_owner\":\"leaf\"")
+            let re = said(root, "eng", "a reply", ",\"thread_id\":${mine.id}")?
+            assert patched("threads/${re.id}", root, "{\"thread_owner\":\"ada\"}")?.status == 400 && patched("threads/${mine.id}", root, "{\"thread_owner\":\"nobody\"}")?.status == 400
+            assert floor_to(mine.id, root, "ada")?.reply_count == 1
+            assert log_len(root)? == before + 6
+            assert api(.Post, "/streams/ENG/archive", root, "{}")?.status == 200
+            assert patched("channels/eng", root, "{}")?.code() == "archived" && patched("threads/${mine.id}", root, "{}")?.code() == "archived"
+        }
+    }
+}
+
+test "channels called like a part of a path are still read and written" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            for ch in ["channels", "threads", "messages"] {
+                assert api(.Post, "/chat/channels", root, "{\"slug\":\"${ch}\"}")?.status == 201
+                assert said(root, ch, "x", "")?.channel == ch && listed(root, "${ch}/messages")?.len() == 1 && captain_of(ch, root, "ada")?.channel == ch
+            }
+        }
+    }
+}
