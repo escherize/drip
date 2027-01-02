@@ -331,6 +331,10 @@ hc_args_file="${fixture}/hc-args.txt"
   "${base_env[@]}" MOCK_HC_ARGS_FILE="$hc_args_file" HC_TERMINAL_ID=t1vb \
     bash "$script" DRIP-261 --harness codex --hc --no-worktree >/dev/null
 )
+worker_args=$(cat "$hc_args_file")
+assert_contains "$worker_args" $'run\nDRIP-261\n--as-bot\ncodex-DRIP-261\n--on-message\n' "drip run acquires its own lease for automatic release on exit"
+# shellcheck disable=SC2016
+assert_contains "$worker_args" '4. Move the issue to review with `drip edit "$DRIP_NODE" --status in-review --fence "$DRIP_FENCE"`, then immediately run `drip release "$DRIP_NODE" --fence "$DRIP_FENCE"` before notifying HQ' "worker releases the fenced lease immediately after review handoff"
 if [ -d "${work_canon}/.blood/tmp" ]; then
   pass "hc codex live launch creates worktree-local TMPDIR (${work_canon}/.blood/tmp)"
 else
