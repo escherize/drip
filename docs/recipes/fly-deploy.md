@@ -134,7 +134,17 @@ drip log --verify --db rollback.db
 
 ## Run it
 
-- **Upgrade:** change `DRIP_VERSION` in the `Dockerfile`, take a backup as above, then `fly deploy --ha=false`. Each deploy restarts the one machine, so expect a short gap. Browser sessions are in memory and end with it; tokens do not.
+- **Upgrade:** change `DRIP_VERSION` in the `Dockerfile`, take a backup as above, then `fly deploy --ha=false`. Each deploy restarts the one machine, so expect a short gap. Tokens and browser sessions survive it.
+- **Upgrade without a release:** `scripts/deploy-fly.sh` deploys a Linux x86_64 binary you built, so you need not wait for GitHub to build one. Verify the binary and take a backup first.
+
+  ```sh
+  blood build drip.cli.main -o .drip/drip
+  scripts/verify-smart.sh --tier 3         # builds and checks the same source
+  scripts/deploy-fly.sh --dry-run          # checks the binary and prints the fly command
+  scripts/deploy-fly.sh                    # or --bin PATH, --app NAME
+  ```
+
+  It sends Fly only the binary, the `Dockerfile` (built with `--target local`) and `fly.toml`, then checks that the server reports the binary's version. Between releases that version is still the last release's, so note the `sha256` it prints.
 - **Back up:** Fly snapshots volumes daily and keeps them for 5 days by default. That is no substitute for a `drip backup` copied off Fly.
 - **Never** run `fly scale count 2`. A second machine gets its own volume, and so its own separate workspace.
 - **GitHub sign-in** is optional: put `DRIP_GITHUB_*` and `DRIP_AUTH_ROOT_TOKEN` in `fly secrets set`. Do not set `DRIP_TRUST_TAILSCALE` here; the port is public.
@@ -149,4 +159,6 @@ Run with drip 0.10.5 and rootless podman, on a temporary volume:
 - A backup put on a second volume serves the same issue to the same token, with the same `head` and `root`. Without the `chown` it fails as described.
 - `/pulse/stream` sends its snapshot and a ping. With `X-Forwarded-Proto: https`, sign-in sets `__Host-drip_session`.
 
-Not run: every `fly` command here, and anything that passes through Fly's proxy. They follow Fly's documentation, which does not say outright that a first deploy reuses a volume made beforehand. That is why step 5 compares volume IDs.
+Run with drip 0.13.1 and rootless podman: both targets of the `Dockerfile` build, and the `local` one runs as uid 10001 and answers `/api/v1/health`.
+
+Not run: every `fly` command here, including the one in `scripts/deploy-fly.sh`, and anything that passes through Fly's proxy. They follow Fly's documentation, which does not say outright that a first deploy reuses a volume made beforehand. That is why step 5 compares volume IDs.

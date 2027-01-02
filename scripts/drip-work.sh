@@ -19,7 +19,8 @@ Launch a coding harness in a dedicated git worktree under `drip run KEY --as-bot
 By default harnesses run unattended inside the isolated worktree; pass --interactive to keep
 interactive prompts, or pass --hc to launch an interactive herdr (`hc`) worker tab with
 spawn-compliant flags, BLOOD_CC/BLOOD_JOBS, and worktree-local TMPDIR. Comments and decisions that
-others add to the issue then reach the worker in its tab. Write the worker's job in the
+others add to the issue then reach the worker in its tab. A worktree that --hc creates starts with a
+copy-on-write clone of the repository's .blood/ (without tmp/) if the disk can clone files. Write the worker's job in the
 issue's description (body@1); an issue without one is refused.
 
 PATH automatically prepends <repo-root>/.drip, ~/.blood/bin, ~/.local/bin, mise node/shims,
@@ -373,6 +374,48 @@ issue_body_state() {
     out=$(printf '%s' "$doc" | python3 -c 'import json,sys; print("yes" if any(b["schema"] == "body@1" and not b.get("redacted") and (b.get("body") or "").strip() for b in json.load(sys.stdin)["blocks"]) else "no")' 2>/dev/null || true)
   fi
   printf '%s' "$out"
+}
+
+# clones_files SRC DIR: whether SRC, a file, can be cloned into DIR, sharing its blocks. Linux says so
+# when a clone is demanded. macOS copies in full instead of failing, so there the disk is looked up.
+clones_files() {
+  local probe="$2/.clone-probe.$$" disk ok=1
+  if [ "$(uname -s)" = Darwin ]; then
+    disk=$(df -P "$2" 2>/dev/null | awk 'NR == 2 { print $1 }')
+    if [ -z "$disk" ] || [ "$disk" != "$(df -P "$1" 2>/dev/null | awk 'NR == 2 { print $1 }')" ]; then return 1; fi
+    mount | grep -F "${disk} on " | grep -q '(apfs' || return 1
+    cp -c "$1" "$probe" 2>/dev/null && ok=0
+  else
+    cp --reflink=always "$1" "$probe" 2>/dev/null && ok=0
+  fi
+  rm -f -- "$probe"
+  return "$ok"
+}
+
+# seed_blood_cache REPO WORKTREE: gives a worktree without a .blood/ a copy-on-write clone of the
+# repository's, all but tmp/. Where files cannot be cloned it does nothing: a full copy would cost more
+# than it saves. Never fatal, and what it could not finish it takes away.
+seed_blood_cache() {
+  local from="$1/.blood" to="$2/.blood" stage file entry cp_argv
+  [ -d "$from" ] && [ ! -e "$to" ] && [ ! -L "$to" ] || return 0
+  file=$(find "$from" -path "${from}/tmp" -prune -o -type f -size +0 -print 2>/dev/null | head -n 1 || true)
+  [ -n "$file" ] || return 0
+  # In .blood/tmp, which git ignores and where a leftover does no harm.
+  stage="${to}/tmp/seed.$$"
+  mkdir -p "$stage" 2>/dev/null || return 0
+  if clones_files "$file" "$stage"; then
+    cp_argv=(cp -a --reflink=auto)
+    if [ "$(uname -s)" = Darwin ]; then cp_argv=(cp -cRp); fi
+    for entry in "$from"/* "$from"/.[!.]*; do
+      if [ ! -e "$entry" ] || [ "$entry" = "${from}/tmp" ]; then continue; fi
+      # Moved into place only when whole, so that no build finds half an entry.
+      if "${cp_argv[@]}" "$entry" "${stage}/" 2>/dev/null; then
+        mv -- "${stage}/${entry##*/}" "${to}/" 2>/dev/null || true
+      fi
+    done
+  fi
+  chmod -R u+w "$stage" 2>/dev/null || true
+  rm -rf -- "$stage" || true
 }
 
 # Refuses an issue that tells a worker nothing, before any worktree, lease or tab exists.
@@ -760,6 +803,7 @@ if [ "$hc_mode" -eq 1 ]; then
         else
           git -C "$main_repo_root" worktree add -b "drip/${key}" "$hc_cwd" "${base_ref:-HEAD}" >&2
         fi
+        seed_blood_cache "$main_repo_root" "$hc_cwd"
       fi
       hc_cwd=$(cd -- "$hc_cwd" && pwd -P)
       hc_tmpdir="${hc_cwd}/.blood/tmp"

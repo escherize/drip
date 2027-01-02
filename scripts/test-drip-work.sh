@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Automated test suite for scripts/drip-work.sh covering --hc mode (claude, codex, agy, omp, cmd),
 # legacy non---hc modes, env stripping, BLOOD_CC/BLOOD_JOBS/TMPDIR, Codex worktree pre-trust,
-# hc space auto-detection, PATH hygiene, --prompt-file, the empty-description guard, --permit-chat, argument validation, and syntax/shellcheck checks.
+# hc space auto-detection, PATH hygiene, seeding of .blood/, --prompt-file, the empty-description guard, --permit-chat, argument validation, and syntax/shellcheck checks.
 
 set -euo pipefail
 
@@ -369,6 +369,67 @@ git_wt_dir=$(git -C "$git_wt" rev-parse --absolute-git-dir)
 assert_not_contains "${git_wt_dir}/" "/worktrees/DRIP-261/" "the fixture's worktree got another name from git"
 mapfile -t codex_dirs < <(grep -A1 -x -e '--add-dir' "$hc_args_file" | grep -v -x -e '--add-dir' -e '--')
 assert_eq "${codex_dirs[*]:0:2}" "${git_repo}/.git ${git_wt_dir}" "hc codex may write the shared .git and the worktree's own git directory"
+
+# 7c. A new worktree starts with a clone of the repository's .blood/, without its tmp/. `cp` is a mock
+#     that writes down its arguments, so both outcomes are tested on any disk: with MOCK_CP_CLONES=1 it
+#     copies where a clone is demanded, with 0 it refuses as cp does where files cannot be cloned.
+seed_bin="${fixture}/seed-bin"
+mkdir -p "$seed_bin" "${git_repo}/.blood/pkgs/abc" "${git_repo}/.blood/tmp"
+printf 'artifact\n' > "${git_repo}/.blood/pkgs/abc/lib.blood"
+chmod 444 "${git_repo}/.blood/pkgs/abc/lib.blood"
+printf 'dot\n' > "${git_repo}/.blood/.stamp"
+printf 'scratch\n' > "${git_repo}/.blood/tmp/scratch"
+printf '.blood/\n.worktrees/\nelsewhere/\nscripts/\n' > "${git_repo}/.git/info/exclude"
+cat > "${seed_bin}/cp" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MOCK_CP_LOG"
+args=()
+for a in "$@"; do
+  case "$a" in
+    --reflink=always) [ "$MOCK_CP_CLONES" = 1 ] || { printf 'cp: failed to clone\n' >&2; exit 1; } ;;
+    --reflink=*) ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec /usr/bin/env -i PATH=/usr/bin:/bin cp "${args[@]}"
+MOCK
+printf '#!/bin/sh\necho Linux\n' > "${seed_bin}/uname"
+chmod +x "${seed_bin}/cp" "${seed_bin}/uname"
+# seed_launch KEY CLONES: launches a worker on KEY; sets seed_wt and seed_log.
+seed_launch() {
+  seed_wt="${git_repo}/.worktrees/$1"
+  seed_log="${fixture}/cp-$1.log"
+  : > "$seed_log"
+  "${base_env[@]}" "PATH=${seed_bin}:${mock_bin}:/usr/bin:/bin" "MOCK_CP_LOG=${seed_log}" "MOCK_CP_CLONES=$2" \
+    bash "${git_repo}/scripts/drip-work.sh" "$1" --harness claude --no-permit-chat --hc --allow-empty-body >/dev/null 2>&1
+}
+seed_launch DRIP-301 1
+assert_eq "$(cat "${seed_wt}/.blood/pkgs/abc/lib.blood" 2>&1)" "artifact" "a new worktree gets the repository's .blood/ artifacts"
+assert_eq "$(cat "${seed_wt}/.blood/.stamp" 2>&1)" "dot" "seeding takes dotfiles too"
+assert_eq "$(ls -A "${seed_wt}/.blood/tmp")" "" "seeding leaves out .blood/tmp and cleans up after itself"
+assert_contains "$(cat "$seed_log")" "-a --reflink=auto ${git_repo}/.blood/pkgs" "seeding asks for clones"
+assert_eq "$(git -C "$seed_wt" status --porcelain)" "" "a seeded worktree is clean"
+printf 'mine\n' > "${seed_wt}/.blood/.stamp"
+assert_eq "$(cat "${git_repo}/.blood/.stamp")" "dot" "a write in the worktree leaves the repository's cache alone"
+seed_launch DRIP-301 1
+assert_eq "$(cat "${seed_wt}/.blood/.stamp")$(cat "$seed_log")" "mine" "a worktree that exists is not seeded again"
+
+seed_launch DRIP-302 0
+assert_eq "$(ls -A "${seed_wt}/.blood")" "tmp" "where files cannot be cloned nothing is copied"
+assert_eq "$(ls -A "${seed_wt}/.blood/tmp")" "" "and nothing is left behind"
+assert_eq "$(grep -c . "$seed_log")" "1" "only the probe ran"
+mv "${git_repo}/.blood" "${git_repo}/.blood-away"
+seed_launch DRIP-303 1
+assert_eq "$(ls -A "${seed_wt}/.blood")$(cat "$seed_log")" "tmp" "a repository without .blood/ seeds nothing"
+mv "${git_repo}/.blood-away" "${git_repo}/.blood"
+
+# The same with the real cp, where this disk can clone files.
+if [ "$(uname -s)" = Linux ] && cp --reflink=always "$script" "${fixture}/clone" 2>/dev/null; then
+  "${base_env[@]}" bash "${git_repo}/scripts/drip-work.sh" DRIP-304 --harness claude --no-permit-chat --hc --allow-empty-body >/dev/null 2>&1
+  assert_eq "$(cd -- "${git_repo}/.worktrees/DRIP-304/.blood" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" "./.stamp ./pkgs/abc/lib.blood " "a real clone has the artifacts and no scratch files"
+else
+  printf 'SKIP: this disk cannot clone files; the real cp was not tried\n'
+fi
 
 # With a real codex, commit in its sandbox with those directories. TMPDIR and /tmp are always writable
 # there and would hide a missing one, so both are left out. This needs no login.

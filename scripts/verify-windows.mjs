@@ -42,7 +42,10 @@ const updated = p => new URL(p.url()).searchParams.get('updated');
 const stored = p => p.evaluate(k => localStorage.getItem(k), KEY);
 const focused = p => p.evaluate(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent);
 const titles = async p => (await p.locator('.dag-cell:not(.is-hidden) .t,.card-title,.issue-title').allTextContents()).map(t => t.trim()).sort();
-const add = async (p, text) => { await box(p).locator('.win-add').click(); await box(p).locator('.win-field').fill(text); await p.keyboard.press('Enter'); };
+/// The graph keeps its pills under Filters; the board and the list have them in the open.
+const reveal = async p => { const shut = p.locator('.dag-more:not([open]):has([data-windows]) > summary'); if (await shut.count()) await shut.click(); };
+const remove = async (p, name) => { await reveal(p); await box(p).getByRole('button', { name: `Remove ${name}` }).click(); };
+const add = async (p, text) => { await reveal(p); await box(p).locator('.win-add').click(); await box(p).locator('.win-field').fill(text); await p.keyboard.press('Enter'); };
 
 try {
   let root;
@@ -76,6 +79,7 @@ try {
     };
     await p.goto(base + path);
     assert.deepEqual(await faces(p), DEFAULTS); assert.deepEqual(await on(p), ['Any time']);
+    await reveal(p);
     assert.equal(await box(p).getByRole('button', { name: 'Remove' }).count(), 3);
     assert.equal(await stored(p), null);
     ok(`${name}: opens on the presets, and Any time has no remove button`);
@@ -105,7 +109,7 @@ try {
     assert.equal((await faces(p)).length, 6);
     ok(`${name}: refuses what is not a duration and says why; Escape closes the field`);
 
-    await box(p).getByRole('button', { name: 'Remove 15m' }).click();
+    await remove(p, '15m');
     assert.equal(await focused(p), 'Remove 30m');
     await pill(p, '1h').focus(); await p.keyboard.press('Delete');
     await pill(p, '5m').focus(); await p.keyboard.press('Tab'); assert.equal(await focused(p), 'Remove 5m'); await p.keyboard.press('Space');
@@ -114,7 +118,7 @@ try {
     assert.equal(await pill(p, '').count(), 1);
     ok(`${name}: pills go by mouse, by Delete and by their own button; Any time stays`);
 
-    await box(p).getByRole('button', { name: 'Remove 30m' }).click();
+    await remove(p, '30m');
     await p.waitForURL(u => !u.searchParams.has('updated'));
     assert.deepEqual(await on(p), ['Any time']);
     await p.reload();
@@ -124,7 +128,7 @@ try {
     // Another tab, and a page the browser kept while the list changed.
     const q = await c.newPage(); await q.goto(base + others[0][1]); await add(q, '2h');
     await p.waitForFunction(() => document.querySelector('[data-windows] [data-window="2h"]'));
-    for (const t of ['2h', '24h', '7d']) await box(q).getByRole('button', { name: `Remove ${t}` }).click();
+    for (const t of ['2h', '24h', '7d']) await remove(q, t);
     assert.equal(await stored(q), '[]'); await q.reload(); assert.deepEqual(await faces(q), []); await q.close();
     await p.reload(); assert.deepEqual(await faces(p), []);
     ok(`${name}: tabs agree, and an empty list stays empty`);
@@ -138,7 +142,7 @@ try {
       // The stream was still empty there, so the graph had no toolbar.
       await p.locator('[data-scrub-step="+1"]').click(); await box(p).locator('.win-add').waitFor();
       assert.deepEqual(await faces(p), ['5m', '2h']); assert.deepEqual(await on(p), ['2h']); assert.equal(await box(p).locator('.win-add').count(), 1);
-      await box(p).getByRole('button', { name: 'Remove 5m' }).click(); assert.deepEqual(await faces(p), ['2h']);
+      await remove(p, '5m'); assert.deepEqual(await faces(p), ['2h']);
       await p.evaluate(k => localStorage.setItem(k, '[]'), KEY);
       ok('dag: the pills work the same in a replay');
     }
@@ -168,6 +172,7 @@ try {
     for (const [name, path] of Object.entries(PAGES)) {
       await p.goto(base + path); await p.evaluate(k => localStorage.setItem(k, '["5m","15m","30m","1h","6h","24h","7d"]'), KEY);
       await p.goto(`${base}${path}?updated=6h`);
+      await reveal(p);
       if (width > 500) await box(p).locator('.win').nth(2).hover();
       const wide = () => p.evaluate(() => document.documentElement.scrollWidth > innerWidth);
       assert(!await wide(), `${name} overflows at ${width}`);
@@ -185,11 +190,11 @@ try {
   await Promise.all(Object.entries(PAGES).map(async ([name, path]) => {
     const [c, p] = await context();
     await p.goto(`${base}${path}?updated=20s`); assert.deepEqual(await titles(p), ['New issue'], name);
-    await pill(p, '').click(); await p.waitForURL(u => !u.searchParams.has('updated'));
+    await reveal(p); await pill(p, '').click(); await p.waitForURL(u => !u.searchParams.has('updated'));
     assert.deepEqual(await titles(p), ['New issue', 'Old issue'], name);
     await add(p, '20s'); await p.keyboard.press('Enter'); await p.waitForURL(u => u.searchParams.get('updated') === '20s');
     assert.deepEqual(await titles(p), ['New issue'], name);
-    await box(p).getByRole('button', { name: 'Remove 20s' }).click(); await p.waitForURL(u => !u.searchParams.has('updated'));
+    await remove(p, '20s'); await p.waitForURL(u => !u.searchParams.has('updated'));
     assert.deepEqual(await titles(p), ['New issue', 'Old issue'], name);
     await c.close();
     ok(`${name}: 20s hides the older issue, and removing the pill brings it back`);

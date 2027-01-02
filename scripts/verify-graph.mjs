@@ -95,6 +95,24 @@ const pinned = async (p, key, what, act) => {
   assert(by <= 2, `${what}: ${key} moved by ${by}px`);
   assert.equal(await zoomOf(p), zoom, `${what}: the zoom changed`);
 };
+/// Runs `act`, which folds or hides, and checks the bounded refit: everything left is framed at a zoom
+/// that can be read, and the card of `key` is the one that gets the ring. The ring is brief, so it is
+/// caught as it comes up, and one left from the act before does not count.
+const REFIT_FLOOR = 0.65;
+const refitted = async (p, key, what, act) => {
+  await p.evaluate(() => {
+    window.ringed = [];
+    window.ringing?.disconnect();
+    window.ringing = new MutationObserver(all => all.forEach(({ target: t, oldValue: was }) => { if (t.matches('.dag-cell.is-refit') && !was.includes('is-refit')) window.ringed.push(t.querySelector('.dag-link').dataset.key); }));
+    window.ringing.observe(document.querySelector('.dag-stage'), { subtree: true, attributeFilter: ['class'], attributeOldValue: true });
+  });
+  await act(); await p.waitForTimeout(60);
+  const ringed = await p.evaluate(() => { window.ringing.disconnect(); return [...new Set(window.ringed)]; });
+  assert.deepEqual(ringed, [key], `${what}: the ring is on the wrong card`);
+  const zoom = await zoomOf(p);
+  assert(zoom >= REFIT_FLOOR && zoom <= 1, `${what}: the zoom is ${zoom}`);
+  for (const x of await drawn(p)) assert(await inView(p, x), `${what}: ${x} is out of view`);
+};
 /// How often two dependencies on show cross that do not share an end, as drawn.
 const crossings = p => p.evaluate(() => {
   const lines = [...document.querySelectorAll('.dag-edge--dep:not(.is-hidden)')].map(e => {
@@ -126,15 +144,15 @@ const handle = async (p, where, k) => {
   // Folding.
   const toggle = p.locator(`[data-toggle="${k.parent}"]`);
   await toggle.scrollIntoViewIfNeeded();
-  await pinned(p, k.parent, `${where}: fold`, () => toggle.click());
+  await refitted(p, k.parent, `${where}: fold`, () => toggle.click());
   assert.match(await toggle.textContent(), /^\+\d+ hidden/);
   assert.deepEqual(await swaying(p), []);
-  await pinned(p, k.parent, `${where}: unfold`, () => toggle.click());
+  await refitted(p, k.parent, `${where}: unfold`, () => toggle.click());
   assert.deepEqual(await drawn(p), all);
-  ok(`${where}: long edges are straight, and folding keeps ${k.parent} in place`);
+  ok(`${where}: long edges are straight, and folding frames what is left around ${k.parent}`);
 
   // One issue; its children move up to its parent.
-  await pinned(p, k.above, `${where}: hide a node`, () => menu(p, k.parent, 'Hide this node'));
+  await refitted(p, k.above, `${where}: hide a node`, () => menu(p, k.parent, 'Hide this node'));
   assert.deepEqual(await drawn(p), all.filter(x => x !== k.parent));
   assert.equal(await pill(p).textContent(), '1 hidden · Show all');
   const hung = await p.evaluate(([a, b]) => [...document.querySelectorAll('.dag-edge--contain.is-rolled:not(.is-hidden) title')].some(t => t.textContent.startsWith(`${a} parent_of ${b}`)), [k.above, k.child]);
@@ -145,7 +163,7 @@ const handle = async (p, where, k) => {
   assert.deepEqual(await drawn(p), all);
 
   // A subtree; Escape brings it back, but not while the menu is open: that closes first.
-  await pinned(p, k.above, `${where}: hide a subtree`, () => menu(p, k.parent, 'Hide subtree'));
+  await refitted(p, k.above, `${where}: hide a subtree`, () => menu(p, k.parent, 'Hide subtree'));
   const left = await drawn(p);
   assert(!left.includes(k.parent) && !left.includes(k.child) && left.includes(k.above));
   await snap(p, `${where}-hidden`);
@@ -239,12 +257,13 @@ try {
   // The rest of the toolbar still fits the graph.
   const toggle = p.locator(`[data-toggle="${k.epic}"]`);
   await toggle.click();
+  await p.locator('.dag-more > summary').click();
   await p.locator('[data-dag-level="all"]').click();
   for (const x of await drawn(p)) assert(await inView(p, x), `${x} is out of view`);
   // In full view Escape restores first, then leaves.
   await p.getByRole('button', { name: 'Full view' }).click();
   await p.waitForTimeout(150); // The graph fits itself once more when the frame has its new size.
-  await pinned(p, k.top, 'full view: hide', () => menu(p, k.side, 'Hide subtree'));
+  await refitted(p, k.top, 'full view: hide', () => menu(p, k.side, 'Hide subtree'));
   await p.keyboard.press('Escape'); assert(await pill(p).isHidden() && await p.locator('.dag-frame.is-full').count());
   await p.keyboard.press('Escape'); assert.equal(await p.locator('.dag-frame.is-full').count(), 0);
   ok('hide done work; Reset filters, the level presets and Escape');
@@ -327,17 +346,20 @@ try {
   }
   ok('replay steps keep the critical path, the filter and the zoom, clip nothing and offer no changes');
 
-  // The milestone over a deep issue.
+  // Every issue over a deep one, from the topmost down.
+  const over = () => p.locator('a:is(.causal-pill--over,.causal-pill--parent)').evaluateAll(all => all.map(a => a.getAttribute('href')));
   await p.goto(`${base}/n/${k.steps[0]}`);
-  assert.equal(await p.locator('.milestone-line').innerText(), `Milestone: ${k.top}`);
-  await p.locator('.milestone-line a').click();
+  assert.deepEqual(await over(), [`/n/${k.top}`, `/n/${k.epic}`]);
+  await p.locator('.causal-pill--over').click();
   assert.equal(new URL(p.url()).pathname, `/n/${k.top}`);
+  await p.locator('.detail-top').waitFor();
+  assert.deepEqual(await over(), []);
   await p.goto(`${base}/n/${k.epic}`);
-  assert.equal(await p.locator('.milestone-line').count(), 0);
+  assert.deepEqual(await over(), [`/n/${k.top}`]);
   // The small graph on that page folds in place too.
   const small = p.locator(`.dag-frame--mini [data-toggle="${k.epic}"]`);
-  if (await small.count()) { await small.scrollIntoViewIfNeeded(); await pinned(p, k.epic, 'small graph: fold', () => small.click()); }
-  ok('a deep issue links to its milestone');
+  if (await small.count()) { await small.scrollIntoViewIfNeeded(); await refitted(p, k.epic, 'small graph: fold', () => small.click()); }
+  ok('a deep issue links to each issue over it');
 
   for (const [where, url] of [['landing', `${base}/`], ...(exported ? [['exported', pathToFileURL(resolve(exported)).href]] : [])]) {
     const q = await c.newPage();
