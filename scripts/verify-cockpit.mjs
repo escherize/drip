@@ -43,7 +43,8 @@ const start = (token, argv, input = '') => {
   const p = spawn(bin, argv, { cwd: work, env: { ...clean, DRIP_URL: base, DRIP_TOKEN: token }, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '', err = '';
   p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { err += d; });
-  p.stdin.end(input);
+  // A command that reads no input may be gone before this is written.
+  p.stdin.on('error', () => {}); p.stdin.end(input);
   return { done: new Promise(r => p.once('exit', () => { const at = performance.now(); p.once('close', code => r({ code, out, err, at })); })) };
 };
 const drip = async (token, argv, input) => {
@@ -145,6 +146,13 @@ try {
     }
     done('the menu opens when asked to, and Escape or a tap beside it shuts it');
 
+    /// Takes back the one request for `cmd` that waits, as the agent that asked would.
+    const takeBack = async cmd => {
+      const id = (await json(root, ['permit', 'ls'])).find(x => x.command === cmd).id;
+      const r = await fetch(`${base}/api/v1/permissions/${id}/cancel`, { method: 'POST', headers: { authorization: `Bearer ${agent}`, 'content-type': 'application/json' }, body: '{"note":"Answered in the terminal"}' });
+      assert.equal(r.status, 200); assert.equal((await r.json()).status, 'cancelled');
+    };
+
     // ---- permissions on the page of an issue
     const PUSH = `git push origin drip/ENG-1-${size}`, card = p.locator('.chat-ask', { hasText: PUSH });
     const ask = (...more) => start(agent, ['permit', '--tool', 'Bash', '--cmd', PUSH, '--timeout', '40', ...more]);
@@ -163,6 +171,10 @@ try {
     }
     await p.goto(`${base}/chat/product-strategy`); await p.getByText('not before noon').last().waitFor({ state: 'attached' });
     done('a card comes to the page of its issue by itself, and one press lets the worker go on');
+    await p.goto(`${base}/n/ENG-1`); await p.waitForTimeout(600);
+    const gone = ask('--channel', 'eng'); await card.waitFor();
+    await takeBack(PUSH); await card.waitFor({ state: 'detached' }); assert.equal((await gone.done).code, 2);
+    done('a request that is taken back leaves the page of its issue by itself');
 
     // ---- the control room
     await p.goto(`${base}/control`); await p.waitForTimeout(600);
@@ -175,8 +187,14 @@ try {
     await drip(agent, ['chat', 'say', 'eng', `Done with ${size}`]);
     const talks = p.locator('[data-ctl="chats"]'); await talks.getByText(`Done with ${size}`).waitFor();
     assert.equal(await note.inputValue(), 'half a word', 'news took the note away');
+    await note.press('Enter'); await p.waitForTimeout(200);
+    assert.equal(await note.inputValue(), 'half a word\n', 'Enter in the note is not a new line'); assert.equal(await total(), before + 1);
     await press(room.getByRole('button', { name: 'Allow once' })); assert.equal((await held.done).code, 0);
     await room.locator('.chat-ask', { hasText: PUSH }).waitFor({ state: 'detached' }); assert.equal(await total(), before);
+    const back = ask('--channel', 'eng'), again = room.locator('.chat-ask', { hasText: PUSH });
+    await again.waitFor(); assert.equal(await total(), before + 1);
+    await takeBack(PUSH); await again.waitFor({ state: 'detached' }); assert.equal((await back.done).code, 2);
+    assert.equal(await total(), before); assert.equal(await p.locator('.rail-count').textContent(), String(before));
     assert.equal(await talks.locator('.badge').isVisible(), false);
     await press(talks.getByText('Almost there')); await p.waitForURL(u => u.search === `?thread=${top}`);
     await p.goto(`${base}/control`); await press(talks.getByRole('link', { name: '#product-strategy' }).first()); await at('/chat/product-strategy');

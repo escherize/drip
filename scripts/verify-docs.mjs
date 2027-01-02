@@ -68,7 +68,8 @@ try {
     const x = spawn(resolve(option('--bin')), argv, { cwd: work, env: { HOME: work, PATH: process.env.PATH, DRIP_NO_REPO_CONFIG: '1', DRIP_URL: base, DRIP_TOKEN: token }, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
     for (const from of [x.stdout, x.stderr]) from.on('data', d => { out += d; });
-    x.stdin.end(input); running.push(x);
+    // A command that reads no input may be gone before this is written.
+    x.stdin.on('error', () => {}); x.stdin.end(input); running.push(x);
     return { stop: () => x.kill(), said: () => out, done: new Promise(r => x.once('close', code => r({ code, out }))) };
   };
   const drip = async (argv, input) => { const r = await start(root, argv, input).done; assert.equal(r.code, 0, `drip ${argv.join(' ')}: ${r.out}`); return r.out; };
@@ -203,6 +204,44 @@ try {
     await p.locator('.doc-facts', { hasText: 'rev 2' }).waitFor(); await p.locator('.doc-text h2', { hasText: 'Added here' }).waitFor();
     assert.equal((await read(`/docs/${ours}`)).revision, 2);
     ok(`${name}: an edit in place is saved as revision 2`);
+
+    // ---- two writers at once
+    const area = p.locator('#doc-edit-body'), bar = p.locator('.doc-tools'), choice = p.locator('[data-doc-conflict]'), edit = p.getByRole('button', { name: 'Edit', exact: true });
+    const button = what => bar.getByRole('button', { name: what, exact: true });
+    const inSight = async what => { const b = await bar.boundingBox(); assert(b && b.y >= 0 && b.y + b.height <= viewport.height, `the bar is out of sight ${what}: ${JSON.stringify(b)}`); };
+    const base2 = await p.inputValue('#doc-edit-body'), mine = `${base2}\n\n${'A paragraph of mine.\n\n'.repeat(60)}The end of mine.`;
+    await edit.click(); await area.fill(mine); await p.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await p.waitForTimeout(200);
+    assert(await p.evaluate(() => scrollY) > 300, 'the text is too short to scroll'); await inSight('at the end of the text');
+    await api(`/docs/${ours}`, { body: 'What they wrote.' }, 'PUT');
+    const before = errors.length;
+    const [refused] = await Promise.all([p.waitForResponse(r => r.request().method() === 'PUT'), button('Save').click()]);
+    assert.equal(refused.status(), 409); assert.equal((await refused.json()).error.code, 'revision_conflict');
+    await bar.getByText('Not saved: somebody saved revision 3').waitFor(); await choice.waitFor(); await inSight('after the conflict'); await fits(p); await shot(p, 'doc-conflict');
+    assert.equal(await area.inputValue(), mine, 'the conflict took the text away'); assert.equal((await read(`/docs/${ours}`)).body, 'What they wrote.');
+    const [theirs] = await Promise.all([c.waitForEvent('page'), choice.getByRole('link', { name: 'View theirs' }).click()]);
+    await theirs.locator('.doc-text', { hasText: 'What they wrote.' }).waitFor(); await theirs.close(); await p.bringToFront();
+    assert.equal(await area.inputValue(), mine);
+    await sends('PUT', `/docs/${ours}`, () => choice.getByRole('button', { name: 'Replace theirs' }).click());
+    await p.locator('.doc-facts', { hasText: 'rev 4' }).waitFor(); assert.equal((await read(`/docs/${ours}`)).body, mine);
+    // The browser logs the refusal, as it should. Nothing else may be wrong.
+    for (const e of errors.splice(before)) assert.match(e, /\b409\b/);
+    ok(`${name}: a stale save is refused with 409, keeps the text, and the bar in sight offers both ways on`);
+
+    // ---- cancel, the keyboard, and a newer revision under a reader
+    await edit.click(); await area.fill(`${mine} More.`);
+    p.once('dialog', d => d.dismiss()); await button('Cancel').click(); assert.equal(await area.inputValue(), `${mine} More.`, 'Cancel took the text without leave');
+    p.once('dialog', d => d.accept()); await button('Cancel').click(); await area.waitFor({ state: 'hidden' });
+    await edit.click(); assert.equal(await area.inputValue(), mine); await area.fill(base2);
+    await sends('PUT', `/docs/${ours}`, () => p.keyboard.press('Control+s')); await p.locator('.doc-facts', { hasText: 'rev 5' }).waitFor();
+    const news = p.locator('[data-doc-fresh]'); assert(!await news.isVisible());
+    await api(`/docs/${ours}`, { body: `${base2}\n\nLater.` }, 'PUT');
+    await news.getByText('Revision 6 is available').waitFor(); await fits(p); await news.getByRole('link', { name: 'Reload' }).click();
+    await p.locator('.doc-facts', { hasText: 'rev 6' }).waitFor(); await p.locator('.doc-text', { hasText: 'Later.' }).waitFor(); assert(!await news.isVisible());
+    if (phone) {
+      const fold = p.locator('.doc-fold'), link = fold.locator('a', { hasText: 'The release' });
+      assert(!await link.isVisible()); await fold.locator('summary').tap(); await link.waitFor(); await shot(p, 'doc-fold'); await link.tap(); await link.waitFor({ state: 'hidden' });
+    }
+    ok(`${name}: Cancel asks first, Ctrl+S saves, and a reader hears of a newer revision${phone ? ', and the contents fold' : ''}`);
 
     // ---- the palette
     await p.goto(`${base}/s/DRIP/board`); await p.keyboard.press('Control+k'); await p.fill('#palette-input', `quokka${name}`);
