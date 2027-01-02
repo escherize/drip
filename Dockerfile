@@ -11,7 +11,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl
 
 FROM net AS fetch
-ARG DRIP_VERSION=0.13.7
+ARG DRIP_VERSION=0.13.8
 WORKDIR /fetch
 RUN set -eu; \
     name="drip-v${DRIP_VERSION}-linux-x86_64"; \
