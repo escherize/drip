@@ -100,6 +100,12 @@ try {
     return p;
   };
   const shot = (p, name) => shots && p.screenshot({ path: join(shots, `${name}.png`) });
+  /// The box of the head of a chat. News draws the whole chat anew, and a head replaced while it is measured has none.
+  const headBox = async p => {
+    const head = p.locator('.chat-main>.chat-head');
+    for (let i = 0; i < 20; i++) { await head.waitFor({ state: 'visible' }); const r = await head.boundingBox(); if (r) return r; }
+    throw Error(`the head of ${p.url()} is not drawn`);
+  };
   const thread = `/chat/product-strategy?thread=${top}`;
   for (const [name, viewport, more] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }, { hasTouch: true, isMobile: true }]]) {
     const p = await open(viewport, more);
@@ -366,7 +372,7 @@ try {
     await drip(root, ['chat', 'channel', 'new', long, '--title', 'A topic that is longer than any phone is wide, and then some']);
     await a.goto(`${base}/chat/${long}`); await pick.locator('>summary').click(); await pick.getByText('+ Spawn captain').click();
     await handle.fill(`the-captain-with-a-name-just-as-long-${name}`); await pick.getByRole('button', { name: 'Spawn captain' }).click(); await pass.waitFor();
-    const head = await a.locator('.chat-main>.chat-head').boundingBox(); assert(head.height < 110, `the head is ${head.height}px high`);
+    const head = await headBox(a); assert(head.height < 110, `the head is ${head.height}px high`);
     await shot(a, `long-names-${name}`); await a.goto(`${base}/chat/${slug}`);
 
     // Quote: out of a message of the channel into its thread, and then out of the thread.
@@ -478,7 +484,7 @@ try {
     const [asked] = await json(root, ['permit', 'ls', '--channel', 'eng']);
     assert(await list.isVisible(), 'news closed the list'); await list.locator('.chat-held', { hasText: 'waiting' }).waitFor();
     await shot(a, `crew-${name}`);
-    const head = await a.locator('.chat-main>.chat-head').boundingBox(); assert(head.height < 110, `the head is ${head.height}px high`);
+    const head = await headBox(a); assert(head.height < 110, `the head is ${head.height}px high`);
     assert(await a.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 0);
     await drip(root, ['permit', 'decide', asked.id, '--allow-once']); assert.equal((await holds.done).code, 0);
     await a.waitForFunction(() => document.querySelector('.chat-crew>summary').textContent === '1 working');
