@@ -275,11 +275,24 @@ priv fn git_detail(out: GitOut) -> str {
     out.stdout.trim()
 }
 
+priv fn current_dir() -> str needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.resolve(".") catch { e => fail CliError.of(.Failed, "io_error", "cannot resolve current directory: ${e.kind}") }
+}
+
+/// The top of the git working tree that this process is in.
+priv fn git_root() -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let top = run_git(current_dir()?, ["rev-parse", "--show-toplevel"])?
+    let raw = top.stdout.trim()
+    if !top.ok || raw.is_empty() {
+        fail CliError.of(.Usage, "not_a_git_repo", "workers need a git repository, and this directory is in none")
+            .hinted(.Some("run this in the repository that the workers are to change"))
+    }
+    (try std.sys.Fs.resolve(raw)).ok() ?? raw
+}
+
 /// Resolves the git repository root and validates worktree paths and refs without mutating disk.
 priv fn plan_worktree(key: str, ask: WorktreeAsk) -> WorktreePlan needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let start_dir = std.sys.Fs.resolve(".") catch {
-        e => fail CliError.of(.Failed, "io_error", "cannot resolve current directory: ${e.kind}"),
-    }
+    let start_dir = current_dir()?
     let top = run_git(start_dir, ["rev-parse", "--show-toplevel"])?
     let top_raw = top.stdout.trim()
     if !top.ok || top_raw.is_empty() {
@@ -359,6 +372,10 @@ priv fn materialize_worktree(p: WorktreePlan) -> ActiveWorktree needs { std.sys.
     std.sys.Fs.make_dir_all(tmpdir) catch {
         e => fail CliError.of(.Failed, "io_error", "cannot create worktree temp directory ${tmpdir}: ${e.kind}"),
     }
+    // Few repositories ignore .blood/, and 'git add -A' must not take temporary files along. Without
+    // this the worktree is as good as before.
+    let ignore = std.path.join(tmpdir, ".gitignore")
+    if !(std.sys.Fs.exists(ignore) ?? true) { std.sys.write_text(ignore, "*\n") ?? () }
     ActiveWorktree {
         repo_root: p.repo_root.clone(),
         path: final_path,
@@ -657,4 +674,63 @@ priv fn run_leased(inv: Invocation, steered: |Server, HeldLease, MessageHook, mu
     if revoke_bot(s, bot) is .Some(why) { r.notes.push(why.clone()) }
     if wt is .Some(w) { r.notes.push(finish_worktree(w, r.status)) }
     r
+}
+
+// ---------------------------------------------------------------------------------------------
+// Harnesses that drip can start by itself
+// ---------------------------------------------------------------------------------------------
+
+/// The coding agents whose command lines `harness_command` knows.
+priv const KNOWN_HARNESSES: [str; 5] = ["claude", "codex", "agy", "opencode", "pi"]
+
+/// The command line that has `harness` work on `prompt`, if it is one of `KNOWN_HARNESSES`. In a
+/// terminal it asks the person there as usual. Without one nobody can answer, so it runs unattended,
+/// with nothing but its worktree to keep it apart from the rest of the machine.
+priv fn harness_command(harness: str, prompt: str, interactive: bool) -> Option<Vec<str>> {
+    let argv: Vec<str> = match harness {
+        "claude" => if interactive { ["claude"] } else { ["claude", "-p", "--permission-mode", "bypassPermissions", "--no-session-persistence"] },
+        "codex" => if interactive { ["codex"] } else { ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"] },
+        "agy" => if interactive { ["agy", "-i"] } else { ["agy", "-p", "--dangerously-skip-permissions"] },
+        "opencode" => if interactive { ["opencode", "--prompt"] } else { ["opencode", "run", "--auto"] },
+        // It has no permission prompts.
+        "pi" => if interactive { ["pi"] } else { ["pi", "-p", "--no-session"] },
+        _ => return .None,
+    }
+    argv.push(prompt.clone())
+    .Some(argv)
+}
+
+/// What a worker on `key` is told. `brief` is what a person added to it, and `steered` says that
+/// messages reach the worker while it runs.
+priv fn worker_prompt(key: str, brief: str, steered: bool) -> str {
+    let out = "You are working on drip issue ${key}.\n"
+    out.push("Your environment already has DRIP_NODE=${key}, DRIP_FENCE, DRIP_URL, DRIP_WORKTREE, DRIP_BRANCH=drip/${key}, TMPDIR, and a scoped leaf DRIP_TOKEN (subtree:${key}, depth=0).\n")
+    out.push("Steps:\n")
+    out.push("1. Run `drip show \"$$DRIP_NODE\"` to inspect the issue, context, and any existing blocks.\n")
+    out.push("2. Implement the requested change in this workspace, run the relevant checks/tests, and commit it on the branch you are on.\n")
+    out.push("3. Record concrete verification evidence with `drip note \"$$DRIP_NODE\" proof@1 \"<summary>\" --fence \"$$DRIP_FENCE\"`. For Markdown of more than one line, pass `-` instead of the text and send it on stdin.\n")
+    out.push("4. Move the issue to review with `drip edit \"$$DRIP_NODE\" --status in-review --fence \"$$DRIP_FENCE\"`.")
+    // An argument cannot hold a NUL.
+    let extra = std.text.replace(brief, "\0", "").trim()
+    if !extra.is_empty() { out.push("\n\nAdditional instructions:\n${extra}") }
+    if steered {
+        out.push("\n\nIf a `[drip] Message from ...` arrives mid-run, a person is steering you from drip: read it, act on it, and reply with `drip note \"$$DRIP_NODE\" comment@1 -` (text on stdin) so they see it live in drip.")
+    }
+    out
+}
+
+/// The `drip run` command line under which `cmd` works on `key`: in a worktree of its own, as a leaf
+/// bot of its own, with the lease renewed for as long as it runs. `identity` are the flags that say
+/// who it comes from.
+priv fn leased_worker_argv(bin: str, identity: Vec<str>, key: str, harness: str, on_message: Option<str>, cmd: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [bin.clone()]
+    for x in identity { argv.push(x.clone()) }
+    argv.append_move(["run", key.clone(), "--as-bot", "${harness}-${key}", "--worktree"])
+    if on_message is .Some(sh) {
+        argv.push("--on-message")
+        argv.push(sh.clone())
+    }
+    argv.push("--")
+    for x in cmd { argv.push(x.clone()) }
+    argv
 }
