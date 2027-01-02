@@ -52,7 +52,7 @@ try {
   const api = as(root), read = path => api(path, undefined, 'GET');
   await api('/streams', { key: 'DRIP', title: 'Drip' });
   await api('/streams/DRIP/nodes', { title: 'The first issue' });
-  const review = (await api('/streams/DRIP/nodes', { title: 'Waits for a review', labels: { status: 'in-review' } })).node;
+  const review = (await api('/streams/DRIP/nodes', { title: 'Waits for a review', labels: { status: 'in-review', 'needs-human': 'true' } })).node;
   await api(`/nodes/${review}/blocks`, { schema: 'proof@1', body: 'It works.' });
   const hq = await api('/bots', { display: 'drip-hq', scope: '*', rights: ['read', 'write'], max_bot_depth: 0, ttl: 86000 });
 
