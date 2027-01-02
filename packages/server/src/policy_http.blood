@@ -278,8 +278,147 @@ pub fn ServerState.context_get(s: ServerState, req: http.Request) -> http.Respon
     })
 }
 
+/// The Fast / Ship-Direct preset: no review stage, but `done` needs a `proof@1`.
+priv fn fast_preset_policy() -> drip.policy.WorkflowPolicy fails { ApiError } {
+    let doc = drip.policy.default_workflow_policy().to_doc()
+    doc.statuses = ["backlog", "todo", "in-progress", "done", "cancelled"]
+    doc.guards = [
+        drip.policy.TransitionGuardDoc { on_status: "done", require_schemas: ["proof@1"], note: "Attach proof@1, then ship: there is no review stage" },
+    ]
+    drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+}
+
+/// The value of a `status=` default label, if `label` is one.
+priv fn status_default(label: str) -> Option<str> {
+    let eq = label.find("=") ?? return .None
+    if label[0..eq].trim() == "status" { .Some(label[eq + 1..].trim()) } else { .None }
+}
+
+/// `r` with every `status` default set to `stage`.
+priv fn starting_in(r: drip.policy.CreateRuleDoc, stage: str) -> drip.policy.CreateRuleDoc {
+    drip.policy.CreateRuleDoc {
+        when: r.when.clone(),
+        defaults: [if status_default(d) is .Some(_) { "status=${stage}" } else { d.clone() } for d in r.defaults],
+        require_schemas: r.require_schemas.clone(),
+    }
+}
+
+/// `pol` with plain new issues starting in `stage`. That changes the rule which decides it now, or else
+/// adds a last one for all issues, so that rules for certain kinds of issues keep their own start.
+priv fn with_start(pol: drip.policy.WorkflowPolicy, stage: str) -> drip.policy.WorkflowPolicy fails { ApiError } {
+    if drip.web.start_stage(pol) == stage { return pol.clone() }
+    let rules = pol.to_doc().on_create
+    for i in 0..rules.len() {
+        let doc = pol.to_doc()
+        doc.on_create[i] = starting_in(rules[i], stage)
+        let next = drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+        if drip.web.start_stage(next) == stage { return next }
+    }
+    let doc = pol.to_doc()
+    doc.on_create.push(drip.policy.CreateRuleDoc { defaults: ["status=${stage}"] })
+    drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+}
+
+/// The place in a list of `len` rules that a Remove button names. Rules are known by place alone, so
+/// the button also names the policy it was drawn from, and a later one refuses it.
+priv fn rule_place(pol: drip.policy.WorkflowPolicy, form: [(str, str)], len: u64) -> u64 fails { ApiError } {
+    if value_of(form, "seen") != .Some(pol.digest().to_hex()) {
+        fail ApiError.of(409, "policy_changed", "The policy changed after this page was drawn, so nothing was removed. Here is the current one.")
+    }
+    let at = number("index", value_of(form, "index") ?? "")?
+    if at >= len { fail ApiError.bad("there is no rule ${at}") }
+    at
+}
+
+/// One edit of the visual editor: the policy after it, and what to tell the person.
+priv fn edited_policy(pol: drip.policy.WorkflowPolicy, action: str, form: [(str, str)]) -> (drip.policy.WorkflowPolicy, str) fails { ApiError } {
+    let doc = pol.to_doc()
+    let notice: str = ""
+    match action {
+        "remove_on_create" => {
+            let _ = doc.on_create.try_remove(rule_place(pol, form, doc.on_create.len())?)
+            notice = "Create rule removed"
+        },
+        "remove_guard" => {
+            let _ = doc.guards.try_remove(rule_place(pol, form, doc.guards.len())?)
+            notice = "Guard removed"
+        },
+        "remove_reopen" => {
+            let _ = doc.reopen_on_schema.try_remove(rule_place(pol, form, doc.reopen_on_schema.len())?)
+            notice = "Reopen rule removed"
+        },
+        "remove_gate_reject" => {
+            doc.on_gate_reject = .None
+            notice = "Gate reject rule removed"
+        },
+        "remove_guide" => {
+            let slug = value_of(form, "slug") ?? ""
+            doc.guides = [g.clone() for g in pol.to_doc().guides if g.slug != slug]
+            if doc.guides.len() == pol.guides.len() { fail ApiError.bad("There is no guide '${slug}'") }
+            notice = "Guide ${slug} removed"
+        },
+        _ => {
+            let stage = value_of(form, "stage") ?? ""
+            if stage.is_empty() { fail ApiError.bad("Name a stage") }
+            let stages = pol.board_columns()
+            let found: Option<u64> = .None
+            for i in 0..stages.len() {
+                if stages[i] == stage { found = .Some(i) }
+            }
+            if action == "add_stage" {
+                if found is .Some(_) { fail ApiError.bad("There already is a stage '${stage}'") }
+                // Work ends in the closed stages, so a new one goes before those at the end.
+                let at = stages.len()
+                while at > 0 && drip.domain.is_closed_status(stages[at - 1]) { at -= 1 }
+                doc.statuses = stages.slice(0, at)
+                doc.statuses.push(stage.clone())
+                for i in at..stages.len() { doc.statuses.push(stages[i].clone()) }
+                notice = "Stage ${stage} added"
+            } else {
+                let .Some(at) = found else { fail ApiError.bad("There is no stage '${stage}'") }
+                match action {
+                    "move_stage" => {
+                        let left: bool = match value_of(form, "dir") ?? "" {
+                            "left" => true,
+                            "right" => false,
+                            _ => fail ApiError.bad("dir must be left or right"),
+                        }
+                        if (left && at == 0) || (!left && at + 1 == stages.len()) { fail ApiError.bad("Stage ${stage} is already at that end") }
+                        stages.swap(at, if left { at - 1 } else { at + 1 })
+                        doc.statuses = stages
+                        notice = "Stage ${stage} moved ${if left { "left" } else { "right" }}"
+                    },
+                    "set_start" => return (with_start(pol, stage)?, "New issues start in ${stage}"),
+                    _ => {
+                        let starts: bool = drip.web.start_stage(pol) == stage
+                        for r in doc.on_create {
+                            for d in r.defaults {
+                                if status_default(d) == .Some(stage.clone()) { starts = true }
+                            }
+                        }
+                        if starts { fail ApiError.bad("New issues start in ${stage}. Choose another start, or remove the create rule that names it, and then remove the stage.") }
+                        if stages.len() <= 2 { fail ApiError.bad("A board needs at least 2 stages") }
+                        let before = doc.guards.len() + doc.reopen_on_schema.len()
+                        doc.statuses = [x.clone() for x in stages if x != stage]
+                        doc.guards = [g.clone() for g in pol.to_doc().guards if g.on_status != stage]
+                        doc.reopen_on_schema = [r.clone() for r in pol.to_doc().reopen_on_schema if r.to_status != stage]
+                        let gone: u64 = before - doc.guards.len() - doc.reopen_on_schema.len()
+                        if doc.on_gate_reject == .Some(stage.clone()) {
+                            doc.on_gate_reject = .None
+                            gone += 1
+                        }
+                        notice = if gone == 0 { "Stage ${stage} removed" } else { "Stage ${stage} removed, and ${gone} rule(s) that led to it" }
+                    },
+                }
+            }
+        },
+    }
+    let next = drip.policy.WorkflowPolicy.from_doc(doc) catch { e => fail from_policy(e) }
+    (next, notice)
+}
+
 /// `POST /s/{stream}/policy`: browser form for saving, resetting, loading preset, deleting, or
-/// proposing a stream's workflow policy.
+/// proposing a stream's workflow policy, and for the single edits of the visual editor.
 pub fn ServerState.policy_form(mut s: ServerState, req: http.Request) -> http.Response
     needs { drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } fails { ApiError } {
     let c = s.authenticate(req)?
@@ -300,6 +439,22 @@ pub fn ServerState.policy_form(mut s: ServerState, req: http.Request) -> http.Re
         "preset_review" => {
             let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: drip.policy.pr_review_preset_policy() })?
             redirect("${drip.web.policy_path(k)}?notice=PR+Review+Queue+preset+applied")
+        },
+        "preset_fast" => {
+            let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy: fast_preset_policy()? })?
+            redirect("${drip.web.policy_path(k)}?notice=Fast+%2F+Ship-Direct+preset+applied")
+        },
+        "add_stage" | "move_stage" | "remove_stage" | "set_start" | "remove_on_create" | "remove_guard" | "remove_reopen" | "remove_gate_reject" | "remove_guide" => {
+            let pol = s.engine.state().effective_policy(s.engine.blobs(), k)
+            // What cannot be done is said on the page itself, next to what it is about.
+            match try edited_policy(pol, action, form) {
+                .Ok(done) => {
+                    let (policy, notice) = done
+                    if policy != pol { let _ = s.apply(c, retry_of(req)?, .SavePolicy { stream: k.clone(), policy })? }
+                    redirect("${drip.web.policy_path(k)}?notice=${drip.web.url_encode(notice)}")
+                },
+                .Err(e) => redirect("${drip.web.policy_path(k)}?error=${drip.web.url_encode(e.message)}"),
+            }
         },
         "propose" => {
             let raw = http.Form.get_cloned(form, "policy_json") ?? ""

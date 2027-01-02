@@ -107,3 +107,139 @@ test "workflow policy HTTP API: default starter, human set/delete, bot proposal 
         }
     }
 }
+
+/// Posts one action of the visual editor and answers the message the page then shows.
+priv fn policy_act(cookie: str, csrf: str, fields: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let r = form("/s/REV/policy", cookie, "_csrf=${csrf}&${fields}")?
+    if r.status != 303 { return "status ${r.status}" }
+    assert r.location.starts_with("/s/REV/policy?")
+    let html = page(r.location, cookie)?.text
+    let ok = between(html, "<p class=\"callout policy-ok\">", "</p>")
+    if ok.is_empty() { "refused: ${between(html, "<p class=\"callout policy-err\">", "</p>")}" } else { ok }
+}
+
+priv fn policy_now(root: str) -> StreamPolicyDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    std.json.decode<StreamPolicyDoc>(api(.Get, "/streams/REV/policy", root, "")?.text)?
+}
+
+/// The status of a new issue made with `labels` (a JSON object).
+priv fn new_status(root: str, labels: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let key = std.json.decode<AppliedDoc>(api(.Post, "/streams/REV/nodes", root, "{\"title\":\"New\",\"labels\":${labels}}")?.text)?.node ?? ""
+    std.json.decode<NodeDoc>(api(.Get, "/nodes/${key}", root, "")?.text)?.status
+}
+
+test "the policy page adds, moves and removes stages and sets where new issues start" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"REV\",\"title\":\"Review\"}")?.status == 201
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/s/REV/policy", cookie)?)
+
+            // One click takes out in-review.
+            assert policy_act(cookie, csrf, "action=remove_stage&stage=in-review")? == "Stage in-review removed"
+            assert policy_now(root)?.policy.statuses == ["backlog", "todo", "in-progress", "done", "cancelled"]
+            // A new stage goes before the closed ones.
+            assert policy_act(cookie, csrf, "action=add_stage&stage=qa")? == "Stage qa added"
+            assert policy_act(cookie, csrf, "action=move_stage&stage=qa&dir=left")? == "Stage qa moved left"
+            assert policy_now(root)?.policy.statuses == ["backlog", "todo", "qa", "in-progress", "done", "cancelled"]
+            assert policy_act(cookie, csrf, "action=move_stage&stage=qa&dir=right")? == "Stage qa moved right"
+            let before = policy_now(root)?
+            assert before.policy.statuses == ["backlog", "todo", "in-progress", "qa", "done", "cancelled"]
+
+            // What makes no sense changes nothing and says why.
+            for bad in [
+                "action=add_stage&stage=qa", "action=add_stage&stage=Not+Valid", "action=add_stage&stage=",
+                "action=move_stage&stage=backlog&dir=left", "action=move_stage&stage=cancelled&dir=right", "action=move_stage&stage=qa&dir=up",
+                "action=move_stage&stage=nope&dir=left", "action=remove_stage&stage=nope", "action=remove_stage&stage=todo",
+                "action=set_start&stage=nope", "action=remove_guide&slug=nope",
+            ] {
+                assert policy_act(cookie, csrf, bad)?.starts_with("refused: ")
+            }
+            assert policy_now(root)?.digest == before.digest
+
+            // New issues start where the person says, and that stage then cannot go.
+            assert new_status(root, "{}")? == "todo"
+            assert policy_act(cookie, csrf, "action=set_start&stage=backlog")? == "New issues start in backlog"
+            assert new_status(root, "{}")? == "backlog"
+            assert policy_act(cookie, csrf, "action=set_start&stage=qa")? == "New issues start in qa"
+            assert new_status(root, "{}")? == "qa"
+            assert policy_now(root)?.policy.on_create.len() == 1
+            assert policy_act(cookie, csrf, "action=remove_stage&stage=qa")?.starts_with("refused: New issues start in qa.")
+            assert policy_act(cookie, csrf, "action=remove_stage&stage=todo")? == "Stage todo removed"
+
+            // A rule for one kind of issue keeps its own start.
+            assert policy_act(cookie, csrf, "action=preset_review")?.contains("preset applied")
+            assert policy_act(cookie, csrf, "action=set_start&stage=reviewing")? == "New issues start in reviewing"
+            assert new_status(root, "{}")? == "reviewing"
+            assert policy_now(root)?.policy.on_create[0].defaults == ["status=queued", "verify=1"]
+        }
+    }
+}
+
+test "the Fast preset has no review stage and asks for a proof before done" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"REV\",\"title\":\"Review\"}")?.status == 201
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/s/REV/policy", cookie)?)
+            assert policy_act(cookie, csrf, "action=preset_fast")? == "Fast / Ship-Direct preset applied"
+            assert policy_now(root)?.policy.statuses == ["backlog", "todo", "in-progress", "done", "cancelled"]
+            assert new_status(root, "{}")? == "todo" && new_status(root, "{}")? == "todo"
+            assert api(.Patch, "/nodes/REV-1", root, "{\"labels\":{\"status\":\"done\"}}")?.status == 422
+            assert api(.Post, "/nodes/REV-1/blocks", root, "{\"schema\":\"proof@1\",\"body\":\"tests pass\"}")?.status == 201
+            assert api(.Patch, "/nodes/REV-1", root, "{\"labels\":{\"status\":\"done\"}}")?.status == 200
+            // Giving up needs none.
+            assert api(.Patch, "/nodes/REV-2", root, "{\"labels\":{\"status\":\"cancelled\"}}")?.status == 200
+        }
+    }
+}
+
+test "the policy page removes one rule or guide at a time, and only from the policy it showed" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert api(.Post, "/streams", root, "{\"key\":\"REV\",\"title\":\"Review\"}")?.status == 201
+            let cookie = signed_in(root)?
+            let csrf = csrf_in(page("/s/REV/policy", cookie)?)
+            assert policy_act(cookie, csrf, "action=preset_review")?.contains("preset applied")
+            let old = policy_now(root)?
+
+            // The middle guard goes, and its neighbours stay.
+            assert policy_act(cookie, csrf, "action=remove_guard&index=1&seen=${old.digest}")? == "Guard removed"
+            let d1 = policy_now(root)?
+            assert [g.on_status.clone() for g in d1.policy.guards] == ["reviewing", "done"]
+            // A second click on the old page would hit another rule, so it is refused.
+            assert policy_act(cookie, csrf, "action=remove_guard&index=1&seen=${old.digest}")?.starts_with("refused: The policy changed")
+            assert policy_act(cookie, csrf, "action=remove_guard&index=1")?.starts_with("refused: ")
+            assert policy_act(cookie, csrf, "action=remove_guard&index=2&seen=${d1.digest}")?.starts_with("refused: ")
+            assert policy_now(root)?.digest == d1.digest
+
+            // A stage takes the rules that led to it along: one guard, and the bounce of a rejected gate.
+            assert policy_act(cookie, csrf, "action=remove_stage&stage=queued")?.starts_with("refused: ")
+            assert policy_act(cookie, csrf, "action=remove_stage&stage=reviewing")? == "Stage reviewing removed, and 2 rule(s) that led to it"
+            let d2 = policy_now(root)?
+            assert d2.policy.on_gate_reject is .None && d2.policy.guards.len() == 1
+
+            assert policy_act(cookie, csrf, "action=remove_reopen&index=0&seen=${d2.digest}")? == "Reopen rule removed"
+            assert policy_act(cookie, csrf, "action=remove_on_create&index=0&seen=${policy_now(root)?.digest}")? == "Create rule removed"
+            assert policy_act(cookie, csrf, "action=remove_guide&slug=review-standards")? == "Guide review-standards removed"
+            let d3 = policy_now(root)?.policy
+            assert d3.on_create.is_empty() && d3.reopen_on_schema.is_empty() && d3.guides.is_empty()
+            assert d3.guards.len() == 1 && d3.roles.len() == 3
+
+            // Without the token of the page nothing happens, and a bot may not edit at all.
+            assert form("/s/REV/policy", cookie, "action=remove_stage&stage=queued")?.status == 403
+            let worker = bot(root, "helper", "stream:REV", "\"read\",\"write\"", 1)?.token ?? ""
+            let bot_cookie = signed_in(worker)?
+            let bot_csrf = csrf_in(page("/s/REV/policy", bot_cookie)?)
+            assert !bot_csrf.is_empty()
+            assert form("/s/REV/policy", bot_cookie, "_csrf=${bot_csrf}&action=remove_stage&stage=queued")?.status == 403
+            assert policy_now(root)?.policy.statuses == ["queued", "ready-to-post", "done", "cancelled"]
+        }
+    }
+}
