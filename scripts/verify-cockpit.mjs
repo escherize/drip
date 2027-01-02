@@ -95,6 +95,20 @@ try {
     // Gone to inside the page, without a new one.
     await press(p.locator(phone ? '.chat-switch a' : '.rail-channel').filter({ hasText: 'product-strategy' })); await at('/chat/product-strategy');
     await p.locator('.chat-main h1', { hasText: '#product-strategy' }).waitFor();
+    // The stops of a stream come and go with its channel, still without a new page. On a phone a chat
+    // keeps that height for its messages.
+    const stops = () => p.evaluate(() => [...document.querySelectorAll('.rail-views a')].filter(e => e.checkVisibility()).map(e => e.getAttribute('aria-label')));
+    assert.deepEqual(await stops(), [], 'the stops of ENG stay on a channel of no stream');
+    await press(p.locator(phone ? '.chat-switch a' : '.rail-channel').filter({ hasText: 'eng' })); await at('/chat/eng');
+    await p.locator('.chat-main h1', { hasText: '#eng' }).waitFor();
+    assert.deepEqual(await stops(), phone ? [] : ['Board', 'List', 'Graph', '#chat']);
+    if (!phone) {
+      const chord = async key => { await p.evaluate(() => document.activeElement?.blur()); await p.keyboard.press('g'); await p.keyboard.press(key); };
+      await chord('o'); await p.waitForURL('**/docs?stream=ENG'); await chord('m'); await at('/chat/eng');
+    }
+    await shot('chat-stream');
+    await press(p.locator(phone ? '.chat-switch a' : '.rail-channel').filter({ hasText: 'product-strategy' })); await at('/chat/product-strategy');
+    await p.locator('.chat-main h1', { hasText: '#product-strategy' }).waitFor();
     await p.goto(`${base}/control`); await press(stop('Chats')); await at('/chat/product-strategy');
     // Another tab that has #hq open, and hears of news, was not gone to.
     const other = await c.newPage();
@@ -112,7 +126,7 @@ try {
     }));
     const names = rail.filter(x => !x.strip).map(x => x.name.split(',')[0]), strip = rail.filter(x => x.strip);
     for (const key of ['LEGAL', 'DESIGN', 'TRAVEL']) assert(!names.some(n => n.includes(key)), `the rail names ${key}`);
-    assert.deepEqual(strip.map(x => x.name), ['Board', 'List', 'Graph', 'Timeline', 'Findings', 'Policy']);
+    assert.deepEqual(strip.map(x => x.name), ['Board', 'List', 'Graph', '#chat']);
     if (phone) {
       assert.deepEqual(names, ['Control room', 'Chats', 'Docs', 'Issues', 'More pages']);
       for (const x of rail) assert(x.left >= 0 && x.right <= 390 && x.bottom <= 844, `outside the window: ${JSON.stringify(x)}`);
@@ -177,6 +191,8 @@ try {
     done('a request that is taken back leaves the page of its issue by itself');
 
     // ---- the control room
+    await p.goto(`${base}/control?stream=ENG`);
+    if (phone) { const y = (await p.locator('[data-ctl="needs"]').boundingBox()).y; assert(y <= 200, `what needs the reader starts only at ${y}px`); }
     await p.goto(`${base}/control`); await p.waitForTimeout(600);
     const room = p.locator('[data-ctl="needs"]'), total = () => p.locator('[data-control]').getAttribute('data-needs-total').then(Number), before = await total();
     const held = ask('--channel', 'eng');
