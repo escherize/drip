@@ -1,0 +1,213 @@
+/// drip.server — Which runners are online, and what each can start.
+///
+/// `drip runner` sends `POST /api/v1/runners/heartbeat` with its card: the machine it answers for, the
+/// harnesses installed there and the streams it watches. Like presence, a card lives in memory alone,
+/// for `RUNNER_TTL` seconds after the last heartbeat, so it adds nothing to the event log and a restart
+/// forgets it until the next one. `GET /api/v1/runners` lists the live ones.
+///
+/// A card never says more than its sender's capability allows, and no reader learns from one of a
+/// stream outside their own scope: both are the meet of two scopes.
+namespace drip.server
+
+/// How long one heartbeat counts, in seconds. A runner sends one about every 30.
+pub const RUNNER_TTL: u64 = 90
+
+/// The most cards one principal may have at once, which is one for each machine.
+pub const MAX_RUNNERS_EACH: u64 = 16
+
+/// The most harnesses, and the most streams, one card may name.
+pub const MAX_RUNNER_HARNESSES: u64 = 16
+pub const MAX_RUNNER_STREAMS: u64 = 200
+
+/// What a heartbeat says for every stream that the token reaches.
+priv const EVERY_STREAM: str = "*"
+
+@derive(Copy, Eq)
+pub enum RunnerOp {
+    Heartbeat
+    List
+}
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+/// The body of a heartbeat.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RunnerBeat {
+    pub target: str = ""
+    pub harnesses: Vec<str> = []
+    /// Stream keys, or `*` alone for all that the token reaches.
+    pub streams: Vec<str> = []
+    /// Such as `linux-x86_64`. Empty when the runner cannot tell.
+    pub os_arch: str = ""
+}
+
+/// One live runner, as far as the reader may see it.
+@derive(std.Json)
+pub struct RunnerDoc {
+    pub target: str
+    pub harnesses: Vec<str>
+    /// The streams it covers that the reader sees too, or `*` for all there are.
+    pub streams: Vec<str>
+    /// Set when of its one stream it covers only what is under this issue.
+    pub subtree: Option<str> = .None
+    pub os_arch: str
+    /// Who sent the heartbeat, if the reader may see them.
+    pub principal: Option<str> = .None
+    pub last_seen: u64
+    pub expires_at: u64
+}
+
+/// `GET /api/v1/runners`.
+@derive(std.Json)
+pub struct RunnersDoc {
+    pub runners: Vec<RunnerDoc>
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+priv struct LiveRunner {
+    target: str
+    harnesses: Vec<str>
+    os_arch: str
+    /// What it watches, within what its capability reaches.
+    scope: drip.ocap.CapScope
+    cap: drip.domain.CapId
+    principal: drip.domain.PrincipalId
+    last_seen: u64
+}
+
+/// The runners that are online, by principal and machine.
+pub struct RunnerBook {
+    priv entries: Map<str, LiveRunner> = Map.new()
+}
+
+/// What both `a` and `b` reach, or none when that is nothing.
+priv fn scope_meet(st: drip.state.WorldState, a: drip.ocap.CapScope, b: drip.ocap.CapScope) -> Option<drip.ocap.CapScope> {
+    if drip.ocap.scope_within(st, a, b) { return .Some(a.clone()) }
+    if drip.ocap.scope_within(st, b, a) { return .Some(b.clone()) }
+    // Of two subtrees neither inside the other, or a subtree outside the streams, nothing is shared.
+    if a.subtree().is_some() || b.subtree().is_some() { return .None }
+    (try drip.ocap.CapScope.streams_of([k.clone() for k in a.streams() if b.allows_stream(k)])).ok()
+}
+
+/// Whether `eff` is enough to start workers, which get a bot of their own.
+priv fn can_start_workers(eff: drip.ocap.Effective) -> bool { eff.rights.has(.SpawnBot) && eff.max_bot_depth > 0 }
+
+/// Drops the runners whose last heartbeat is too old, or whose capability no longer lets them work.
+priv fn ServerState.settle_runners(mut s: ServerState, now: u64) {
+    let gone: Vec<str> = []
+    for id in s.settings.runners.entries.keys_view() {
+        let .Some(x) = s.settings.runners.entries.get_view(id) else { continue }
+        let able: bool = (try drip.ocap.resolve(s.engine.state(), x.cap, now)).ok() is .Some(eff) && can_start_workers(eff)
+        if now >= x.last_seen + RUNNER_TTL || !able { gone.push(id.clone()) }
+    }
+    for id in gone { let _ = s.settings.runners.entries.remove(id) }
+}
+
+/// The runners that are online now, each cut to what `c` may see of it, by machine. With `about`, only
+/// those that can start a worker on that issue.
+pub fn ServerState.online_runners(mut s: ServerState, c: Caller, about: Option<drip.domain.NodeKey>, now: u64) -> Vec<drip.web.RunnerCard> {
+    s.settle_runners(now)
+    let out: Vec<drip.web.RunnerCard> = []
+    if s.settings.runners.entries.is_empty() { return out }
+    let st = s.engine.state()
+    let people: Option<Set<drip.domain.PrincipalId>> = if read_unscoped(c.eff.scope) { .None } else { .Some(drip.state.Reach.of(st, c.eff).people.clone()) }
+    for x in s.settings.runners.entries.values_view() {
+        if about is .Some(k) && !drip.ocap.covers(st, x.scope, .Node(k.clone())) { continue }
+        let .Some(scope) = scope_meet(st, x.scope, c.eff.scope) else { continue }
+        let known: bool = match people {
+            .Some(set) => set.contains(x.principal),
+            .None => true,
+        }
+        out.push(drip.web.RunnerCard {
+            target: x.target.clone(), harnesses: x.harnesses.clone(), os_arch: x.os_arch.clone(), scope,
+            principal: if known { .Some(x.principal.clone()) } else { .None }, last_seen: x.last_seen,
+        })
+    }
+    out.sort_by { a, b => a.target.cmp(b.target) }
+    out
+}
+
+priv fn runner_doc(x: drip.web.RunnerCard) -> RunnerDoc {
+    RunnerDoc {
+        target: x.target.clone(), harnesses: x.harnesses.clone(),
+        streams: if x.scope.is_everywhere() { [EVERY_STREAM.clone()] } else { [k.as_str() for k in x.scope.streams()] },
+        subtree: if x.scope.subtree() is .Some(k) { .Some(k.as_str()) } else { .None },
+        os_arch: x.os_arch.clone(),
+        principal: if x.principal is .Some(id) { .Some(id.as_str()) } else { .None },
+        last_seen: x.last_seen, expires_at: x.last_seen + RUNNER_TTL,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+/// What `streams` of a heartbeat ask for.
+priv fn asked_streams(streams: Vec<str>) -> drip.ocap.CapScope fails { ApiError } {
+    if streams.is_empty() { fail ApiError.bad("streams must name at least one stream, or be [\"*\"]") }
+    if streams.len() > MAX_RUNNER_STREAMS { fail ApiError.bad("a runner names at most ${MAX_RUNNER_STREAMS} streams; send [\"*\"] for all") }
+    if streams.contains(EVERY_STREAM) { return drip.ocap.CapScope.everywhere() }
+    let keys: Vec<drip.domain.StreamKey> = []
+    for raw in streams { keys.push(stream_key(raw)?) }
+    drip.ocap.CapScope.streams_of(keys) catch { e => fail from_domain(e) }
+}
+
+/// The harnesses of a heartbeat, each once.
+priv fn asked_harnesses(names: Vec<str>) -> Vec<str> fails { ApiError } {
+    let out: Vec<str> = []
+    for h in names {
+        if !drip.web.is_harness_name(h) { fail ApiError.bad(drip.web.HARNESS_RULE) }
+        if !out.contains(h) { out.push(h.clone()) }
+    }
+    if out.len() > MAX_RUNNER_HARNESSES { fail ApiError.bad("a runner names at most ${MAX_RUNNER_HARNESSES} harnesses") }
+    out
+}
+
+priv fn asked_platform(raw: str) -> str fails { ApiError } {
+    if raw.is_empty() { return "" }
+    let .Some(name) = machine_name(raw) else { fail ApiError.bad("os_arch is a name such as linux-x86_64") }
+    name
+}
+
+/// `POST /api/v1/runners/heartbeat`. Of the streams named it keeps those the token reaches, and with
+/// none left it refuses. Nothing is recorded in the log.
+priv fn ServerState.runner_heartbeat(mut s: ServerState, req: http.Request, c: Caller) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+    if c.csrf is .Some(_) { check_csrf(req)? }
+    c.check_csrf(req.header(CSRF_HEADER))?
+    c.need(.SpawnBot)?
+    if !can_start_workers(c.eff) { fail ApiError.forbidden("a runner needs a bot depth of 1 or more, since each worker it starts is a bot of its own") }
+    let b = body_of<RunnerBeat>(req)?
+    let .Some(target) = machine_name(b.target) else { fail ApiError.bad(TARGET_RULE) }
+    let harnesses = asked_harnesses(b.harnesses)?
+    let os_arch = asked_platform(b.os_arch)?
+    let .Some(scope) = scope_meet(s.engine.state(), asked_streams(b.streams)?, c.eff.scope) else { fail ApiError.outside(c.eff.scope, std.text.join(b.streams, ",")) }
+    let now = drip.engine.Clock.now()
+    s.settle_runners(now)
+    let id = "${c.eff.holder.as_str()} ${std.text.lower(target)}"
+    if !s.settings.runners.entries.contains(id) {
+        let mine: u64 = 0
+        for x in s.settings.runners.entries.values_view() { if x.principal == c.eff.holder { mine += 1 } }
+        if mine >= MAX_RUNNERS_EACH { fail ApiError.of(429, "too_many_runners", "one token runs at most ${MAX_RUNNERS_EACH} machines at once") }
+    }
+    let card = drip.web.RunnerCard { target: target.clone(), harnesses: harnesses.clone(), os_arch: os_arch.clone(), scope: scope.clone(), principal: .Some(c.eff.holder.clone()), last_seen: now }
+    s.settings.runners.entries.insert(id, LiveRunner { target, harnesses, os_arch, scope, cap: c.eff.cap.clone(), principal: c.eff.holder.clone(), last_seen: now })
+    json<RunnerDoc>(200, runner_doc(card))
+}
+
+/// Answers both operations. Each needs a capability; the list needs `read`.
+pub fn ServerState.answer_runners(mut s: ServerState, op: RunnerOp, req: http.Request) -> http.Response needs { drip.engine.Clock } fails { ApiError } {
+    let c = s.authenticate(req)?
+    match op {
+        .Heartbeat => s.runner_heartbeat(req, c)?,
+        .List => {
+            c.need(.Read)?
+            json<RunnersDoc>(200, RunnersDoc { runners: [runner_doc(x) for x in s.online_runners(c, .None, drip.engine.Clock.now())] })
+        },
+    }
+}
