@@ -484,3 +484,54 @@ test "AutoWakeCall transparently retries an authenticated Server.get after initi
         assert cmds == ["systemctl --user start drip.service"]
     }
 }
+
+test "drip runner --daemon installs a service for this repository and profile, and removes it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("drip-runner-daemon-")?
+        defer dir.close() ?? ()
+        for (platform, path) in [(ServicePlatform.SystemdUser, ".config/systemd/user/drip-runner.service"), (ServicePlatform.Launchd, "Library/LaunchAgents/com.escherize.drip.runner.plist")] {
+            let env = std.sys.EnvMap.from([("HOME", dir.path()), ("PATH", "/opt/a%b:/usr/bin:/bin")])?
+            let rec = Shared.new_mutex<Vec<str>>([])
+            defer Shared.release_mutex(move rec)
+            provide { std.sys.Env.Fixed(env), FakeDaemonSys(platform, .None, rec), http.Client.Stub(http.ClientStubConfig.empty()), http.Call.FromClient } {
+                let file = "${dir.path()}/${path}"
+                let bot = StoredProfile { url: "http://h:1", token: STRANGER, principal: .None, display: .None, stream: .None }
+                let _ = save_login(need_config_path()?, "box", bot, .None, true)?
+                let asked: Vec<str> = ["runner", "--daemon", "--stream", "eng", "--target", "box", "--bin", "/bin/true"]
+
+                let dry = asked.clone()
+                dry.push("--dry-run")
+                let doc = std.json.decode<RunnerDaemonDoc>(runner_daemon(invocation(dry)?, true)?.out)?
+                assert doc.dry_run && !doc.running && doc.profile == .Some("box") && doc.service_path == file && !std.sys.Fs.exists(file)?
+                assert Shared.with_mutex<Vec<str>, u64>(rec, { mut log: Vec<str> => log.len() }) == 0
+                let unit = doc.unit_text ?? ""
+                assert !unit.is_empty() && !unit.contains(STRANGER) && !unit.contains("--hc") && !unit.contains("drip-work") && doc.workdir is .Some(wd) && unit.contains(wd)
+                if platform == ServicePlatform.SystemdUser {
+                    assert unit.contains("ExecStart=\"/bin/true\" \"--profile\" \"box\" \"runner\" \"--stream\" \"ENG\" \"--target\" \"box\"\n")
+                    assert unit.contains("Environment=\"PATH=/opt/a%%b:/usr/bin:/bin\"\n") && unit.contains("KillMode=process\n") && unit.contains("RestartPreventExitStatus=2 6\n")
+                } else {
+                    assert unit.contains("<string>--profile</string>\n    <string>box</string>") && unit.contains("<key>AbandonProcessGroup</key>\n  <true/>") && unit.contains("<string>/opt/a%b:/usr/bin:/bin</string>")
+                }
+
+                http.ClientStubCtrl.on_get("/api/v1/pulse", 200, "{}")
+                let done = runner_daemon(invocation(asked)?, false)?
+                assert done.out.contains("installed ${file}") && std.sys.Fs.read_text(file)? == unit
+
+                let gone = runner_daemon(invocation(["runner", "--daemon", "--uninstall"])?, false)?
+                assert gone.out.contains("removed ${file}") && !std.sys.Fs.exists(file)?
+
+                for extra in ["--once", "--token=x"] {
+                    let bad = asked.clone()
+                    bad.push(extra.clone())
+                    assert (try runner_daemon(invocation(bad)?, false)) is .Err(e) && e.exit == Exit.Usage
+                }
+            }
+            let cmds = Shared.with_mutex<Vec<str>, Vec<str>>(rec, { mut log: Vec<str> => log.clone() })
+            if platform == ServicePlatform.SystemdUser {
+                assert cmds.contains("systemctl --user restart drip-runner.service") && cmds.contains("systemctl --user disable --now drip-runner.service") && !cmds.contains("systemctl --user restart drip.service")
+            } else {
+                assert cmds.contains("launchctl bootstrap gui/501 ${dir.path()}/${path}")
+            }
+        }
+    }
+}

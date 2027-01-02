@@ -1,6 +1,7 @@
 /// drip.cli — `drip up --daemon`: install, start, update or remove drip as a resident user service
 /// (`systemd --user` on Linux, `launchd` on macOS), pre-founding a fresh local workspace and
 /// auto-saving the founder login profile so the root token never lands in service logs.
+/// `drip runner --daemon` does the same for the program that starts workers on this machine.
 namespace drip.cli
 
 /// Service file permissions (`0644`): readable by systemd/launchd, writable only by owner.
@@ -8,6 +9,13 @@ priv const SERVICE_FILE_MODE: u32 = 420
 
 /// Launchd label on macOS.
 priv const LAUNCHD_LABEL: str = "com.escherize.drip"
+
+/// The same for `drip runner --daemon`.
+priv const RUNNER_LAUNCHD_LABEL: str = "com.escherize.drip.runner"
+
+/// The systemd units of the server and of the runner.
+priv const SERVER_UNIT: str = "drip.service"
+priv const RUNNER_UNIT: str = "drip-runner.service"
 
 /// How long to wait for the newly started daemon to answer `/api/v1/health` (50 × 100 ms = 5 s).
 priv const DAEMON_HEALTH_TRIES: u64 = 50
@@ -285,11 +293,7 @@ priv fn build_daemon_plan(inv: Invocation) -> DaemonPlan
     let dry_run = inv.has("--dry-run")
     let uninstall = inv.has("--uninstall")
     let on_demand = inv.has("--on-demand")
-    let service_path = match platform {
-        .SystemdUser => std.path.join(home, ".config/systemd/user/drip.service"),
-        .Launchd => std.path.join(home, "Library/LaunchAgents/${LAUNCHD_LABEL}.plist"),
-        .Unsupported => "",
-    }
+    let service_path = user_service(platform, home, SERVER_UNIT, LAUNCHD_LABEL).path
     let log_path: Option<str> = match platform {
         .Launchd => .Some(std.path.join(home, "Library/Logs/drip.log")),
         _ => .None,
@@ -360,44 +364,104 @@ priv fn unit_content(p: DaemonPlan) -> str {
     }
 }
 
-priv fn planned_commands(p: DaemonPlan, uid: str) -> Vec<str> {
-    match p.platform {
-        .SystemdUser => if p.uninstall {
+/// One user service and the file that defines it.
+priv struct UserService {
+    platform: ServicePlatform
+    unit: str
+    label: str
+    path: str
+}
+
+priv fn user_service(platform: ServicePlatform, home: str, unit: str, label: str) -> UserService {
+    let path = match platform {
+        .SystemdUser => std.path.join(home, ".config/systemd/user/${unit}"),
+        .Launchd => std.path.join(home, "Library/LaunchAgents/${label}.plist"),
+        .Unsupported => "",
+    }
+    UserService { platform, unit: unit.clone(), label: label.clone(), path }
+}
+
+priv fn server_service(p: DaemonPlan) -> UserService { user_service(p.platform, p.home, SERVER_UNIT, LAUNCHD_LABEL) }
+
+/// What is run to install `svc`, or to remove it, as shown to a person.
+priv fn service_commands(svc: UserService, uid: str, uninstall: bool, on_demand: bool) -> Vec<str> {
+    match svc.platform {
+        .SystemdUser => if uninstall {
             [
-                "systemctl --user disable --now drip.service",
-                "rm -f ${p.service_path}",
+                "systemctl --user disable --now ${svc.unit}",
+                "rm -f ${svc.path}",
                 "systemctl --user daemon-reload",
             ]
-        } else if p.on_demand {
+        } else if on_demand {
             [
                 "systemctl --user daemon-reload",
-                "systemctl --user disable drip.service",
+                "systemctl --user disable ${svc.unit}",
             ]
         } else {
             [
                 "systemctl --user daemon-reload",
-                "systemctl --user enable drip.service",
-                "systemctl --user restart drip.service",
+                "systemctl --user enable ${svc.unit}",
+                "systemctl --user restart ${svc.unit}",
             ]
         },
-        .Launchd => if p.uninstall {
+        .Launchd => if uninstall {
             [
-                "launchctl bootout gui/${uid} ${p.service_path}",
-                "rm -f ${p.service_path}",
+                "launchctl bootout gui/${uid} ${svc.path}",
+                "rm -f ${svc.path}",
             ]
-        } else if p.on_demand {
+        } else if on_demand {
             [
-                "launchctl bootout gui/${uid} ${p.service_path}",
+                "launchctl bootout gui/${uid} ${svc.path}",
             ]
         } else {
             [
-                "launchctl bootout gui/${uid} ${p.service_path}",
-                "launchctl bootstrap gui/${uid} ${p.service_path}",
-                "launchctl kickstart -k gui/${uid}/${LAUNCHD_LABEL}",
+                "launchctl bootout gui/${uid} ${svc.path}",
+                "launchctl bootstrap gui/${uid} ${svc.path}",
+                "launchctl kickstart -k gui/${uid}/${svc.label}",
             ]
         },
         .Unsupported => [],
     }
+}
+
+/// Loads the written file of `svc` and, unless it is `on_demand`, starts it. `hint` says what to do
+/// where there is no user service session.
+priv fn start_service(svc: UserService, uid: str, on_demand: bool, hint: str) needs { DaemonSys } fails { CliError } {
+    match svc.platform {
+        .SystemdUser => {
+            must_run_service(["systemctl", "--user", "daemon-reload"], hint)?
+            if on_demand {
+                let _ = DaemonSys.run_cmd(["systemctl", "--user", "disable", svc.unit.clone()])?
+            } else {
+                must_run_service(["systemctl", "--user", "enable", svc.unit.clone()], hint)?
+                must_run_service(["systemctl", "--user", "restart", svc.unit.clone()], hint)?
+            }
+        },
+        .Launchd => {
+            let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", svc.path.clone()])?
+            if !on_demand {
+                must_run_service(["launchctl", "bootstrap", "gui/${uid}", svc.path.clone()], hint)?
+                let _ = DaemonSys.run_cmd(["launchctl", "kickstart", "-k", "gui/${uid}/${svc.label}"])?
+            }
+        },
+        .Unsupported => {},
+    }
+}
+
+/// Stops `svc` and removes its file.
+priv fn remove_service(svc: UserService, uid: str) needs { DaemonSys, std.sys.Fs } fails { CliError } {
+    let systemd = svc.platform == ServicePlatform.SystemdUser
+    let stop: Vec<str> = if systemd { ["systemctl", "--user", "disable", "--now", svc.unit.clone()] } else { ["launchctl", "bootout", "gui/${uid}", svc.path.clone()] }
+    let _ = DaemonSys.run_cmd(stop)?
+    if std.sys.Fs.exists(svc.path) ?? false {
+        std.sys.Fs.remove(svc.path) catch { e => fail CliError.of(.Failed, "io_error", "cannot remove ${svc.path}: ${e.kind}") }
+    }
+    if systemd { let _ = DaemonSys.run_cmd(["systemctl", "--user", "daemon-reload"])? }
+}
+
+priv fn make_log_dir(log_path: str) needs { std.sys.Fs } fails { CliError } {
+    let dir = std.path.parent(log_path) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch { e => fail CliError.of(.Failed, "io_error", "cannot create ${dir}: ${e.kind}") }
 }
 
 /// Atomically writes `text` to `path` (`0644`), keeping a differing previous file as `path.bak`.
@@ -474,14 +538,14 @@ priv fn save_daemon_profile(url: str, port: u16, token: drip.domain.RawToken, pr
 }
 
 /// Runs a required service-manager command, failing with an actionable hint on error.
-priv fn must_run_service(argv: Vec<str>, fallback_db: str) needs { DaemonSys } fails { CliError } {
+priv fn must_run_service(argv: Vec<str>, hint: str) needs { DaemonSys } fails { CliError } {
     let out = DaemonSys.run_cmd(argv)?
     if !out.ok {
         let detail = out.stderr.trim()
         if detail.is_empty() { detail = out.stdout.trim() }
         let msg = if detail.is_empty() { "'${std.text.join(argv, " ")}' failed" } else { "'${std.text.join(argv, " ")}' failed: ${detail}" }
         fail CliError.of(.Failed, "service_failed", msg)
-            .hinted(.Some("if no user service session is active here, run in the foreground instead: drip up --db ${fallback_db}"))
+            .hinted(.Some(hint.clone()))
     }
 }
 
@@ -505,7 +569,8 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
     needs { http.Call, DaemonSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let p = build_daemon_plan(inv)?
     let uid = if p.platform == ServicePlatform.Launchd { DaemonSys.uid()? } else { "" }
-    let cmds = planned_commands(p, uid)
+    let svc = server_service(p)
+    let cmds = service_commands(svc, uid, p.uninstall, p.on_demand)
     let unit = if p.uninstall { "" } else { unit_content(p) }
 
     let r = reply("")
@@ -535,22 +600,7 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
     }
 
     if p.uninstall {
-        match p.platform {
-            .SystemdUser => {
-                let _ = DaemonSys.run_cmd(["systemctl", "--user", "disable", "--now", "drip.service"])?
-                if std.sys.Fs.exists(p.service_path) ?? false {
-                    std.sys.Fs.remove(p.service_path) catch { e => fail CliError.of(.Failed, "io_error", "cannot remove ${p.service_path}: ${e.kind}") }
-                }
-                let _ = DaemonSys.run_cmd(["systemctl", "--user", "daemon-reload"])?
-            },
-            .Launchd => {
-                let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
-                if std.sys.Fs.exists(p.service_path) ?? false {
-                    std.sys.Fs.remove(p.service_path) catch { e => fail CliError.of(.Failed, "io_error", "cannot remove ${p.service_path}: ${e.kind}") }
-                }
-            },
-            .Unsupported => {},
-        }
+        remove_service(svc, uid)?
         let doc = DaemonDoc {
             action: "uninstall",
             platform: p.platform.name(),
@@ -573,10 +623,7 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
 
     // Install / update path: ensure DB dir, pre-found if fresh, save profile, write unit, start, verify health.
     ensure_db_dir(p.cfg.db_path)?
-    if p.log_path is .Some(lp) {
-        let ldir = std.path.parent(lp) ?? "."
-        std.sys.Fs.make_dir_all(ldir) catch { e => fail CliError.of(.Failed, "io_error", "cannot create ${ldir}: ${e.kind}") }
-    }
+    if p.log_path is .Some(lp) { make_log_dir(lp)? }
 
     let founded = false
     let root_token: Option<drip.domain.RawToken> = .None
@@ -598,24 +645,7 @@ pub fn up_daemon(inv: Invocation, as_json: bool) -> Reply
 
     let backup = write_service_file(p.service_path, unit)?
 
-    match p.platform {
-        .SystemdUser => if p.on_demand {
-            must_run_service(["systemctl", "--user", "daemon-reload"], p.cfg.db_path)?
-            let _ = DaemonSys.run_cmd(["systemctl", "--user", "disable", "drip.service"])?
-        } else {
-            must_run_service(["systemctl", "--user", "daemon-reload"], p.cfg.db_path)?
-            must_run_service(["systemctl", "--user", "enable", "drip.service"], p.cfg.db_path)?
-            must_run_service(["systemctl", "--user", "restart", "drip.service"], p.cfg.db_path)?
-        },
-        .Launchd => if p.on_demand {
-            let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
-        } else {
-            let _ = DaemonSys.run_cmd(["launchctl", "bootout", "gui/${uid}", p.service_path.clone()])?
-            must_run_service(["launchctl", "bootstrap", "gui/${uid}", p.service_path.clone()], p.cfg.db_path)?
-            let _ = DaemonSys.run_cmd(["launchctl", "kickstart", "-k", "gui/${uid}/${LAUNCHD_LABEL}"])?
-        },
-        .Unsupported => {},
-    }
+    start_service(svc, uid, p.on_demand, "if no user service session is active here, run in the foreground instead: drip up --db ${p.cfg.db_path}")?
 
     if !p.on_demand { wait_daemon_healthy(p)? }
 
@@ -789,4 +819,196 @@ priv fn format_daemon_installed(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// drip runner --daemon
+// ---------------------------------------------------------------------------------------------
+
+/// What `drip runner --daemon --json` prints. It never holds a token.
+@derive(std.Json, Eq)
+pub struct RunnerDaemonDoc {
+    pub action: str
+    pub platform: str
+    pub dry_run: bool
+    pub service_path: str
+    pub backup_path: Option<str>
+    pub workdir: Option<str>
+    pub profile: Option<str>
+    pub running: bool
+    pub commands: Vec<str>
+    pub warnings: Vec<str>
+    pub unit_text: Option<str>
+}
+
+/// The program that a runner service keeps running.
+priv struct RunnerService {
+    /// The program and its arguments.
+    argv: Vec<str>
+    workdir: str
+    /// Variables that a service manager would not set by itself.
+    env: Vec<(str, str)>
+}
+
+/// `s` inside a double-quoted `Environment=` value, where `$` means nothing special.
+priv fn systemd_env_text(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\""), "%", "%%") }
+
+/// The `systemd --user` unit of the runner. Stopping it leaves the workers it started alone, and it is
+/// not started again after a refusal that will not change: bad usage, or a credential that has ended.
+priv fn render_runner_unit(r: RunnerService) -> str {
+    let out = "# Written by 'drip runner --daemon'; run it again to change this file.\n"
+    out.push("[Unit]\nDescription=Start drip workers on this machine\n\n[Service]\nType=simple\n")
+    out.push("WorkingDirectory=${std.text.replace(r.workdir, "%", "%%")}\n")
+    for v in r.env { out.push("Environment=\"${v.0}=${systemd_env_text(v.1)}\"\n") }
+    out.push("ExecStart=${std.text.join([systemd_word(a) for a in r.argv], " ")}\n")
+    out.push("Restart=on-failure\nRestartSec=10\nRestartPreventExitStatus=${Exit.Usage.status()} ${Exit.Unauthenticated.status()}\n")
+    out.push("# Stopping the runner leaves the workers it started alone.\nKillMode=process\n\n[Install]\nWantedBy=default.target\n")
+    out
+}
+
+/// The macOS LaunchAgent of the runner.
+priv fn render_runner_plist(r: RunnerService, log_path: str) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push("  <key>Label</key>\n  <string>${RUNNER_LAUNCHD_LABEL}</string>\n")
+    out.push("  <key>ProgramArguments</key>\n  <array>\n")
+    for a in r.argv { out.push("    <string>${xml_escape(a)}</string>\n") }
+    out.push("  </array>\n")
+    out.push("  <key>WorkingDirectory</key>\n  <string>${xml_escape(r.workdir)}</string>\n")
+    out.push("  <key>EnvironmentVariables</key>\n  <dict>\n")
+    for v in r.env { out.push("    <key>${xml_escape(v.0)}</key>\n    <string>${xml_escape(v.1)}</string>\n") }
+    out.push("  </dict>\n")
+    out.push("  <key>RunAtLoad</key>\n  <true/>\n")
+    out.push("  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n")
+    out.push("  <key>ThrottleInterval</key>\n  <integer>30</integer>\n")
+    out.push("  <key>AbandonProcessGroup</key>\n  <true/>\n")
+    out.push("  <key>StandardOutPath</key>\n  <string>${xml_escape(log_path)}</string>\n")
+    out.push("  <key>StandardErrorPath</key>\n  <string>${xml_escape(log_path)}</string>\n")
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+/// The saved profile a runner service acts as: a token must not stand in a service file.
+priv fn runner_service_profile(inv: Invocation) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let why = "a service cannot be given a token; save it as a profile with 'drip login --profile NAME', then pass --profile NAME"
+    if inv.has("--token") { fail CliError.usage(why) }
+    if asked_profile(inv)? is .Some(name) { return name.as_str() }
+    if std.sys.Env.var("DRIP_TOKEN") is .Some(_) { fail CliError.usage("DRIP_TOKEN is set, and ${why}") }
+    default_name(load_config()?)?
+}
+
+/// The service that runs what `inv` asks for, from the top of the repository it is called in.
+priv fn runner_service(inv: Invocation, cfg: RunnerConfig, s: Server, profile: str, bin: str) -> RunnerService
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let argv: Vec<str> = [bin.clone(), "--profile", profile.clone()]
+    if s.url != saved_profile(load_config()?, profile)?.url {
+        argv.push("--url")
+        argv.push(s.url.clone())
+    }
+    argv.append_move(["runner", "--stream", cfg.stream.as_str(), "--target", cfg.target.clone()])
+    let workdir = absolute_path(".")?
+    if cfg.exec is .Some(exec) {
+        argv.push("--exec")
+        argv.push(if exec.contains("/") { absolute_path(exec)? } else { exec.clone() })
+    } else {
+        workdir = git_root()?
+    }
+    if !(cfg.terminal is .Headless) {
+        argv.push("--terminal")
+        argv.push(terminal_name(cfg.terminal))
+    }
+    if inv.has("--poll-secs") {
+        argv.push("--poll-secs")
+        argv.push("${cfg.poll_secs}")
+    }
+    let env: Vec<(str, str)> = []
+    // The harnesses are found on the PATH of whoever installs this, and drip's own files where they are now.
+    for name in ["PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+        if std.sys.Env.var_non_empty(name) is .Some(v) { env.push((name.clone(), v)) }
+    }
+    for a in argv { check_no_ctrl("an argument of the service", a)? }
+    for v in env { check_no_ctrl(v.0, v.1)? }
+    check_no_ctrl("the directory", workdir)?
+    RunnerService { argv, workdir, env }
+}
+
+/// Entry point for `drip runner --daemon`.
+priv fn runner_daemon(inv: Invocation, as_json: bool) -> Reply
+    needs { http.Call, DaemonSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    if inv.has("--once") { fail CliError.usage("--once cannot be combined with --daemon") }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail CliError.usage("HOME is not set; --daemon needs a home directory for user services") }
+    let foreground = "run it in the foreground instead: drip runner --stream KEY"
+    let platform = DaemonSys.detect()
+    if platform == ServicePlatform.Unsupported {
+        fail CliError.of(.Failed, "no_service_manager", "no supported user service manager found (neither systemctl nor launchctl is on PATH)").hinted(.Some(foreground))
+    }
+    let (dry_run, uninstall) = (inv.has("--dry-run"), inv.has("--uninstall"))
+    let svc = user_service(platform, home, RUNNER_UNIT, RUNNER_LAUNCHD_LABEL)
+    let uid = if platform == ServicePlatform.Launchd { DaemonSys.uid()? } else { "" }
+    let log_path = std.path.join(home, "Library/Logs/drip-runner.log")
+    let doc = RunnerDaemonDoc {
+        action: if uninstall { "uninstall" } else { "install" },
+        platform: platform.name(),
+        dry_run,
+        service_path: svc.path.clone(),
+        backup_path: .None,
+        workdir: .None,
+        profile: .None,
+        running: false,
+        commands: service_commands(svc, uid, uninstall, false),
+        warnings: [],
+        unit_text: .None,
+    }
+    let would_run = "Would run:\n"
+    for c in doc.commands { would_run.push("  ${c}\n") }
+    if uninstall {
+        if dry_run { return either<RunnerDaemonDoc>(as_json, doc, "Dry run: nothing is changed.\n\nWould stop and remove ${svc.path}. Workers it started go on.\n${would_run}") }
+        remove_service(svc, uid)?
+        return either<RunnerDaemonDoc>(as_json, doc, "removed ${svc.path}\nworkers it started go on\n")
+    }
+
+    let cfg = runner_config(inv)?
+    let profile = runner_service_profile(inv)?
+    let s = connection(inv)?
+    let bin = resolve_daemon_bin(inv, home)?
+    if platform == ServicePlatform.SystemdUser { check_systemd_bin(bin)? }
+    if std.sys.which(bin, .AllowScripts) is .None {
+        let why = "no executable drip binary at ${bin}; pass --bin PATH"
+        if dry_run { doc.warnings.push(why) } else { fail CliError.of(.NotFound, "binary_not_found", why) }
+    }
+    let service = runner_service(inv, cfg, s, profile, bin)?
+    let text = if platform == ServicePlatform.Launchd { render_runner_plist(service, log_path) } else { render_runner_unit(service) }
+    doc.workdir = .Some(service.workdir.clone())
+    doc.profile = .Some(profile.clone())
+    let notes: Vec<Note> = [Note.of("daemon_warning", w) for w in doc.warnings]
+    if dry_run {
+        doc.unit_text = .Some(text.clone())
+        let out = either<RunnerDaemonDoc>(as_json, doc, "Dry run: nothing is changed.\n\nWould write ${svc.path}:\n\n${text}\n${would_run}")
+        out.notes = notes
+        return out
+    }
+
+    // A wrong profile or stream is better told here than in a log.
+    let _ = s.get("/pulse?stream=${cfg.stream.as_str()}")?
+    if platform == ServicePlatform.Launchd { make_log_dir(log_path)? }
+    doc.backup_path = write_service_file(svc.path, text)?
+    start_service(svc, uid, false, "if no user service session is active here, ${foreground}")?
+    let logs = if platform == ServicePlatform.Launchd { "tail -f ${log_path}" } else { "journalctl --user -u ${RUNNER_UNIT} -f" }
+    if platform == ServicePlatform.SystemdUser {
+        // Started is all that systemd says of a program that ends a moment later.
+        std.sys.Clock.sleep(std.time.seconds(1))
+        if !DaemonSys.run_cmd(["systemctl", "--user", "is-active", "--quiet", RUNNER_UNIT.clone()])?.ok {
+            fail CliError.of(.Failed, "daemon_unhealthy", "the runner service was started, but does not keep running").hinted(.Some("see why with: ${logs}"))
+        }
+    }
+    doc.running = true
+    let said = ""
+    if doc.backup_path is .Some(b) { said.push("kept previous service file as ${b}\n") }
+    said.push("installed ${svc.path} (${platform.name()})\n")
+    said.push("watching ${cfg.stream.as_str()} for work for ${cfg.target} in ${service.workdir}, as profile '${profile}'\n")
+    said.push("logs: ${logs}\n")
+    if platform == ServicePlatform.SystemdUser { said.push("to keep it running while you are logged out: loginctl enable-linger\n") }
+    said.push("remove it with: drip runner --daemon --uninstall\n")
+    either<RunnerDaemonDoc>(as_json, doc, said)
 }

@@ -11,9 +11,6 @@ namespace drip.cli
 
 priv const DISPATCH_SCHEMA: str = "dispatch@1"
 
-/// What starts a worker unless `--exec` names something else.
-priv const DEFAULT_EXEC: str = "scripts/drip-work.sh"
-
 /// How long one pulse stream is used before a new one is opened, in seconds.
 priv const DEFAULT_POLL_SECS: u64 = 300
 priv const SHORTEST_POLL: u64 = 10
@@ -24,25 +21,58 @@ priv const LAUNCH_LIMIT_SECS: u64 = 300
 /// The start of the names of the variables that describe a dispatch.
 priv const DISPATCH_ENV: str = "DRIP_DISPATCH_"
 
+/// Starts a worker that outlives the runner, and waits a moment in case it ends at once. The first
+/// argument is the file for what it prints, the rest is its command line.
+priv const LAUNCH_SH: str = r##"log=$1
+shift
+"$@" >>"$log" 2>&1 </dev/null &
+pid=$!
+for _ in 1 2 3; do
+  sleep 1
+  kill -0 "$pid" 2>/dev/null || { wait "$pid"; exit "$?"; }
+done
+exit 0"##
+
+/// What a message looks like when it is typed to a worker. Control characters are dropped, because in
+/// a terminal they would be keys such as Ctrl-C or Esc.
+priv const MESSAGE_TEXT_SH: str = r##"text=$(printf "[drip] Message from %s on %s (%s, seq %s):\n\n%s" "$DRIP_MESSAGE_AUTHOR" "$DRIP_NODE" "$DRIP_MESSAGE_SCHEMA" "$DRIP_MESSAGE_SEQ" "$DRIP_MESSAGE_TEXT" | tr -d "\000-\010\013-\037\177")
+"##
+priv const TMUX_MESSAGE_SH: str = r##"buffer="drip-$DRIP_NODE"
+printf %s "$text" | tmux load-buffer -b "$buffer" - && tmux paste-buffer -p -d -b "$buffer" -t "${TMUX_PANE:?}" && tmux send-keys -t "$TMUX_PANE" Enter"##
+priv const HC_MESSAGE_SH: str = r##"exec hc send "${HC_TERMINAL_ID:?}" "$text""##
+
 /// What `drip runner --help` says after its first line.
 priv const DISPATCH_HELP: str = """
-    It waits for dispatch@1 blocks, which the Run button of an issue's page adds, and for each one runs
-    'CMD KEY --hc --harness NAME', with '--prompt-file PATH' if the dispatch has a brief, and with the
-    --profile and --url given here. The environment has DRIP_DISPATCH_KEY, _HARNESS, _BRIEF, _SEQ and
-    _TARGET, and DRIP_URL and DRIP_TOKEN unless a profile is named. No shell reads any of it.
+    It waits for dispatch@1 blocks, which the Run button of an issue's page adds, and for each one starts
+    the harness it names (claude, codex, agy, opencode or pi) as 'drip run KEY --as-bot --worktree' does:
+    in the git worktree .worktrees/KEY on branch drip/KEY, as a leaf bot that can touch only KEY, with the
+    lease renewed until it ends. Run it in the repository that the workers are to change.
+    Nobody watches such a worker, so its harness runs without asking for permission, and what it prints
+    goes to ~/.local/state/drip/runner/KEY-SEQ.log. With --terminal tmux or hc it opens in a terminal
+    instead, asks there, and is told what people write on the issue.
     It launches only what a person wrote, never a bot, for this machine or for any, on an issue that is
     open and unclaimed, and each dispatch once. What was there before it started is not launched.
     A comment@1 on the issue says what was launched, or that it failed.
-    Workers started in an hc tab do not get this environment: name the bot they come from with --profile.
+    With --exec it runs 'CMD KEY --harness NAME' instead, with '--hc' if --terminal hc is given,
+    '--prompt-file PATH' if the dispatch has a brief, and the --profile and --url given here. The
+    environment has DRIP_DISPATCH_KEY, _HARNESS, _BRIEF, _SEQ and _TARGET, and DRIP_URL and DRIP_TOKEN
+    unless a profile is named. No shell reads any of it.
+    With --daemon it installs itself as a user service (systemd or launchd) that does all this from now
+    on, for the repository it is called in and with a saved profile.
     """
 
 priv fn dispatch_command() -> Command {
     command(.Runner, .Hidden, "runner", "", "Start workers on this machine when a person presses Run on an issue\n${DISPATCH_HELP}", [
-        "--stream KEY  The stream whose issues to start workers on; required",
+        "--stream KEY  The stream whose issues to start workers on; required, except with --uninstall",
         "--target NAME  The name people choose this machine by (default: its host name)",
-        "--exec CMD  The program that starts a worker, without arguments (default ${DEFAULT_EXEC})",
+        "--terminal WHERE  Where a worker runs: none|tmux|hc (default none, in the background)",
+        "--exec CMD  Start workers with this program, named without arguments, and not with drip itself",
         "--once  Stop after the first launch",
         "--poll-secs N  Open a new connection this often, in case the old one died unnoticed (default ${DEFAULT_POLL_SECS}, at least ${SHORTEST_POLL})",
+        "--daemon  Install and start the runner as a user service (systemd / launchd)",
+        "--dry-run  With --daemon: print the service file and commands without changing anything",
+        "--uninstall  With --daemon: stop and remove the user service",
+        "--bin PATH  With --daemon: binary path for the service file (default: this drip binary)",
     ])
 }
 
@@ -52,11 +82,40 @@ priv fn uses_streaming(args: Vec<str>) -> bool { (try parse(args)) is .Ok(.Run(i
 /// The policy of `transport`, for answers that are read while they arrive.
 priv fn streaming() -> http.ClientReactorConfig { http.ClientReactorConfig { allow_http: true, allow_private_ips: true } }
 
+/// Where a worker runs.
+@derive(Copy, Eq, Show)
+priv enum WorkerTerminal {
+    Headless
+    Tmux
+    Hc
+}
+
+priv fn terminal_name(t: WorkerTerminal) -> str {
+    match t {
+        .Headless => "none",
+        .Tmux => "tmux",
+        .Hc => "hc",
+    }
+}
+
+priv fn worker_terminal(raw: str) -> WorkerTerminal fails { CliError } {
+    match raw {
+        "none" => .Headless,
+        "tmux" => .Tmux,
+        "hc" => .Hc,
+        _ => fail CliError.usage("--terminal must be none, tmux or hc, not '${raw}'"),
+    }
+}
+
 /// What `drip runner` was asked to do.
 priv struct RunnerConfig {
     stream: drip.domain.StreamKey
     target: str
-    exec: str
+    /// The program that starts a worker, if it is not to be drip itself.
+    exec: Option<str>
+    terminal: WorkerTerminal
+    /// This program, which workers run under.
+    bin: str
     once: bool
     poll_secs: u64
     /// The flags that have a launched `drip` act as the caller of this one.
@@ -77,14 +136,25 @@ priv fn own_target() -> str needs { std.sys.Env, std.sys.Process } {
     if name.is_empty() || name == "local" { drip.web.ANY_TARGET.clone() } else { name }
 }
 
+/// This program's path. An update while the runner runs can take it away, and then the installed one
+/// stands in.
+priv fn own_binary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if binary_path() is .Some(p) && (std.sys.Fs.exists(p) ?? false) { return p }
+    std.sys.which("drip", .AllowScripts) ?? "drip"
+}
+
 priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let .Some(raw) = inv.value("--stream") else { fail CliError.usage("missing --stream KEY; usage: drip runner --stream KEY [--target NAME]") }
     let target = (inv.value("--target") ?? own_target()).trim()
     if target.is_empty() { fail CliError.usage("--target must not be empty") }
     check_no_ctrl("--target", target)?
-    let exec = inv.value("--exec") ?? DEFAULT_EXEC
-    if exec.trim().is_empty() { fail CliError.usage("--exec must not be empty") }
-    if exec.contains("/") && !(std.sys.Fs.exists(exec) ?? false) { fail CliError.usage("there is no ${exec} here; name the program that starts a worker with --exec, or run this from the repository") }
+    let exec = inv.value("--exec")
+    if exec is .Some(cmd) {
+        if cmd.trim().is_empty() { fail CliError.usage("--exec must not be empty") }
+        if cmd.contains("/") && !(std.sys.Fs.exists(cmd) ?? false) { fail CliError.usage("there is no ${cmd} here; leave out --exec to have drip start the workers itself") }
+    }
+    let terminal = worker_terminal(inv.value("--terminal") ?? "none")?
+    if exec is .Some(_) && terminal is .Tmux { fail CliError.usage("--terminal tmux does not go with --exec, whose program opens its own terminal") }
     let poll_secs = number_option(inv, "--poll-secs")? ?? DEFAULT_POLL_SECS
     if poll_secs < SHORTEST_POLL || poll_secs > LONGEST_WAIT { fail CliError.usage("--poll-secs must be from ${SHORTEST_POLL} to ${LONGEST_WAIT}") }
     let identity: Vec<str> = []
@@ -95,17 +165,27 @@ priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.
             identity.push(url)
         }
     }
-    RunnerConfig { stream: stream_named(raw)?, target, exec, once: inv.has("--once"), poll_secs, identity }
+    RunnerConfig { stream: stream_named(raw)?, target, exec, terminal, bin: own_binary(), once: inv.has("--once"), poll_secs, identity }
 }
 
 priv fn runner_entry(inv: Invocation, as_json: bool) -> Reply
     needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    if inv.has("--daemon") { return provide { DaemonSys.Live } { runner_daemon(inv, as_json)? } }
+    for flag in ["--dry-run", "--uninstall", "--bin"] {
+        if inv.has(flag) { fail CliError.usage("${flag} requires --daemon") }
+    }
     if as_json { fail CliError.usage("the runner prints plain text; run it without --json") }
     let cfg = runner_config(inv)?
     let s = connection(inv)?
     let json_errors = inv.has("--json-errors")
     let from_env: bool = inv.value("--token") is .Some(_) || std.sys.Env.var_non_empty("DRIP_TOKEN") is .Some(_)
-    if cfg.identity.is_empty() && from_env {
+    if cfg.exec is .None {
+        // Told now, and not at the first launch.
+        let _ = git_root()?
+        if cfg.identity.is_empty() && from_env && !(cfg.terminal is .Headless) {
+            fail CliError.usage("a worker in a ${terminal_name(cfg.terminal)} terminal does not get this token; save the token as a profile and pass --profile")
+        }
+    } else if cfg.identity.is_empty() && from_env {
         warn(Note.of("token_not_passed_on", "a worker in an hc tab does not get this token and would use the default profile; save the token as a profile and pass --profile"), json_errors)
     }
     let now = decoded<drip.server.PulseDoc>(s.get("/pulse?stream=${cfg.stream.as_str()}")?)?
@@ -243,14 +323,22 @@ priv fn consider(s: Server, cfg: RunnerConfig, mut st: RunnerState, e: drip.serv
     false
 }
 
+/// The dispatch in `text`, unless it is malformed or names a harness that is not in `KNOWN_HARNESSES`,
+/// which are more than the Run button offers.
+priv fn dispatch_in(text: str) -> Option<drip.web.Dispatch> {
+    let .Some(d) = (try std.json.decode<drip.web.Dispatch>(text)).ok() else { return .None }
+    if harness_command(d.harness, "", false) is .None || d.target.trim().is_empty() { return .None }
+    .Some(drip.web.Dispatch { harness: d.harness.clone(), target: d.target.trim(), brief: d.brief.trim() })
+}
+
 /// The dispatch at `seq` on `key` if this runner should launch it, or else why not.
 priv fn judge(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64) -> Result<drip.web.Dispatch, str> needs { http.Call } fails { CliError } {
     let blocks = blocks_after(s, key, seq - 1)?
     let found: Option<drip.server.BlockDoc> = .None
     for b in blocks { if b.seq == seq && b.schema == DISPATCH_SCHEMA && !b.redacted { found = .Some(b.clone()) } }
     let .Some(block) = found else { return .Err("it was redacted") }
-    let .Some(d) = drip.web.Dispatch.parse(block.body ?? "") else {
-        return .Err("it is malformed, or names a harness other than ${std.text.join([h.clone() for h in drip.web.HARNESSES], ", ")}")
+    let .Some(d) = dispatch_in(block.body ?? "") else {
+        return .Err("it is malformed, or names a harness other than ${std.text.join([h.clone() for h in KNOWN_HARNESSES], ", ")}")
     }
     let author: Option<drip.server.AgentDoc> = .None
     for a in decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)? { if a.principal == block.author { author = .Some(a.clone()) } }
@@ -319,11 +407,22 @@ priv fn brief_file(seq: u64, brief: str) -> str needs { std.sys.Env, std.sys.Fs,
     path
 }
 
-/// Runs `--exec` for dispatch `seq` and waits for it: it only starts the worker. Returns what went
-/// wrong, if anything.
+/// Starts a worker for dispatch `seq` and returns what went wrong, if anything. It does not wait for
+/// the worker to finish.
 priv fn launch(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64, d: drip.web.Dispatch) -> Option<str>
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    match cfg.exec {
+        .Some(exec) => launch_with(exec, s, cfg, key, seq, d),
+        .None => launch_native(s, cfg, key, seq, d),
+    }
+}
+
+/// Runs `exec` for dispatch `seq` and waits for it: it only starts the worker.
+priv fn launch_with(exec: str, s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64, d: drip.web.Dispatch) -> Option<str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
-    let argv: Vec<str> = [cfg.exec.clone(), key.as_str(), "--hc", "--harness", d.harness.clone()]
+    let argv: Vec<str> = [exec.clone(), key.as_str()]
+    if cfg.terminal is .Hc { argv.push("--hc") }
+    argv.append_move(["--harness", d.harness.clone()])
     for x in cfg.identity { argv.push(x.clone()) }
     let file: Option<str> = .None
     if !d.brief.is_empty() {
@@ -341,23 +440,110 @@ priv fn launch(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64,
     out
 }
 
-priv fn run_launcher(argv: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } {
+/// Starts the harness of `d` under `drip run`, in the background or in a terminal.
+priv fn launch_native(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64, d: drip.web.Dispatch) -> Option<str>
+    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let k = key.as_str()
+    let interactive = !(cfg.terminal is .Headless)
+    let .Some(cmd) = harness_command(d.harness, worker_prompt(k, d.brief, interactive), interactive) else { return .Some("drip cannot start ${d.harness} by itself") }
+    if std.sys.which(d.harness, .AllowScripts) is .None { return .Some("there is no ${d.harness} on the runner's PATH") }
+    let opener = if interactive { std.sys.which(terminal_name(cfg.terminal), .AllowScripts) ?? "" } else { "/bin/sh" }
+    if opener.is_empty() { return .Some("there is no ${terminal_name(cfg.terminal)} on the runner's PATH") }
+    if d.brief.is_empty() {
+        // A worker would start blind, and make something up.
+        match try has_body(s, key) {
+            .Ok(true) => {},
+            .Ok(false) => return .Some("${k} has no description (body@1), and the dispatch no brief"),
+            .Err(e) => return .Some("the description of ${k} could not be read: ${e.message}"),
+        }
+    }
+    let path = worker_path(cfg.bin)
+    if !interactive {
+        let log = worker_log(k, seq) catch { e => return .Some("the file for its output could not be made: ${e.kind}") }
+        let env: Vec<str> = [v.clone() for v in dispatch_env(s, cfg, k, seq, d) if !v.starts_with("PATH=")]
+        env.push("PATH=${path}")
+        let argv: Vec<str> = [opener, "-c", LAUNCH_SH.clone(), "drip-launch", log.clone()]
+        argv.append_move(leased_worker_argv(cfg.bin, cfg.identity, k, d.harness, .None, cmd))
+        let _ = write_job_line("the output of ${d.harness} on ${k} goes to ${log}\n") ?? false
+        return start_worker("the worker", argv, env, true)
+    }
+    let cwd = (try current_dir()).ok() ?? "."
+    let identity = cfg.identity.clone()
+    // The terminal knows neither this environment nor what it says of the server.
+    if identity.is_empty() { identity = ["--url", s.url.clone()] }
+    let name = std.text.lower(k)
+    let (argv, message): (Vec<str>, str) = if cfg.terminal is .Tmux {
+        ([opener, "new-session", "-d", "-s", "drip-${name}", "-c", cwd], TMUX_MESSAGE_SH.clone())
+    } else {
+        ([opener, "run", "--bg", "--keep", "--outlive-parent", "--name", name, "--json", "--cwd", cwd, "--label", "agent.kind=${d.harness}", "--label", "drip.issue=${k}", "--"], HC_MESSAGE_SH.clone())
+    }
+    argv.push("env")
+    // What the terminal was started with may belong to somebody else.
+    for gone in ["DRIP_TOKEN", "DRIP_URL", "DRIP_PROFILE", "DRIP_NODE", "DRIP_FENCE"] {
+        argv.push("-u")
+        argv.push(gone.clone())
+    }
+    argv.push("PATH=${path}")
+    argv.append_move(leased_worker_argv(cfg.bin, identity, k, d.harness, .Some("${MESSAGE_TEXT_SH}${message}"), cmd))
+    start_worker(terminal_name(cfg.terminal), argv, dispatch_env(s, cfg, k, seq, d), false)
+}
+
+/// Whether the issue says what to do.
+priv fn has_body(s: Server, key: drip.domain.NodeKey) -> bool needs { http.Call } fails { CliError } {
+    for b in blocks_after(s, key, 0)? {
+        if b.schema == BODY && !b.redacted && b.body is .Some(text) && !text.trim().is_empty() { return true }
+    }
+    false
+}
+
+/// The PATH of a worker, which is told to call `drip`: if there is none on it, `bin` is added.
+priv fn worker_path(bin: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    if std.sys.which("drip", .AllowScripts) is .Some(_) || !bin.ends_with("/drip") { return path }
+    let dir = bin[0..bin.len() - "/drip".len()].clone()
+    if path.is_empty() { dir } else { "${path}:${dir}" }
+}
+
+/// Makes the file for what a worker prints, which only this user can read, and returns its path.
+priv fn worker_log(key: str, seq: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let state = match std.sys.Env.var_non_empty("XDG_STATE_HOME") {
+        .Some(x) => x,
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => std.path.join(home, ".local/state"),
+            .None => std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp",
+        },
+    }
+    let dir = std.path.join(state, "drip/runner")
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "${key}-${seq}.log")
+    if !std.sys.Fs.exists(path)? {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+        std.sys.Fs.close_quiet(move fd)
+    }
+    path
+}
+
+priv fn run_launcher(argv: Vec<str>, env: Vec<str>) -> Option<str> needs { std.sys.Process } { start_worker(argv[0], argv, env, false) }
+
+/// Runs `argv` until it has started a worker, and returns what went wrong, if anything. `what` names
+/// it to a person. With `detached` what it leaves running has a session of its own.
+priv fn start_worker(what: str, argv: Vec<str>, env: Vec<str>, detached: bool) -> Option<str> needs { std.sys.Process } {
     let cmd = capture_command(argv)
     cmd.env = .Some(env.clone())
     cmd.timeout_ns = LAUNCH_LIMIT_SECS * NANOS
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
-    let child = std.sys.spawn_io(cmd, options) catch { e => return .Some("${argv[0]} did not start: ${e.kind}") }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached }
+    let child = std.sys.spawn_io(cmd, options) catch { e => return .Some("${what} did not start: ${e.kind}") }
     loop {
         match try child.wait_within(SLICE_NS) {
             .Ok(.Some(_)) => {
-                let exit = child.close_exit() catch { e => return .Some("lost track of ${argv[0]}: ${e.kind}") }
+                let exit = child.close_exit() catch { e => return .Some("lost track of ${what}: ${e.kind}") }
                 let status = status_of(exit)
-                return if status == 0 { .None } else { .Some("${argv[0]} ended with status ${status}") }
+                return if status == 0 { .None } else { .Some("${what} ended with status ${status}") }
             },
             .Ok(.None) => {},
             .Err(e) => {
                 child.abort()
-                return .Some(if e.kind is .TimedOut { "${argv[0]} took longer than ${LAUNCH_LIMIT_SECS}s" } else { "lost track of ${argv[0]}: ${e.kind}" })
+                return .Some(if e.kind is .TimedOut { "${what} took longer than ${LAUNCH_LIMIT_SECS}s" } else { "lost track of ${what}: ${e.kind}" })
             },
         }
     }
