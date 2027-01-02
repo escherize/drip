@@ -389,7 +389,15 @@ class World:
 
     def ready(self, node):
         return (not self.closed(node) and self.status(node) not in ("in-review", "in_review") and not self.is_gate(node)
-                and not self.live_lease(node, self.now) and not self.waits_for(node))
+                and not self.live_lease(node, self.now) and not self.waits_for(node) and not self.parked(node))
+
+    def parked(self, node):
+        """Whether `node`, or an issue it is below, is in backlog."""
+        while node is not None:
+            if self.status(node) == "backlog":
+                return True
+            node = self.parent.get(node)
+        return False
 
 
 # -------------------------------------------------------------------------------------- the rules
@@ -939,7 +947,7 @@ def open_gate(swarm, planner, worker, issues, gate, held):
     time.sleep(1.5)
     nodes = swarm.nodes()
     check(f"{len(issues) - len(held)} issues get done, and the {len(held)} behind the gate wait",
-          all(nodes[k]["status"] == "backlog" and not nodes[k]["claim"] for k in held))
+          all(nodes[k]["status"] == "todo" and not nodes[k]["claim"] for k in held))
     check("the planner sees that nobody approved", planner.call("drip_gate", action="check", key=gate)["standing"] == "gate_pending")
     waiting = [g for g in server.get("/gates") if g["key"] == gate]
     check("the gate awaits a person", len(waiting) == 1 and waiting[0]["awaiting"], waiting)

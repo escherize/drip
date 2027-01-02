@@ -304,10 +304,10 @@ run 0 "show the blocked issue" drip show "$printer" --json
 same "the blocked issue is not ready" "$(json "$out" node.blocked_by) $(json "$out" node.ready)" "[\"$parser\"] false"
 
 run 0 "dag" drip dag E2E
-has "drip dag marks the unblocked issue" "$out" "$parser Parser [backlog] [READY]"
-has "drip dag marks the blocked issue" "$out" "$printer Printer [backlog] (blocked by: $parser)"
+has "drip dag marks the unblocked issue" "$out" "$parser Parser [todo] [READY]"
+has "drip dag marks the blocked issue" "$out" "$printer Printer [todo] (blocked by: $parser)"
 run 0 "dag --milestones" drip dag E2E --milestones
-has "drip dag --milestones sums up the milestone" "$out" "$milestone First release [backlog] (+2: 0/2 done, 1 ready)"
+has "drip dag --milestones sums up the milestone" "$out" "$milestone First release [todo] (+2: 0/2 done, 1 ready)"
 lacks "drip dag --milestones leaves other issues out" "$out" "Unrelated"
 run 0 "dag --depth 0" drip dag E2E --depth 0
 has "drip dag --depth 0 draws the top level" "$out" "$outside Unrelated"
@@ -932,7 +932,7 @@ status_then() {
   json "$out" dag.nodes |
     python3 -c 'import json, sys; print(*(n["status"] for n in json.load(sys.stdin) if n["key"] == sys.argv[1]))' "$1"
 }
-same "before the approval, the gate was open" "$(status_then "$gate")" backlog
+same "before the approval, the gate was open" "$(status_then "$gate")" todo
 request GET "/api/v1/replay?at=$missed&stream=E2E" "$root"
 same "and later it was closed" "$(status_then "$gate")" done
 page "/s/E2E/dag?at=$before_approval" dag-replay

@@ -114,7 +114,7 @@ test "claim_ready keeps to the stream, the subtree and every label, any of whose
         let fx = setup()?
         let ops = sk("OPS")?
         let _ = fx.eng.run(fx.root, .CreateStream { key: ops.clone(), title: title("Ops")? })?
-        let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, "A", [drip.event.Label.of("area", "web")])?
+        let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, "A", [drip.event.Label.of("area", "web"), drip.event.Label.of("status", "triage")])?
         let b = mk_labelled(mut fx.eng, fx.root, fx.stream, "B", [drip.event.Label.of("area", "core"), drip.event.Label.of("status", "todo")])?
         let _ = mk_labelled(mut fx.eng, fx.root, ops, "O", [drip.event.Label.of("status", "in-progress")])?
         assert claimed(mut fx.eng, fx.root, ready_with("area", "cli|docs")) == "[no ready issue]"
@@ -124,8 +124,7 @@ test "claim_ready keeps to the stream, the subtree and every label, any of whose
         assert claimed(mut fx.eng, fx.root, .ClaimReady { stream: .Some(ops), under: .Some(b.clone()), ttl: 60 }) == "[no ready issue]"
         assert claimed(mut fx.eng, fx.root, ready_with("status", "todo|in-progress")) == "DRIP-2"
         assert claimed(mut fx.eng, fx.root, ready_with("status", "todo|in-progress")) == "OPS-1"
-        // No status label means backlog.
-        assert claimed(mut fx.eng, fx.root, ready_with("status", "backlog")) == "DRIP-1"
+        assert claimed(mut fx.eng, fx.root, ready_with("status", "triage")) == "DRIP-1"
         let _ = fx.eng.run(fx.root, .ReleaseClaim { node: b.clone() })?
         let kid = mk_node(mut fx.eng, fx.root, fx.stream, .Some(b.clone()), "Kid")?
         let _ = mk_labelled(mut fx.eng, fx.root, fx.stream, "Elsewhere", [drip.event.Label.of("priority", "1")])?
@@ -234,5 +233,85 @@ test "a lease ends no later than the capability it was taken with" {
         // A grant without an end bounds nothing.
         let .Claimed(own) = fx.eng.run(fx.root, .AcquireClaim { node: m, ttl: 7200 })? else { assert false; return }
         assert own.expires_at == drip.engine.Clock.now() + 7200
+    }
+}
+
+test "a new issue is in todo and ready, unless it is created in backlog or a rule names a status" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let plain = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Plain")?
+        let parked = mk_labelled(mut fx.eng, fx.root, fx.stream, "Parked", [drip.event.Label.of("status", "backlog")])?
+        let held = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Held")?
+        let _ = fx.eng.run(fx.root, .AddEdge { from: plain.clone(), to: held.clone(), kind: .Blocks })?
+        // The status is a label in the log, not something that readers fill in.
+        assert node_of(fx.eng, plain)?.label("status") == .Some("todo") && node_of(fx.eng, parked)?.label("status") == .Some("backlog")
+        assert fx.eng.ready_frontier() == [plain.clone()]
+        set_status(mut fx.eng, fx.root, plain, "done")?
+        assert fx.eng.ready_frontier() == [held]
+        assert claimed(mut fx.eng, fx.root, ready_with("status", "backlog")) == "[no ready issue]"
+
+        // A rule for todo applies to an issue without a status; one for backlog does not; a default wins.
+        let pol = drip.policy.WorkflowPolicy.parse_json(
+            "{\"on_create\":[{\"when\":[\"status=todo\"],\"defaults\":[\"fresh=1\"]},{\"when\":[\"status=backlog\"],\"defaults\":[\"later=1\"]},{\"when\":[\"kind=bug\"],\"defaults\":[\"status=triage\"]}]}",
+        )?
+        let _ = fx.eng.run(fx.root, .SavePolicy { stream: fx.stream.clone(), policy: pol })?
+        let ruled = node_of(fx.eng, mk_node(mut fx.eng, fx.root, fx.stream, .None, "Ruled")?)?
+        assert ruled.status() == "todo" && ruled.label("fresh") is .Some(_) && ruled.label("later") is .None
+        let bug = mk_labelled(mut fx.eng, fx.root, fx.stream, "Bug", [drip.event.Label.of("kind", "bug")])?
+        assert node_of(fx.eng, bug)?.status() == "triage"
+        let _ = fx.eng.verify_log()?
+    }
+}
+
+test "an issue that an older log created without a status folds as it did, into backlog" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let st = fx.eng.state().to_owned()
+        let blobs = fx.eng.blobs().to_owned()
+        let hasher = drip.event.new_hasher()
+        for e in fx.eng.events()? { hasher.push_leaf(e.hash.bytes) }
+        let k = drip.domain.NodeKey.of(fx.stream, 1)
+        let payload_hash = blobs.put(st.seq(), "Old")
+        let sealer = hasher.clone()
+        let kind = drip.event.EventKind.NodeCreated { node: k.clone(), parent: .None, labels: [] }
+        let e = drip.event.seal(st.seq(), drip.event.Draft { at: drip.engine.MANUAL_EPOCH, actor: fx.founder.clone(), cap: .None, kind, payload_hash }, st.head(), mut sealer)
+        drip.state.apply_event(mut st, mut hasher, e, blobs)?
+        assert st.node(k) is .Some(n) && n.labels.is_empty() && n.status() == "backlog"
+        assert !st.is_ready(k, drip.engine.MANUAL_EPOCH)
+    }
+}
+
+test "backlog keeps an issue, and everything below a milestone, off the Ready Frontier until it is moved out" {
+    provide { drip.engine.TestKernel } {
+        let fx = setup()?
+        let alone = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Alone")?
+        let goal = mk_node(mut fx.eng, fx.root, fx.stream, .None, "Goal")?
+        let part = mk_node(mut fx.eng, fx.root, fx.stream, .Some(goal.clone()), "Part")?
+        let leaf = mk_node(mut fx.eng, fx.root, fx.stream, .Some(part.clone()), "Leaf")?
+        assert fx.eng.ready_frontier() == [alone.clone(), leaf.clone()]
+
+        set_status(mut fx.eng, fx.root, alone, "backlog")?
+        assert fx.eng.ready_frontier() == [leaf.clone()]
+        // A parent, or one further up, alike.
+        for above in [part.clone(), goal.clone()] {
+            set_status(mut fx.eng, fx.root, above, "backlog")?
+            assert fx.eng.ready_frontier().is_empty() && node_of(fx.eng, leaf)?.status() == "todo"
+            assert claimed(mut fx.eng, fx.root, any_ready()) == "[no ready issue]"
+            let from = seen_all(fx.eng)
+            set_status(mut fx.eng, fx.root, above, "todo")?
+            assert fx.eng.ready_frontier() == [leaf.clone()]
+            // That is news about the leaf, as of the move, though no event names it.
+            let v = inbox_of(fx.eng, fx.root, from, .None, .None)?
+            assert line_of(v) == "${leaf.as_str()}:ready" && v.items[0].latest_seq == from + 1
+        }
+        // So is being taken out from under it.
+        set_status(mut fx.eng, fx.root, goal, "backlog")?
+        let from = seen_all(fx.eng)
+        let _ = fx.eng.run(fx.root, .RemoveEdge { from: goal.clone(), to: part.clone(), kind: .ParentOf })?
+        assert fx.eng.ready_frontier() == [leaf.clone()] && inbox_line(fx.eng, fx.root, from)? == "${leaf.as_str()}:ready"
+        let _ = fx.eng.run(fx.root, .AddEdge { from: goal, to: part, kind: .ParentOf })?
+        assert fx.eng.ready_frontier().is_empty()
+        set_status(mut fx.eng, fx.root, alone, "todo")?
+        assert claimed(mut fx.eng, fx.root, any_ready()) == alone.as_str()
     }
 }

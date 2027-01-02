@@ -118,6 +118,7 @@ priv struct Before {
     verify_req: Map<drip.domain.NodeKey, u64>
     /// What each node waits for: its blockers and its children.
     waits: Map<drip.domain.NodeKey, Vec<drip.domain.NodeKey>>
+    parents: Map<drip.domain.NodeKey, drip.domain.NodeKey>
     leases: Map<drip.domain.NodeKey, OldLease>
     caps: Map<drip.domain.CapId, drip.ocap.Capability>
     principals: Map<drip.domain.PrincipalId, drip.ocap.Principal>
@@ -132,7 +133,7 @@ impl drip.ocap.Authority for Before {
 }
 
 priv fn before(events: [drip.event.LogEvent], after_seq: u64) -> Before {
-    let b = Before { at: 0, status: Map.new(), gates: [], docs: [], verify_req: Map.new(), waits: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
+    let b = Before { at: 0, status: Map.new(), gates: [], docs: [], verify_req: Map.new(), waits: Map.new(), parents: Map.new(), leases: Map.new(), caps: Map.new(), principals: Map.new() }
     for e in events {
         if e.seq > after_seq { break }
         b.at = e.at
@@ -174,17 +175,22 @@ priv fn Before.fold(mut b: Before, e: drip.event.LogEvent) {
         .CapabilityRevoked { cap } => { let _ = b.caps.modify(cap) { mut c => c.revoked = true } },
         .NodeCreated { node, parent, labels } => {
             b.relabel(node, labels, [])
-            if parent is .Some(p) { b.waits.push_entry(p.clone(), node.clone()) }
+            if parent is .Some(p) {
+                b.waits.push_entry(p.clone(), node.clone())
+                b.parents.insert(node.clone(), p.clone())
+            }
         },
         .NodeUpdated { node, set, clear, .. } => b.relabel(node, set, clear),
         .EdgeAdded { from, to, kind } => {
             let (waiter, on) = waiting(from, to, kind)
             b.waits.push_entry(waiter, on)
+            if kind is .ParentOf { b.parents.insert(to.clone(), from.clone()) }
         },
         .EdgeRemoved { from, to, kind } => {
             let (waiter, on) = waiting(from, to, kind)
             let left = [k.clone() for k in b.waits.get_cloned(waiter) ?? [] if k != on]
             b.waits.insert(waiter, left)
+            if kind is .ParentOf { let _ = b.parents.remove(to) }
         },
         .ClaimAcquired { node, cap, expires_at, .. } => b.leases.insert(node.clone(), OldLease { cap: cap.clone(), expires_at }),
         .ClaimRenewed { node, expires_at, .. } => { let _ = b.leases.modify(node) { mut l => l.expires_at = expires_at } },
@@ -230,7 +236,19 @@ priv fn Before.is_ready(b: Before, k: drip.domain.NodeKey) -> bool {
     let .Some(status) = b.status.get_view(k) else { return false }
     if drip.state.is_closed_status(status) || drip.state.is_review_status(status) || b.gates.contains(k) || b.docs.contains(k) { return false }
     if b.leases.get_view(k) is .Some(l) && b.at < l.expires_at && drip.ocap.chain_unrevoked(b, l.cap) { return false }
-    b.nothing_pending(k)
+    b.nothing_pending(k) && !b.is_parked(k)
+}
+
+/// `WorldState.is_parked`, at the cursor.
+priv fn Before.is_parked(b: Before, k: drip.domain.NodeKey) -> bool {
+    let cur: drip.domain.NodeKey = k.clone()
+    // Parents form a forest, so there are fewer steps than nodes.
+    for _ in 0..b.status.len() {
+        if b.status.get_view(cur) is .Some(s) && s == drip.state.PARKED_STATUS { return true }
+        let .Some(p) = b.parents.get_cloned(cur) else { return false }
+        cur = p
+    }
+    false
 }
 
 priv fn Before.nothing_pending(b: Before, k: drip.domain.NodeKey) -> bool {
@@ -263,7 +281,7 @@ priv struct Moment {
 }
 
 /// The last thing in `events` that may have made each node in reach ready: an event on the node
-/// itself, or a status change of something it waits for. What happens to a node out of reach is
+/// itself, or a status change of something it waits for or is below. What happens to a node out of reach is
 /// left out, so the time a hidden blocker closed does not show.
 priv fn stirred(st: drip.state.WorldState, reach: Option<drip.state.Reach>, events: [drip.event.LogEvent]) -> Map<drip.domain.NodeKey, Moment> {
     let out: Map<drip.domain.NodeKey, Moment> = Map.new()
@@ -276,6 +294,7 @@ priv fn stirred(st: drip.state.WorldState, reach: Option<drip.state.Reach>, even
         if !clear.contains("status") && !set.any({ l => l.key == "status" }) { continue }
         for next in st.dag().blocking(k) { out.insert(next.clone(), m) }
         if st.dag().parent_of(k) is .Some(p) { out.insert(p, m) }
+        for below in st.dag().subtree(k) { out.insert(below.clone(), m) }
     }
     out
 }
