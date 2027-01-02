@@ -112,7 +112,7 @@ try {
     }));
     const names = rail.filter(x => !x.strip).map(x => x.name.split(',')[0]), strip = rail.filter(x => x.strip);
     for (const key of ['LEGAL', 'DESIGN', 'TRAVEL']) assert(!names.some(n => n.includes(key)), `the rail names ${key}`);
-    assert.deepEqual(strip.map(x => x.name), ['Board', 'List', 'Graph', 'Timeline', 'Docs', 'Policy']);
+    assert.deepEqual(strip.map(x => x.name), ['Board', 'List', 'Graph', 'Timeline', 'Findings', 'Policy']);
     if (phone) {
       assert.deepEqual(names, ['Control room', 'Chats', 'Docs', 'Issues', 'More pages']);
       for (const x of rail) assert(x.left >= 0 && x.right <= 390 && x.bottom <= 844, `outside the window: ${JSON.stringify(x)}`);
