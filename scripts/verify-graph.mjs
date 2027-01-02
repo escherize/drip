@@ -248,6 +248,42 @@ try {
   ok('a graph and a subtree open on Active, and on All once all in it is closed');
 
   const cards = { above: k.top, parent: k.epic, child: k.steps[0], link: k.steps[2], inChain: [k.top, k.epic, ...k.steps, k.gate], offChain: [k.side, ...k.tasks] }; // `filtered`: finished issues of the chain, which Active leaves out
+  const dag = `${base}/s/REL/dag`;
+  await p.goto(dag);
+  const initial = await drawn(p);
+  await menu(p, cards.link, 'Isolate chain');
+  const isolated = await drawn(p), shared = p.url();
+  assert.equal(new URL(shared).searchParams.get('chain'), cards.link);
+  assert.deepEqual(isolated, [...cards.inChain].sort());
+  assert(await pill(p).isVisible());
+  assert.match(await pill(p).textContent(), /^[1-9]\d* hidden/);
+  await p.goBack();
+  assert.equal(p.url(), dag);
+  assert.deepEqual(await drawn(p), initial);
+  assert(await pill(p).isHidden());
+  await p.goForward();
+  assert.equal(p.url(), shared);
+  assert.deepEqual(await drawn(p), isolated);
+  await pill(p).click();
+  assert.equal(p.url(), dag);
+  await p.goBack();
+  assert.deepEqual(await drawn(p), isolated);
+  await p.goto(dag);
+  await p.goto(shared);
+  assert.deepEqual(await drawn(p), isolated);
+  await menu(p, cards.link, 'Hide this node');
+  assert.equal(p.url(), dag);
+  assert.deepEqual(await drawn(p), isolated.filter(key => key !== cards.link));
+  await p.goBack();
+  assert.equal(p.url(), shared);
+  assert.deepEqual(await drawn(p), isolated);
+  await p.goForward();
+  assert.deepEqual(await drawn(p), isolated.filter(key => key !== cards.link));
+  await p.locator('[data-dag-clear]').click();
+  assert.deepEqual(await drawn(p), initial);
+  await p.goBack();
+  assert.deepEqual(await drawn(p), isolated.filter(key => key !== cards.link));
+  ok('DAG Back and Forward restore isolation, Show all and manual hides from a shared chain');
   await p.goto(`${base}/s/REL/dag/${k.top}`);
   assert.equal(await p.locator('.dr-who').textContent(), '@founder');
   await handle(p, 'subtree', { ...cards, filtered: 1 });
@@ -263,6 +299,15 @@ try {
   assert(![...k.done, k.shut].some(x => open.includes(x)));
   assert.equal(await pill(p).textContent(), '6 hidden · Show all');
   await p.locator('[data-dag-clear]').click();
+  assert.equal(await state(), 'active');
+  assert(await pill(p).isHidden());
+  await p.goBack();
+  assert.equal(await state(), 'all');
+  assert.deepEqual(await drawn(p), open);
+  await p.goBack();
+  assert.deepEqual(await drawn(p), all.filter(x => x !== k.done[0]));
+  await p.goForward();
+  await p.goForward();
   assert.equal(await state(), 'active');
   assert(await pill(p).isHidden());
   // The level presets fit the graph too, as far as it can be read.
