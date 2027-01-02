@@ -1068,7 +1068,7 @@ def chaos():
         pulse.cut(root)
 
         check("the bots of the other planner hold leases", all(swarm.nodes()[n]["claim"] for n in orphaned))
-        revoked = server.drip("revoke", doomed_planner.bot["cap"], "--reason", "chaos")["seq"]
+        revoked = server.drip("revoke", doomed_planner.bot["cap"])["seq"]
         for node, (child, fence) in orphaned.items():
             child.refused("drip_edit", key=node, status="done", fence=fence)
             child.refused("drip_claim", action="renew", key=node, fence=fence)

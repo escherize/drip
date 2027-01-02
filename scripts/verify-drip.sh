@@ -340,7 +340,7 @@ as_bot "$child" wait "$parser" --timeout 20s >"$work/child.out" 2>&1 &
 child_wait=$!
 sleep 0.3
 running "$child_wait" || fail "the child's drip wait ended early" "$(<"$work/child.out")"
-check 0 "the founder revokes the planner" drip revoke "$planner_cap" --reason "end of shift"
+check 0 "the founder revokes the planner" drip revoke "$planner_cap"
 check 6 "the planner is cut off" as_bot "$planner" whoami
 check 6 "its child is cut off from reading" as_bot "$child" whoami
 check 6 "its child is cut off from writing" as_bot "$child" note "$parser" "still here?"
