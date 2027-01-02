@@ -94,7 +94,11 @@ const seed = async root => {
   for (let i = 0; i < 5; i++) held.push(await make(i % 2 ? `${WORD} is too wide` : `${TITLE} (part ${i})`, { priority: String(i % 5), area: 'web' }, i % 2 ? epic : main));
   for (const key of held) await write(key, 'body@1', BODY);
   const states = ['backlog', 'todo', 'in-progress', 'in-review', 'done', 'cancelled'];
-  for (const [i, s] of states.entries()) await make(`An issue that is ${s}: ${i % 2 ? URL_LONG : TITLE}`, { status: s, priority: String(i % 5), area: 'server', sprint: '2026-W52-the-long-one' }, epic);
+  for (const [i, s] of states.entries()) {
+    const key = await make(`An issue that is ${s}: ${i % 2 ? URL_LONG : TITLE}`, { status: s, priority: String(i % 5), area: 'server', sprint: '2026-W52-the-long-one' }, epic);
+    // With a proof, the control room asks for its review.
+    if (s === 'in-review') await write(key, 'proof@1', BODY);
+  }
   for (const s of ['comment', 'finding', 'decision', 'handoff', 'proof', 'custom-schema-of-the-full-length']) await write(main, `${s}@1`, BODY);
   await write(main, 'result@1', JSON.stringify({ file: WORD, url: URL_LONG, nested: { list: [WORD, { deep: URL_LONG }] } }));
   await wait(main, held[2]); await wait(held[3], held[2]); await wait(held[4], held[3]);
