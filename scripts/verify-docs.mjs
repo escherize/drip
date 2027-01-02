@@ -129,7 +129,7 @@ try {
     await q.goto(`${base}/chat/drip?thread=${top.id}`); await p.goto(`${base}/chat/drip`);
     // A tab behind another draws one frame a second, and each click waits for two.
     await p.bringToFront();
-    const captain = x => x.locator('.chat-captain summary');
+    const captain = x => x.locator('.chat-captain > summary');
     await captain(p).getByText('No captain').waitFor();
     assert.deepEqual((await say('Anybody?')).route_to, []);
     await captain(p).click(); await shot(p, 'captain-picker');
@@ -267,7 +267,7 @@ try {
     ok(`${name}: the control room leads with Review, and Close is quiet`);
 
     await api('/chat/channels/drip', { default_agent: '' }, 'PATCH');
-    await q.locator('.chat-captain summary').getByText('No captain').waitFor({ state: 'attached' });
+    await q.locator('.chat-captain > summary').getByText('No captain').waitFor({ state: 'attached' });
     await c.close();
   };
   await walk('desktop', { width: 1440, height: 900 });

@@ -99,6 +99,8 @@ const pinned = async (p, key, what, act) => {
 /// that can be read, and the card of `key` is the one that gets the ring. The ring is brief, so it is
 /// caught as it comes up, and one left from the act before does not count.
 const REFIT_FLOOR = 0.65;
+/// The smallest zoom at which a graph opens by itself.
+const OPEN_FLOOR = 0.75;
 const refitted = async (p, key, what, act) => {
   await p.evaluate(() => {
     window.ringed = [];
@@ -111,6 +113,14 @@ const refitted = async (p, key, what, act) => {
   assert.deepEqual(ringed, [key], `${what}: the ring is on the wrong card`);
   const zoom = await zoomOf(p);
   assert(zoom >= REFIT_FLOOR && zoom <= 1, `${what}: the zoom is ${zoom}`);
+  for (const x of await drawn(p)) assert(await inView(p, x), `${what}: ${x} is out of view`);
+};
+/// Checks a graph too wide to be read whole: it opened at the floor, to be panned, and the Fit button
+/// then shows all of it, however small.
+const fitted = async (p, what) => {
+  assert.equal(await zoomOf(p), OPEN_FLOOR, `${what}: a wide graph does not open at the floor`);
+  await p.locator('[data-dag-zoom="fit"]').click();
+  assert(await zoomOf(p) < OPEN_FLOOR, `${what}: Fit stops at the floor`);
   for (const x of await drawn(p)) assert(await inView(p, x), `${what}: ${x} is out of view`);
 };
 /// How often two dependencies on show cross that do not share an end, as drawn.
@@ -245,6 +255,7 @@ try {
   // With finished work on show.
   await p.locator('[data-dag-state="all"]').click();
   const all = await drawn(p);
+  await fitted(p, 'with finished work');
   await menu(p, k.steps[1], 'Hide done ancestors');
   assert.deepEqual(await drawn(p), all.filter(x => x !== k.done[0]));
   await menu(p, k.steps[1], 'Hide all done');
@@ -254,12 +265,12 @@ try {
   await p.locator('[data-dag-clear]').click();
   assert.equal(await state(), 'active');
   assert(await pill(p).isHidden());
-  // The rest of the toolbar still fits the graph.
+  // The level presets fit the graph too, as far as it can be read.
   const toggle = p.locator(`[data-toggle="${k.epic}"]`);
   await toggle.click();
   await p.locator('.dag-more > summary').click();
   await p.locator('[data-dag-level="all"]').click();
-  for (const x of await drawn(p)) assert(await inView(p, x), `${x} is out of view`);
+  await fitted(p, 'level preset');
   // In full view Escape restores first, then leaves.
   await p.getByRole('button', { name: 'Full view' }).click();
   await p.waitForTimeout(150); // The graph fits itself once more when the frame has its new size.
@@ -289,6 +300,8 @@ try {
   await critical.click();
   await card(p, k.side).click();
   await p.locator('[data-dag-plan] summary').click();
+  // The inspector narrows the frame, which opens the graph at the floor again; the new card is to be on show.
+  await p.locator('[data-dag-zoom="fit"]').click();
   await pinned(p, k.side, 'add a child', async () => {
     await p.fill('[data-plan="child"] .di-input', 'Planned here');
     await p.keyboard.press('Enter');

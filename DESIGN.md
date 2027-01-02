@@ -180,7 +180,7 @@ The kernel stores no hardcoded Kanban enum. Nodes carry open `labels: Map<str, s
   - `board`: dark instrument-panel Linear-style Kanban board
   - `list`: compact scannable issue table with filters & Ready Frontier indicator
   - `dag`: deterministic Sugiyama-layered DAG of HTML cards over laned SVG edges (dashed `parent_of` hierarchy, solid `blocks` arrows, Ready Frontier glow), with an inspector that says why each issue is in its state, lights the critical path, and adds or removes links in place
-  - `control`: what needs a person (gates, leases about to end, proven work in review), who is working, plus Ready next and Recently finished. A digest on top covers the last 1h, 6h, 24h or 7d, or the time since the reader's last visit, which only their browser knows. A person decides a gate in place
+  - `control`: what needs a person (gates, leases about to end, and all work in review that nobody holds, with a note on what has no proof yet), who is working, plus Ready next and Recently finished. A digest on top covers the last 1h, 6h, 24h or 7d, or the time since the reader's last visit, which only their browser knows. A person decides a gate in place
   - `agents`: live People & Bots delegation tree showing every capability's scope, depth, rights, and revocation status
   - `log`: live SSE tail of the hash-chained event log + Merkle root audit bar
 - **User-written views:** Saved as `ViewSaved` events (`ViewSpec` JSON: `layout`, `group_by`, `columns`, `filter`, `under_node`, `has_schema`, `sort`), rendered identically in the web UI and via `drip view <slug>`.
