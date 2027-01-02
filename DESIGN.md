@@ -194,7 +194,7 @@ Every mark on a page should tell the reader something that is true of this item 
 - **Small, and exact in words.** A glyph fits the line it stands in. Past a handful of parts it is a sketch that stays calm, not a map: every mark is a real item, but not every item or link is there. The link around it has the full counts as `aria-label` and `title`, and the glyph itself is `aria-hidden`.
 - **The reader's reach holds.** It counts and draws nothing that the reader may not see.
 
-The example to follow is the **miniature DAG glyph** (`packages/web/src/dag_glyph.blood`), 28 by 18 units, which stands for the word "DAG" on the links in the chat's `N working` list and under "Working now" on the agents page:
+The example to follow is the **miniature DAG glyph** (`packages/web/src/dag_glyph.blood`), 28 by 18 units, which stands for the word "DAG" on the links in the chat's `N working` list, under "Working now" on the agents page and under "Milestones & roots" in the control room:
 
 | Around the root | Drawn as |
 | --- | --- |
@@ -203,7 +203,7 @@ The example to follow is the **miniature DAG glyph** (`packages/web/src/dag_glyp
 | two to four parts | the root over its parts |
 | five or more parts, or parts of parts | a sketch of at most five dots: the root, two below it and one below each, those in focus and at work first |
 
-Amber is being worked on, cyan is ready, red is blocked, muted is done and hollow is open but none of these. A ring marks the issue that the row is about. One look tells the shape of the work, how far it is, and where this worker stands in it.
+Amber is being worked on, cyan is ready, red is blocked, muted is done and hollow is open but none of these. A ring marks the issue that the row is about; the control room, where every row is a root, draws none. One look tells the shape of the work, how far it is, and where this worker stands in it.
 
 ### Critical path
 
