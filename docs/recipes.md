@@ -17,6 +17,7 @@ A recipe takes one outcome and works it end to end. Each command in a recipe was
 | [Start workers on a machine from the Run button](recipes/machine-runner.md) | `drip runner --stream ENG --target HOST` kept running by systemd or launchd with a stream-scoped bot (`--depth 1`), which starts `scripts/drip-work.sh` once for each `dispatch@1` that a person adds with **▶ Run**, and comments on the issue with what it launched. |
 | [Move a drip server to Fly.io](recipes/fly-deploy.md) | One always-on Fly machine serving drip over HTTPS with its database on a volume, a verified `drip backup` carried over with the same `head` and `root`, and CLI profiles switched with `drip login`. The container was run locally; the `fly` commands were not. |
 | [Discuss a change and ask a person before running a tool](recipes/chat-and-permissions.md) | A chat thread with replies, a diff and an issue made out of it, `drip chat watch` waking an agent on new activity, and `drip permit` holding a tool call until a person allows it, by hand or as a Claude Code `PreToolUse` hook. |
+| [Answer blocked agents in hc terminals from chat](recipes/hc-permission-bridge.md) | `drip bridge --hc` kept running by systemd or launchd with a scoped bot: prompts and questions of Claude Code, Codex and Antigravity become permission cards, your answer is pressed in the terminal, and a card is cancelled when you answer there. |
 
 ## Recover a worker after a crash
 

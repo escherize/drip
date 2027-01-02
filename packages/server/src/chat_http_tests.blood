@@ -43,6 +43,15 @@ priv fn decide(token: str, id: str, decision: str) -> Reply needs { http.Call } 
     api(.Post, "/permissions/${id}/decide", token, "{\"decision\":\"${decision}\",\"note\":\"because\"}")?
 }
 
+/// How many requests `channel` says it has waiting.
+priv fn waits_in(token: str, channel: str) -> u64 needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let n: u64 = 0
+    for c in channels_of(token)? { if c.channel == channel { n += c.pending_permissions } }
+    n
+}
+
+priv fn cancel(token: str, id: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { api(.Post, "/permissions/${id}/cancel", token, "{\"note\":\"answered there\"}")? }
+
 /// A person with `rights` in `scope`.
 priv fn human(root: str, name: str, scope: str, rights: str) -> str needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
     let made = api(.Post, "/invites", root, "{\"display\":\"${name}\",\"scope\":\"${scope}\",\"rights\":[${rights}]}")?
@@ -441,6 +450,39 @@ test "only a person who may write there decides, and only once" {
     }
 }
 
+test "a request is taken back by who asked or by a person, and only while it waits" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            h.configure(Notifier { ntfy: .Some("https://ntfy.example/t") }, SettingsDoc {})
+            let coder = bot(root, "coder", "stream:ENG", RW, 0)?.token ?? ""
+            let other = bot(root, "other", "stream:ENG", RW, 0)?.token ?? ""
+            let boss = bot(root, "boss", "*", FULL, 1)?.token ?? ""
+            let p = asked_for(coder, "eng")?
+            for token in [other, boss] { assert cancel(token, p.id)?.status == 403 && cancel(token, p.id)?.code() == "not_requester" }
+            let (viewer, outsider) = (human(root, "Vi (@vi)", "*", "\"read\"")?, human(root, "Otto (@otto)", "stream:OPS", RW)?)
+            assert cancel(viewer, p.id)?.code() == "missing_right" && cancel(outsider, p.id)?.code() == "out_of_scope" && cancel(root, "perm_none")?.status == 404
+            assert waits_in(root, "eng")? == 1
+            let r = cancel(coder, p.id)?
+            let d = std.json.decode<PermissionDoc>(r.text)?
+            assert r.status == 200 && d.status == "cancelled" && d.decided_by_name == .Some("coder") && d.decision_note == "answered there" && d.decided_at is .Some(_)
+            // It counts nowhere any more, rings nobody, and whoever waits for it hears.
+            assert waits_in(root, "eng")? == 0 && h.take_alerts().is_empty()
+            assert std.json.decode<Vec<PermissionDoc>>(api(.Get, "/permissions", root, "")?.text)?.is_empty()
+            let seen = std.json.decode<PermissionDoc>(api(.Get, "/permissions/${p.id}/wait", coder, "")?.text)?
+            assert seen.status == "cancelled" && !seen.timed_out
+            for late in [cancel(coder, p.id)?, decide(root, p.id, "allow_once")?] { assert late.status == 409 && late.code() == "already_decided" }
+            // What was decided stays so, and a person may take back what a bot asked, without a body too.
+            let q = asked_for(coder, "eng")?
+            assert decide(root, q.id, "deny")?.status == 200 && cancel(coder, q.id)?.status == 409
+            let last = asked_for(coder, "eng")?
+            assert std.json.decode<PermissionDoc>(api(.Post, "/permissions/${last.id}/cancel", root, "")?.text)?.status == "cancelled"
+        }
+    }
+}
+
 test "a browser session decides only with its anti-forgery token" {
     provide { ChatKernel } {
         let (h, root) = founded()?
@@ -501,6 +543,13 @@ test "a held wait ends with the decision, the timeout, or the loss of the right 
                     assert pulled(id)? == (false, "")
                 }
                 assert Shared.with_mutex<ServerState, u64>(h.state, { mut s: ServerState => s.chat.waits.len() }) == 4
+                // Taking a request back ends its wait at once, and no other.
+                let gone = asked_for(coder, "eng")?
+                let req = held_request(gone.id, coder, "300")?
+                assert http.Exchange.handle(http.RequestMeta { request_id: 5 }, mut req, .Empty) is .Pull { .. }
+                assert cancel(coder, gone.id)?.status == 200 && pulled(4)? == (false, "")
+                let (freed, news) = pulled(5)?
+                assert freed && std.json.decode<PermissionDoc>(news)?.status == "cancelled" && !std.json.decode<PermissionDoc>(news)?.timed_out
                 drip.engine.ClockControl.advance(1)
                 let (over, text) = pulled(1)?
                 assert over && std.json.decode<PermissionDoc>(text)?.timed_out && std.json.decode<PermissionDoc>(text)?.status == "pending"
@@ -594,6 +643,8 @@ test "a stream is told what is said where its reader may read, until that ends" 
             assert some.contains("word in eng") && some.contains("\"issue_status\":\"backlog\"") && !some.contains("word in ops") && !some.contains("word in hq") && !some.contains("word in strategy")
             assert decide(root, p.id, "deny")?.status == 200
             assert heard(h, 2)?.contains("\"status\":\"deny\"") && chat_events(heard(h, 2)?).is_empty()
+            let q = asked_for(coder, "eng")?
+            assert cancel(coder, q.id)?.status == 200 && heard(h, 2)?.contains("\"status\":\"cancelled\"")
             // One that fell behind what is kept is told to start over.
             for _ in 0..250u64 { let _ = said(root, "eng", "flood", "")? }
             let late = heard(h, 2)?
