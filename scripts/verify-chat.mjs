@@ -463,8 +463,8 @@ try {
   const hand = (await json(root, ['spawn', 'claude-worker-with-a-long-name', '--under', leaf, '--rights', 'read,write,claim'])).token;
   for (const [name, viewport, more] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }, { hasTouch: true, isMobile: true }]]) {
     const a = await open(viewport, more), crew = a.locator('.chat-crew'), list = crew.locator('.chat-pick'), captain = a.locator('.chat-main .chat-captain:not(.chat-crew)');
-    // The names stand in the rail where there is room, and in the strip where there is not.
-    const dot = a.locator('.rail-channel,.chat-switch a').filter({ hasText: 'eng', visible: true }).locator('.chat-live');
+    // The project stands in the rail where there is room, and its channel in the strip where there is not.
+    const dot = a.locator('.rail-open,.chat-switch a').filter({ hasText: /eng/i, visible: true }).locator('.chat-live');
     const sum = crew.locator('>summary');
     await a.goto(`${base}/chat/eng`); await a.locator('.chat-row').first().waitFor();
     assert.equal(await crew.count(), 0); assert.equal(await a.locator('.chat-live').count(), 0);

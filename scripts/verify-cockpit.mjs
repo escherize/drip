@@ -98,10 +98,14 @@ try {
     // The stops of a stream come and go with its channel, still without a new page. On a phone a chat
     // keeps that height for its messages.
     const stops = () => p.evaluate(() => [...document.querySelectorAll('.rail-views a')].filter(e => e.checkVisibility()).map(e => e.getAttribute('aria-label')));
+    // What is lit to the eye: one link, whatever the page.
+    const lit = () => p.evaluate(() => [...document.querySelectorAll('.rail a.rail-item')].filter(e => e.checkVisibility() && getComputedStyle(e).backgroundImage !== 'none').map(e => e.getAttribute('aria-label')));
+    assert.deepEqual(await lit(), [phone ? 'Chats' : '#product-strategy']);
     assert.deepEqual(await stops(), [], 'the stops of ENG stay on a channel of no stream');
-    await press(p.locator(phone ? '.chat-switch a' : '.rail-channel').filter({ hasText: 'eng' })); await at('/chat/eng');
+    await press(p.locator(phone ? '.chat-switch a' : '.rail-project').filter({ hasText: /eng/i })); await at('/chat/eng');
     await p.locator('.chat-main h1', { hasText: '#eng' }).waitFor();
-    assert.deepEqual(await stops(), phone ? [] : ['Board', 'List', 'Graph', '#chat']);
+    assert.deepEqual(await stops(), phone ? [] : ['#chat', 'Board', 'List', 'Graph']);
+    assert.deepEqual(await lit(), phone ? ['Chats'] : ['#chat']);
     if (!phone) {
       const chord = async key => { await p.evaluate(() => document.activeElement?.blur()); await p.keyboard.press('g'); await p.keyboard.press(key); };
       await chord('o'); await p.waitForURL('**/docs?stream=ENG'); await chord('m'); await at('/chat/eng');
@@ -125,20 +129,24 @@ try {
       const r = e.getBoundingClientRect(); return { name: e.getAttribute('aria-label') ?? e.textContent.trim(), strip: !!e.closest('.rail-views'), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
     }));
     const names = rail.filter(x => !x.strip).map(x => x.name.split(',')[0]), strip = rail.filter(x => x.strip);
-    for (const key of ['LEGAL', 'DESIGN', 'TRAVEL']) assert(!names.some(n => n.includes(key)), `the rail names ${key}`);
-    assert.deepEqual(strip.map(x => x.name), ['Board', 'List', 'Graph', '#chat']);
+    // Every other project is one line, and on a phone none at all. ENG is open, so it is no link itself.
+    for (const key of ['LEGAL', 'DESIGN', 'TRAVEL', 'ENG']) assert.equal(names.filter(n => n === key).length, phone || key === 'ENG' ? 0 : 1, `the rail names ${key}: ${names}`);
+    assert.deepEqual(strip.map(x => x.name), ['#chat', 'Board', 'List', 'Graph']);
+    for (const [path, name] of [['board', 'Board'], ['list', 'List'], ['dag', 'Graph']]) { await p.goto(`${base}/s/ENG/${path}`); assert.deepEqual(await lit(), [phone ? 'Issues' : name]); assert.equal(await p.locator('.rail [aria-current=page]').filter({ visible: true }).count(), 1); }
+    await p.goto(`${base}/s/ENG/board`);
     if (phone) {
       assert.deepEqual(names, ['Control room', 'Chats', 'Docs', 'Issues', 'More pages']);
       for (const x of rail) assert(x.left >= 0 && x.right <= 390 && x.bottom <= 844, `outside the window: ${JSON.stringify(x)}`);
       const bar = rail.filter(x => !x.strip);
       for (let i = 1; i < bar.length; i++) assert(bar[i].left >= bar[i - 1].right - 0.5, `${bar[i].name} lies over ${bar[i - 1].name}`);
       assert(strip.every(x => x.bottom <= bar[0].top + 1), 'the strip lies over the bar');
-    } else { assert.deepEqual(names.filter(n => ['Control room', 'Chats', 'Docs', 'Issues', 'More pages'].includes(n)), ['Control room', 'Chats', 'Docs', 'Issues', 'More pages']); }
+    } else { assert.deepEqual(names.filter(n => ['Control room', 'Chats', 'Docs', 'Issues', 'Projects', 'More pages'].includes(n)), ['Control room', 'Chats', 'Docs', 'Projects', 'More pages']); }
     await fits('the board'); await shot('board');
     await press(p.locator('.rail-views a[aria-label="List"]')); await at('/s/ENG/list');
-    await press(stop('Issues')); await at('/s');
-    await press(p.locator('a[href="/s/LEGAL/board"]').filter({ visible: true }).first()); await at('/s/LEGAL/board');
-    done('the rail has its stops and the pages of this stream, and another stream is one press from Issues');
+    await press(stop(phone ? 'Issues' : 'Projects')); await at('/s');
+    if (phone) { await press(p.locator('a.stream-card[href="/s/LEGAL/board"]')); await at('/s/LEGAL/board'); }
+    else { await p.locator('.rail-project', { hasText: 'LEGAL' }).click(); await at('/chat/legal'); await p.locator('.rail-open', { hasText: 'LEGAL' }).waitFor(); assert.deepEqual(await lit(), ['#chat']); }
+    done('the rail has its stops and the pages of this stream, and another stream is one press away');
 
     // ---- the menu
     const menu = p.locator('.rail-more'), inside = menu.locator('a[href="/agents"]');
