@@ -80,7 +80,7 @@ pub enum NeedReason {
     LeaseEnding
     /// An open `in-review` `verify=N` node awaiting independent verdicts.
     Verify
-    /// In review with a `proof@1`, and nobody holds it.
+    /// In review, and nobody holds it. `Need.proof` is absent while it has no `proof@1`.
     Review
 }
 
@@ -95,13 +95,28 @@ priv fn NeedReason.rank(r: NeedReason) -> u64 {
     }
 }
 
+/// Why issue `n` waits for a person's judgement, if it does; `claimed` is whether somebody holds it.
+/// The control room and the index of streams both count by this, so their numbers agree.
+priv fn judgement_due(st: drip.state.WorldState, n: drip.state.Node, claimed: bool, now: u64) -> Option<NeedReason> {
+    if n.is_closed() { return .None }
+    if n.is_gate() { return if st.is_awaiting(n.key) { .Some(.Decision) } else { .None } }
+    let in_review: bool = drip.state.is_review_status(n.status())
+    if n.verify_required() >= 1 {
+        let vs = st.verdict_standing(n.key, now)
+        if !vs.failed.is_empty() { return .Some(.VerdictFailed) }
+        if in_review && !vs.satisfied { return .Some(.Verify) }
+    }
+    if in_review && !claimed { .Some(.Review) } else { .None }
+}
+
 /// One issue that needs a person.
 pub struct Need {
     pub key: drip.domain.NodeKey
     pub reason: NeedReason
-    /// Since when: the gate could be decided, the lease was last granted, the proof was posted.
+    /// Since when: the gate could be decided, the lease was last granted, the proof was posted, or
+    /// without one the issue came into review.
     pub since: u64
-    /// Who asks: whoever made it a gate, holds the lease or wrote the proof.
+    /// Who asks: whoever made it a gate, holds the lease, wrote the proof or moved it to review.
     pub who: drip.domain.PrincipalId
     /// When the lease ends.
     pub until: Option<u64> = .None
@@ -171,6 +186,8 @@ priv struct Trail {
     done: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)>
     /// Who made each gate one, and when.
     asked: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)>
+    /// Who moved each issue that is in review there, and when.
+    reviewed: Map<drip.domain.NodeKey, (drip.domain.PrincipalId, u64)>
     /// When the lease on each issue was last granted or renewed.
     granted: Map<drip.domain.NodeKey, u64>
     /// When an issue was last freed by removing a link.
@@ -220,36 +237,11 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
             continue
         }
         if n.is_gate() { continue }
-        if n.verify_required() >= 1 {
-            let vs = st.verdict_standing(n.key, now)
-            if !vs.failed.is_empty() {
-                let last_fail = vs.failed[vs.failed.len() - 1]
-                let since = event_at_seq(events, last_fail.seq) ?? n.updated_at
-                needs.push(Need {
-                    key: n.key.clone(), reason: .VerdictFailed, since, who: last_fail.verifier.clone(),
-                    verify_passed: vs.passed.len(), verify_required: vs.required, verify_failed: vs.failed.len(),
-                })
-                continue
-            }
-            if drip.state.is_review_status(n.status()) && !vs.satisfied {
-                let proof = newest_proof(st, n.key)
-                let (since, who, proof_seq) = match proof {
-                    .Some(p) => (p.at, p.author.clone(), Option<u64>.Some(p.seq)),
-                    .None => (n.updated_at, n.created_by.clone(), Option<u64>.None),
-                }
-                needs.push(Need {
-                    key: n.key.clone(), reason: .Verify, since, who, proof: proof_seq,
-                    verify_passed: vs.passed.len(), verify_required: vs.required,
-                })
-                continue
-            }
-        }
-        if drip.state.is_review_status(n.status()) {
-            if !leases.contains(n.key) && newest_proof(st, n.key) is .Some(p) {
-                needs.push(Need { key: n.key.clone(), reason: .Review, since: p.at, who: p.author.clone(), proof: .Some(p.seq) })
-            }
+        if judgement_due(st, n, leases.contains(n.key), now) is .Some(reason) {
+            needs.push(judgement_need(st, events, log, n, reason, now))
             continue
         }
+        if drip.state.is_review_status(n.status()) { continue }
         if !st.is_ready(n.key, now) { continue }
         let unlock: Option<Unlock> = .None
         if unlock_of(st, log, n) is .Some(u) && now < u.at + RECENT_FOR {
@@ -275,6 +267,8 @@ pub fn control_of(st: drip.state.WorldState, events: [drip.event.LogEvent], scop
     needs.sort_by { a, b =>
         let by_rank = a.reason.rank().cmp(b.reason.rank())
         if by_rank != Ordering.Equal { return by_rank }
+        // A review that can be settled by reading its proof comes before one that has none.
+        if a.reason is .Review && a.proof.is_none() != b.proof.is_none() { return if a.proof.is_none() { Ordering.Greater } else { Ordering.Less } }
         let by_blast = b.unblocks.cmp(a.unblocks)
         if by_blast != Ordering.Equal { return by_blast }
         if a.critical != b.critical { return if b.critical { Ordering.Greater } else { Ordering.Less } }
@@ -323,7 +317,7 @@ priv fn ending_at(from: u64, end: u64) -> u64 {
 }
 
 priv fn trail_of(events: [drip.event.LogEvent], leases: Map<drip.domain.NodeKey, drip.state.Claim>) -> Trail {
-    let t = Trail { closed: Map.new(), done: Map.new(), asked: Map.new(), granted: Map.new(), unlinked: Map.new(), did: Map.new() }
+    let t = Trail { closed: Map.new(), done: Map.new(), asked: Map.new(), reviewed: Map.new(), granted: Map.new(), unlinked: Map.new(), did: Map.new() }
     for e in events {
         match e.kind {
             .NodeCreated { node, labels, .. } => note_labels(mut t, e, node, labels, []),
@@ -351,6 +345,9 @@ priv fn note_labels(mut t: Trail, e: drip.event.LogEvent, k: drip.domain.NodeKey
     if status is .Some(s) {
         if !drip.state.is_closed_status(s) { let _ = t.closed.remove(k) } else if !t.closed.contains(k) { t.closed.insert(k.clone(), e.at) }
         if s != "done" { let _ = t.done.remove(k) } else if !t.done.contains(k) { t.done.insert(k.clone(), (e.actor.clone(), e.at)) }
+    }
+    if status is .Some(s) {
+        if !drip.state.is_review_status(s) { let _ = t.reviewed.remove(k) } else if !t.reviewed.contains(k) { t.reviewed.insert(k.clone(), (e.actor.clone(), e.at)) }
     }
     if kind is .Some(x) {
         if x != drip.state.GATE_KIND { let _ = t.asked.remove(k) } else if !t.asked.contains(k) { t.asked.insert(k.clone(), (e.actor.clone(), e.at)) }
@@ -390,6 +387,29 @@ priv fn decision_need(st: drip.state.WorldState, events: [drip.event.LogEvent], 
         if !m.is_closed() && control_covers(st, scope, x) && gate_waits(st, x).len() == 1 { frees += 1 }
     }
     Need { key: k.clone(), reason: .Decision, since, who, frees }
+}
+
+/// The `Need` of issue `n`, which is no gate, for the `reason` that `judgement_due` gave.
+priv fn judgement_need(st: drip.state.WorldState, events: [drip.event.LogEvent], log: Trail, n: drip.state.Node, reason: NeedReason, now: u64) -> Need {
+    let vs = st.verdict_standing(n.key, now)
+    let out: Need = match newest_proof(st, n.key) {
+        .Some(p) => Need { key: n.key.clone(), reason, since: p.at, who: p.author.clone(), proof: .Some(p.seq) },
+        .None => {
+            let (who, since) = log.reviewed.get_cloned(n.key) ?? (n.created_by.clone(), n.updated_at)
+            Need { key: n.key.clone(), reason, since, who }
+        },
+    }
+    if reason is .Review { return out }
+    out.verify_passed = vs.passed.len()
+    out.verify_required = vs.required
+    out.verify_failed = vs.failed.len()
+    if reason is .VerdictFailed && !vs.failed.is_empty() {
+        let last = vs.failed[vs.failed.len() - 1]
+        out.since = event_at_seq(events, last.seq) ?? n.updated_at
+        out.who = last.verifier.clone()
+        out.proof = .None
+    }
+    out
 }
 
 priv fn newest_proof(st: drip.state.WorldState, k: drip.domain.NodeKey) -> Option<drip.state.Block> {
@@ -759,6 +779,7 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
     b.open("p")
     b.attr("class", "ctl-why")
     b.elem("span", "badge ${tone}", word)
+    if x.reason is .Review && x.proof.is_none() { b.elem("span", "badge ctl-proofless", "without proof") }
     if x.unblocks > 0 {
         let blast_cls = if x.critical { "badge badge--amber ctl-blast ctl-blast--crit" } else { "badge badge--cyan ctl-blast" }
         let blast_tip = if x.critical {
@@ -801,9 +822,9 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
             b.text(".")
         },
         .Review => {
-            b.text("posted a proof ")
+            b.text(if x.proof is .Some(_) { "posted a proof " } else { "moved it to review " })
             control_time(mut b, "ago", x.since, now)
-            b.text(", and nobody is on it.")
+            b.text(if x.proof is .Some(_) { ", and nobody is on it." } else { " without proof, and nobody is on it." })
         },
     }
     b.close("span")
@@ -877,6 +898,9 @@ priv fn need_item(mut b: HtmlBuf, st: drip.state.WorldState, blobs: drip.event.B
     b.close("li")
 }
 
+/// What a `Close` button says of itself, here and on the page of the issue.
+priv fn close_words(k: drip.domain.NodeKey) -> str { "Close ${k.as_str()} without running git/deploy" }
+
 /// The actions of a Review card. `Review` leads to the top of the ticket (never `#status`), where the
 /// whole proof is, and comes first for every viewer. Closing only changes the status and merges
 /// nothing, so `Close` and `Send back` stay quiet, and are there only when the live viewer holds
@@ -889,7 +913,7 @@ priv fn review_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: dri
     let clearing: Option<html.Html> = if can_clear {
         let action = node_action(k, "status")
         let csrf = v.csrf
-        let close_label = "Close ${k.as_str()} without running git/deploy"
+        let close_label = close_words(k)
         let fence_input: Option<html.Html> = match claim {
             .Some(c) => .Some(html"""
                 <input type="hidden" name="fence" value="${c.fence}">
@@ -916,6 +940,7 @@ priv fn waiting_summary(needs: Vec<Need>, asks: u64) -> str {
     let leases: u64 = 0
     let verifies: u64 = 0
     let reviews: u64 = 0
+    let proofless: u64 = 0
     for x in needs {
         match x.reason {
             .Blocked => stuck += 1,
@@ -923,7 +948,10 @@ priv fn waiting_summary(needs: Vec<Need>, asks: u64) -> str {
             .VerdictFailed => fails += 1,
             .LeaseEnding => leases += 1,
             .Verify => verifies += 1,
-            .Review => reviews += 1,
+            .Review => {
+                reviews += 1
+                if x.proof.is_none() { proofless += 1 }
+            },
         }
     }
     let parts: Vec<str> = []
@@ -934,6 +962,7 @@ priv fn waiting_summary(needs: Vec<Need>, asks: u64) -> str {
     if leases > 0 { parts.push(counted(leases, "expiring lease", "expiring leases")) }
     if verifies > 0 { parts.push("${verifies} to verify") }
     if reviews > 0 { parts.push(counted(reviews, "review", "reviews")) }
+    if proofless > 0 { parts.push("${proofless} without proof") }
     std.text.join(parts, ", ")
 }
 
