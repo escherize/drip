@@ -763,7 +763,7 @@ Steps:
 1. Run \`drip show \"\$DRIP_NODE\"\` to inspect the issue, context, and any existing blocks.
 2. Implement the requested change in this workspace and run the relevant checks/tests.
 3. Record concrete verification evidence with \`drip note \"\$DRIP_NODE\" proof@1 \"<summary>\" --fence \"\$DRIP_FENCE\"\`. For Markdown of more than one line, pass \`-\` instead of the text and send it on stdin.
-4. Move the issue to review with \`drip edit \"\$DRIP_NODE\" --status in-review --fence \"\$DRIP_FENCE\"\`."
+4. Move the issue to review with \`drip edit \"\$DRIP_NODE\" --status in-review --fence \"\$DRIP_FENCE\"\`, then immediately run \`drip release \"\$DRIP_NODE\" --fence \"\$DRIP_FENCE\"\` before notifying HQ."
 
 if [ -n "$extra_prompt" ]; then
   task_prompt="${task_prompt}
@@ -928,6 +928,7 @@ bot_name="${harness}-${key}"
 run_argv=("$drip_bin")
 if [ -n "$url" ]; then run_argv+=(--url "$url"); fi
 if [ -n "$profile" ]; then run_argv+=(--profile "$profile"); fi
+# Let drip run claim and release on exit. Passing --fence would retain the lease.
 run_argv+=(run "$key" --as-bot "$bot_name")
 if [ "$no_worktree" -eq 0 ] && [ "$custom_existing_worktree" -eq 0 ]; then
   run_argv+=(--worktree)
