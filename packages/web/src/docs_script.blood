@@ -1,7 +1,8 @@
 namespace drip.web
 
 /// `call(method, url, body)`: a request to the API as JSON, with the token that the forms of the page
-/// carry. It answers what came back, and fails with the words of the server. For the scripts of the
+/// carry. It answers what came back, and fails with the words of the server; `info` of that failure is
+/// the whole error, with its `code`. For the scripts of the
 /// chats and the docs, each of which puts it in its own scope.
 priv fn call_script() -> str {
     r##"
@@ -9,7 +10,10 @@ function call(method,url,body){
   var token=document.querySelector('input[name=_csrf]');
   return fetch(url,{method:method,credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRF-Token':token?token.value:''},body:body===undefined?undefined:JSON.stringify(body)}).then(function(r){
     return r.json().catch(function(){return null;}).then(function(d){
-      if(!r.ok)throw new Error(d&&d.error&&d.error.message||'HTTP '+r.status);
+      if(!r.ok){
+        var info=d&&d.error||{},no=new Error(info.message||'HTTP '+r.status);
+        no.info=info;throw no;
+      }
       return d||{};
     });
   });
@@ -20,9 +24,16 @@ function call(method,url,body){
 /// Writes, changes and deletes docs through the API, and shows in the table of contents where the
 /// reader is. Static, authored here; it writes through `textContent` only.
 ///
-/// The page does not follow the event log: nobody wants a text to reload under their eyes. So before it
-/// saves, it asks which revision is there, and does not replace one the writer has not seen without
-/// saying so first.
+/// The page does not follow the event log: nobody wants a text to reload under their eyes. It says when
+/// there is a newer revision than the one on show, and leaves it to the reader to get it.
+///
+/// A save names the revision that the writer started from, and the server refuses it when there is
+/// another by now. That revision never changes while the page is open, so saving again is refused
+/// again. Only `Replace theirs` sends no revision, and so writes over what is there.
+///
+/// The stream that the tabs share (`pulse_script`) passes no `doc` events on, so this opens one of its
+/// own. A browser has few connections to a server, hence only while the tab is in sight and the doc is
+/// being read, and after each opening it asks once what it may have missed.
 priv fn docs_script() -> str {
     let js: str = "(function(){"
     js.push(call_script())
@@ -32,7 +43,12 @@ if(!app||!box||!window.fetch)return;
 app.setAttribute('data-live-patch','docs');
 var note=box.querySelector('[data-doc-say]'),edit=box.querySelector('[data-doc-edit]'),make=box.querySelector('[data-doc-new]');
 var leaving=false;
-function say(text){if(note){note.textContent=text;}}
+var fresh=box.querySelector('[data-doc-fresh]'),choice=box.querySelector('[data-doc-conflict]');
+function writing(){return !!edit&&!edit.hidden;}
+function say(text){
+  var at=writing()?edit.querySelector('[data-doc-say]'):note;
+  if(at){at.textContent=text;}
+}
 function go(href){leaving=true;window.location.assign(href);}
 function field(form,name){return form.elements.namedItem(name);}
 
@@ -43,28 +59,37 @@ function create(form){
   body.stream_key=stream==='workspace'?'':stream;
   return call('POST',form.getAttribute('action'),body).then(function(d){go('/docs/'+encodeURIComponent(d.slug||body.slug));});
 }
-function save(form){
-  var url=form.getAttribute('action'),seen=Number(form.getAttribute('data-revision'));
-  return call('GET',url).then(function(d){
-    if(d.revision!==seen){
-      form.setAttribute('data-revision',String(d.revision));
-      throw new Error('Somebody saved revision '+d.revision+' while you were writing. Save again to replace it with yours.');
-    }
-    return call('PUT',url,{title:field(form,'title').value.trim(),body:field(form,'body').value});
-  }).then(function(){go(window.location.pathname);});
+function put(form,body){
+  body.title=field(form,'title').value.trim();body.body=field(form,'body').value;
+  return call('PUT',form.getAttribute('action'),body).then(function(){go(window.location.pathname);});
 }
+function save(form){
+  return put(form,{expected_revision:Number(form.getAttribute('data-revision'))}).catch(function(x){
+    if(!x.info||x.info.code!=='revision_conflict')throw x;
+    choice.hidden=false;
+    throw new Error('Not saved: somebody saved revision '+x.info.revision+' while you were writing.');
+  });
+}
+function replace(form){return put(form,{});}
 function drop(form){return call('DELETE',form.getAttribute('action')).then(function(){go('/docs');});}
 
 document.addEventListener('submit',function(e){
   var form=e.target,run=form.matches('[data-doc-new]')?create:form.matches('[data-doc-edit]')?save:form.matches('[data-doc-delete]')?drop:null;
   if(!run)return;
   e.preventDefault();
+  send(form,run);
+});
+function send(form,run){
   if(form.dripBusy)return;
-  var buttons=form.querySelectorAll('button');
-  function busy(on){form.dripBusy=on;buttons.forEach(function(x){x.disabled=on;});}
+  // What is typed while the answer is on its way would be lost with the page.
+  function busy(on){
+    form.dripBusy=on;
+    form.querySelectorAll('button').forEach(function(x){x.disabled=on;});
+    form.querySelectorAll('input:not([type=hidden]),textarea').forEach(function(x){x.readOnly=on;});
+  }
   busy(true);say('');
   run(form).catch(function(x){busy(false);say(x.message);});
-});
+}
 
 // The address follows the title until the writer gives one of their own.
 if(make){
@@ -83,19 +108,65 @@ function changed(form){
 }
 function editing(on){
   var view=box.querySelector('[data-doc-view]'),open=box.querySelector('button[data-doc-toggle]');
-  edit.hidden=!on;view.hidden=on;open.hidden=on;
+  say('');
+  // `Edit` keeps its place, or `Delete` would move to where the finger is.
+  edit.hidden=!on;view.hidden=on;open.disabled=on;choice.hidden=true;
   box.toggleAttribute('data-editing',on);say('');
   (on?field(edit,'body'):open).focus({preventScroll:true});
+  follow();
 }
 document.addEventListener('click',function(e){
-  var b=e.target.closest&&e.target.closest('[data-doc-toggle]');
-  if(!b||!edit)return;
-  if(!edit.hidden){edit.reset();}
-  editing(edit.hidden);
+  if(!edit||!e.target.closest)return;
+  if(e.target.closest('[data-doc-replace]')){if(edit.reportValidity()){send(edit,replace);}return;}
+  if(!e.target.closest('[data-doc-toggle]'))return;
+  if(writing()){
+    if(changed(edit)&&!window.confirm('Discard what you changed?'))return;
+    edit.reset();
+  }
+  editing(!writing());
+});
+document.addEventListener('keydown',function(e){
+  if(!writing()||!(e.ctrlKey||e.metaKey)||e.altKey||e.shiftKey||e.key.toLowerCase()!=='s'&&e.key!=='Enter')return;
+  if(document.querySelector('dialog[open]'))return;
+  e.preventDefault();
+  if(!e.repeat&&!edit.dripBusy){edit.requestSubmit();}
 });
 window.addEventListener('beforeunload',function(e){if(!leaving&&(changed(edit)||changed(make))){e.preventDefault();}});
 
+// ---- a newer revision than the one on show
+
+var line=null,newest=0;
+function heed(revision){
+  newest=Math.max(newest,revision);
+  if(leaving||writing()||newest<=Number(fresh.getAttribute('data-revision')))return;
+  fresh.firstElementChild.textContent='Revision '+newest+' is available';
+  fresh.hidden=false;
+}
+function follow(){
+  if(!fresh||!window.EventSource)return;
+  if(document.hidden||writing()){if(line){line.close();line=null;}fresh.hidden=true;return;}
+  heed(newest);
+  if(line)return;
+  line=new EventSource('/pulse/stream');
+  line.addEventListener('doc',function(ev){
+    var d;
+    try{d=JSON.parse(ev.data);}catch(x){return;}
+    if(d.slug===fresh.getAttribute('data-doc-fresh')&&d.state==='updated'){heed(d.revision);}
+  });
+  line.addEventListener('open',function(){
+    call('GET','/api/v1/docs/'+encodeURIComponent(fresh.getAttribute('data-doc-fresh'))).then(function(d){heed(d.revision);}).catch(function(){});
+  });
+}
+document.addEventListener('visibilitychange',follow);
+window.addEventListener('pagehide',function(){if(line){line.close();line=null;}});
+window.addEventListener('pageshow',function(e){if(!e.persisted)return;if(leaving){window.location.reload();}else{follow();}});
+follow();
+
 // ---- where the reader is
+
+// Folded before the browser goes to the heading, so that it measures the page as it will be.
+var fold=box.querySelector('.doc-fold');
+if(fold){fold.addEventListener('click',function(e){if(e.target.closest('a')){fold.open=false;}});}
 
 var links=Array.from(box.querySelectorAll('.doc-toc a')),heads=links.map(function(a){return document.getElementById(a.getAttribute('href').slice(1));}),due=0;
 function spy(){

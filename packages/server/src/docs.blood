@@ -84,6 +84,24 @@ pub struct DocPatch {
     pub body: Option<str> = .None
     /// Empty moves it to the whole workspace.
     pub stream_key: Option<str> = .None
+    /// The revision that the writer started from: if the doc has another by now, nothing is changed.
+    /// Without it the change goes over whatever is there.
+    pub expected_revision: Option<u64> = .None
+}
+
+/// The body of `409 revision_conflict`: an error like any other, and what the doc is at now.
+@derive(std.Json)
+pub struct DocConflict {
+    pub error: DocConflictError
+    pub hint: str
+}
+
+@derive(std.Json)
+pub struct DocConflictError {
+    pub code: str
+    pub message: str
+    pub revision: u64
+    pub updated_at: str
 }
 
 @derive(std.Json)
@@ -219,6 +237,12 @@ priv fn made_slugs(title: str, id: u64) -> Vec<str> {
 
 priv fn doc_exists(slug: str) -> ApiError { ApiError.of(409, "doc_exists", "the name ${slug} is taken").hinted("Give another slug, or change that doc with PUT /api/v1/docs/${slug}") }
 
+/// What a writer is told who started from revision `seen` of `d`, which has moved on.
+priv fn revision_conflict(d: drip.store.WorkspaceDoc, seen: u64) -> http.Response {
+    let error = DocConflictError { code: "revision_conflict", message: "doc ${d.slug} is at revision ${d.revision}, saved ${d.updated_at}, and not at ${seen}", revision: d.revision, updated_at: d.updated_at.clone() }
+    json<DocConflict>(409, DocConflict { error, hint: "Read it with GET /api/v1/docs/${d.slug}, then send expected_revision ${d.revision}, or leave expected_revision out to replace what is there" })
+}
+
 priv fn check_doc_body(body: str) fails { ApiError } { if body.len() > MAX_DOC_BYTES { fail too_large("a doc", MAX_DOC_BYTES, body.len()) } }
 
 priv fn given(x: Option<str>) -> Option<str> { if x is .Some(t) && !t.trim().is_empty() { .Some(t.trim()) } else { .None } }
@@ -293,10 +317,12 @@ priv fn ServerState.create_doc(mut s: ServerState, c: Caller, req: http.Request)
     s.add_doc(c, d, [slug])?
 }
 
-/// `PUT /api/v1/docs/{slug}`. One that changes nothing leaves the revision as it is.
+/// `PUT /api/v1/docs/{slug}`. One that changes nothing leaves the revision as it is, and one with an
+/// `expected_revision` that is not the current one is refused.
 priv fn ServerState.update_doc(mut s: ServerState, c: Caller, req: http.Request) -> http.Response needs { drip.store.Chat, drip.store.Docs, drip.engine.Clock } fails { ApiError } {
     let old = s.doc_at(c, req, .Write)?
     let b = body_of<DocPatch>(req)?
+    if b.expected_revision is .Some(seen) && seen != old.revision { return revision_conflict(old, seen) }
     let d = old.clone()
     if b.title is .Some(t) { d.title = title_of(t)?.as_str() }
     if b.body is .Some(text) {
@@ -321,6 +347,24 @@ priv fn ServerState.delete_doc(mut s: ServerState, c: Caller, req: http.Request)
     json<DeletedDoc>(200, DeletedDoc { deleted: d.slug.clone() })
 }
 
+/// Messages `ms` as the text of a doc: who wrote each, when, and what. What does not fit is left out,
+/// and said.
+priv fn thread_page(ms: Vec<drip.store.ChatMessage>) -> str {
+    let out = ""
+    let cut = "\n\n(The rest of the thread did not fit.)"
+    for m in ms {
+        let part = "${if out.is_empty() { "" } else { "\n\n" }}**${printable(m.author_name, " ")}** · *${drip.web.fmt_time(seconds_of(m.created_at))}*\n\n${m.body.trim()}"
+        let room = MAX_DOC_BYTES - cut.len() - out.len()
+        if part.len() > room {
+            out.push(part[0..part.floor_char_boundary(room)])
+            out.push(cut)
+            return out
+        }
+        out.push(part)
+    }
+    out
+}
+
 /// The thread of `root` from its first message on, as far as a doc can hold it.
 priv fn thread_text(root: drip.store.ChatMessage) -> str needs { drip.store.Chat } fails { ApiError } {
     let ms: Vec<drip.store.ChatMessage> = []
@@ -334,7 +378,7 @@ priv fn thread_text(root: drip.store.ChatMessage) -> str needs { drip.store.Chat
         }
         if some.len() < MAX_CHAT_LIMIT { break }
     }
-    transcript("", ms, MAX_DOC_BYTES).trim()
+    thread_page(ms)
 }
 
 /// `POST /api/v1/chat/messages/{id}/save-doc`: a doc made of the thread that the message is in.
