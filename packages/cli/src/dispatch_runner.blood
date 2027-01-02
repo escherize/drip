@@ -18,6 +18,9 @@ priv const SHORTEST_POLL: u64 = 10
 /// How long the program that starts a worker may take, in seconds.
 priv const LAUNCH_LIMIT_SECS: u64 = 300
 
+/// How often a runner says that it is online, in nanoseconds. The server forgets it after 90 seconds.
+priv const RUNNER_BEAT_NS: u64 = 30 * NANOS
+
 /// The start of the names of the variables that describe a dispatch.
 priv const DISPATCH_ENV: str = "DRIP_DISPATCH_"
 
@@ -56,6 +59,9 @@ priv const DISPATCH_HELP: str = """
     It launches only what a person wrote, never a bot, for this machine or for any, on an issue that is
     open and unclaimed, and each dispatch once. What was there before it started is not launched.
     A comment@1 on the issue says what was launched, or that it failed.
+    While it runs it tells the server every 30 seconds which machine it is and which of the harnesses are
+    on its PATH, which is what the Run form offers. --harnesses names them instead, and with --exec may
+    name others that CMD can start.
     With --exec it runs 'CMD KEY --harness NAME' instead, with '--hc' if --terminal hc is given,
     '--prompt-file PATH' if the dispatch has a brief, and the --profile and --url given here. The
     environment has DRIP_DISPATCH_KEY, _HARNESS, _BRIEF, _SEQ and _TARGET, and DRIP_URL and DRIP_TOKEN
@@ -70,6 +76,7 @@ priv fn dispatch_command() -> Command {
         "--all-streams  Start workers on the issues of every stream that the token reaches",
         "--repo STREAM=PATH...  The repository for the workers of STREAM (default: the one the runner is started in)",
         "--target NAME  The name people choose this machine by (default: its host name)",
+        "--harnesses A,B  The harnesses to offer, and the only ones to start (default: those found on PATH)",
         "--terminal WHERE  Where a worker runs: none|tmux|hc (default none, in the background)",
         "--exec CMD  Start workers with this program, named without arguments, and not with drip itself",
         "--once  Stop after the first launch",
@@ -197,6 +204,8 @@ priv struct RunnerConfig {
     /// The program that starts a worker, if it is not to be drip itself.
     exec: Option<str>
     terminal: WorkerTerminal
+    /// What `--harnesses` names.
+    harnesses: Option<Vec<str>> = .None
     /// This program, which workers run under.
     bin: str
     once: bool
@@ -217,6 +226,66 @@ priv struct RunnerState {
     cursor: u64
     /// The dispatches it launched, or failed to.
     done: Set<u64>
+    /// When to send the next heartbeat, on the clock of this machine.
+    beat_at: u64 = 0
+    /// Whether it was told that the server does not take its heartbeats.
+    beat_refused: bool = false
+}
+
+/// The harnesses that `--harnesses` names, each once. Without `--exec` drip has to know how to start them.
+priv fn named_harnesses(inv: Invocation, native: bool) -> Option<Vec<str>> fails { CliError } {
+    let .Some(raw) = inv.value("--harnesses") else { return .None }
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let h = part.trim()
+        if h.is_empty() || out.contains(h) { continue }
+        if !drip.web.is_harness_name(h) { fail CliError.usage("--harnesses: ${drip.web.HARNESS_RULE}") }
+        if native && harness_command(h, "", false) is .None { fail CliError.usage("--harnesses: drip cannot start ${h} by itself; give --exec a program that can") }
+        out.push(h)
+    }
+    if out.is_empty() { fail CliError.usage("--harnesses must name at least one harness, such as claude,codex") }
+    .Some(out)
+}
+
+/// What this runner can start: what it was told, or those of `KNOWN_HARNESSES` that are on the PATH now.
+priv fn own_harnesses(cfg: RunnerConfig) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if cfg.harnesses is .Some(named) { return named.clone() }
+    [h.clone() for h in KNOWN_HARNESSES if std.sys.which(h, .AllowScripts) is .Some(_)]
+}
+
+/// This machine's system and processor, such as `linux-x86_64`, or nothing when they cannot be told.
+priv fn own_platform() -> str needs { std.sys.Env } {
+    let arch: str = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "arm64",
+        .None => return "",
+    }
+    match std.os.target() {
+        .Linux => "linux-${arch}",
+        .MacOs => "darwin-${arch}",
+        _ => "",
+    }
+}
+
+/// Tells the server that this runner is online, when that is due. Nothing depends on it: a server from
+/// before there were heartbeats answers 404, and one that is away hears the next. Any other refusal is
+/// said once, since without heartbeats the Run form calls this machine offline.
+priv fn send_card(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: bool) needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if now < st.beat_at { return }
+    st.beat_at = now + RUNNER_BEAT_NS
+    let card = drip.server.RunnerBeat {
+        target: cfg.target.clone(), harnesses: own_harnesses(cfg), os_arch: own_platform(),
+        streams: match cfg.watched {
+            .All => ["*"],
+            .Only(keys) => [k.as_str() for k in keys],
+        },
+    }
+    if (try s.tell("/runners/heartbeat", std.json.encode<drip.server.RunnerBeat>(card))) is .Err(e) {
+        if !is_final(e) || e.exit is .NotFound || st.beat_refused { return }
+        st.beat_refused = true
+        warn(Note.of("heartbeat_refused", "the server does not list this runner as online: ${e.message}"), json_errors)
+    }
 }
 
 /// This machine's name without its domain, or `any` when it has none.
@@ -247,6 +316,7 @@ priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.
     if !repos.is_empty() && exec is .Some(cmd) && cmd.contains("/") { exec = .Some(absolute_path(cmd)?) }
     let terminal = worker_terminal(inv.value("--terminal") ?? "none")?
     if exec is .Some(_) && terminal is .Tmux { fail CliError.usage("--terminal tmux does not go with --exec, whose program opens its own terminal") }
+    let harnesses = named_harnesses(inv, exec is .None)?
     let poll_secs = number_option(inv, "--poll-secs")? ?? DEFAULT_POLL_SECS
     if poll_secs < SHORTEST_POLL || poll_secs > LONGEST_WAIT { fail CliError.usage("--poll-secs must be from ${SHORTEST_POLL} to ${LONGEST_WAIT}") }
     let identity: Vec<str> = []
@@ -257,7 +327,7 @@ priv fn runner_config(inv: Invocation) -> RunnerConfig needs { std.sys.Env, std.
             identity.push(url)
         }
     }
-    RunnerConfig { watched, repos, target, exec, terminal, bin: own_binary(), once: inv.has("--once"), poll_secs, identity }
+    RunnerConfig { watched, repos, target, exec, terminal, harnesses, bin: own_binary(), once: inv.has("--once"), poll_secs, identity }
 }
 
 priv fn runner_entry(inv: Invocation, as_json: bool) -> Reply
@@ -327,7 +397,7 @@ priv fn watch_dispatches(s: Server, cfg: RunnerConfig, from: RunnerState, json_e
 /// Holds one pulse stream open, and reads the log when it says that a block was added. Returns
 /// whether the runner is done; `false` when the stream ended.
 priv fn listen(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: bool) -> bool
-    needs { http.Call, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    needs { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let patient = http.ClientTimeout { total_ms: cfg.poll_secs * 1000, idle_ms: SILENCE_MS, ..http.ClientTimeout.default() }
     let base = s.request(.Get, "", "", .None)?.with_timeout(patient)
     let req = http.ClientRequest { url: "${s.url}/pulse/stream${pulse_query(cfg.watched)}", max_response_bytes: MAX_ANSWER_BYTES, ..base }
@@ -336,6 +406,8 @@ priv fn listen(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: b
     defer http.Call.close_body_quiet(move body)
     let refused_with = std.bytes.Bytes.new()
     let p = http.SseParser.new()
+    // The server may have been restarted since the last stream, and then it knows of no runner.
+    st.beat_at = 0
     loop {
         // However an open stream ends, the next one starts where this one left off.
         let .Ok(chunk) = try http.Call.read_body(mut body, http.CLIENT_READ_CHUNK_BYTES) else { return false }
@@ -344,6 +416,8 @@ priv fn listen(s: Server, cfg: RunnerConfig, mut st: RunnerState, json_errors: b
             if chunk.done { fail refusal_in(status, refused_with.to_str() ?? "", req.url) }
             continue
         }
+        // Something arrives every 15 seconds at least, if only a ping.
+        send_card(s, cfg, mut st, json_errors)
         let news = false
         let at: u64 = 0
         loop {
@@ -429,23 +503,33 @@ priv fn consider(s: Server, cfg: RunnerConfig, mut st: RunnerState, e: drip.serv
     false
 }
 
-/// The dispatch in `text`, unless it is malformed or names a harness that is not in `KNOWN_HARNESSES`,
-/// which are more than the Run button offers.
-priv fn dispatch_in(text: str) -> Option<drip.web.Dispatch> {
+/// The dispatch in `text`, unless it is malformed or names a harness that is neither in
+/// `KNOWN_HARNESSES` nor in `also`, which this runner was told to offer.
+priv fn dispatch_in(text: str, also: Vec<str>) -> Option<drip.web.Dispatch> {
     let .Some(d) = (try std.json.decode<drip.web.Dispatch>(text)).ok() else { return .None }
-    if harness_command(d.harness, "", false) is .None || d.target.trim().is_empty() { return .None }
+    if harness_command(d.harness, "", false) is .None && !also.contains(d.harness) || d.target.trim().is_empty() { return .None }
     .Some(drip.web.Dispatch { harness: d.harness.clone(), target: d.target.trim(), brief: d.brief.trim() })
 }
 
+/// Why this runner leaves `d` to others for want of its harness; `.None` when it does not. One that names
+/// this machine is taken all the same and then fails, which the issue tells the person who asked.
+priv fn lacks_harness(cfg: RunnerConfig, d: drip.web.Dispatch) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if cfg.harnesses is .Some(named) { return if named.contains(d.harness) { .None } else { .Some("--harnesses does not name ${d.harness}") } }
+    // What the program of --exec can start, only it knows.
+    if cfg.exec is .Some(_) || d.target != drip.web.ANY_TARGET || own_harnesses(cfg).contains(d.harness) { return .None }
+    .Some("there is no ${d.harness} on the runner's PATH")
+}
+
 /// The dispatch at `seq` on `key` if this runner should launch it, or else why not.
-priv fn judge(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64) -> Result<drip.web.Dispatch, str> needs { http.Call } fails { CliError } {
+priv fn judge(s: Server, cfg: RunnerConfig, key: drip.domain.NodeKey, seq: u64) -> Result<drip.web.Dispatch, str> needs { http.Call, std.sys.Env, std.sys.Fs } fails { CliError } {
     let blocks = blocks_after(s, key, seq - 1)?
     let found: Option<drip.server.BlockDoc> = .None
     for b in blocks { if b.seq == seq && b.schema == DISPATCH_SCHEMA && !b.redacted { found = .Some(b.clone()) } }
     let .Some(block) = found else { return .Err("it was redacted") }
-    let .Some(d) = dispatch_in(block.body ?? "") else {
+    let .Some(d) = dispatch_in(block.body ?? "", cfg.harnesses ?? []) else {
         return .Err("it is malformed, or names a harness other than ${std.text.join([h.clone() for h in KNOWN_HARNESSES], ", ")}")
     }
+    if lacks_harness(cfg, d) is .Some(why) { return .Err(why) }
     let author: Option<drip.server.AgentDoc> = .None
     for a in decoded<Vec<drip.server.AgentDoc>>(s.get("/agents?all=1")?)? { if a.principal == block.author { author = .Some(a.clone()) } }
     if refuses(cfg, d, author, node_doc_of(s, key.as_str())?) is .Some(why) { return .Err(why) }

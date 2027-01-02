@@ -338,7 +338,7 @@ test "drip runner hears of a dispatch over a live pulse stream, of one stream or
                                     let s = Server.at(url, .Some(root.clone()))?
                                     let watched = provide { AskAfterRead(s.url, root, key) } { try watch_dispatches(s, cfg, RunnerState { cursor: from, done: [] }, false) }
                                     // Nothing went wrong on the way: no outage, no second connection.
-                                    watched is .Ok(_) && std.sys.Stdio.Capture.stderr_text()? == "" && comments_on(s, key)?.len() == 1
+                                    watched is .Ok(_) && std.sys.Stdio.Capture.stderr_text()? == "" && comments_on(s, key)?.len() == 1 && decoded<drip.server.RunnersDoc>(s.get("/runners")?)?.runners.len() == 1
                                 }
                             }
                             theirs.shutdown()
@@ -366,11 +366,11 @@ test "drip knows how to start five harnesses, and lets only those in a terminal 
         for interactive in [false, true] {
             assert harness_command(h, "do it", interactive) is .Some(argv) && argv[0] == h && argv[argv.len() - 1] == "do it"
         }
-        assert dispatch_in(dispatch_text(h, " any ", "b")) is .Some(d) && d.harness == h && d.target == "any" && d.brief == "b"
+        assert dispatch_in(dispatch_text(h, " any ", "b"), []) is .Some(d) && d.harness == h && d.target == "any" && d.brief == "b"
     }
     assert harness_command("claude", "p", false) == .Some(["claude", "-p", "--permission-mode", "bypassPermissions", "--no-session-persistence", "p"])
     assert harness_command("claude", "p", true) == .Some(["claude", "p"])
-    assert harness_command("sh", "p", false) is .None && dispatch_in(dispatch_text("sh", "any", "")) is .None && dispatch_in(dispatch_text("pi", " ", "")) is .None
+    assert harness_command("sh", "p", false) is .None && dispatch_in(dispatch_text("sh", "any", ""), []) is .None && dispatch_in(dispatch_text("pi", " ", ""), []) is .None
     let alone = worker_prompt("ENG-1", " use\0 $$HOME ", false)
     assert alone.contains("DRIP_BRANCH=drip/ENG-1") && alone.contains("drip show \"$$DRIP_NODE\"") && alone.ends_with("Additional instructions:\nuse $$HOME") && !alone.contains("mid-run")
     assert worker_prompt("ENG-1", "", true).contains("mid-run") && !worker_prompt("ENG-1", "", true).contains("Additional")
@@ -449,6 +449,90 @@ test "without --exec drip starts the harness itself, and the worker outlives the
                 let tab = std.text.split(std.sys.Fs.read_text("${dir}/tmux.seen")?, "\0")
                 assert tab.slice(0, 4) == ["new-session", "-d", "-s", "drip-eng-1"] && tab.slice(4, 6) == ["-c", "/srv/app"] && tab.contains("--on-message") && tab.contains("bot")
                 assert !std.sys.Fs.read_text("${dir}/tmux.seen")?.contains(root)
+            }
+        }
+    }
+}
+
+test "a runner offers the harnesses on its PATH, or those it is told to" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "drip-probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp).clone()
+        for name in ["claude", "pi", "sh"] {
+            std.sys.write_text("${dir}/${name}", "#!/bin/sh\n")?
+            let _ = std.sys.Process.run(capture_command(["/bin/chmod", "700", "${dir}/${name}"]))?
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", dir.clone()), ("HOSTNAME", "box")])?) } {
+            let base: Vec<str> = ["runner", "--stream", "ENG"]
+            let cfg = runner_config(invocation(base)?)?
+            // Found anew each time, so that what is installed later counts. A shell is no harness.
+            assert cfg.harnesses is .None && own_harnesses(cfg) == ["claude", "pi"]
+            std.sys.Fs.remove("${dir}/pi")?
+            assert own_harnesses(cfg) == ["claude"]
+            // For any machine it leaves what it lacks to others. Asked by name, it takes it and fails.
+            assert lacks_harness(cfg, wanted("claude", "")) is .None && lacks_harness(cfg, wanted("codex", "")) is .Some(_)
+            assert lacks_harness(cfg, drip.web.Dispatch { target: "box", ..wanted("codex", "") }) is .None
+
+            let named = runner_config(invocation(["runner", "--stream", "ENG", "--harnesses", "codex, agy,codex"])?)?
+            assert own_harnesses(named) == ["codex", "agy"] && lacks_harness(named, wanted("claude", "")) is .Some(_)
+            let own = runner_config(invocation(["runner", "--stream", "ENG", "--exec", "launch", "--harnesses", "my-agent"])?)?
+            assert own_harnesses(own) == ["my-agent"] && dispatch_in(dispatch_text("my-agent", "any", ""), own_harnesses(own)) is .Some(_) && dispatch_in(dispatch_text("sh", "any", ""), own_harnesses(own)) is .None
+            let bad_ones: Vec<Vec<str>> = [["--harnesses", "sh"], ["--harnesses", " , "], ["--exec=launch", "--harnesses=a b"], ["--exec=launch", "--harnesses=-p"], ["--exec=launch", "--harnesses=Claude"]]
+            for bad in bad_ones {
+                let args = base.clone()
+                args.append_move(bad.clone())
+                assert (try runner_config(invocation(args)?)) is .Err(e) && e.exit == Exit.Usage
+            }
+        }
+    }
+}
+
+/// A server from before there were heartbeats, which knows no such path.
+priv layer OldServer: http.Call needs { http.Call } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Call.open(http.ClientRequest { url: req.url.replace("/runners/heartbeat", "/no-such-path"), ..req.clone() })?
+    }
+    ..
+}
+
+test "a heartbeat tells the server what the runner offers, is not sent too often, and may fail" {
+    provide { std.sys.Host } {
+        let cfg = RunnerConfig { harnesses: .Some(["claude", "opencode"]), ..runner_for("launch", false)? }
+        provide { drip.engine.TestKernel } {
+            let (h, root) = new_server()?
+            defer h.release()
+            provide { drip.server.DripApp(h), std.sys.Stdio.Capture, http.Call.Loopback } {
+                assert cli_as(root, ["stream", "ENG", "Engineering"])?.status == 0
+                let s = Server.at("http://local", .Some(root.clone()))?
+                let st = RunnerState { cursor: 0, done: [] }
+                send_card(s, cfg, mut st, false)
+                let live = decoded<drip.server.RunnersDoc>(s.get("/runners")?)?.runners
+                assert live.len() == 1 && live[0].target == "bazzite" && live[0].harnesses == ["claude", "opencode"] && live[0].streams == ["ENG"]
+                assert live[0].os_arch == own_platform() && st.beat_at > std.sys.Clock.now()
+
+                // Not due yet, so what changed is not told.
+                let other = RunnerConfig { target: "moved", ..cfg.clone() }
+                send_card(s, other, mut st, false)
+                assert decoded<drip.server.RunnersDoc>(s.get("/runners")?)?.runners.len() == 1
+                st.beat_at = 0
+                send_card(s, other, mut st, false)
+                assert decoded<drip.server.RunnersDoc>(s.get("/runners")?)?.runners.len() == 2
+
+                // An older server is no news. One that refuses is, once.
+                std.sys.Stdio.Capture.clear_stderr()
+                st.beat_at = 0
+                provide { OldServer } { send_card(s, cfg, mut st, false) }
+                assert std.sys.Stdio.Capture.stderr_text()? == "" && !st.beat_refused
+                let leaf = applied(cli_as(root, ["spawn", "leaf", "--stream", "ENG", "--rights", "read,write", "--json"])?)?
+                let weak = Server.at("http://local", leaf.token)?
+                st.beat_at = 0
+                send_card(weak, cfg, mut st, false)
+                assert st.beat_refused && std.sys.Stdio.Capture.stderr_text()?.contains("does not list this runner as online")
+                std.sys.Stdio.Capture.clear_stderr()
+                st.beat_at = 0
+                send_card(weak, cfg, mut st, false)
+                assert std.sys.Stdio.Capture.stderr_text()? == ""
             }
         }
     }

@@ -1,0 +1,158 @@
+/// Tests for the runners that are online: heartbeats, how long they count, who sees them, and the pages
+/// that show them. They share the harness of `server_tests.blood` and `settings_tests.blood`.
+namespace drip.server
+
+priv const RUNNER_RIGHTS: str = "\"read\",\"write\",\"claim\",\"spawn_bot\""
+
+/// Sends a heartbeat for `target` with `harnesses` and `streams`, both as JSON lists.
+priv fn beat(token: str, target: str, harnesses: str, streams: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    api(.Post, "/runners/heartbeat", token, "{\"target\":\"${target}\",\"harnesses\":${harnesses},\"streams\":${streams},\"os_arch\":\"linux-x86_64\"}")?
+}
+
+/// What is online for `token`, as `bazzite claude,codex ENG,OPS`, with the issue a runner is kept under.
+priv fn online(token: str) -> Vec<str> needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Get, "/runners", token, "")?
+    assert r.status == 200 && r.kind == "application/json"
+    ["${x.target} ${std.text.join(x.harnesses, ",")} ${std.text.join(x.streams, ",")} ${x.subtree ?? ""}".trim() for x in std.json.decode<RunnersDoc>(r.text)?.runners]
+}
+
+/// Adds stream OPS with one issue.
+priv fn plant_ops(root: str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    assert api(.Post, "/streams", root, "{\"key\":\"OPS\",\"title\":\"Operations\"}")?.status == 201
+    assert api(.Post, "/streams/OPS/nodes", root, "{\"title\":\"Odd job\"}")?.status == 201
+}
+
+test "a heartbeat counts for 90 seconds and leaves nothing in the log" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let runner = bot(root, "box-runner", "stream:ENG", RUNNER_RIGHTS, 1)?.token ?? ""
+            let before = log_len(root)?
+            let r = beat(runner, "bazzite", "[\"claude\",\"opencode\",\"claude\"]", "[\"ENG\"]")?
+            assert r.status == 200
+            let doc = std.json.decode<RunnerDoc>(r.text)?
+            assert doc.target == "bazzite" && doc.harnesses == ["claude", "opencode"] && doc.streams == ["ENG"] && doc.os_arch == "linux-x86_64"
+            assert doc.principal is .Some(_) && doc.last_seen == drip.engine.Clock.now() && doc.expires_at == doc.last_seen + 90
+            drip.engine.ClockControl.advance(89)
+            assert online(root)? == ["bazzite claude,opencode ENG"]
+            // The next one replaces it, whatever the case of the name, and buys 90 more.
+            assert beat(runner, "Bazzite", "[\"pi\"]", "[\"ENG\"]")?.status == 200
+            drip.engine.ClockControl.advance(89)
+            assert online(root)? == ["Bazzite pi ENG"]
+            drip.engine.ClockControl.advance(1)
+            assert online(root)?.is_empty()
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "only a token that can start workers has a runner, and a malformed card is refused" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let worker = bot(root, "worker", "stream:ENG", "\"read\",\"write\",\"claim\"", 1)?.token ?? ""
+            let leaf = bot(root, "leaf", "stream:ENG", RUNNER_RIGHTS, 0)?.token ?? ""
+            assert beat("", "box", "[]", "[\"ENG\"]")?.status == 401 && api(.Get, "/runners", "", "")?.status == 401
+            for token in [worker, leaf] { assert beat(token, "box", "[]", "[\"ENG\"]")?.status == 403 }
+            let runner = bot(root, "box-runner", "stream:ENG", RUNNER_RIGHTS, 1)?
+            let token = runner.token ?? ""
+            for (target, harnesses, streams) in [("", "[]", "[\"ENG\"]"), ("a b", "[]", "[\"ENG\"]"), ("box", "[\"Claude\"]", "[\"ENG\"]"), ("box", "[\"claude; id\"]", "[\"ENG\"]"), ("box", "[\"-p\"]", "[\"ENG\"]"), ("box", "[\"\"]", "[\"ENG\"]"), ("box", "[]", "[]"), ("box", "[]", "[\"not a key\"]")] {
+                assert beat(token, target, harnesses, streams)?.status == 400
+            }
+            assert online(root)?.is_empty()
+            for i in 0..MAX_RUNNERS_EACH { assert beat(token, "m${i}", "[]", "[\"ENG\"]")?.status == 200 }
+            assert beat(token, "more", "[]", "[\"ENG\"]")?.status == 429 && beat(token, "m0", "[]", "[\"ENG\"]")?.status == 200
+            // A runner whose access ends is gone at once.
+            assert api(.Post, "/principals/${runner.principal ?? ""}/revoke", root, "")?.status == 200
+            assert online(root)?.is_empty()
+        }
+    }
+}
+
+test "a runner claims no stream outside its token, and a reader learns of none outside theirs" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            plant_ops(root)?
+            let eng = bot(root, "eng", "stream:ENG", RUNNER_RIGHTS, 1)?.token ?? ""
+            let all = bot(root, "all", "*", RUNNER_RIGHTS, 1)?.token ?? ""
+            let under = bot(root, "under", "subtree:ENG-2", RUNNER_RIGHTS, 1)?.token ?? ""
+            assert beat(eng, "one", "[\"claude\"]", "[\"ENG\",\"OPS\"]")?.status == 200
+            let no = beat(eng, "one", "[\"claude\"]", "[\"OPS\"]")?
+            assert no.status == 403 && no.code() == "out_of_scope"
+            assert beat(eng, "star", "[]", "[\"*\"]")?.status == 200
+            assert beat(all, "wide", "[\"codex\"]", "[\"*\"]")?.status == 200
+            assert beat(all, "both", "[]", "[\"ENG\",\"OPS\"]")?.status == 200
+            assert beat(all, "ops", "[\"pi\"]", "[\"OPS\"]")?.status == 200
+            assert beat(under, "part", "[]", "[\"ENG\"]")?.status == 200
+            assert online(root)? == ["both  ENG,OPS", "one claude ENG", "ops pi OPS", "part  ENG ENG-2", "star  ENG", "wide codex *"]
+
+            // A reader of ENG is not told that OPS exists, or who runs a machine above them.
+            let reader = bot(root, "r1", "stream:ENG", "\"read\"", 0)?.token ?? ""
+            assert online(reader)? == ["both  ENG", "one claude ENG", "part  ENG ENG-2", "star  ENG", "wide codex ENG"]
+            let text = api(.Get, "/runners", reader, "")?.text
+            assert !text.contains("OPS") && !text.contains("\"*\"")
+            for x in std.json.decode<RunnersDoc>(text)?.runners { assert x.principal.is_some() == (x.target == "one" || x.target == "star" || x.target == "part") }
+            let ops = bot(root, "r2", "stream:OPS", "\"read\"", 0)?.token ?? ""
+            assert online(ops)? == ["both  OPS", "ops pi OPS", "wide codex OPS"]
+            // Nor does one of a subtree hear of a runner that works beside it.
+            let beside = bot(root, "r3", "subtree:ENG-3", "\"read\"", 0)?.token ?? ""
+            let seen = online(beside)?
+            assert !seen.any({ x => x.contains("part") || x.contains("ENG-2") }) && seen.len() == 4
+            let inside = bot(root, "r4", "subtree:ENG-4", "\"read\"", 0)?.token ?? ""
+            assert online(inside)?.contains("part  ENG ENG-4")
+        }
+    }
+}
+
+test "the Run form offers the machines and harnesses that are online for the issue" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            plant_ops(root)?
+            let cookie = signed_in(root)?
+            let eng = bot(root, "eng-runner", "stream:ENG", RUNNER_RIGHTS, 1)?.token ?? ""
+            let ops = bot(root, "ops-runner", "stream:OPS", RUNNER_RIGHTS, 1)?.token ?? ""
+            // A token alone is not a runner that runs.
+            let idle = page("/n/ENG-4", cookie)?.text
+            assert idle.contains("data-runner-offline") && !idle.contains("data-no-runner") && between(idle, "id=\"run-harness\"", "</select>").contains("value=\"opencode\"")
+            let fleet = between(page("/agents", cookie)?.text, "data-fleet=\"live\"", "</section>")
+            assert fleet.contains("data-runner=\"offline\"") && !fleet.contains("data-runner=\"online\"")
+
+            assert beat(eng, "bazzite", "[\"opencode\",\"my-agent\"]", "[\"ENG\"]")?.status == 200 && beat(ops, "mac-mini", "[\"codex\"]", "[\"OPS\"]")?.status == 200
+            let live = page("/n/ENG-4", cookie)?.text
+            assert !live.contains("data-runner-offline") && !live.contains("data-no-runner")
+            let harnesses = between(live, "id=\"run-harness\"", "</select>")
+            assert harnesses.contains("value=\"opencode\"") && harnesses.contains("value=\"my-agent\"") && !harnesses.contains("value=\"claude\"") && !harnesses.contains("value=\"codex\"")
+            let targets = between(live, "id=\"run-target\"", "</select>")
+            assert targets.contains("value=\"any\" selected") && targets.contains(">bazzite · linux-x86_64 · opencode, my-agent</option>") && !targets.contains("mac-mini")
+            let both = between(page("/agents", cookie)?.text, "data-fleet=\"live\"", "</section>")
+            assert both.contains("data-runner=\"online\"") && !both.contains("data-runner=\"offline\"") && both.contains("bazzite · linux-x86_64") && both.contains("mac-mini · linux-x86_64")
+            assert between(page("/settings", cookie)?.text, "class=\"set-runners\"", "</ul>").contains("data-runner=\"online\"")
+
+            drip.engine.ClockControl.advance(90)
+            assert page("/n/ENG-4", cookie)?.text.contains("data-runner-offline")
+            assert between(page("/agents", cookie)?.text, "data-fleet=\"live\"", "</section>").contains("data-runner=\"offline\"")
+        }
+    }
+}
+
+test "a browser sends no heartbeat without the token of its page" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            let r = form("/api/v1/runners/heartbeat", signed_in(root)?, "{\"target\":\"x\",\"streams\":[\"*\"]}")?
+            assert r.status == 403 && online(root)?.is_empty()
+        }
+    }
+}
