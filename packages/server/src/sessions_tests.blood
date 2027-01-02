@@ -288,3 +288,156 @@ test "when the file cannot be written, an ended session does not survive in the 
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Signing in on a phone
+// ---------------------------------------------------------------------------------------------
+
+priv fn phone_link_of(token: str) -> PhoneLinkDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/phone-signin", token, "")?
+    assert r.status == 201
+    std.json.decode<PhoneLinkDoc>(r.text)?
+}
+
+priv fn code_in(url: str) -> str { "ph_${between("${url}<", "${drip.web.PHONE_SIGNIN_PATH}/ph_", "<")}" }
+
+/// Presses the button behind the phone link with `code`.
+priv fn redeemed(code: str) -> Reply needs { http.Call } fails { http.ClientError, http.InvalidHeader } { form(drip.web.PHONE_SIGNIN_PATH, "", "code=${code}")? }
+
+test "a phone code signs one browser in, once, and looking at it uses nothing up" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let before = log_len(root)?
+            let doc = phone_link_of(root)?
+            let code = code_in(doc.url)
+            assert doc.url == "http://local/signin/phone/${code}" && doc.expires_at == drip.engine.Clock.now() + PHONE_CODE_TTL
+            assert code.len() == 67 && !doc.url.contains(root)
+            for _ in 0..3 {
+                let seen = page("/signin/phone/${code}", "")?
+                assert seen.status == 200 && seen.text.contains("Ada (@ada)") && seen.set_cookie.is_empty() && !seen.text.contains(root)
+            }
+            let r = redeemed(code)?
+            assert r.status == 303 && r.location == "/s" && r.set_cookie.contains("HttpOnly") && !r.set_cookie.contains(root)
+            assert lets_in(cookie_of(r))?
+            // Used once, it is gone, for whoever else has seen it too.
+            let replay = redeemed(code)?
+            assert replay.status == 404 && replay.set_cookie.is_empty() && page("/signin/phone/${code}", "")?.status == 404
+            for bad in ["", "ph_", "ph_nonsense", root.clone()] { assert redeemed(bad)?.status == 404 }
+            // None of it is an event.
+            assert log_len(root)? == before
+        }
+    }
+}
+
+test "a phone code ends after five minutes, or when a newer one is made" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            assert PHONE_CODE_TTL == 300
+            let late = code_in(phone_link_of(root)?.url)
+            drip.engine.ClockControl.advance(300)
+            assert page("/signin/phone/${late}", "")?.status == 404 && redeemed(late)?.status == 404
+            let just = code_in(phone_link_of(root)?.url)
+            drip.engine.ClockControl.advance(299)
+            assert redeemed(just)?.status == 303
+            let old = code_in(phone_link_of(root)?.url)
+            // Another person's code is none of its business.
+            let grace = invited(root, "Grace", "*", "\"read\"")?
+            let hers = code_in(phone_link_of(grace.0)?.url)
+            let new = code_in(phone_link_of(root)?.url)
+            assert redeemed(old)?.status == 404 && redeemed(new)?.status == 303
+            assert page("/signin/phone/${hers}", "")?.text.contains("Grace") && redeemed(hers)?.status == 303
+        }
+    }
+}
+
+test "the settings page makes a phone code, which ends with the session that made it" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        h.configure(Notifier { public_url: .Some("https://box.tail1234.ts.net") }, SettingsDoc {})
+        provide { DripApp(h), http.Call.Loopback } {
+            let cookie = signed_in(root)?
+            let settings = page("/settings", cookie)?
+            assert settings.text.contains("action=\"${drip.web.PHONE_LINK_ACTION}\"")
+            let csrf = csrf_in(settings)
+            for forged in ["", "_csrf=c_wrong"] { assert form(drip.web.PHONE_LINK_ACTION, cookie, forged)?.status == 403 }
+            let link = "https://box.tail1234.ts.net/signin/phone/ph_"
+            let shown = form(drip.web.PHONE_LINK_ACTION, cookie, "_csrf=${csrf}")?
+            let url = "${link}${between(shown.text, link, "<")}"
+            assert shown.status == 200 && shown.text.contains(drip.web.qr_svg(url, "QR code of the phone sign-in link").get()?.as_str())
+            assert !shown.text.contains(root) && !shown.text.contains("only works on this computer")
+            let phone = redeemed(code_in(url))?
+            assert lets_in(cookie_of(phone))?
+
+            let next = form(drip.web.PHONE_LINK_ACTION, cookie, "_csrf=${csrf}")?
+            let code = code_in("${link}${between(next.text, link, "<")}")
+            assert page("/signin/phone/${code}", "")?.status == 200
+            assert form("/session/end", cookie, "_csrf=${csrf}")?.status == 303
+            assert page("/signin/phone/${code}", "")?.status == 404 && redeemed(code)?.status == 404
+            // The phone that is in already has a session of its own.
+            assert lets_in(cookie_of(phone))?
+        }
+    }
+}
+
+test "only a live person gets a phone code, and no other site can use one" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            let worker = bot(root, "worker", "*", "\"read\",\"write\"", 0)?.token ?? ""
+            let no = api(.Post, "/phone-signin", worker, "")?
+            assert no.status == 403 && no.code() == "forbidden" && api(.Post, "/phone-signin", "", "")?.status == 401
+            let inside = signed_in(worker)?
+            let settings = page("/settings", inside)?
+            assert !settings.text.contains(drip.web.PHONE_LINK_ACTION)
+            assert form(drip.web.PHONE_LINK_ACTION, inside, "_csrf=${csrf_in(page("/s", inside)?)}")?.status == 403
+            // A cookie alone is not enough for the API.
+            let bare = http.ClientRequest.post("http://local/api/v1/phone-signin").with_header("Cookie", signed_in(root)?)?
+            assert http.Call.execute(bare)?.status == 403
+
+            let code = code_in(phone_link_of(root)?.url)
+            assert form_from("https://evil.example", drip.web.PHONE_SIGNIN_PATH, "code=${code}")?.status == 403
+            assert redeemed(code)?.status == 303
+
+            let grace = invited(root, "Grace", "*", "\"read\"")?
+            let hers = code_in(phone_link_of(grace.0)?.url)
+            assert api(.Post, "/principals/${grace.1}/revoke", root, "{}")?.status == 200
+            assert page("/signin/phone/${hers}", "")?.status == 404 && redeemed(hers)?.status == 404
+        }
+    }
+}
+
+test "a phone session from an identity sign-in ends with the same grant, and no code is written down" {
+    provide { std.sys.Host } {
+        provide { drip.engine.TestKernel } {
+            let dir = std.r#test.TempDir.with_prefix("drip-sessions-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let db = std.path.join(std.r#test.TempDir.path(dir), "w.db")
+            let (h, root) = bridged({ mut a => a.tailscale_rules = [LoginRule { login: "grace@example.com", handle: "grace" }] })?
+            defer h.release()
+            provide { DripApp(h), DripApp.Sessions(h, db), http.Call.Loopback } {
+                let grace = invited(root, "Grace (@grace)", "*", "\"read\"")?
+                let own = std.json.decode<WhoamiDoc>(api(.Get, "/whoami", grace.0, "")?.text)?.cap
+                let desk = cookie_of(tailscale("grace@example.com")?)
+                let shown = form(drip.web.PHONE_LINK_ACTION, desk, "_csrf=${csrf_in(page("/s", desk)?)}")?
+                let code = code_in("${between(shown.text, "callout mono\">", "</pre>")}")
+                assert code.len() == 67 && !kept_text(db).contains(code)
+                let r = redeemed(code)?
+                assert r.set_cookie.contains("; Max-Age=${BRIDGE_TTL};") && lets_in(cookie_of(r))?
+                assert kept_sessions(db)?.len() == 2 && kept_sessions(db)?.all({ k => k.basis == .Some(own.clone()) })
+                assert api(.Post, "/caps/${own}/revoke", root, "{}")?.status == 200
+                assert !lets_in(cookie_of(r))? && kept_sessions(db)?.is_empty()
+            }
+        }
+    }
+}
+
+test "only an address that other devices can open counts as reachable" {
+    for far in ["https://box.tail1234.ts.net", "http://192.168.1.5:4747", "http://box:4747"] { assert is_reachable(far) }
+    for near in ["http://127.0.0.1:4747", "http://localhost:4747", "http://LOCALHOST", "http://0.0.0.0:4747", "http://[::1]:4747", "nonsense"] { assert !is_reachable(near) }
+}
