@@ -25,9 +25,15 @@ priv const PAGE_REPLIES: u64 = 1000
 pub const LAST_CHAT_COOKIE: str = "drip_last_chat"
 priv const LAST_CHAT_AGE: u64 = 31_536_000
 
-/// How many talks the control room lists, and how many messages are looked through for them.
+/// How many talks the control room lists, and how many messages are looked through for them: enough
+/// that the workers started in the meantime do not push out what people said.
 priv const RECENT_CHATS: u64 = 6
-priv const RECENT_MESSAGES: u64 = 120
+priv const RECENT_MESSAGES: u64 = 500
+
+/// How many bytes the line of a talk may take, and how many of them its topic. `talk_item` in
+/// `drip.web` cuts what is longer than the first.
+priv const TALK_BYTES: u64 = 140
+priv const TOPIC_BYTES: u64 = 40
 
 // ---------------------------------------------------------------------------------------------
 // From rows to what the page draws
@@ -153,8 +159,64 @@ priv fn ServerState.waiting_asks(s: ServerState, c: Caller, about: Option<drip.d
     out
 }
 
+/// Whether `body` is what `scripts/drip-work.sh` says to start the thread of a worker, and no more.
+priv fn is_launch_ping(body: str) -> bool {
+    let said = body.trim()
+    for harness in ["claude", "codex", "agy"] {
+        let lead = "Started ${harness} worker on "
+        if said.starts_with(lead) { return (try drip.domain.NodeKey.parse(said[lead.len()..])).is_ok() }
+    }
+    false
+}
+
+/// The first line of Markdown `text` that says something, without the marks of a heading, a quote or
+/// emphasis. With `prose`, a heading only when there is nothing else.
+priv fn plain_line(text: str, prose: bool) -> str {
+    let heading: str = ""
+    let code = false
+    for raw in text.lines() {
+        let line: str = raw.trim()
+        if line.starts_with("```") || line.starts_with("~~~") {
+            code = !code
+            continue
+        }
+        if code { continue }
+        let n: u64 = 0
+        while n < line.len() && line.byte(n) == '#' { n += 1 }
+        // `#ENG-1` and `#misc` are names, and not headings.
+        let headed = n > 0 && (n == line.len() || line.byte(n) == ' ')
+        if headed { line = line[n..].trim() }
+        if line.starts_with("> ") { line = line[2..].trim() }
+        line = line.replace("**", "").replace("`", "")
+        if line.replace("-", "").replace("=", "").replace("*", "").replace("_", "").trim().is_empty() { continue }
+        if !headed || !prose { return line }
+        if heading.is_empty() { heading = line }
+    }
+    heading
+}
+
+/// What the control room says of reply `m`: its own words, then the thread they are in. The thread of
+/// a worker goes by its issue.
+priv fn reply_line(m: drip.store.ChatMessage, root: drip.store.ChatMessage, replies: u64) -> str {
+    let topic: str = if is_launch_ping(root.body) { std.text.splitn(root.body.trim(), " on ", 2)[1].clone() } else {
+        let line = plain_line(root.body, false)
+        if line.is_empty() { "" } else { "“${drip.web.clip_text(line, TOPIC_BYTES)}”" }
+    }
+    let count: str = if replies == 1 { "1 reply" } else { "${replies} replies" }
+    let place: str = if topic.is_empty() { " · ${count}" } else { " · in ${topic}, ${count}" }
+    let words = plain_line(m.body, true)
+    if words.is_empty() {
+        let tools = chat_tools(m.tools_json)
+        words = if tools.is_empty() { "No text" } else { plain_line(tools[0].label, false) }
+    }
+    "${drip.web.clip_text(words, TALK_BYTES - place.len())}${place}"
+}
+
 /// The threads that somebody wrote in last, newest first, each by its newest message. Only those of
 /// channels in the rail, as the others have no page to open; with `only`, those of that stream.
+///
+/// That a worker started is no talk, and neither is what it tells its own thread: that thread is here
+/// once a person or another bot wrote in it.
 priv fn ServerState.recent_chats(s: ServerState, c: Caller, only: Option<str>) -> Vec<drip.web.RecentChat> needs { drip.store.Chat } fails { ApiError } {
     let names: Vec<str> = []
     for x in s.channels_for(c)? {
@@ -170,11 +232,29 @@ priv fn ServerState.recent_chats(s: ServerState, c: Caller, only: Option<str>) -
     let out: Vec<drip.web.RecentChat> = []
     for m in rows {
         if out.len() == RECENT_CHATS { break }
+        if is_launch_ping(m.body) { continue }
         let top = m.thread_id ?? m.id
         if !taken.insert(top) { continue }
-        out.push(drip.web.RecentChat { channel: m.channel.clone(), thread: "${top}", message: message_view(s.engine.state(), c.eff, m, drip.store.ThreadStats {}) })
+        let shown = message_view(s.engine.state(), c.eff, m, drip.store.ThreadStats {})
+        if top != m.id {
+            let found = drip.store.Chat.message(top) catch { e => fail from_store(e) }
+            if found is .Some(root) {
+                if is_launch_ping(root.body) && !answered(rows, root) { continue }
+                let stats = drip.store.Chat.thread_stats([top]) catch { e => fail from_store(e) }
+                let n = stats.get_cloned(top) ?? drip.store.ThreadStats {}
+                shown.body = reply_line(m, root, n.replies)
+            }
+        }
+        out.push(drip.web.RecentChat { channel: m.channel.clone(), thread: "${top}", message: shown })
     }
     out
+}
+
+/// Whether `rows` hold a reply to `root` by a person, or by another bot than the one that wrote it. A
+/// worker that runs with a person's login shares its name with that person, whose words still count.
+priv fn answered(rows: Vec<drip.store.ChatMessage>, root: drip.store.ChatMessage) -> bool {
+    for m in rows { if m.thread_id == .Some(root.id) && !is_launch_ping(m.body) && (!m.is_bot || m.author_id != root.author_id) { return true } }
+    false
 }
 
 /// What the page of `action` shows of the chats.
