@@ -1,0 +1,165 @@
+/// The way back to the last chat, permission requests on the page of their issue and in the control
+/// room, the newest talks there, and deleting a saved view from a page. The harness is the one of
+/// `chat_http_tests.blood`.
+namespace drip.server
+
+priv fn asked_with(token: str, channel: str, command: str, more: str) -> PermissionDoc needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let r = api(.Post, "/permissions", token, "{\"channel\":\"${channel}\",\"tool_name\":\"Bash\",\"command\":\"${command}\"${more}}")?
+    assert r.status == 201
+    std.json.decode<PermissionDoc>(r.text)?
+}
+
+priv fn times_in(text: str, what: str) -> u64 { std.text.split(text, what).len() - 1 }
+
+/// The ids of the cards on a page, in order.
+priv fn cards_of(r: Reply) -> Vec<str> { [std.text.splitn(part, "\"", 2)[0].clone() for part in std.text.split(r.text, "data-key=\"p-")[1..]] }
+
+priv fn needs_of(cookie: str) -> u64 needs { http.Call } fails { http.ClientError, http.InvalidHeader, std.json.Bad } { std.json.decode<NeedsDoc>(page("/control?count=1", cookie)?.text)?.needs }
+
+test "an issue is named by its whole key only" {
+    for yes in ["DRIP-32", "git push origin drip/DRIP-32", "cd .worktrees/DRIP-32/x", "DRIP-325 and DRIP-32.", "#DRIP-32:"] { assert names_issue(yes, "DRIP-32") }
+    for no in ["", "DRIP-325", "XDRIP-32", "DRIP-32a", "drip-32", "DRIP-3"] { assert !names_issue(no, "DRIP-32") }
+}
+
+test "the chats open the channel that was open last, while it can be seen" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let cookie = signed_in(root)?
+            let first = page("/chat", cookie)?
+            assert first.status == 303 && first.location == "/chat/hq"
+            let kept = ask(.Get, "/chat/eng", cookie, [])?.header("set-cookie") ?? ""
+            assert kept.starts_with("drip_last_chat=eng;") && kept.contains("SameSite=Lax") && kept.contains("HttpOnly") && kept.contains("Path=/")
+            assert ask(.Get, "/s/OPS/chat", cookie, [("X-Drip-Fragment", "visit")])?.header("set-cookie") is .Some(c) && c.starts_with("drip_last_chat=ops;")
+            // A page left open elsewhere that looks for news was not gone to.
+            assert ask(.Get, "/chat/eng", cookie, [("X-Drip-Fragment", "sync")])?.header("set-cookie") is .None
+            assert page("/chat", "${cookie}; drip_last_chat=eng")?.location == "/chat/eng"
+            // The address of a channel says which one, whatever was open last.
+            assert page("/chat/hq", "${cookie}; drip_last_chat=eng")?.text.contains("data-chat=\"hq\"")
+            for odd in ["nowhere", "..%2F..%2Fn%2FENG-1", "https://evil.example", "//evil.example"] { assert page("/chat", "${cookie}; drip_last_chat=${odd}")?.location == "/chat/hq" }
+            // Neither one out of reach nor an archived one is opened.
+            let ops = signed_in(bot(root, "ops", "stream:OPS", RW, 0)?.token ?? "")?
+            assert page("/chat", "${ops}; drip_last_chat=eng")?.location == "/chat/ops"
+            assert api(.Post, "/streams/ENG/archive", root, "{}")?.status == 200
+            assert page("/chat", "${cookie}; drip_last_chat=eng")?.location == "/chat/hq"
+            assert page("/chat", "drip_last_chat=eng")?.location == signin_to("/chat")
+        }
+    }
+}
+
+test "an issue's page shows the permissions that wait for it, by field, thread or name" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            h.configure(Notifier { ntfy: .Some("https://ntfy.example/t") }, SettingsDoc {})
+            let agent = bot(root, "agent", "*", RW, 0)?.token ?? ""
+            let cookie = signed_in(root)?
+            assert cards_of(page("/n/ENG-2", cookie)?).is_empty() && page("/n/ENG-2", cookie)?.text.contains("data-asks=\"1\"")
+            let talk = said(root, "hq", "about it", about("ENG-2"))?
+            let by_field = asked_with(agent, "eng", "make", about("ENG-2"))?
+            let by_thread = asked_with(agent, "hq", "make", ",\"thread_id\":${talk.id}")?
+            let by_name = asked_with(agent, "ops", "git push origin drip/ENG-2", "")?
+            let _ = asked_with(agent, "eng", "git push origin drip/ENG-25", about("ENG-3"))?
+            // An alert about an issue opens its page, and there the card.
+            assert [a.path.clone() for a in h.take_alerts()] == ["/n/ENG-2", "/n/ENG-2", "/chat/ops", "/n/ENG-3"]
+            let shown = page("/n/ENG-2", cookie)?
+            assert cards_of(shown) == [by_field.id.clone(), by_thread.id.clone(), by_name.id.clone()]
+            assert (shown.text.find("data-asks")?) < (shown.text.find("class=\"detail-top\"")?)
+            assert times_in(shown.text, "value=\"allow_once\"") == 3 && times_in(shown.text, "name=\"note\"") == 3 && shown.text.contains("href=\"/chat/hq?thread=${talk.id}\">#hq</a>")
+            // A past page is not about now.
+            assert cards_of(page("/n/ENG-2?at=9", cookie)?).is_empty()
+            // The answer takes a note, and the card is gone.
+            let url = "http://local/api/v1/permissions/${by_field.id}/decide"
+            let pressed = http.ClientRequest.new(.Post, url).with_header("Cookie", cookie)?.with_header(CSRF_HEADER, csrf_in(shown))?.with_json_body("{\"decision\":\"deny\",\"note\":\"not today\"}")
+            assert Reply.of(http.Call.execute(pressed)?)?.status == 200
+            assert cards_of(page("/n/ENG-2", cookie)?) == [by_thread.id.clone(), by_name.id.clone()] && page("/chat/eng", cookie)?.text.contains("not today")
+        }
+    }
+}
+
+test "a card outside the chats shows nobody more than the chats do" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let agent = bot(root, "agent", "*", RW, 0)?.token ?? ""
+            let own = asked_with(agent, "eng", "make", about("ENG-2"))?
+            let far = asked_with(agent, "hq", "secret ENG-2", "")?
+            let eng = signed_in(human(root, "Eve (@eve)", "stream:ENG", RW)?)?
+            let leaf = signed_in(human(root, "Leo (@leo)", "subtree:ENG-2", RW)?)?
+            let (reader, robot) = (signed_in(human(root, "Rae (@rae)", "*", "\"read\"")?)?, signed_in(agent)?)
+            for path in ["/n/ENG-2", "/control"] {
+                let mine = page(path, eng)?
+                assert cards_of(mine) == [own.id.clone()] && !mine.text.contains("secret") && mine.text.contains("value=\"allow_once\"")
+                // A subtree may see what is asked for it, but the answer is for who writes in the channel.
+                let under = page(path, leaf)?
+                assert cards_of(under) == [own.id.clone()] && !under.text.contains("value=\"allow_once\"") && !under.text.contains("href=\"/chat/eng")
+                for who in [reader.clone(), robot.clone()] {
+                    let r = page(path, who)?
+                    assert cards_of(r) == [own.id.clone(), far.id.clone()] && !r.text.contains("value=\"allow_once\"") && r.text.contains("Waiting for a person to decide.")
+                }
+            }
+        }
+    }
+}
+
+test "the control room counts waiting permissions and lists the newest talks in reach" {
+    provide { ChatKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), DripApp.Chat(h), http.Call.Loopback } {
+            two_streams(root)?
+            let agent = bot(root, "agent", "*", RW, 0)?.token ?? ""
+            let cookie = signed_in(root)?
+            let before = needs_of(cookie)?
+            let top = said(root, "eng", "engines first", "")?
+            let _ = said(root, "hq", "the whole plan", "")?
+            let _ = said(agent, "eng", "**turbines** then", ",\"thread_id\":${top.id}")?
+            let p = asked_for(agent, "eng")?
+            let _ = asked_for(agent, "ops")?
+            assert needs_of(cookie)? == before + 2
+            let room = page("/control", cookie)?
+            assert room.text.contains("data-needs-total=\"${before + 2}\"") && room.text.contains("2 permissions") && room.text.contains("data-ctl-id=\"ask:${p.id}\"")
+            let talks = between(room.text, "data-ctl=\"chats\"", "</section>")
+            // One line for each thread, by its newest message, the newest first.
+            assert (talks.find("turbines then")?) < (talks.find("the whole plan")?) && !talks.contains("engines first") && times_in(talks, "data-ctl-id=") == 2
+            assert talks.contains("href=\"/chat/eng\">#eng</a>") && talks.contains("href=\"/chat/eng?thread=${top.id}\"")
+            let part = page("/control?stream=ENG", cookie)?
+            assert cards_of(part) == [p.id.clone()] && !part.text.contains("the whole plan") && part.text.contains("turbines then") && part.text.contains("data-needs-total=\"${before + 2}\"")
+            let ops = page("/control", signed_in(bot(root, "ops", "stream:OPS", RW, 0)?.token ?? "")?)?
+            assert !ops.text.contains("turbines") && !ops.text.contains("the whole plan") && ops.text.contains("Nobody has said anything yet.")
+            assert !page("/control", signed_in(bot(root, "leaf", "subtree:ENG-2", RW, 0)?.token ?? "")?)?.text.contains("data-ctl=\"chats\"")
+            assert decide(root, p.id, "allow_once")?.status == 200 && needs_of(cookie)? == before + 1
+        }
+    }
+}
+
+test "a saved view is deleted from a page by who may manage it, with the token of that page" {
+    provide { drip.engine.TestKernel } {
+        let (h, root) = founded()?
+        defer h.release()
+        provide { DripApp(h), http.Call.Loopback } {
+            plant_tree(root)?
+            assert api(.Post, "/views", root, "{\"slug\":\"fifteen-children\",\"title\":\"Fifteen\",\"layout\":\"list\",\"stream\":\"ENG\"}")?.status == 201
+            let cookie = signed_in(root)?
+            let action = "action=\"/v/fifteen-children/delete\""
+            for path in ["/views", "/v/fifteen-children"] { assert page(path, cookie)?.text.contains(action) }
+            // A built-in one has no such form, nor has the past.
+            assert !page("/v/board", cookie)?.text.contains("/delete\"") && !page("/v/fifteen-children?at=9", cookie)?.text.contains(action)
+            let writer = signed_in(bot(root, "writer", "*", RW, 0)?.token ?? "")?
+            let plain = page("/views", writer)?
+            assert plain.status == 200 && !plain.text.contains(action)
+            assert form("/v/fifteen-children/delete", writer, "_csrf=${csrf_in(plain)}")?.status == 403
+            assert form("/v/fifteen-children/delete", cookie, "")?.status == 403 && page("/v/fifteen-children", cookie)?.status == 200
+            let gone = form("/v/fifteen-children/delete", cookie, "_csrf=${csrf_in(page("/views", cookie)?)}")?
+            assert gone.status == 303 && gone.location == "/views"
+            assert page("/v/fifteen-children", cookie)?.status == 404 && !page("/views", cookie)?.text.contains("fifteen-children")
+            assert form("/v/fifteen-children/delete", cookie, "_csrf=${csrf_in(page("/views", cookie)?)}")?.status == 404
+        }
+    }
+}

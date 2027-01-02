@@ -3,12 +3,13 @@
 ///
 /// A page shows a channel whole, so it takes a capability that covers the channel. A subtree reaches
 /// some threads over the API, but no page. `drip.web` draws what is gathered here, and its script
-/// asks for the same address again after any news, so none of these addresses redirects.
+/// asks for the same address again after any news. So the address of a channel never redirects; only
+/// `/chat` does, to the channel that this browser had open last.
 namespace drip.server
 
 @derive(Copy, Eq)
 pub enum ChatPageOp {
-    /// The first channel that the caller may read.
+    /// The channel that was open last, or the first that the caller may read.
     First
     Channel
     /// The channel of a stream.
@@ -18,6 +19,15 @@ pub enum ChatPageOp {
 /// How many messages a channel's page holds, and how many replies one thread.
 priv const PAGE_MESSAGES: u64 = 200
 priv const PAGE_REPLIES: u64 = 1000
+
+/// Holds the name of the channel that a browser had open last, for `/chat` to go back to. It opens
+/// nothing: whether its reader may see that channel is asked anew each time.
+pub const LAST_CHAT_COOKIE: str = "drip_last_chat"
+priv const LAST_CHAT_AGE: u64 = 31_536_000
+
+/// How many talks the control room lists, and how many messages are looked through for them.
+priv const RECENT_CHATS: u64 = 6
+priv const RECENT_MESSAGES: u64 = 120
 
 // ---------------------------------------------------------------------------------------------
 // From rows to what the page draws
@@ -97,8 +107,93 @@ pub fn ServerState.rail_links(s: ServerState, c: Caller) -> Vec<drip.web.ChatCha
     [drip.web.ChatChannelLink { channel: x.channel.clone(), pending: x.pending_permissions } for x in s.rail_channels(c)?]
 }
 
-/// Who looks at a page, with the channels that `DripApp.Chat` found for its rail.
-pub fn ServerState.viewer(s: ServerState, c: Caller) -> drip.web.Viewer { drip.web.Viewer { channels: s.chat.rail.clone(), ..c.viewer() } }
+/// Who looks at a page, with what `DripApp.Chat` found of the chats for it.
+pub fn ServerState.viewer(s: ServerState, c: Caller) -> drip.web.Viewer {
+    let f = s.chat.found
+    drip.web.Viewer { channels: f.channels.clone(), asks: f.asks.clone(), chats: f.chats.clone(), ..c.viewer() }
+}
+
+/// Whether `text` names issue `key`, and not one whose key only starts or ends like it.
+priv fn names_issue(text: str, key: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let i = text.find_from(key, at) ?? text.len()
+        if i == text.len() { return false }
+        let end = i + key.len()
+        if (i == 0 || !is_word(text.byte(i - 1))) && (end == text.len() || !is_word(text.byte(end))) { return true }
+        at = end
+    }
+    false
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+/// The permission requests in reach of `c` that wait for a person, oldest first. With `about`, only
+/// those of that issue: asked for it or in its thread, or naming it in what they ask for.
+priv fn ServerState.waiting_asks(s: ServerState, c: Caller, about: Option<drip.domain.NodeKey>) -> Vec<drip.web.WaitingAsk> needs { drip.store.Chat } fails { ApiError } {
+    let view = s.chat_view(c, .None)?
+    let rows = drip.store.Chat.permissions(true, view, .None, MAX_CHAT_LIMIT) catch { e => fail from_store(e) }
+    rows.reverse()
+    let st = s.engine.state()
+    let out: Vec<drip.web.WaitingAsk> = []
+    for p in rows {
+        let keys = issues_of(p)?
+        if about is .Some(k) {
+            let key = k.as_str()
+            if !keys.contains(key) && !names_issue("${p.tool_name}\n${p.command}\n${p.cwd}\n${p.reason}", key) { continue }
+        }
+        let .Some(x) = s.find_channel(p.channel)? else { continue }
+        let issues: Vec<drip.domain.NodeKey> = []
+        for raw in keys {
+            let (seen, _) = issue_seen(st, c.eff, .Some(raw.clone()))
+            if seen is .Some(_) && (try drip.domain.NodeKey.parse(raw)).ok() is .Some(k) && !issues.contains(k) { issues.push(k) }
+        }
+        out.push(drip.web.WaitingAsk { channel: x.slug.clone(), stream: x.stream.clone(), issues, covered: covers_channel(st, c.eff.scope, x.stream), ask: permission_view(p) })
+    }
+    out
+}
+
+/// The threads that somebody wrote in last, newest first, each by its newest message. Only those of
+/// channels in the rail, as the others have no page to open; with `only`, those of that stream.
+priv fn ServerState.recent_chats(s: ServerState, c: Caller, only: Option<str>) -> Vec<drip.web.RecentChat> needs { drip.store.Chat } fails { ApiError } {
+    let names: Vec<str> = []
+    for x in s.channels_for(c)? {
+        let here = match only {
+            .Some(raw) => x.stream is .Some(k) && k.as_str() == raw,
+            .None => true,
+        }
+        if here && !s.is_archived(x) { names.push(x.slug.clone()) }
+    }
+    if names.is_empty() { return [] }
+    let rows = drip.store.Chat.newest_messages(drip.store.ChatView { channels: .Some(names) }, RECENT_MESSAGES) catch { e => fail from_store(e) }
+    let taken: Set<u64> = Set.new()
+    let out: Vec<drip.web.RecentChat> = []
+    for m in rows {
+        if out.len() == RECENT_CHATS { break }
+        let top = m.thread_id ?? m.id
+        if !taken.insert(top) { continue }
+        out.push(drip.web.RecentChat { channel: m.channel.clone(), thread: "${top}", message: message_view(s.engine.state(), c.eff, m, drip.store.ThreadStats {}) })
+    }
+    out
+}
+
+/// What the page of `action` shows of the chats.
+priv fn ServerState.page_finds(s: ServerState, c: Caller, action: Action, req: http.Request) -> PageFinds needs { drip.store.Chat } fails { ApiError } {
+    let q = query_of(req)?
+    // The count in the rail is asked for after every event, and takes no more than it has to.
+    let counts = action is .Feature(.Control) && value_of(q, "count") is .Some(_)
+    let out = PageFinds {}
+    if !counts { out.channels = s.rail_links(c)? }
+    match action {
+        .Feature(.Control) => {
+            out.asks = s.waiting_asks(c, .None)?
+            if !counts { out.chats = s.recent_chats(c, value_of(q, "stream"))? }
+        },
+        .Page(.Node) => if value_of(q, "at") is .None && (try node_key(segment(req, 0))).ok() is .Some(k) { out.asks = s.waiting_asks(c, .Some(k))? },
+        _ => {},
+    }
+    out
+}
 
 /// The permission requests of `channel`, oldest first: all that wait, the newest of those decided
 /// since `since`, and the newest of `thread`.
@@ -140,7 +235,11 @@ priv fn ServerState.page_thread(s: ServerState, c: Caller, channel: str, id: u64
 /// The channel that `op` and the path name, or `.None` when the caller has none at all.
 priv fn ServerState.page_channel(s: ServerState, c: Caller, op: ChatPageOp, req: http.Request) -> Option<Channel> needs { drip.store.Chat } fails { ApiError } {
     match op {
-        .First => [x.clone() for x in s.channels_for(c)? if !s.is_archived(x)].get_cloned(0),
+        .First => {
+            let open = [x.clone() for x in s.channels_for(c)? if !s.is_archived(x)]
+            if cookie_value(req, LAST_CHAT_COOKIE) is .Some(last) { for x in open { if x.slug == last { return .Some(x.clone()) } } }
+            open.get_cloned(0)
+        },
         .Channel => .Some(s.channel_for(c, segment(req, 0), .Read, .None, .None)?),
         .Stream => {
             let k = stream_key(segment(req, 0))?
@@ -152,15 +251,28 @@ priv fn ServerState.page_channel(s: ServerState, c: Caller, op: ChatPageOp, req:
     }
 }
 
+/// `r`, which has the browser keep `channel` as the one it had open last. The script of an open page
+/// says `sync` when it only looks for news: a chat that is left open elsewhere was not gone to.
+priv fn keep_last_chat(move r: http.Response, req: http.Request, channel: str) -> http.Response {
+    if req.header("X-Drip-Fragment") == .Some("sync") { return r }
+    let opts = http.CookieOptions { http_only: true, secure: is_https(req), same_site: http.SameSite.Lax, path: "/", max_age: .Some(LAST_CHAT_AGE) }
+    match http.Cookie.format(LAST_CHAT_COOKIE, channel, opts) {
+        .Some(cookie) => r.with_added_header("Set-Cookie", cookie),
+        .None => r,
+    }
+}
+
 /// `GET /chat`, `/chat/{channel}` and `/s/{stream}/chat`, with `?thread=ID` and `&tab=changes`.
 priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request) -> http.Response needs { drip.store.Chat, drip.engine.Clock } fails { ApiError } {
     let c = s.authenticate(req)?
     c.need(.Read)?
     let q = query_of(req)?
     if http.Form.get_cloned(q, "at") is .Some(_) { fail ApiError.of(501, "not_implemented", "the chats only show the present") }
+    let place = s.page_channel(c, op, req)?
+    if op == .First && place is .Some(x) { return redirect(drip.web.chat_path(x.slug)) }
     let channels = s.rail_channels(c)?
     let p = drip.web.ChatPage { channels }
-    if s.page_channel(c, op, req)? is .Some(x) {
+    if place is .Some(x) {
         // The channel of an archived stream is in no list, but can still be read.
         if s.is_archived(x) { p.channels.push(channel_view(x, Map.new())) }
         let ask = drip.store.ChatQuery { channel: x.slug.clone(), limit: PAGE_MESSAGES + 1 }
@@ -178,9 +290,13 @@ priv fn ServerState.chat_page(s: ServerState, op: ChatPageOp, req: http.Request)
     }
     let now = drip.engine.Clock.now()
     let st = s.engine.state()
-    if read_unscoped(c.eff.scope) { return html(200, drip.web.render_chat_page(st, c.viewer(), p, now)) }
-    let proj = st.project(s.engine.blobs(), drip.state.Reach.of(st, c.eff), c.eff.holder, OUT_OF_SCOPE)
-    html(200, drip.web.render_chat_page(proj, c.viewer(), p, now))
+    let page = if read_unscoped(c.eff.scope) { drip.web.render_chat_page(st, c.viewer(), p, now) } else {
+        drip.web.render_chat_page(st.project(s.engine.blobs(), drip.state.Reach.of(st, c.eff), c.eff.holder, OUT_OF_SCOPE), c.viewer(), p, now)
+    }
+    match p.channel {
+        .Some(slug) => keep_last_chat(html(200, page), req, slug),
+        .None => html(200, page),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,28 +310,21 @@ pub fn ServerState.answer_chat_page(s: ServerState, op: ChatPageOp, req: http.Re
     }
 }
 
-/// Whether the answer to `req` is a page with a rail. `/control?count=1` is asked for after every
-/// event, and answers a number.
-priv fn has_rail(action: Action, req: http.Request) -> bool {
-    match action {
-        .Page(_) | .Settings(.Page) => true,
-        .Feature(.Control) => !((try query_of(req)).ok() is .Some(q) && value_of(q, "count") is .Some(_)),
-        _ => false,
-    }
-}
+/// Whether the answer to `action` tells something of the chats: each page with a rail does.
+priv fn has_rail(action: Action) -> bool { action is .Page(_) | .Settings(.Page) | .Feature(.Control) }
 
-/// `ServerState.answer` for a page with a rail, which then lists the caller's channels. Without them,
+/// `ServerState.answer` for a page with a rail, which then shows what `page_finds` found. Without that,
 /// say because the caller is unknown, the page still answers as it would.
 pub fn ServerState.answer_railed(mut s: ServerState, action: Action, req: http.Request) -> http.Response
     needs { drip.store.Chat, drip.engine.EventStore, drip.engine.Clock, drip.engine.IdGen } {
-    let found: Result<Vec<drip.web.ChatChannelLink>, ApiError> = try {
+    let found: Result<PageFinds, ApiError> = try {
         let c = s.authenticate(req)?
         c.need(.Read)?
-        s.rail_links(c)?
+        s.page_finds(c, action, req)?
     }
-    if found is .Ok(list) { s.chat.rail = list.clone() }
+    if move found is .Ok(x) { s.chat.found = x }
     let r = s.answer(action, req)
-    // One caller's channels are never there for the next.
-    s.chat.rail = []
+    // What one caller may see is never there for the next.
+    s.chat.found = PageFinds {}
     r
 }

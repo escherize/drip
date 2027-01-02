@@ -174,7 +174,7 @@ const seed = async root => {
     ['dag-replay', `/s/ENG/dag?at=${at}`], ['agents-replay', `/v/agents?at=${at}`],
     ['issue', `/n/${main}`, opened], ['milestone', `/n/${mile}`], ['subtree-tree', `/n/${mile}`, p => p.locator('.subtree input[value="tree"]').evaluate(e => { e.click(); })],
     ['gate', `/n/${gates[0]}`, opened], ['gate-word', `/n/${gates[1]}`], ['gate-shut', `/n/${shut}`],
-    ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['docs', '/s/ENG/docs'], ['views', '/views'], ['settings', '/settings', opened],
+    ['people', '/agents', opened], ['agents', '/v/agents', opened], ['agents-revoked', '/v/agents?show_revoked=1', opened], ['control', '/control', opened], ['log', '/log'], ['docs', '/s/ENG/docs'], ['views', '/views'], ['views-delete', '/views', p => p.locator('.view-drop>summary').last().click()], ['view-delete', '/v/every-list-with-a-long-slug', p => p.locator('.view-drop>summary').click()], ['settings', '/settings', opened],
     ...['board', 'list', 'dag', 'agents', 'log'].map(l => [`view-${l}`, `/v/every-${l}-with-a-long-slug`]),
     ['list-filtered', `/s/ENG/list?filter=area!%3Dnothing-at-all-like-this&filter=owner!%3D${WORD}&updated=6h`],
     ['chat', '/chat'], ['chat-hq', '/chat/hq', opened], ['chat-thread', `/chat/hq?thread=${head.id}`, opened], ['chat-changes', `/chat/hq?thread=${head.id}&tab=changes`],

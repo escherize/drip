@@ -442,6 +442,10 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
         .Some(s) => all.only(s),
         .None => all.clone(),
     }
+    let asks: Vec<WaitingAsk> = match stream {
+        .Some(s) => [x.clone() for x in v.asks if ask_is_of(x, s)],
+        .None => v.asks.clone(),
+    }
     let all_streams = reachable_streams(st, seen)
     let shown_streams: Vec<drip.state.StreamInfo> = [s.clone() for s in all_streams if !s.archived]
     if stream is .Some(cur) {
@@ -456,23 +460,31 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
     b.attr("data-ctl-top", "1")
     b.attr("data-seen", "drip.caught.${v.principal.as_str()}")
     if stream is .Some(s) { b.attr("data-seen-stream", s.as_str()) }
-    control_streams(mut b, shown_streams, all, stream, asked)
-    away_strip(mut b, c, stream, away, now)
+    control_streams(mut b, shown_streams, all, v, stream, asked)
+    away_strip(mut b, c, asks.len(), stream, away, now)
     b.close("div")
     b.open("div")
     b.attr("class", "ctl")
     b.attr("data-control", "1")
     b.attr("data-now", "${now}")
-    b.attr("data-needs-total", "${all.needs.len()}")
+    b.attr("data-needs-total", "${all.needs.len() + v.asks.len()}")
     if c.next is .Some(t) { b.attr("data-next", "${t}") }
-    control_open(mut b, "needs", "Needs you", c.needs.len(), "Nothing needs you.")
+    control_open(mut b, "needs", "Needs you", c.needs.len() + asks.len(), "Nothing needs you.")
     let here: str = control_path(stream, asked)
+    // A tool call that waits holds up a worker right now, so these come first.
+    for x in asks { ask_item(mut b, st, v, x, now) }
     for x in c.needs { need_item(mut b, st, blobs, v, x, here, now) }
     control_close(mut b, 0)
     control_open(mut b, "working", "Happening now", c.working.len(), "Nobody is working right now.")
     let may_write: bool = allows(grant_of(st, v), .Write)
     for x in c.working { working_item(mut b, st, blobs, v, x, may_write, now) }
     control_close(mut b, 0)
+    // Without a channel to open there is nothing to list.
+    if !v.channels.is_empty() {
+        control_open(mut b, "chats", "Recent chats", v.chats.len(), "Nobody has said anything yet.")
+        for x in v.chats { talk_item(mut b, x, now) }
+        control_close(mut b, 0)
+    }
     control_open(mut b, "ready", "Ready next", c.ready.len(), "Nothing is ready to be claimed.")
     for i in 0..std.num.min(c.ready.len(), CONTROL_LISTED) { ready_item(mut b, st, c.ready[i], now) }
     control_close(mut b, c.ready.len())
@@ -492,6 +504,9 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
         b.open("script")
         b.raw_trusted(control_script())
         b.close("script")
+        b.open("script")
+        b.raw_trusted(ASK_JS)
+        b.close("script")
     }
     let crumbs: Vec<str> = match stream {
         .Some(s) => ["Control room", s.as_str()],
@@ -503,7 +518,7 @@ pub fn render_control(st: drip.state.WorldState, blobs: drip.event.BlobStore, ev
 /// What happened while the reader was away, in a line, and how far back that goes. The spans are
 /// links, so they work without a script. The one since the last visit and the button that ends it
 /// need one, since only the browser knows when that was: `.ctl-js` hides them until it runs.
-priv fn away_strip(mut b: HtmlBuf, c: Control, stream: Option<drip.domain.StreamKey>, away: Away, now: u64) {
+priv fn away_strip(mut b: HtmlBuf, c: Control, asks: u64, stream: Option<drip.domain.StreamKey>, away: Away, now: u64) {
     b.open("section")
     b.attr("class", "ctl-away")
     b.attr("aria-labelledby", "ctl-away")
@@ -527,7 +542,7 @@ priv fn away_strip(mut b: HtmlBuf, c: Control, stream: Option<drip.domain.Stream
     b.close("h2")
     b.open("p")
     b.attr("class", "ctl-digest")
-    for x in [("finished", c.finished.len(), "finished"), ("needs", c.needs.len(), "waiting on you"), ("working", c.working.len(), "active now")] {
+    for x in [("finished", c.finished.len(), "finished"), ("needs", c.needs.len() + asks, "waiting on you"), ("working", c.working.len(), "active now")] {
         let (id, n, what) = x
         if id != "finished" { b.elem("span", "ctl-dot", " · ") }
         b.open("a")
@@ -536,7 +551,7 @@ priv fn away_strip(mut b: HtmlBuf, c: Control, stream: Option<drip.domain.Stream
         b.elem("b", "", "${n}")
         b.text(" ${what}")
         if id == "needs" && n > 0 {
-            let why = waiting_summary(c.needs)
+            let why = waiting_summary(c.needs, asks)
             if !why.is_empty() { b.elem("span", "ctl-wait-why", "(${why})") }
         }
         b.close("a")
@@ -579,7 +594,7 @@ priv fn away_pill(mut b: HtmlBuf, href: str, label: str, what: str, name: str, o
 
 /// The way from one stream to another, when there is more than one. It keeps how far back to look,
 /// surfaces live non-zero counts per project, and adds quick Graph/Board jump links when focused on one.
-priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, all: Control, on: Option<drip.domain.StreamKey>, asked: Option<Away>) {
+priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, all: Control, v: Viewer, on: Option<drip.domain.StreamKey>, asked: Option<Away>) {
     if streams.len() < 2 { return }
     b.open("div")
     b.attr("class", "ctl-streams-bar")
@@ -589,7 +604,7 @@ priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, all
     control_chip(mut b, control_path(.None, asked), "All streams", on is .None)
     for s in streams {
         let sc = all.only(s.key)
-        control_stream_chip(mut b, control_path(.Some(s.key.clone()), asked), s, sc, on == .Some(s.key.clone()))
+        control_stream_chip(mut b, control_path(.Some(s.key.clone()), asked), s, sc, [x.clone() for x in v.asks if ask_is_of(x, s.key)].len(), on == .Some(s.key.clone()))
     }
     b.close("nav")
     if on is .Some(cur) {
@@ -605,6 +620,14 @@ priv fn control_streams(mut b: HtmlBuf, streams: Vec<drip.state.StreamInfo>, all
         b.attr("href", board_path(cur))
         b.text("Board")
         b.close("a")
+        let room: str = lower_ascii(cur.as_str())
+        if [x.channel.clone() for x in v.channels].contains(room) {
+            b.open("a")
+            b.attr("class", "btn btn--ghost btn--sm")
+            b.attr("href", chat_path(room))
+            b.text("#${room}")
+            b.close("a")
+        }
         b.close("div")
     }
     b.close("div")
@@ -619,8 +642,8 @@ priv fn control_chip(mut b: HtmlBuf, href: str, label: str, on: bool) {
     b.close("a")
 }
 
-priv fn control_stream_chip(mut b: HtmlBuf, href: str, s: drip.state.StreamInfo, sc: Control, on: bool) {
-    let n_needs: u64 = sc.needs.len()
+priv fn control_stream_chip(mut b: HtmlBuf, href: str, s: drip.state.StreamInfo, sc: Control, asks: u64, on: bool) {
+    let n_needs: u64 = sc.needs.len() + asks
     let n_active: u64 = sc.working.len()
     let n_ready: u64 = sc.ready.len()
     b.open("a")
@@ -645,7 +668,7 @@ priv fn control_stream_chip(mut b: HtmlBuf, href: str, s: drip.state.StreamInfo,
     b.close("a")
 }
 
-/// Opens one of the four lists. Its line for when it is empty is always there, for the script.
+/// Opens one of the lists. Its line for when it is empty is always there, for the script.
 priv fn control_open(mut b: HtmlBuf, id: str, title: str, n: u64, empty: str) {
     b.open("section")
     b.attr("class", "ctl-part ctl-part--${id}")
@@ -659,7 +682,8 @@ priv fn control_open(mut b: HtmlBuf, id: str, title: str, n: u64, empty: str) {
     b.open("span")
     b.attr("class", "badge")
     b.attr("data-ctl-count", "1")
-    if n == 0 { b.flag("hidden") }
+    // How many talks there were asks nothing of anybody.
+    if n == 0 || id == "chats" { b.flag("hidden") }
     b.text("${n}")
     b.close("span")
     b.close("h2")
@@ -884,8 +908,8 @@ priv fn review_here(mut b: HtmlBuf, st: drip.state.WorldState, v: Viewer, k: dri
 }
 
 /// Breaks down `needs` into plain-English buckets in urgency order so the away strip says *what*
-/// is waiting on a person without forcing a scroll.
-priv fn waiting_summary(needs: Vec<Need>) -> str {
+/// is waiting on a person without forcing a scroll. `asks` permission requests wait first.
+priv fn waiting_summary(needs: Vec<Need>, asks: u64) -> str {
     let stuck: u64 = 0
     let approvals: u64 = 0
     let fails: u64 = 0
@@ -903,6 +927,7 @@ priv fn waiting_summary(needs: Vec<Need>) -> str {
         }
     }
     let parts: Vec<str> = []
+    if asks > 0 { parts.push(counted(asks, "permission", "permissions")) }
     if stuck > 0 { parts.push("${stuck} blocked") }
     if approvals > 0 { parts.push(counted(approvals, "approval", "approvals")) }
     if fails > 0 { parts.push(counted(fails, "verify fail", "verify fails")) }
@@ -1316,8 +1341,8 @@ function draw(doc){
   var spots=calm()?null:look(movers(),name);
   alike(top,head);visit();
   ['data-now','data-next','data-needs-total'].forEach(function(a){if(fresh.hasAttribute(a)){root.setAttribute(a,fresh.getAttribute(a));}else{root.removeAttribute(a);}});
-  all('[data-ctl]').forEach(function(part){merge(part,fresh.querySelector('[data-ctl="'+part.getAttribute('data-ctl')+'"]'));});
-  var is=ids(),more=is.filter(function(x){return was.indexOf(x)<0;}).map(function(x){return x.split(':')[1];});
+  all('[data-ctl]').forEach(function(part){var next=fresh.querySelector('[data-ctl="'+part.getAttribute('data-ctl')+'"]');if(next){merge(part,next);}});
+  var is=ids(),more=is.filter(function(x){return was.indexOf(x)<0;}).map(function(x){return x.indexOf('ask:')===0?'a permission request':x.split(':')[1];});
   if(more.length){put(document.querySelector('[data-ctl-say]'),'Needs you: '+more.slice(0,6).join(', ')+(more.length>6?' and '+(more.length-6)+' more':'')+'.');}
   else if(was.length&&!is.length){put(document.querySelector('[data-ctl-say]'),'Nothing needs you.');}
   else if(going){put(document.querySelector('[data-ctl-say]'),top.querySelector('.ctl-digest').textContent);}
@@ -1400,8 +1425,10 @@ window.addEventListener('drip:pulse',function(e){
   // What a snapshot says was missed is on the page asked for here.
   if(d.type==='snapshot'){d.gap=false;misses=0;due();}
   else if(d.type==='pulse'){d.handled=true;due();}
-  else if(d.type==='presence'){due();}
+  else if(d.type==='presence'||d.type==='permission'||d.type==='chat'){due();}
 });
+// A permission was decided here, by `ask_script`.
+window.addEventListener('drip:decided',function(){due();});
 document.addEventListener('visibilitychange',function(){run();if(!document.hidden&&stale){due();}});
 window.addEventListener('pageshow',function(e){if(e.persisted){due();}});
 
@@ -1498,11 +1525,11 @@ pub fn control_css() -> str {
 .ctl-win{height:26px;transition:color .15s var(--ease),background-color .15s var(--ease),border-color .15s var(--ease)}
 .ctl-top:not([data-ready]) .ctl-js{display:none}
 .ctl-top[aria-busy] .ctl-digest{opacity:.7}
-.ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto auto 1fr;gap:var(--s-5)}
+.ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:auto auto auto 1fr;gap:var(--s-5)}
 .ctl-part{min-width:0}
-.ctl-part--needs{grid-row:1/4}
+.ctl-part--needs{grid-row:1/5}
 .ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--needs{grid-row:auto;grid-column:1/-1}
-@media (min-width:1081px){.ctl:has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--working{grid-row:2/4}}
+@media (min-width:1081px){.ctl:not(:has(.ctl-part--chats)):has(.ctl-part--needs [data-ctl-count][hidden]) .ctl-part--working{grid-row:2/5}}
 .ctl-head{scroll-margin-top:64px;display:flex;align-items:center;gap:var(--s-2);min-height:20px;margin-bottom:var(--s-3);font:600 var(--fs-3)/1.2 var(--sans)}
 .ctl-head:focus{outline:0}
 .ctl-head .badge[hidden],.ctl-empty[hidden],.ctl-more[hidden]{display:none}
@@ -1511,6 +1538,12 @@ pub fn control_css() -> str {
 .ctl-more{margin-top:var(--s-2)}
 .ctl-list{position:relative;display:flex;flex-direction:column;gap:var(--s-2);margin:0;padding:0;list-style:none}
 .ctl-item{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s-2);min-width:0;padding:var(--s-3) var(--s-4);border:var(--hair-2);border-radius:var(--r-2);background:var(--panel)}
+.ctl-item--ask{align-items:stretch;padding:0;border:0;background:none}
+.ctl-item--ask>.chat-ask{max-width:none;margin:0}
+.ctl-item.ctl-talk{gap:2px;padding:var(--s-1) 0;border:0;background:none}
+.ctl-talk-by{max-width:100%;color:var(--muted);overflow-wrap:anywhere}
+.ctl-talk-by b{color:var(--text);font-weight:600}
+.ctl-talk>.ctl-latest{max-width:100%}
 .ctl-item.is-ghost{position:absolute;pointer-events:none}
 .ctl-item:hover{border-color:var(--line-3)}
 .ctl-link{display:flex;align-items:baseline;gap:var(--s-2);width:100%;min-width:0;border-radius:var(--r-1);color:var(--text);scroll-margin:64px 0 72px}
