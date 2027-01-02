@@ -115,6 +115,36 @@ const refitted = async (p, key, what, act) => {
   assert(zoom >= REFIT_FLOOR && zoom <= 1, `${what}: the zoom is ${zoom}`);
   for (const x of await drawn(p)) assert(await inView(p, x), `${what}: ${x} is out of view`);
 };
+/// Folds the card of `key`, and checks that Back opens it, Forward folds it, and neither leaves the page
+/// or makes an entry of its own. `same` says that the address is not to change at all.
+const foldHistory = async (p, key, child, what, same) => {
+  const toggle = p.locator(`[data-dag] [data-toggle="${key}"]`), open = await drawn(p), from = p.url();
+  const entries = () => p.evaluate(() => window.history.length);
+  const shows = async (cards, url, step) => {
+    assert.equal(p.url(), url, `${what}: ${step}: the address`);
+    assert.deepEqual(await drawn(p), cards, `${what}: ${step}: the cards`);
+    assert.equal(await toggle.getAttribute('aria-expanded'), String(cards === open), `${what}: ${step}: the button`);
+    assert.equal(await p.evaluate(() => window.sameLoad), true, `${what}: ${step}: the page was loaded again`);
+  };
+  assert(open.includes(child), `${what}: ${child} is not on show`);
+  await p.evaluate(() => { window.sameLoad = true; });
+  const before = await entries();
+  await toggle.scrollIntoViewIfNeeded();
+  await toggle.click();
+  const folded = await drawn(p), to = p.url(), after = await entries();
+  assert(!folded.includes(child) && folded.includes(key), `${what}: the fold left ${folded}`);
+  assert.equal(after, before + 1, `${what}: entries made by a fold`);
+  if (same) assert.equal(to, from, `${what}: a fold changed the address`);
+  for (let i = 0; i < 2; i++) {
+    await p.goBack(); await shows(open, from, 'Back');
+    await p.goForward(); await shows(folded, to, 'Forward');
+  }
+  // Opening it by hand is a step as well.
+  await toggle.click(); await shows(open, to, 'unfold');
+  await p.goBack(); await shows(folded, to, 'Back to the fold');
+  await p.goBack(); await shows(open, from, 'Back to the start');
+  assert.equal(await entries(), after + 1, `${what}: Back or Forward made an entry`);
+};
 /// Checks a graph too wide to be read whole: it opened at the floor, to be panned, and the Fit button
 /// then shows all of it, however small.
 const fitted = async (p, what) => {
@@ -284,6 +314,12 @@ try {
   await p.goBack();
   assert.deepEqual(await drawn(p), isolated.filter(key => key !== cards.link));
   ok('DAG Back and Forward restore isolation, Show all and manual hides from a shared chain');
+  // In a tab of its own, which has no Forward entries for the fold to drop.
+  const tab = await c.newPage();
+  await tab.goto(dag);
+  await foldHistory(tab, k.epic, k.steps[0], 'full graph', false);
+  await tab.close();
+  ok('full graph: Back opens a folded card again, and Forward folds it');
   await p.goto(`${base}/s/REL/dag/${k.top}`);
   assert.equal(await p.locator('.dr-who').textContent(), '@founder');
   await handle(p, 'subtree', { ...cards, filtered: 1 });
@@ -415,8 +451,10 @@ try {
   await p.goto(`${base}/n/${k.epic}`);
   assert.deepEqual(await over(), [`/n/${k.top}`]);
   // The small graph on that page folds in place too.
+  await foldHistory(p, k.epic, k.steps[0], 'small graph', true);
   const small = p.locator(`.dag-frame--mini [data-toggle="${k.epic}"]`);
-  if (await small.count()) { await small.scrollIntoViewIfNeeded(); await refitted(p, k.epic, 'small graph: fold', () => small.click()); }
+  await small.scrollIntoViewIfNeeded(); await refitted(p, k.epic, 'small graph: fold', () => small.click());
+  ok('small graph: Back opens a folded card again, and Forward folds it, at the same address');
   ok('a deep issue links to each issue over it');
 
   for (const [where, url] of [['landing', `${base}/`], ...(exported ? [['exported', pathToFileURL(resolve(exported)).href]] : [])]) {
