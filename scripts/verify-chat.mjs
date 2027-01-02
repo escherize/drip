@@ -450,6 +450,53 @@ try {
     ok(`${name}: a decision above and messages below the view are a tap away, and a draft of the channel stays`);
   }
 
+  // ---- who is at work
+  // Nobody holds a lease up to here, so every channel is quiet.
+  const plan = (await json(root, ['new', 'A milestone', '--stream', 'ENG'])).node, leaf = (await json(root, ['new', 'Build the strip that says who is at work, with a title that goes on', '--stream', 'ENG', '--parent', plan])).node;
+  const hand = (await json(root, ['spawn', 'claude-worker-with-a-long-name', '--under', leaf, '--rights', 'read,write,claim'])).token;
+  for (const [name, viewport, more] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }, { hasTouch: true, isMobile: true }]]) {
+    const a = await open(viewport, more), crew = a.locator('.chat-crew'), list = crew.locator('.chat-pick'), captain = a.locator('.chat-main .chat-captain:not(.chat-crew)');
+    // The names stand in the rail where there is room, and in the strip where there is not.
+    const dot = a.locator('.rail-channel,.chat-switch a').filter({ hasText: 'eng', visible: true }).locator('.chat-live');
+    const sum = crew.locator('>summary');
+    await a.goto(`${base}/chat/eng`); await a.locator('.chat-row').first().waitFor();
+    assert.equal(await crew.count(), 0); assert.equal(await a.locator('.chat-live').count(), 0);
+    await shot(a, `crew-none-${name}`);
+    // The stream that brings the news has to be open first.
+    await a.waitForTimeout(500);
+    const lease = await json(hand, ['claim', leaf, '--ttl', '600']);
+    await sum.waitFor(); assert.equal(await sum.textContent(), '1 working'); await dot.waitFor();
+    await sum.click(); await list.waitFor();
+    const box = await list.boundingBox();
+    assert(box.x >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height, `the workers are cut off at ${name}: ${JSON.stringify(box)}`);
+    assert.match(await list.textContent(), new RegExp(`claude-worker-with-a-long-name.*${leaf} Build the strip`));
+    assert.equal(await list.locator('.chat-crew-issue').getAttribute('href'), `/n/${leaf}`);
+    assert.equal(await list.getByRole('link', { name: `DAG of ${leaf}` }).getAttribute('href'), `/s/ENG/dag/${plan}`);
+    // A request turns up in the open list, and goes again.
+    const holds = start(hand, ['permit', '--tool', 'Bash', '--cmd', PUSH, '--channel', 'eng', '--issue', leaf, '--timeout', '30']);
+    await sum.filter({ hasText: '1 working · 1 waiting' }).waitFor();
+    const [asked] = await json(root, ['permit', 'ls', '--channel', 'eng']);
+    assert(await list.isVisible(), 'news closed the list'); await list.locator('.chat-held', { hasText: 'waiting' }).waitFor();
+    await shot(a, `crew-${name}`);
+    const head = await a.locator('.chat-main>.chat-head').boundingBox(); assert(head.height < 110, `the head is ${head.height}px high`);
+    assert(await a.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 0);
+    await drip(root, ['permit', 'decide', asked.id, '--allow-once']); assert.equal((await holds.done).code, 0);
+    await a.waitForFunction(() => document.querySelector('.chat-crew>summary').textContent === '1 working');
+    // Escape, a click elsewhere and the Captain's own menu each close it.
+    const shutNow = async what => assert(!await crew.evaluate(x => x.open), `${what} leaves the workers open`);
+    await a.keyboard.press('Escape'); await shutNow('Escape');
+    await sum.click(); await a.locator('.chat-main .chat-feed').click({ position: { x: 5, y: 5 } }); await shutNow('a click elsewhere');
+    await sum.click(); await captain.locator('>summary').click(); await shutNow('the Captain'); assert(await captain.evaluate(x => x.open)); await a.keyboard.press('Escape');
+    // The whole workspace is at work there too, and the links lead on.
+    await a.goto(`${base}/chat/hq`); await sum.click(); assert.match(await list.textContent(), new RegExp(leaf));
+    await list.getByRole('link', { name: `DAG of ${leaf}` }).click(); await a.waitForURL(`**/s/ENG/dag/${plan}`);
+    await a.goto(`${base}/chat/eng`); await sum.waitFor(); await a.waitForTimeout(500);
+    await drip(hand, ['release', leaf, '--fence', String(lease.claim.fence)]);
+    await crew.waitFor({ state: 'detached' }); await dot.waitFor({ state: 'detached' });
+    await a.context().close();
+    ok(`${name}: the head of a channel says live who is at work and who waits, and is quiet when nobody is`);
+  }
+
   // ---- the palette
   await p.goto(`${base}/n/ENG-1`);
   await p.keyboard.press('Control+k');
@@ -471,8 +518,9 @@ try {
   assert(after.ok !== false && before.ok !== false);
   const len = x => x.len ?? x.events ?? x.seq;
   // Promotion wrote the issue, and at each size there came a stream and four bots, one of them revoked.
+  // For who is at work there came two issues and a bot, and at each size a lease taken and given back.
   // Everything else said and decided wrote nothing.
-  assert(Number.isInteger(len(after)) && len(after) - len(before) <= 2 + 2 * (1 + 4 * 2 + 1), `${JSON.stringify(before)} ${JSON.stringify(after)}`);
+  assert(Number.isInteger(len(after)) && len(after) - len(before) <= 2 + 2 * (1 + 4 * 2 + 1) + 4 + 2 * 3, `${JSON.stringify(before)} ${JSON.stringify(after)}`);
   ok(`the log verifies: ${JSON.stringify(after)}`);
 
   assert.deepEqual(errors, []);
